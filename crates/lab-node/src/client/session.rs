@@ -25,6 +25,7 @@ use crate::session::{add_bounded_credits, lock_unpoison, send_json, try_send_jso
 
 const CONTROL_CAP: usize = 256;
 const DATA_CAP: usize = 256;
+const CLOSE_SEND_TIMEOUT: Duration = Duration::from_secs(2);
 
 type NodeStreamMap = Arc<Mutex<HashMap<u32, NodeStreamSlot>>>;
 type ActiveRpcMap = Arc<Mutex<HashMap<u64, CancellationToken>>>;
@@ -59,9 +60,9 @@ where
         capacity: initial_cap,
     };
     let hello_json = serde_json::to_string(&hello).map_err(|e| format!("encode Hello: {e}"))?;
-    ws_sink
-        .send(WsFrame::Text(hello_json))
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, ws_sink.send(WsFrame::Text(hello_json)))
         .await
+        .map_err(|_| "timed out sending Hello".to_owned())?
         .map_err(|e| format!("send Hello: {e}"))?;
 
     // 2. Wait for Welcome (15s bound).
@@ -321,9 +322,11 @@ where
     };
 
     if result.is_ok() {
-        let _ = ws_sink
-            .send(WsFrame::Close(Some("node shutting down".into())))
-            .await;
+        let _ = tokio::time::timeout(
+            CLOSE_SEND_TIMEOUT,
+            ws_sink.send(WsFrame::Close(Some("node shutting down".into()))),
+        )
+        .await;
     }
 
     session_cancel.cancel();

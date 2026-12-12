@@ -8,7 +8,9 @@ use std::time::Duration;
 use lab_core::ExecOutput;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
-use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::io::{
+    AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWriteExt as _, BufReader,
+};
 use tokio::process::{Child, Command};
 use tokio::sync::watch;
 
@@ -204,13 +206,39 @@ impl RealTartRunner {
             )
         })?;
         let stdin_pipe = child.stdin.take();
-        let out = tokio::time::timeout(timeout, async {
-            if let (Some(mut pipe), Some(bytes)) = (stdin_pipe, stdin_bytes) {
-                pipe.write_all(bytes).await?;
-                pipe.shutdown().await?;
-                drop(pipe);
-            }
-            child.wait_with_output().await
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+
+        let (status, stdout_bytes, stderr_bytes) = tokio::time::timeout(timeout, async {
+            let stdin_fut = async move {
+                if let (Some(mut pipe), Some(bytes)) = (stdin_pipe, stdin_bytes) {
+                    if let Err(e) = pipe.write_all(bytes).await
+                        && e.kind() != std::io::ErrorKind::BrokenPipe
+                    {
+                        return Err(e);
+                    }
+                    let _ = pipe.shutdown().await;
+                    drop(pipe);
+                }
+                Ok::<(), std::io::Error>(())
+            };
+            let stdout_fut = async move {
+                match stdout_pipe {
+                    Some(pipe) => read_bounded(pipe, MAX_EXEC_CAPTURE_BYTES).await,
+                    None => Ok(Vec::new()),
+                }
+            };
+            let stderr_fut = async move {
+                match stderr_pipe {
+                    Some(pipe) => read_bounded(pipe, MAX_EXEC_CAPTURE_BYTES).await,
+                    None => Ok(Vec::new()),
+                }
+            };
+
+            let (stdin_res, stdout_res, stderr_res, status_res) =
+                tokio::join!(stdin_fut, stdout_fut, stderr_fut, child.wait());
+            stdin_res?;
+            Ok::<_, std::io::Error>((status_res?, stdout_res?, stderr_res?))
         })
         .await
         .map_err(|_| {
@@ -225,13 +253,9 @@ impl RealTartRunner {
         })?
         .map_err(|e| RpcError::backend(format!("Failed waiting for tart: {e}"), None))?;
 
-        let exit_code = out.status.code().unwrap_or(-1);
-        let stdout =
-            String::from_utf8_lossy(&out.stdout[..out.stdout.len().min(MAX_EXEC_CAPTURE_BYTES)])
-                .into_owned();
-        let stderr =
-            String::from_utf8_lossy(&out.stderr[..out.stderr.len().min(MAX_EXEC_CAPTURE_BYTES)])
-                .into_owned();
+        let exit_code = status.code().unwrap_or(-1);
+        let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
+        let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
         Ok(ExecOutput {
             exit_code,
             stdout,
@@ -441,5 +465,68 @@ impl RealTartRunner {
             }
             let _ = exit_tx.send(true);
         });
+    }
+}
+
+/// Read up to `limit` bytes into memory while continuing to drain the pipe to EOF so the child
+/// process can never deadlock on a full pipe and memory stays bounded.
+async fn read_bounded<R: AsyncRead + Unpin>(
+    mut reader: R,
+    limit: usize,
+) -> std::io::Result<Vec<u8>> {
+    let mut captured = Vec::new();
+    let mut chunk = vec![0u8; 8192];
+    loop {
+        let n = reader.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        if captured.len() < limit {
+            let take = (limit - captured.len()).min(n);
+            captured.extend_from_slice(&chunk[..take]);
+        }
+    }
+    Ok(captured)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::node::config::NodeConfig;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_tart_with_stdin_drains_pipes_concurrently_without_deadlock_and_caps_capture() {
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("chatty-tart.sh");
+        // Simultaneously emits >300 KiB to stdout AND >300 KiB to stderr BEFORE draining stdin,
+        // which deadlocks if stdin is written sequentially before reading stdout/stderr.
+        std::fs::write(
+            &script,
+            "#!/bin/sh\n\
+             head -c 350000 /dev/zero | tr '\\0' 'A'\n\
+             head -c 350000 /dev/zero | tr '\\0' 'E' >&2\n\
+             cat >/dev/null\n",
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let cfg = NodeConfig {
+            tart_bin: script.to_string_lossy().into_owned(),
+            data_dir: tmp.path().join("data"),
+            ..NodeConfig::default()
+        };
+        let runner = RealTartRunner::new(&cfg);
+
+        let big_stdin = vec![b'x'; 256 * 1024];
+        let out = runner
+            .run_tart_with_stdin(&["exec".into()], &big_stdin, Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(out.stdout.len(), MAX_EXEC_CAPTURE_BYTES);
+        assert_eq!(out.stderr.len(), MAX_EXEC_CAPTURE_BYTES);
     }
 }

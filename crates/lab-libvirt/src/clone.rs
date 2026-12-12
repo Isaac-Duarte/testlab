@@ -622,7 +622,10 @@ pub(crate) fn clone_blocking(
             Path::exists,
         )?;
 
-        tracing::debug!(%src_name, %dst_name, "defining cloned domain:\n{child_xml}");
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            let redacted = crate::xml::redact_graphics_passwords(&child_xml);
+            tracing::debug!(%src_name, %dst_name, "defining cloned domain:\n{redacted}");
+        }
         conn.define_domain_xml_flags(&child_xml, sys::VIR_DOMAIN_DEFINE_VALIDATE)
             .map_err(|e| from_virt(&e, &format!("define cloned machine '{dst_name}'")))?;
         progress(1.0);

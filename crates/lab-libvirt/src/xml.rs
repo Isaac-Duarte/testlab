@@ -490,6 +490,35 @@ pub fn rewrite_resources(xml: &str, vcpus: u32, memory_mib: u64) -> lab_core::La
     Ok(out)
 }
 
+pub(crate) fn redact_graphics_passwords(xml: &str) -> String {
+    let mut out = String::with_capacity(xml.len());
+    let mut rest = xml;
+    while let Some(idx) = rest.find("passwd=") {
+        let after_key = &rest[idx + "passwd=".len()..];
+        let Some(quote) = after_key
+            .bytes()
+            .next()
+            .filter(|&b| b == b'\'' || b == b'"')
+        else {
+            out.push_str(&rest[..idx + "passwd=".len()]);
+            rest = after_key;
+            continue;
+        };
+        out.push_str(&rest[..idx + "passwd=".len()]);
+        out.push(quote as char);
+        out.push_str("[REDACTED]");
+        out.push(quote as char);
+        let value_and_tail = &after_key[1..];
+        if let Some(end) = value_and_tail.find(quote as char) {
+            rest = &value_and_tail[end + 1..];
+        } else {
+            rest = "";
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -651,5 +680,15 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn redact_graphics_passwords_strips_single_and_double_quoted_vnc_secrets() {
+        let xml = "<domain><devices><graphics type='vnc' port='-1' passwd='super-secret-123'/><graphics type='spice' passwd=\"other-secret\"/></devices></domain>";
+        let redacted = redact_graphics_passwords(xml);
+        assert!(!redacted.contains("super-secret-123"), "{redacted}");
+        assert!(!redacted.contains("other-secret"), "{redacted}");
+        assert!(redacted.contains("passwd='[REDACTED]'"), "{redacted}");
+        assert!(redacted.contains("passwd=\"[REDACTED]\""), "{redacted}");
     }
 }

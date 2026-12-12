@@ -16,7 +16,8 @@ use virt::error::ErrorNumber;
 use virt::sys;
 
 use crate::connection::{
-    Inner, class_of, facts, has_managed_save, hibernated_conflict, is_active, lookup_for, stamp,
+    Inner, class_of, has_managed_save, hibernated_conflict, is_active, lookup_for,
+    lookup_for_with_facts, stamp,
 };
 use crate::error::from_virt;
 use crate::guard::{self, Access, DomainClass};
@@ -69,7 +70,7 @@ pub(crate) fn create_blocking(
     description: &str,
 ) -> LabResult<()> {
     guard::validate_snapshot_name(snap)?;
-    let dom = lookup_for(inner, conn, name, Access::Use)?;
+    let (dom, _, f) = lookup_for_with_facts(inner, conn, name, Access::Use, 0)?;
     if Domain::lookup_snapshot_by_name(&dom, snap, 0).is_ok() {
         return Err(LabError::invalid(
             format!("'{name}' already has a snapshot called '{snap}'"),
@@ -83,7 +84,6 @@ pub(crate) fn create_blocking(
             "Resume it or use Force stop to discard its saved state before taking a snapshot.",
         ));
     }
-    let f = facts(&dom, 0, name)?;
     let what = format!("snapshot '{name}'");
     if f.supports_internal_snapshots() {
         let xml = xml::render_internal_snapshot(snap, description);

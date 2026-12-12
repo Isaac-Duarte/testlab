@@ -11,7 +11,7 @@ use lab_core::{LabError, LabResult};
 use virt::connect::Connect;
 use virt::stream::Stream;
 
-use crate::connection::{Inner, class_of, is_active, lookup_for, not_running};
+use crate::connection::{Inner, is_active, lookup_for_with_facts, not_running};
 use crate::error::from_virt;
 use crate::guard::{Access, DomainClass};
 
@@ -27,8 +27,8 @@ const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Capture screen 0 of a running, Testlab-owned domain and return raw PNG bytes.
 pub(crate) fn capture_blocking(inner: &Inner, conn: &Connect, name: &str) -> LabResult<Vec<u8>> {
-    let dom = lookup_for(inner, conn, name, Access::Use)?;
-    if class_of(inner, &dom, name)? != DomainClass::Ours {
+    let (dom, class, _) = lookup_for_with_facts(inner, conn, name, Access::Use, 0)?;
+    if class != DomainClass::Ours {
         return Err(LabError::forbidden(
             format!("'{name}' wasn't created by this Testlab, so its screen can't be captured"),
             None,

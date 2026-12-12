@@ -592,3 +592,93 @@ async fn safe_dns_resolver_remains_active_for_non_matching_origins_when_allow_or
         "{err}"
     );
 }
+
+#[tokio::test]
+async fn headerless_206_partial_content_is_rejected_and_cleans_part() {
+    let payload = b"0123456789abcdef".to_vec();
+    let sha = hex::encode(Sha256::digest(&payload));
+
+    // Server returns 206 Partial Content WITHOUT a Content-Range header.
+    let app = Router::new().route(
+        "/api/node/artifacts/{sha}",
+        get(|| async { (AxumStatus::PARTIAL_CONTENT, b"89abcdef".to_vec()) }),
+    );
+    let base = spawn_router(app).await;
+    let clients =
+        ArtifactHttpClients::new(ArtifactClientConfig::new(&base, "labnode_tok")).unwrap();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = NodeArtifactCache::new(ArtifactCacheConfig::new(tmp.path()));
+    std::fs::create_dir_all(cache.cache_dir()).unwrap();
+    let dest = cache.artifact_path(&sha, "qcow2").unwrap();
+    let part = part_path_for(&dest);
+    std::fs::write(&part, b"01234567").unwrap();
+
+    let err = cache
+        .download_artifact_to_path(
+            &clients,
+            &format!("/api/node/artifacts/{sha}"),
+            &sha,
+            payload.len() as u64,
+            &dest,
+            false,
+            &TransferObserver::noop(),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("Content-Range"),
+        "expected missing Content-Range rejection, got: {err}"
+    );
+    assert!(!part.exists(), "partial file should be cleaned up");
+}
+
+#[tokio::test]
+async fn oversized_download_is_capped_before_writing_excess_bytes() {
+    let expected = b"small".to_vec();
+    let sha = hex::encode(Sha256::digest(&expected));
+    let huge = vec![b'x'; 64 * 1024];
+
+    // Stream without Content-Length (chunked) exceeding expected_size.
+    let app = Router::new().route(
+        "/api/node/artifacts/{sha}",
+        get(move || {
+            let body_bytes = huge.clone();
+            async move {
+                let stream = futures_util::stream::iter(vec![Ok::<_, std::io::Error>(
+                    bytes::Bytes::from(body_bytes),
+                )]);
+                (AxumStatus::OK, axum::body::Body::from_stream(stream))
+            }
+        }),
+    );
+    let base = spawn_router(app).await;
+    let clients =
+        ArtifactHttpClients::new(ArtifactClientConfig::new(&base, "labnode_tok")).unwrap();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = NodeArtifactCache::new(ArtifactCacheConfig::new(tmp.path()));
+    let dest = cache.artifact_path(&sha, "qcow2").unwrap();
+    let part = part_path_for(&dest);
+
+    let err = cache
+        .download_artifact_to_path(
+            &clients,
+            &format!("/api/node/artifacts/{sha}"),
+            &sha,
+            expected.len() as u64,
+            &dest,
+            false,
+            &TransferObserver::noop(),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("exceeded maximum allowed size"),
+        "expected size cap error, got: {err}"
+    );
+    assert!(!part.exists(), "oversized .part must be removed");
+    assert!(!dest.exists());
+}

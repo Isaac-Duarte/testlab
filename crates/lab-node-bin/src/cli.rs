@@ -206,7 +206,7 @@ pub async fn dispatch(
 
     let res: anyhow::Result<i32> = match &cli.command {
         Command::Run => {
-            match WorkerConfig::load(&config_path).and_then(|mut cfg| {
+            match WorkerConfig::load_unvalidated(&config_path).and_then(|mut cfg| {
                 cli.apply_overrides(&mut cfg);
                 cfg.validate()?;
                 Ok(cfg)
@@ -248,18 +248,30 @@ pub async fn dispatch(
             let data_dir = cli
                 .data_dir
                 .clone()
-                .or_else(|| WorkerConfig::load(&config_path).ok().map(|c| c.data_dir))
+                .or_else(|| {
+                    WorkerConfig::load_unvalidated(&config_path)
+                        .ok()
+                        .map(|c| c.data_dir)
+                })
                 .unwrap_or_else(default_data_dir);
             let color = std::io::stdout().is_terminal() && !args.json;
             doctor::run_doctor(&data_dir, args.json, color, out).await
         }
-        Command::Status => status::run_status(&config_path, out).await,
+        Command::Status => {
+            status::run_status_with_overrides(
+                &config_path,
+                cli.ca_cert.as_deref(),
+                cli.insecure_http,
+                out,
+            )
+            .await
+        }
         Command::Service(args) => match args.action {
             ServiceAction::Install {
                 dry_run,
                 with_docker_user,
             } => {
-                let mut cfg = WorkerConfig::load(&config_path).unwrap_or_default();
+                let mut cfg = WorkerConfig::load_unvalidated(&config_path).unwrap_or_default();
                 cli.apply_overrides(&mut cfg);
                 service::install_service(&config_path, &cfg, dry_run, with_docker_user, out)
                     .await
@@ -272,9 +284,16 @@ pub async fn dispatch(
                 service::restart_service(dry_run, out).await.map(|()| 0)
             }
         },
-        Command::Leave(args) => leave::run_leave(&config_path, args.no_service, args.dry_run, out)
-            .await
-            .map(|()| 0),
+        Command::Leave(args) => leave::run_leave_with_overrides(
+            &config_path,
+            cli.ca_cert.as_deref(),
+            cli.insecure_http,
+            args.no_service,
+            args.dry_run,
+            out,
+        )
+        .await
+        .map(|()| 0),
         Command::Upgrade(args) => upgrade::run_upgrade(
             &args.target_version,
             args.allow_downgrade,
@@ -350,5 +369,37 @@ mod tests {
             "{rendered}"
         );
         assert!(rendered.contains(".minisig"), "{rendered}");
+    }
+
+    #[test]
+    fn cli_insecure_http_override_is_applied_before_config_validation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = tmp.path().join("config.toml");
+        let cfg = WorkerConfig {
+            server_url: "http://10.0.0.5:7610".into(),
+            node_id: "kvm-lan".into(),
+            node_name: "LAN Worker".into(),
+            insecure_http: false,
+            data_dir: tmp.path().join("data"),
+            ..WorkerConfig::default()
+        };
+        cfg.save(&cfg_path).unwrap();
+
+        // Without CLI override, strict validation rejects non-loopback http://.
+        assert!(WorkerConfig::load(&cfg_path).is_err());
+
+        // With CLI --insecure-http override applied before validate(), config loads cleanly.
+        let cli = Cli::try_parse_from([
+            "lab-node",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--insecure-http",
+            "run",
+        ])
+        .unwrap();
+        let mut loaded = WorkerConfig::load_unvalidated(&cfg_path).unwrap();
+        cli.apply_overrides(&mut loaded);
+        loaded.validate().unwrap();
+        assert!(loaded.insecure_http);
     }
 }

@@ -28,7 +28,7 @@ use roxmltree::Document;
 use virt::connect::Connect;
 use virt::sys;
 
-use crate::connection::{Inner, class_of, is_active, lookup_for};
+use crate::connection::{Inner, is_active, lookup_for_with_facts};
 use crate::error::from_virt;
 use crate::guard::{Access, DomainClass};
 
@@ -446,8 +446,8 @@ pub(crate) fn apply_network_blocking(
     name: &str,
     plan: &lab_core::NetworkPlan,
 ) -> LabResult<lab_core::NicInfo> {
-    let dom = lookup_for(inner, conn, name, Access::Use)?;
-    if class_of(inner, &dom, name)? != DomainClass::Ours {
+    let (dom, class, _) = lookup_for_with_facts(inner, conn, name, Access::Use, 0)?;
+    if class != DomainClass::Ours {
         return Err(LabError::forbidden(
             format!("'{name}' wasn't created by this Testlab, so its network is left alone"),
             None,

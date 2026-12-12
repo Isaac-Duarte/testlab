@@ -151,19 +151,27 @@ impl RealTartRunner {
             }
         }
 
-        // ADR-0003 isolation: never clone a VM owned by another labd instance.
-        if let Some(src_meta) = self.read_meta(&spec.source_backend_ref)
-            && src_meta.instance_id != labd_instance_id
-        {
-            return Err(RpcError::invalid(
-                format!(
-                    "'{}' is owned by another Testlab instance and cannot be cloned",
-                    spec.source_backend_ref
-                ),
-                Some(
-                    "Only VMs owned by this controller instance or unmanaged local VMs may be cloned.",
-                ),
-            ));
+        // ADR-0003 isolation: only clone VMs owned by this labd instance.
+        match self.read_meta(&spec.source_backend_ref) {
+            Some(src_meta) if src_meta.instance_id == labd_instance_id => {}
+            Some(src_meta) => {
+                return Err(RpcError::forbidden(
+                    format!(
+                        "'{}' is owned by another Testlab instance ({}) and cannot be cloned",
+                        spec.source_backend_ref, src_meta.instance_id
+                    ),
+                    Some("Only VMs owned by this controller instance may be cloned."),
+                ));
+            }
+            None => {
+                return Err(RpcError::forbidden(
+                    format!(
+                        "'{}' is an unmanaged local Tart VM and cannot be cloned",
+                        spec.source_backend_ref
+                    ),
+                    Some("Only VMs owned by this controller instance may be cloned."),
+                ));
+            }
         }
 
         let clone_source = if let Some(snap) = spec.snapshot.as_deref() {

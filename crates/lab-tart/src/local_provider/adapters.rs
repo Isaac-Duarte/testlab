@@ -13,15 +13,11 @@ use lab_node::protocol::{ImageRef, RpcError as NodeRpcError};
 use tokio::net::TcpStream;
 
 use super::LocalTartProvider;
+use crate::MAX_MACOS_CONCURRENT_VMS;
 use crate::node::metrics::HostMetrics;
 use crate::node::runner::TartRunner;
-use crate::{MAX_MACOS_CONCURRENT_VMS, RpcError as TartRpcError};
 
 const CONSOLE_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
-
-const fn tart_err_to_node(err: TartRpcError) -> NodeRpcError {
-    err
-}
 
 /// [`NodeMetricsProbe`] adapter for Apple Silicon macOS Tart worker nodes.
 ///
@@ -128,11 +124,7 @@ impl NodeHooks for TartWelcomeHooks {
         match image {
             ImageRef::Oci { reference } => {
                 ctx.log(format!("Pulling Tart OCI image {reference}")).await;
-                self.provider
-                    .runner()
-                    .pre_pull(reference)
-                    .await
-                    .map_err(tart_err_to_node)?;
+                self.provider.runner().pre_pull(reference).await?;
                 ctx.progress(1.0).await;
                 Ok(())
             }
@@ -176,12 +168,7 @@ impl ConsoleDialer for TartConsoleDialer {
 
         let addr = match protocol {
             ConsoleProtocol::Vnc => {
-                let addr = self
-                    .provider
-                    .runner()
-                    .vnc_endpoint(backend_ref)
-                    .await
-                    .map_err(tart_err_to_node)?;
+                let addr = self.provider.runner().vnc_endpoint(backend_ref).await?;
                 if !addr.ip().is_loopback() {
                     return Err(NodeRpcError::invalid(
                         format!(
@@ -198,8 +185,7 @@ impl ConsoleDialer for TartConsoleDialer {
                     .provider
                     .runner()
                     .ip_address(backend_ref)
-                    .await
-                    .map_err(tart_err_to_node)?
+                    .await?
                     .ok_or_else(|| {
                         NodeRpcError::conflict(
                             format!("'{backend_ref}' has no live guest IP address for SSH"),
@@ -212,7 +198,7 @@ impl ConsoleDialer for TartConsoleDialer {
                         None,
                     )
                 })?;
-                if is_disallowed_guest_ip(ip) {
+                if lab_node::ssrf::is_disallowed_guest_ip(ip) {
                     return Err(NodeRpcError::invalid(
                         format!("Refusing disallowed guest SSH IP {ip} for '{backend_ref}'"),
                         None,
@@ -241,18 +227,6 @@ impl ConsoleDialer for TartConsoleDialer {
                 format!("Timed out connecting to Tart {protocol:?} console for '{backend_ref}'"),
                 None,
             )),
-        }
-    }
-}
-
-fn is_disallowed_guest_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            v4.is_loopback() || v4.is_link_local() || v4.is_unspecified() || v4.is_multicast()
-        }
-        IpAddr::V6(v6) => {
-            let is_link_local = (v6.segments()[0] & 0xffc0) == 0xfe80;
-            v6.is_loopback() || is_link_local || v6.is_unspecified() || v6.is_multicast()
         }
     }
 }

@@ -48,19 +48,53 @@ impl TartRunner for FakeTartRunner {
         if labd_instance_id != self.owned_instance {
             return Ok(Vec::new());
         }
-        Ok(vec![DiscoveredMachine {
-            backend_ref: "tl-mac-1".into(),
-            state: MachineState::Running,
-            resources: Resources {
-                vcpus: 4,
-                memory_mib: 8192,
-                disk_gib: 50,
+        Ok(vec![
+            DiscoveredMachine {
+                backend_ref: "tl-mac-1".into(),
+                state: MachineState::Running,
+                resources: Resources {
+                    vcpus: 4,
+                    memory_mib: 8192,
+                    disk_gib: 50,
+                },
+                os_hint: Some(OsFamily::MacOs),
+                managed: true,
+                ownership: Ownership::Ours,
+                disk_used_bytes: Some(1024),
             },
-            os_hint: Some(OsFamily::MacOs),
-            managed: true,
-            ownership: Ownership::Ours,
-            disk_used_bytes: Some(1024),
-        }])
+            DiscoveredMachine {
+                backend_ref: "personal-dev-vm".into(),
+                state: MachineState::Stopped,
+                resources: Resources {
+                    vcpus: 4,
+                    memory_mib: 8192,
+                    disk_gib: 50,
+                },
+                os_hint: Some(OsFamily::MacOs),
+                managed: false,
+                ownership: Ownership::Unmanaged,
+                disk_used_bytes: Some(2048),
+            },
+        ])
+    }
+
+    async fn vm_ownership(
+        &self,
+        backend_ref: &str,
+        labd_instance_id: &str,
+    ) -> Result<crate::node::VmOwnership, TartRpcError> {
+        match backend_ref {
+            "tl-mac-1" if labd_instance_id == self.owned_instance => {
+                Ok(crate::node::VmOwnership::Ours)
+            }
+            "tl-mac-1" => Ok(crate::node::VmOwnership::Foreign {
+                instance_id: self.owned_instance.clone(),
+            }),
+            "personal-dev-vm" => Ok(crate::node::VmOwnership::Unmanaged),
+            _ => Ok(crate::node::VmOwnership::Foreign {
+                instance_id: "inst-foreign".into(),
+            }),
+        }
     }
 
     async fn cached_oci_images(&self) -> Vec<String> {
@@ -283,8 +317,9 @@ async fn local_provider_enforces_welcome_gate_and_delegates_ops() {
         .unwrap();
 
     let vms = provider.list().await.unwrap();
-    assert_eq!(vms.len(), 1);
-    assert_eq!(vms[0].backend_ref, "tl-mac-1");
+    assert_eq!(vms.len(), 2);
+    assert!(vms.iter().any(|v| v.backend_ref == "tl-mac-1"));
+    assert!(vms.iter().any(|v| v.backend_ref == "personal-dev-vm"));
 
     provider.start("tl-mac-1").await.unwrap();
     assert_eq!(runner.last_start_max.load(Ordering::Relaxed), 2);
@@ -349,13 +384,32 @@ async fn console_dialer_verifies_ownership_and_blocks_ssrf() {
         .unwrap_err();
     assert!(err.message.contains("non-loopback"), "{}", err.message);
 
-    // Disallowed SSH metadata IP is refused.
-    *runner.guest_ip.lock().unwrap() = Some("169.254.169.254".into());
-    let err = dialer
-        .dial_console("tl-mac-1", ConsoleProtocol::Ssh)
-        .await
-        .unwrap_err();
-    assert!(err.message.contains("disallowed"), "{}", err.message);
+    // Disallowed SSH metadata, loopback, link-local, and IPv4-mapped IPv6 IPs are all refused.
+    for bad_ip in [
+        "127.0.0.1",
+        "169.254.169.254",
+        "0.0.0.0",
+        "fe80::1",
+        "::ffff:127.0.0.1",
+        "::ffff:169.254.169.254",
+        "::ffff:0.0.0.0",
+    ] {
+        *runner.guest_ip.lock().unwrap() = Some(bad_ip.into());
+        let err = dialer
+            .dial_console("tl-mac-1", ConsoleProtocol::Ssh)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.code,
+            lab_node::RpcErrorCode::Invalid,
+            "expected Invalid for guest IP {bad_ip}: {err:?}"
+        );
+        assert!(
+            err.message.contains("disallowed"),
+            "{bad_ip}: {}",
+            err.message
+        );
+    }
 
     // Unsupported protocol refused.
     let err = dialer
@@ -404,10 +458,10 @@ async fn local_provider_rfb_screenshot_keys_mouse_and_ownership_guards() {
         vec![0x89, b'P', b'N', b'G']
     );
 
-    // Foreign VM is rejected before RFB or fallback.
+    // Foreign VM is rejected as Forbidden before RFB or fallback.
     assert_eq!(
         provider.screenshot("tl-foreign").await.unwrap_err().code(),
-        "invalid"
+        "forbidden"
     );
     assert_eq!(
         provider
@@ -415,7 +469,7 @@ async fn local_provider_rfb_screenshot_keys_mouse_and_ownership_guards() {
             .await
             .unwrap_err()
             .code(),
-        "invalid"
+        "forbidden"
     );
 
     // Non-loopback VNC endpoint is rejected by screenshot and input (zero-SSRF).
@@ -917,4 +971,155 @@ async fn local_provider_cua_sequences_release_and_execute_guest_act_with_settle(
         ptrs.iter()
             .any(|&(mask, x, y)| mask == button_mask::LEFT && x == 10 && y == 6)
     );
+}
+
+#[tokio::test]
+async fn adr0003_ownership_guard_blocks_unmanaged_and_foreign_vms_with_forbidden() {
+    let tmp = tempfile::tempdir().unwrap();
+    let runner = Arc::new(FakeTartRunner::new(tmp.path().join("xfer"), "inst-owner"));
+    let provider =
+        Arc::new(LocalTartProvider::with_instance_id(runner.clone(), 2, "inst-owner").unwrap());
+
+    let local_src = tmp.path().join("in.txt");
+    tokio::fs::write(&local_src, b"secret").await.unwrap();
+    let local_dst = tmp.path().join("out.txt");
+    let res = Resources {
+        vcpus: 4,
+        memory_mib: 8192,
+        disk_gib: 64,
+    };
+    let noop = |_: f32| {};
+
+    // Read operations: permitted on Unmanaged, Forbidden on Foreign.
+    assert!(provider.state("personal-dev-vm").await.is_ok());
+    assert!(provider.snapshots("personal-dev-vm").await.is_ok());
+    assert!(provider.ip_address("personal-dev-vm").await.is_ok());
+    assert!(provider.guest_ping("personal-dev-vm").await.is_ok());
+
+    assert_eq!(
+        provider.state("tl-foreign").await.unwrap_err().code(),
+        "forbidden"
+    );
+    assert_eq!(
+        provider.snapshots("tl-foreign").await.unwrap_err().code(),
+        "forbidden"
+    );
+    assert_eq!(
+        provider.ip_address("tl-foreign").await.unwrap_err().code(),
+        "forbidden"
+    );
+    assert_eq!(
+        provider.guest_ping("tl-foreign").await.unwrap_err().code(),
+        "forbidden"
+    );
+
+    // Mutating, interactive, and destructive operations MUST return Forbidden for BOTH
+    // Unmanaged and Foreign VMs.
+    for vm in ["personal-dev-vm", "tl-foreign"] {
+        assert_eq!(
+            provider.delete(vm).await.unwrap_err().code(),
+            "forbidden",
+            "delete {vm}"
+        );
+        assert_eq!(
+            provider.start(vm).await.unwrap_err().code(),
+            "forbidden",
+            "start {vm}"
+        );
+        assert_eq!(
+            provider.stop(vm, true).await.unwrap_err().code(),
+            "forbidden",
+            "stop {vm}"
+        );
+        assert_eq!(
+            provider.hibernate(vm).await.unwrap_err().code(),
+            "forbidden",
+            "hibernate {vm}"
+        );
+        assert_eq!(
+            provider.discard_saved_state(vm).await.unwrap_err().code(),
+            "forbidden",
+            "discard_saved_state {vm}"
+        );
+        assert_eq!(
+            provider.reboot(vm).await.unwrap_err().code(),
+            "forbidden",
+            "reboot {vm}"
+        );
+        assert_eq!(
+            provider.snapshot(vm, "s1", "d").await.unwrap_err().code(),
+            "forbidden",
+            "snapshot {vm}"
+        );
+        assert_eq!(
+            provider.revert(vm, "s1").await.unwrap_err().code(),
+            "forbidden",
+            "revert {vm}"
+        );
+        assert_eq!(
+            provider.delete_snapshot(vm, "s1").await.unwrap_err().code(),
+            "forbidden",
+            "delete_snapshot {vm}"
+        );
+        assert_eq!(
+            provider.consoles(vm).await.unwrap_err().code(),
+            "forbidden",
+            "consoles {vm}"
+        );
+        assert_eq!(
+            provider
+                .exec(vm, "/bin/echo", &[], None)
+                .await
+                .unwrap_err()
+                .code(),
+            "forbidden",
+            "exec {vm}"
+        );
+        assert_eq!(
+            provider
+                .push_file(vm, &local_src, "/tmp/x")
+                .await
+                .unwrap_err()
+                .code(),
+            "forbidden",
+            "push_file {vm}"
+        );
+        assert_eq!(
+            provider
+                .pull_file(vm, "/tmp/x", &local_dst)
+                .await
+                .unwrap_err()
+                .code(),
+            "forbidden",
+            "pull_file {vm}"
+        );
+        assert_eq!(
+            provider.resize(vm, &res).await.unwrap_err().code(),
+            "forbidden",
+            "resize {vm}"
+        );
+        assert_eq!(
+            provider
+                .clone_machine(
+                    &CloneSpec {
+                        source_backend_ref: vm.into(),
+                        target_backend_name: "tl-copy".into(),
+                        snapshot: None,
+                        resources: None,
+                        network: None,
+                    },
+                    &noop,
+                )
+                .await
+                .unwrap_err()
+                .code(),
+            "forbidden",
+            "clone_machine {vm}"
+        );
+        assert_eq!(
+            provider.screenshot(vm).await.unwrap_err().code(),
+            "forbidden",
+            "screenshot {vm}"
+        );
+    }
 }

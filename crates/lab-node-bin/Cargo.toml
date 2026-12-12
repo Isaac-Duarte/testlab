@@ -25,7 +25,7 @@ clap = { workspace = true, features = ["env"] }
 futures-util.workspace = true
 hex.workspace = true
 minisign-verify = "0.3"
-reqwest.workspace = true
+reqwest = { workspace = true, features = ["stream"] }
 rustix = { workspace = true, features = ["process"] }
 rustls.workspace = true
 semver = "1"

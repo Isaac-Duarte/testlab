@@ -25,7 +25,7 @@ use crate::agent;
 use crate::clone;
 use crate::connection::{
     Inner, block_info, class_of, facts, guest_ip, has_managed_save, hibernated_conflict, is_active,
-    join_err, lookup, lookup_for, not_running, open, stamp,
+    join_err, lookup, lookup_for, lookup_for_with_facts, not_running, open, stamp,
 };
 use crate::error::from_virt;
 use crate::firmware::FirmwareSet;
@@ -235,11 +235,11 @@ impl LibvirtProvider {
     ) -> LabResult<std::net::SocketAddr> {
         let name = backend_ref.to_owned();
         self.blocking(move |inner, conn| {
-            let dom = lookup_for(inner, conn, &name, Access::Use)?;
+            let (dom, _, f) =
+                lookup_for_with_facts(inner, conn, &name, Access::Use, sys::VIR_DOMAIN_XML_SECURE)?;
             if !is_active(&dom, &name)? {
                 return Err(not_running(&name));
             }
-            let f = facts(&dom, sys::VIR_DOMAIN_XML_SECURE, &name)?;
             let ip = match protocol {
                 lab_core::ConsoleProtocol::Rdp | lab_core::ConsoleProtocol::Ssh => guest_ip(&dom),
                 lab_core::ConsoleProtocol::Vnc
@@ -544,11 +544,11 @@ impl Provider for LibvirtProvider {
     async fn consoles(&self, backend_ref: &str) -> LabResult<Vec<ConsoleEndpoint>> {
         let name = backend_ref.to_owned();
         self.blocking(move |inner, conn| {
-            let dom = lookup_for(inner, conn, &name, Access::Use)?;
+            let (dom, _, f) =
+                lookup_for_with_facts(inner, conn, &name, Access::Use, sys::VIR_DOMAIN_XML_SECURE)?;
             if !is_active(&dom, &name)? {
                 return Ok(vec![]);
             }
-            let f = facts(&dom, sys::VIR_DOMAIN_XML_SECURE, &name)?;
             let mut out = inspect::graphics_endpoints(&f);
             out.extend(inspect::network_endpoints(
                 &f.os_hint(),
@@ -710,8 +710,14 @@ impl Provider for LibvirtProvider {
         let name = backend_ref.to_owned();
         let probe = self
             .blocking(move |inner, conn| {
-                let dom = lookup_for(inner, conn, &name, Access::Use)?;
-                if class_of(inner, &dom, &name)? != DomainClass::Ours {
+                let (dom, class, f) = lookup_for_with_facts(
+                    inner,
+                    conn,
+                    &name,
+                    Access::Use,
+                    sys::VIR_DOMAIN_XML_SECURE,
+                )?;
+                if class != DomainClass::Ours {
                     return Err(LabError::forbidden(
                         format!(
                             "'{name}' wasn't created by this Testlab, so its display can't be accessed"
@@ -725,7 +731,6 @@ impl Provider for LibvirtProvider {
                 if let Some(geom) = inner.input_state.geometry.get(&name) {
                     return Ok(Ok(geom));
                 }
-                let f = facts(&dom, sys::VIR_DOMAIN_XML_SECURE, &name)?;
                 Ok(Err(settle::extract_loopback_vnc_target(&name, &f).ok()))
             })
             .await?;

@@ -91,7 +91,8 @@ pub async fn run_cmd(program: &str, args: &[&str]) -> Cmd {
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
 
     let child = match cmd.spawn() {
         Ok(c) => c,

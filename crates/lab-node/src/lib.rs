@@ -73,6 +73,7 @@ pub use session::{
 };
 pub use ssrf::{
     SafeDnsResolver, build_download_client, build_download_client_with_user_agent,
-    is_forbidden_hostname, is_forbidden_ip, validate_storage_origin, validate_url_syntax,
+    is_disallowed_guest_ip, is_forbidden_hostname, is_forbidden_ip, validate_storage_origin,
+    validate_url_syntax,
 };
 pub use upload::{DEFAULT_PARTS_BATCH_SIZE, UploadSpec, upload_artifact};

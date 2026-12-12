@@ -224,10 +224,39 @@ impl NodeArtifactCache {
         cancel: &CancellationToken,
     ) -> LabResult<PathBuf> {
         let hex = normalize_sha256(sha256)?;
+        let guard = self.locks.lock(&hex).await;
+        self.ensure_artifact_with_lock(
+            &guard,
+            clients,
+            &hex,
+            format,
+            expected_size,
+            observer,
+            cancel,
+        )
+        .await
+    }
+
+    /// Ensure golden/ISO artifact `sha256` (`.<format>`) is present in the local cache while the
+    /// caller already holds the per-`sha256` single-flight lock from [`Self::lock_sha256`].
+    ///
+    /// Holding the lock across both `ensure_artifact_with_lock` and downstream VM overlay creation
+    /// eliminates lock-drop TOCTOU races with [`Self::evict_lru`] as well as self-deadlocks when
+    /// a request references the same SHA-256 multiple times.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn ensure_artifact_with_lock(
+        &self,
+        _lock: &OwnedMutexGuard<()>,
+        clients: &ArtifactHttpClients,
+        sha256: &str,
+        format: &str,
+        expected_size: u64,
+        observer: &TransferObserver,
+        cancel: &CancellationToken,
+    ) -> LabResult<PathBuf> {
+        let hex = normalize_sha256(sha256)?;
         let ext = sanitize_extension(format)?;
         let dest = self.cache_dir.join(format!("{hex}.{ext}"));
-
-        let _guard = self.locks.lock(&hex).await;
 
         if is_valid_cached_file(&dest) {
             touch_file_mtime(&dest);

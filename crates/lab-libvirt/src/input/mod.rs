@@ -19,7 +19,7 @@ use lab_core::{
     MouseStep,
 };
 
-use crate::connection::{Inner, class_of, is_active, join_err, lookup_for};
+use crate::connection::{Inner, is_active, join_err, lookup_for_with_facts};
 use crate::guard::{Access, DomainClass};
 
 /// Default key hold dwell for [`KeyAction::Press`] steps in a QMP key sequence.
@@ -125,8 +125,8 @@ impl QmpInputSink for LibvirtQmpSink {
         let name = vm.to_owned();
         tokio::task::spawn_blocking(move || {
             let conn = inner.conn()?;
-            let dom = lookup_for(&inner, &conn, &name, Access::Destroy)?;
-            if class_of(&inner, &dom, &name)? != DomainClass::Ours {
+            let (dom, class, _) = lookup_for_with_facts(&inner, &conn, &name, Access::Destroy, 0)?;
+            if class != DomainClass::Ours {
                 return Err(LabError::forbidden(
                     format!(
                         "'{name}' wasn't created by this Testlab, so input can't be sent to it"

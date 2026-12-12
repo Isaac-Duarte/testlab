@@ -3,12 +3,15 @@
 
 use std::io::Write;
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::Context;
 
 use crate::config::WorkerConfig;
 use crate::http::build_control_client;
 use crate::service;
+
+const LEAVE_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Remove service registration and local worker config/token files while leaving VMs untouched.
 pub async fn run_leave(
@@ -17,7 +20,31 @@ pub async fn run_leave(
     dry_run: bool,
     out: &mut dyn Write,
 ) -> anyhow::Result<()> {
-    let loaded = WorkerConfig::load(config_path).ok();
+    run_leave_with_overrides(config_path, None, false, no_service, dry_run, out).await
+}
+
+/// Remove service registration and local worker config/token files with optional CLI `--ca-cert`
+/// / `--insecure-http` overrides.
+pub async fn run_leave_with_overrides(
+    config_path: &Path,
+    ca_cert_override: Option<&Path>,
+    insecure_http_override: bool,
+    no_service: bool,
+    dry_run: bool,
+    out: &mut dyn Write,
+) -> anyhow::Result<()> {
+    let loaded = WorkerConfig::load_unvalidated(config_path)
+        .and_then(|mut cfg| {
+            if let Some(ca) = ca_cert_override {
+                cfg.ca_cert = Some(ca.to_path_buf());
+            }
+            if insecure_http_override {
+                cfg.insecure_http = true;
+            }
+            cfg.validate()?;
+            Ok(cfg)
+        })
+        .ok();
 
     if let Some(cfg) = &loaded
         && !dry_run
@@ -28,7 +55,10 @@ pub async fn run_leave(
         )
     {
         let leave_url = format!("{base}/api/node/leave");
-        let mut req = client.post(&leave_url).bearer_auth(token.as_str());
+        let mut req = client
+            .post(&leave_url)
+            .timeout(LEAVE_REQUEST_TIMEOUT)
+            .bearer_auth(token.as_str());
         if let Ok(Some((cid, csec))) = cfg.load_cf_service_token() {
             req = req
                 .header("CF-Access-Client-Id", cid)

@@ -29,10 +29,81 @@ pub(crate) use process::{create_private_file, ensure_private_dir};
 use crate::node::config::{NetworkMode, NodeConfig, VncMode};
 use crate::{ConsoleInfo, MAX_MACOS_CONCURRENT_VMS, RpcError, lock_unpoison};
 
+/// What a Tart provider call is about to do to a VM (ADR-0003).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    /// Read-only inspection (state, snapshots list, IP, guest ping).
+    Read,
+    /// Mutate or interact with a VM without deleting it (start, stop, hibernate, reboot,
+    /// snapshots, consoles, exec, file transfer, resize, screenshot, input, clone source).
+    Use,
+    /// Destructively delete a VM and its associated APFS snapshot clones.
+    Destroy,
+}
+
+/// Ownership classification of a local Tart VM relative to this `labd_instance_id` (ADR-0003).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VmOwnership {
+    /// Owned by this `labd` instance (`meta.instance_id == labd_instance_id`).
+    Ours,
+    /// Owned by a different `labd` instance (`meta.instance_id != labd_instance_id`).
+    Foreign { instance_id: String },
+    /// Pre-existing local Tart VM with no Testlab ownership metadata sidecar (or absent VM).
+    Unmanaged,
+}
+
+/// Enforce ADR-0003 instance-ownership access rules for a local Tart VM.
+///
+/// - `Ours`: `Read`, `Use`, `Destroy` are all permitted.
+/// - `Foreign`: all access is refused with `Forbidden`.
+/// - `Unmanaged`: `Read` is permitted (for discovery/inspection); `Use` and `Destroy` are refused
+///   with `Forbidden` so pre-existing user VMs can never be mutated or destroyed.
+pub fn ensure_tart_access(
+    backend_ref: &str,
+    ownership: &VmOwnership,
+    access: Access,
+) -> Result<(), RpcError> {
+    match (ownership, access) {
+        (VmOwnership::Ours, _) | (VmOwnership::Unmanaged, Access::Read) => Ok(()),
+        (VmOwnership::Foreign { instance_id }, _) => Err(RpcError::forbidden(
+            format!(
+                "'{backend_ref}' is not accessible to this Testlab instance: owned by another labd ({instance_id})"
+            ),
+            Some("Manage the machine from the controller instance that created it."),
+        )),
+        (VmOwnership::Unmanaged, Access::Use | Access::Destroy) => Err(RpcError::forbidden(
+            format!(
+                "'{backend_ref}' is not accessible to this Testlab instance: unmanaged local Tart VM"
+            ),
+            Some("Only Tart VMs created by this Testlab instance may be modified or deleted."),
+        )),
+    }
+}
+
 /// Abstraction over local Tart operations so [`crate::LocalTartProvider`] is fully unit-testable on Linux.
 #[async_trait]
 pub trait TartRunner: Send + Sync {
     async fn list(&self, labd_instance_id: &str) -> Result<Vec<DiscoveredMachine>, RpcError>;
+
+    /// Classify ADR-0003 ownership of `backend_ref` for `labd_instance_id`.
+    ///
+    /// [`RealTartRunner`] reads `<data_dir>/meta/<backend_ref>.json` directly; test fakes may
+    /// override this or fall back to [`Self::list`].
+    async fn vm_ownership(
+        &self,
+        backend_ref: &str,
+        labd_instance_id: &str,
+    ) -> Result<VmOwnership, RpcError> {
+        validate_safe_ident(backend_ref, "VM name")?;
+        let visible = self.list(labd_instance_id).await?;
+        match visible.iter().find(|m| m.backend_ref == backend_ref) {
+            Some(m) if m.ownership == Ownership::Ours => Ok(VmOwnership::Ours),
+            Some(_) => Ok(VmOwnership::Unmanaged),
+            None => Ok(VmOwnership::Foreign {
+                instance_id: "unknown".into(),
+            }),
+        }
+    }
     async fn cached_oci_images(&self) -> Vec<String>;
     async fn running_vm_count(&self) -> u32;
     async fn state(&self, backend_ref: &str) -> Result<MachineState, RpcError>;
@@ -195,6 +266,21 @@ impl TartRunner for RealTartRunner {
         Ok(out)
     }
 
+    async fn vm_ownership(
+        &self,
+        backend_ref: &str,
+        labd_instance_id: &str,
+    ) -> Result<VmOwnership, RpcError> {
+        validate_safe_ident(backend_ref, "VM name")?;
+        Ok(match self.read_meta(backend_ref) {
+            Some(meta) if meta.instance_id == labd_instance_id => VmOwnership::Ours,
+            Some(meta) => VmOwnership::Foreign {
+                instance_id: meta.instance_id,
+            },
+            None => VmOwnership::Unmanaged,
+        })
+    }
+
     async fn cached_oci_images(&self) -> Vec<String> {
         let Ok(entries) = self.tart_list_raw().await else {
             return Vec::new();
@@ -298,6 +384,12 @@ impl TartRunner for RealTartRunner {
 
     async fn delete(&self, backend_ref: &str) -> Result<(), RpcError> {
         validate_safe_ident(backend_ref, "VM name")?;
+        if self.read_meta(backend_ref).is_none() {
+            return Err(RpcError::forbidden(
+                format!("'{backend_ref}' is not managed by Testlab and will not be deleted"),
+                Some("Only Tart VMs created by Testlab may be deleted."),
+            ));
+        }
         if let Ok(st) = self.state(backend_ref).await
             && st != MachineState::Stopped
         {

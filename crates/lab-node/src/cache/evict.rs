@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use lab_core::{LabError, LabResult};
@@ -34,9 +35,12 @@ impl NodeArtifactCache {
         scan_active_backing: F,
     ) -> LabResult<EvictionReport>
     where
-        F: Fn() -> LabResult<(HashSet<PathBuf>, HashSet<String>)> + Send + Sync,
+        F: Fn() -> LabResult<(HashSet<PathBuf>, HashSet<String>)> + Send + Sync + 'static,
     {
-        let mut entries = list_cache_entries(&self.cache_dir)?;
+        let cache_dir = self.cache_dir.clone();
+        let mut entries = tokio::task::spawn_blocking(move || list_cache_entries(&cache_dir))
+            .await
+            .map_err(|e| LabError::backend(format!("cache listing task panicked: {e}"), None))??;
         let mut total: u64 = entries.iter().map(|e| e.size_bytes).sum();
         if total <= max_bytes {
             return Ok(EvictionReport {
@@ -48,7 +52,13 @@ impl NodeArtifactCache {
         // Oldest mtime first.
         entries.sort_by_key(|e| e.modified);
 
-        let (initial_paths, initial_shas) = scan_active_backing()?;
+        let scan = Arc::new(scan_active_backing);
+        let initial_scan = Arc::clone(&scan);
+        let (initial_paths, initial_shas) = tokio::task::spawn_blocking(move || initial_scan())
+            .await
+            .map_err(|e| {
+                LabError::backend(format!("backing-file scan task panicked: {e}"), None)
+            })??;
         let mut report = EvictionReport::default();
 
         for entry in entries {
@@ -67,7 +77,12 @@ impl NodeArtifactCache {
 
             // Re-scan active backing files under the per-sha256 lock to close any TOCTOU window
             // with a VM create that started right after the initial scan.
-            let (fresh_paths, fresh_shas) = scan_active_backing()?;
+            let rescan = Arc::clone(&scan);
+            let (fresh_paths, fresh_shas) = tokio::task::spawn_blocking(move || rescan())
+                .await
+                .map_err(|e| {
+                LabError::backend(format!("backing-file rescan task panicked: {e}"), None)
+            })??;
             if is_referenced(&entry, &fresh_paths, &fresh_shas) {
                 report.skipped_referenced += 1;
                 continue;
@@ -98,7 +113,12 @@ impl NodeArtifactCache {
 
     /// Evict oldest entries from `<data_dir>/cache/packs/sha256/` until total size `<= max_bytes`.
     pub async fn evict_pack_cache_lru(&self, max_bytes: u64) -> LabResult<EvictionReport> {
-        let mut entries = list_cache_entries(&self.pack_cache_dir)?;
+        let pack_dir = self.pack_cache_dir.clone();
+        let mut entries = tokio::task::spawn_blocking(move || list_cache_entries(&pack_dir))
+            .await
+            .map_err(|e| {
+                LabError::backend(format!("pack cache listing task panicked: {e}"), None)
+            })??;
         let mut total: u64 = entries.iter().map(|e| e.size_bytes).sum();
         if total <= max_bytes {
             return Ok(EvictionReport {
@@ -143,6 +163,7 @@ impl NodeArtifactCache {
 
 struct CacheEntry {
     path: PathBuf,
+    canonical_path: Option<PathBuf>,
     sha256: String,
     size_bytes: u64,
     modified: SystemTime,
@@ -181,8 +202,10 @@ fn list_cache_entries(dir: &Path) -> LabResult<Vec<CacheEntry>> {
             continue;
         };
         let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        let canonical_path = path.canonicalize().ok();
         out.push(CacheEntry {
             path,
+            canonical_path,
             sha256,
             size_bytes: meta.len(),
             modified,
@@ -200,7 +223,7 @@ fn is_referenced(
         return true;
     }
     entry
-        .path
-        .canonicalize()
-        .is_ok_and(|c| active_paths.contains(&c))
+        .canonical_path
+        .as_ref()
+        .is_some_and(|c| active_paths.contains(c))
 }

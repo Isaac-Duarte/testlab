@@ -3,7 +3,7 @@
 //! `.tar` archive pack/unpack into `lab-node` RPCs (`EnsureImage`, `Create`, `FlattenAndUpload`,
 //! `ExportAndUpload`, `ImportFromArtifact`).
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -207,11 +207,31 @@ impl NodeHooks for ArtifactNodeHooks {
         ctx: &RpcContext,
     ) -> Result<Option<String>, RpcError> {
         let observer = TransferObserver::from_rpc_ctx(ctx);
-        let mut held_locks = Vec::new();
 
-        // 1. Resolve base_image (pulling into node cache if ImageRef::Artifact) and hold its
-        //    per-sha256 lock across `provider.create` so LRU eviction cannot race with overlay
-        //    creation (§6.2).
+        // 0. Collect and deduplicate every referenced artifact SHA-256 into a canonically sorted
+        //    BTreeSet, then acquire each single-flight lock ONCE in sorted order and hold all
+        //    guards across both cache ensures and `provider.create`. This eliminates:
+        //    - self-deadlock when the same SHA appears in both `base_image` and `install_media`
+        //      (or twice in `install_media`);
+        //    - ABBA deadlocks across concurrent creates referencing `{A, B}` vs `{B, A}`;
+        //    - lock-drop TOCTOU races where `evict_lru` could unlink a freshly downloaded file
+        //      before `provider.create` builds the overlay.
+        let mut unique_shas = BTreeSet::new();
+        if let Some(ImageRef::Artifact { sha256, .. }) = &spec.base_image {
+            unique_shas.insert(normalize_sha256(sha256).map_err(RpcError::from)?);
+        }
+        for media in &spec.install_media {
+            if let ImageRef::Artifact { sha256, .. } = media {
+                unique_shas.insert(normalize_sha256(sha256).map_err(RpcError::from)?);
+            }
+        }
+        let mut held_locks = BTreeMap::new();
+        for sha in unique_shas {
+            let guard = self.cache.lock_sha256(&sha).await.map_err(RpcError::from)?;
+            held_locks.insert(sha, guard);
+        }
+
+        // 1. Resolve base_image under its already-held single-flight lock.
         let base_image = match &spec.base_image {
             None => None,
             Some(ImageRef::Oci { reference }) => Some(reference.clone()),
@@ -222,11 +242,14 @@ impl NodeHooks for ArtifactNodeHooks {
                 format,
                 ..
             }) => {
+                let norm = normalize_sha256(sha256).map_err(RpcError::from)?;
+                let lock = &held_locks[&norm];
                 let path = self
                     .cache
-                    .ensure_artifact(
+                    .ensure_artifact_with_lock(
+                        lock,
                         &self.clients,
-                        sha256,
+                        &norm,
                         format,
                         *size_bytes,
                         &observer.scaled(0.0, 0.5),
@@ -234,17 +257,11 @@ impl NodeHooks for ArtifactNodeHooks {
                     )
                     .await
                     .map_err(RpcError::from)?;
-                held_locks.push(
-                    self.cache
-                        .lock_sha256(sha256)
-                        .await
-                        .map_err(RpcError::from)?,
-                );
                 Some(path.to_string_lossy().into_owned())
             }
         };
 
-        // 2. Resolve install_media (ISOs / driver images).
+        // 2. Resolve install_media (ISOs / driver images) under their already-held locks.
         let mut install_media = Vec::with_capacity(spec.install_media.len() + 1);
         let media_count = spec.install_media.len().max(1) as f32;
         for (idx, media) in spec.install_media.iter().enumerate() {
@@ -257,13 +274,16 @@ impl NodeHooks for ArtifactNodeHooks {
                     format,
                     ..
                 } => {
+                    let norm = normalize_sha256(sha256).map_err(RpcError::from)?;
+                    let lock = &held_locks[&norm];
                     let start = 0.5 + (idx as f32 / media_count) * 0.3;
                     let end = 0.5 + ((idx + 1) as f32 / media_count) * 0.3;
                     let path = self
                         .cache
-                        .ensure_artifact(
+                        .ensure_artifact_with_lock(
+                            lock,
                             &self.clients,
-                            sha256,
+                            &norm,
                             format,
                             *size_bytes,
                             &observer.scaled(start, end),
@@ -271,12 +291,6 @@ impl NodeHooks for ArtifactNodeHooks {
                         )
                         .await
                         .map_err(RpcError::from)?;
-                    held_locks.push(
-                        self.cache
-                            .lock_sha256(sha256)
-                            .await
-                            .map_err(RpcError::from)?,
-                    );
                     install_media.push(path.to_string_lossy().into_owned());
                 }
             }
@@ -444,6 +458,7 @@ impl NodeHooks for ArtifactNodeHooks {
         let mut cleanup = StagingCleanup::new();
         cleanup.track(export_dir.clone());
         cleanup.track(tar_path.clone());
+        cleanup.track(part_sibling(&tar_path));
 
         observer.log(format!("Exporting compressed disks for '{backend_ref}'"));
         let export_obs = observer.scaled(0.0, 0.45);
@@ -506,11 +521,18 @@ impl NodeHooks for ArtifactNodeHooks {
                 ..
             }) => {
                 observer.log("Ensuring base golden image in node cache before restore");
+                let norm = normalize_sha256(sha256).map_err(RpcError::from)?;
+                let lock = self
+                    .cache
+                    .lock_sha256(&norm)
+                    .await
+                    .map_err(RpcError::from)?;
                 let path = self
                     .cache
-                    .ensure_artifact(
+                    .ensure_artifact_with_lock(
+                        &lock,
                         &self.clients,
-                        sha256,
+                        &norm,
                         format,
                         *size_bytes,
                         &observer.scaled(0.0, 0.25),
@@ -518,12 +540,7 @@ impl NodeHooks for ArtifactNodeHooks {
                     )
                     .await
                     .map_err(RpcError::from)?;
-                _base_lock = Some(
-                    self.cache
-                        .lock_sha256(sha256)
-                        .await
-                        .map_err(RpcError::from)?,
-                );
+                _base_lock = Some(lock);
                 Some(path.to_string_lossy().into_owned())
             }
         };
@@ -545,6 +562,7 @@ impl NodeHooks for ArtifactNodeHooks {
         let unpack_dir = self.staging_dir.join(format!("import-{run_id}"));
         let mut cleanup = StagingCleanup::new();
         cleanup.track(tar_path.clone());
+        cleanup.track(part_sibling(&tar_path));
         cleanup.track(unpack_dir.clone());
 
         observer.log(format!("Downloading archive bundle {}", &sha_hex[..12]));
@@ -580,6 +598,12 @@ impl NodeHooks for ArtifactNodeHooks {
         observer.progress(1.0);
         Ok(backend_ref)
     }
+}
+
+fn part_sibling(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".part");
+    PathBuf::from(os)
 }
 
 /// Default platform backing-file scanner for safe cache LRU eviction.
@@ -1317,6 +1341,202 @@ mod tests {
 
         shutdown.cancel();
         let _ = client_task.await;
+    }
+
+    #[tokio::test]
+    async fn create_remote_handles_duplicate_sha_and_concurrent_reversed_order_without_deadlock() {
+        let img_a = b"artifact-a-qcow2-bytes".to_vec();
+        let img_b = b"artifact-b-iso-bytes".to_vec();
+        let sha_a = hex::encode(Sha256::digest(&img_a));
+        let sha_b = hex::encode(Sha256::digest(&img_b));
+
+        let ctrl_state = MockControllerState {
+            artifacts: Arc::new(Mutex::new(std::collections::HashMap::from([
+                (sha_a.clone(), img_a.clone()),
+                (sha_b.clone(), img_b.clone()),
+            ]))),
+            uploads: Arc::new(Mutex::new(std::collections::HashMap::new())),
+        };
+        let app = Router::new()
+            .route("/api/node/artifacts/{sha}", get(mock_get_artifact))
+            .with_state(ctrl_state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let provider = Arc::new(FakeProvider::default());
+        let clients = Arc::new(
+            ArtifactHttpClients::new(ArtifactClientConfig::new(
+                format!("http://{addr}"),
+                "labnode_test_tok",
+            ))
+            .unwrap(),
+        );
+        let cache = Arc::new(NodeArtifactCache::new(ArtifactCacheConfig::new(tmp.path())));
+        let hooks = Arc::new(ArtifactNodeHooks::new(
+            Arc::new(DefaultNodeHooks),
+            provider.clone(),
+            clients,
+            cache,
+            tmp.path().join("machines"),
+            tmp.path().join("staging"),
+            None,
+            Arc::new(|| Ok((HashSet::new(), HashSet::new()))),
+        ));
+
+        let make_art = |sha: &str, size: usize, fmt: &str| ImageRef::Artifact {
+            sha256: sha.to_owned(),
+            size_bytes: size as u64,
+            format: fmt.to_owned(),
+            image_id: Uuid::new_v4(),
+        };
+
+        let (s2c_raw_tx, mut s2c_raw_rx) = mpsc::channel::<WsFrame>(64);
+        let (s2c_res_tx, s2c_res_rx) = mpsc::channel::<Result<WsFrame, String>>(64);
+        tokio::spawn(async move {
+            while let Some(f) = s2c_raw_rx.recv().await {
+                if s2c_res_tx.send(Ok(f)).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let (c2s_raw_tx, mut c2s_raw_rx) = mpsc::channel::<WsFrame>(64);
+        let (c2s_res_tx, c2s_res_rx) = mpsc::channel::<Result<WsFrame, String>>(64);
+        tokio::spawn(async move {
+            while let Some(f) = c2s_raw_rx.recv().await {
+                if c2s_res_tx.send(Ok(f)).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let server_ws = ChannelWs {
+            rx: c2s_res_rx,
+            tx: s2c_raw_tx,
+        };
+        let client_ws = ChannelWs {
+            rx: s2c_res_rx,
+            tx: c2s_raw_tx,
+        };
+
+        let session = Arc::new(lab_node::NodeSession::new(lab_node::NodeSessionConfig {
+            node_id: "node-deadlock-test".into(),
+            node_name: "Deadlock Node".into(),
+            expected_provider: Some(ProviderKind::Libvirt),
+            labd_instance_id: "inst-dl".into(),
+            max_vms: None,
+            memory_reserve_mib: 0,
+            artifact_chunk_bytes: 1024 * 1024,
+            artifact_storage_origin: None,
+            liveness_timeout: Duration::from_secs(30),
+            stream_credit_window: 256 * 1024,
+        }));
+        let client = NodeClient::new(
+            NodeClientConfig::new(
+                "ws://127.0.0.1:1/api/node/ws",
+                "node-deadlock-test",
+                "Deadlock Node",
+                "labnode_test_tok",
+                vec![OsFamily::Linux],
+            ),
+            provider.clone(),
+            Arc::new(DummyMetrics),
+            Arc::new(ProviderConsoleDialer::new(provider.clone())),
+        )
+        .with_hooks(hooks);
+
+        let shutdown = CancellationToken::new();
+        let sess_clone = session.clone();
+        let server_shutdown = shutdown.clone();
+        let server_task =
+            tokio::spawn(
+                async move { sess_clone.accept_session(server_ws, server_shutdown).await },
+            );
+        let client_shutdown = shutdown.clone();
+        let client_task =
+            tokio::spawn(async move { client.run_session(client_ws, client_shutdown).await });
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !session.is_online() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // 1. Duplicate SHA across base_image + install_media (and twice in install_media) must NOT self-deadlock.
+        let dup_spec = RemoteCreateSpec {
+            backend_name: "tl-dup-sha".into(),
+            os: OsFamily::Linux,
+            os_variant: "ubuntu".into(),
+            resources: Resources {
+                vcpus: 2,
+                memory_mib: 2048,
+                disk_gib: 10,
+            },
+            base_image: Some(make_art(&sha_a, img_a.len(), "qcow2")),
+            install_media: vec![
+                make_art(&sha_a, img_a.len(), "qcow2"),
+                make_art(&sha_a, img_a.len(), "qcow2"),
+            ],
+            network: "default".into(),
+            seed: None,
+        };
+        let dup_res = tokio::time::timeout(
+            Duration::from_secs(5),
+            session.call(NodeRpcOp::Create { spec: dup_spec }, Duration::from_secs(5)),
+        )
+        .await
+        .expect("duplicate SHA create_remote must not self-deadlock")
+        .unwrap();
+        assert!(matches!(dup_res, NodeRpcResult::String(ref s) if s == "tl-dup-sha"));
+
+        // 2. Concurrent reversed-order creates ({A, B} vs {B, A}) must NOT ABBA-deadlock.
+        let spec_ab = RemoteCreateSpec {
+            backend_name: "tl-ab".into(),
+            os: OsFamily::Linux,
+            os_variant: "ubuntu".into(),
+            resources: Resources {
+                vcpus: 2,
+                memory_mib: 2048,
+                disk_gib: 10,
+            },
+            base_image: Some(make_art(&sha_a, img_a.len(), "qcow2")),
+            install_media: vec![make_art(&sha_b, img_b.len(), "iso")],
+            network: "default".into(),
+            seed: None,
+        };
+        let spec_ba = RemoteCreateSpec {
+            backend_name: "tl-ba".into(),
+            os: OsFamily::Linux,
+            os_variant: "ubuntu".into(),
+            resources: Resources {
+                vcpus: 2,
+                memory_mib: 2048,
+                disk_gib: 10,
+            },
+            base_image: Some(make_art(&sha_b, img_b.len(), "iso")),
+            install_media: vec![make_art(&sha_a, img_a.len(), "qcow2")],
+            network: "default".into(),
+            seed: None,
+        };
+
+        let (r1, r2) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                session.call(NodeRpcOp::Create { spec: spec_ab }, Duration::from_secs(5)),
+                session.call(NodeRpcOp::Create { spec: spec_ba }, Duration::from_secs(5)),
+            )
+        })
+        .await
+        .expect("concurrent reversed-order creates must not ABBA-deadlock");
+        assert!(matches!(r1.unwrap(), NodeRpcResult::String(ref s) if s == "tl-ab"));
+        assert!(matches!(r2.unwrap(), NodeRpcResult::String(ref s) if s == "tl-ba"));
+
+        shutdown.cancel();
+        let _ = client_task.await;
+        let _ = server_task.await;
     }
 
     struct ChannelWs {

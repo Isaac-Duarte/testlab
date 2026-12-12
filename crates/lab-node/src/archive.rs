@@ -671,14 +671,6 @@ fn unpack_archive_blocking(
         return Err(e);
     }
 
-    if unlink_tar_after && let Err(e) = std::fs::remove_file(tar_path) {
-        tracing::warn!(
-            path = %tar_path.display(),
-            error = %e,
-            "failed to unlink archive tar immediately after unpack"
-        );
-    }
-
     let manifest_path = canon_dest.join(ARCHIVE_MANIFEST_ENTRY);
     let manifest =
         if manifest_path.is_file() {
@@ -691,6 +683,14 @@ fn unpack_archive_blocking(
         } else {
             None
         };
+
+    if unlink_tar_after && let Err(e) = std::fs::remove_file(tar_path) {
+        tracing::warn!(
+            path = %tar_path.display(),
+            error = %e,
+            "failed to unlink archive tar immediately after unpack"
+        );
+    }
 
     Ok(UnpackedArchive {
         extracted_files,

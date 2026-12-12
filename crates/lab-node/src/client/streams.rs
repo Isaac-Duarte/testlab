@@ -625,7 +625,14 @@ async fn ensure_private_dir(path: &Path) -> Result<(), RpcError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        let _ = tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).await;
+        tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            .await
+            .map_err(|e| {
+                RpcError::backend(
+                    format!("Couldn't set 0700 permissions on staging dir: {e}"),
+                    None,
+                )
+            })?;
     }
     Ok(())
 }

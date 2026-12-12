@@ -189,13 +189,21 @@ impl Default for WorkerConfig {
 }
 
 impl WorkerConfig {
-    /// Load configuration from `path` and apply `LAB_NODE_*` environment overrides.
-    pub fn load(path: &Path) -> anyhow::Result<Self> {
+    /// Load configuration from `path` and apply `LAB_NODE_*` environment overrides WITHOUT
+    /// validating yet, so callers can layer CLI overrides (e.g. `--insecure-http`) before
+    /// invoking [`Self::validate`].
+    pub fn load_unvalidated(path: &Path) -> anyhow::Result<Self> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("failed to read config {}", path.display()))?;
         let mut cfg: Self =
             toml::from_str(&text).with_context(|| format!("invalid TOML in {}", path.display()))?;
         cfg.apply_env(|k| std::env::var(k).ok())?;
+        Ok(cfg)
+    }
+
+    /// Load configuration from `path`, apply `LAB_NODE_*` environment overrides, and validate.
+    pub fn load(path: &Path) -> anyhow::Result<Self> {
+        let mut cfg = Self::load_unvalidated(path)?;
         cfg.validate()?;
         Ok(cfg)
     }

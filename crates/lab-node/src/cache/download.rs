@@ -15,6 +15,9 @@ use super::http::ArtifactHttpClients;
 use super::local::{normalize_sha256, part_path_for, set_unix_mode, sha256_file_blocking};
 use super::{NodeArtifactCache, TransferObserver};
 
+/// Hard safety cap on bytes written to disk when `expected_size == 0` (unknown size).
+const MAX_UNKNOWN_SIZE_DOWNLOAD_BYTES: u64 = 128 * 1024 * 1024 * 1024;
+
 impl NodeArtifactCache {
     /// Download an artifact from `endpoint_path` on `clients` into `dest_path` using the dual
     /// SSRF-hardened client boundary, `Range` resume via `.part`, `backon` jittered retries,
@@ -255,20 +258,32 @@ async fn download_attempt(
         )));
     }
 
-    let append = if data_status == StatusCode::PARTIAL_CONTENT && offset > 0 {
-        // Sanity check Content-Range starts at our requested offset if present.
-        if let Some(cr) = data_resp
+    let append = if data_status == StatusCode::PARTIAL_CONTENT {
+        if offset == 0 {
+            let _ = tokio::fs::remove_file(part_path).await;
+            return Err(AttemptError::Fatal(LabError::backend(
+                "Server returned unexpected 206 Partial Content for full-object request",
+                None,
+            )));
+        }
+        // Require Content-Range on 206 Partial Content and verify it starts at our exact offset.
+        let Some(cr) = data_resp
             .headers()
             .get(CONTENT_RANGE)
             .and_then(|v| v.to_str().ok())
-        {
-            let expected_prefix = format!("bytes {offset}-");
-            if !cr.starts_with(&expected_prefix) {
-                let _ = tokio::fs::remove_file(part_path).await;
-                return Err(AttemptError::Retryable(format!(
-                    "unexpected Content-Range '{cr}' for offset {offset}"
-                )));
-            }
+        else {
+            let _ = tokio::fs::remove_file(part_path).await;
+            return Err(AttemptError::Fatal(LabError::backend(
+                "Server returned 206 Partial Content without a Content-Range header",
+                None,
+            )));
+        };
+        let expected_prefix = format!("bytes {offset}-");
+        if !cr.starts_with(&expected_prefix) {
+            let _ = tokio::fs::remove_file(part_path).await;
+            return Err(AttemptError::Retryable(format!(
+                "unexpected Content-Range '{cr}' for offset {offset}"
+            )));
         }
         true
     } else {
@@ -276,12 +291,33 @@ async fn download_attempt(
         false
     };
 
+    if expected_size > 0
+        && data_resp
+            .content_length()
+            .is_some_and(|cl| offset.saturating_add(cl) > expected_size)
+    {
+        let _ = tokio::fs::remove_file(part_path).await;
+        return Err(AttemptError::Fatal(LabError::backend(
+            format!(
+                "Artifact response Content-Length exceeds expected size ({expected_size} bytes)"
+            ),
+            None,
+        )));
+    }
+
     let total_expected = if expected_size > 0 {
         Some(expected_size)
     } else {
         data_resp
             .content_length()
             .map(|cl| offset.saturating_add(cl))
+    };
+    let max_write_bytes = if expected_size > 0 {
+        expected_size
+    } else {
+        total_expected
+            .unwrap_or(MAX_UNKNOWN_SIZE_DOWNLOAD_BYTES)
+            .min(MAX_UNKNOWN_SIZE_DOWNLOAD_BYTES)
     };
 
     let mut file = if append {
@@ -323,13 +359,24 @@ async fn download_attempt(
                 return Err(AttemptError::Retryable(format!("stream read error: {e}")));
             }
         };
+        let next_written = written.saturating_add(chunk.len() as u64);
+        if next_written > max_write_bytes {
+            drop(file);
+            let _ = tokio::fs::remove_file(part_path).await;
+            return Err(AttemptError::Fatal(LabError::backend(
+                format!(
+                    "Artifact download exceeded maximum allowed size ({max_write_bytes} bytes)"
+                ),
+                None,
+            )));
+        }
         file.write_all(&chunk).await.map_err(|e| {
             AttemptError::Fatal(LabError::backend(
                 format!("Failed writing {}: {e}", part_path.display()),
                 Some("Check free disk space on the worker node."),
             ))
         })?;
-        written = written.saturating_add(chunk.len() as u64);
+        written = next_written;
         if let Some(tot) = total_expected
             && tot > 0
             && (written.saturating_sub(last_reported) >= 256 * 1024 || written >= tot)

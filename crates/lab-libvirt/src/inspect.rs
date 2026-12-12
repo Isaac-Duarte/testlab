@@ -346,24 +346,25 @@ pub fn parse_snapshot(xml: &str) -> LabResult<SnapshotFacts> {
     })
 }
 
-/// Pick the best guest address: IPv4 before IPv6, skipping loopback and link-local.
+/// Pick the best guest address: IPv4 before IPv6, skipping disallowed addresses
+/// (loopback, link-local, metadata, unspecified, multicast, and IPv4-mapped IPv6 equivalents).
 pub fn pick_ip<'a>(addrs: impl IntoIterator<Item = &'a str>) -> Option<String> {
     let mut v6 = None;
     for a in addrs {
         let a = a.split('/').next().unwrap_or(a);
-        match a.parse::<std::net::IpAddr>() {
-            Ok(std::net::IpAddr::V4(ip)) => {
-                if !ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified() {
-                    return Some(ip.to_string());
+        let Ok(ip) = a.parse::<std::net::IpAddr>() else {
+            continue;
+        };
+        if lab_node::ssrf::is_disallowed_guest_ip(ip) {
+            continue;
+        }
+        match ip {
+            std::net::IpAddr::V4(v4) => return Some(v4.to_string()),
+            std::net::IpAddr::V6(v6_addr) => {
+                if v6.is_none() {
+                    v6 = Some(v6_addr.to_string());
                 }
             }
-            Ok(std::net::IpAddr::V6(ip)) => {
-                let link_local = (ip.segments()[0] & 0xffc0) == 0xfe80;
-                if !ip.is_loopback() && !link_local && !ip.is_unspecified() && v6.is_none() {
-                    v6 = Some(ip.to_string());
-                }
-            }
-            Err(_) => {}
         }
     }
     v6
@@ -541,6 +542,25 @@ mod tests {
             Some("10.0.0.2".into())
         );
         assert_eq!(pick_ip(["127.0.0.1", "garbage"]), None);
+        assert_eq!(
+            pick_ip([
+                "::ffff:127.0.0.1",
+                "::ffff:169.254.169.254",
+                "::ffff:0.0.0.0",
+                "fe80::1",
+                "192.168.122.44",
+            ]),
+            Some("192.168.122.44".into())
+        );
+        assert_eq!(
+            pick_ip([
+                "::ffff:127.0.0.1",
+                "::ffff:169.254.169.254",
+                "::ffff:0.0.0.0",
+                "fe80::1",
+            ]),
+            None
+        );
     }
 
     #[test]

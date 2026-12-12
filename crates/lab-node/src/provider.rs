@@ -632,21 +632,21 @@ impl Provider for RemoteProvider {
             )
             .await?;
 
-        let mut buf = vec![0u8; MAX_STREAM_CHUNK_BYTES];
-        let mut sent = 0u64;
-        loop {
-            let n = file.read(&mut buf).await.map_err(|e| {
-                LabError::backend(format!("Error reading {}: {e}", local.display()), None)
-            })?;
-            if n == 0 {
-                break;
-            }
-            stream.send_chunk(&buf[..n]).await?;
-            sent += n as u64;
-        }
-        stream.send_fin().await?;
-
         let done = tokio::time::timeout(FILE_TRANSFER_TIMEOUT, async {
+            let mut buf = vec![0u8; MAX_STREAM_CHUNK_BYTES];
+            let mut sent = 0u64;
+            loop {
+                let n = file.read(&mut buf).await.map_err(|e| {
+                    LabError::backend(format!("Error reading {}: {e}", local.display()), None)
+                })?;
+                if n == 0 {
+                    break;
+                }
+                stream.send_chunk(&buf[..n]).await?;
+                sent += n as u64;
+            }
+            stream.send_fin().await?;
+
             while let Some(ev) = stream.recv().await {
                 if let StreamEvent::Close {
                     bytes_transferred,
@@ -669,15 +669,22 @@ impl Provider for RemoteProvider {
         })
         .await;
 
-        match done {
-            Ok(res) => res,
-            Err(_) => Err(LabError::backend(
+        if let Ok(res) = done {
+            res
+        } else {
+            stream
+                .close(Some(crate::protocol::RpcError::timeout(
+                    "File push timed out",
+                    None,
+                )))
+                .await;
+            Err(LabError::backend(
                 format!(
-                    "Timed out waiting for node '{}' to copy file into guest",
+                    "Timed out pushing file to guest on node '{}'",
                     self.session.node_id()
                 ),
                 None,
-            )),
+            ))
         }
     }
 

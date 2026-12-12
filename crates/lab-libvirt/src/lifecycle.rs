@@ -190,7 +190,10 @@ pub(crate) fn create_blocking(
             &p.nvram_path,
         )?;
         let xml = xml::render_domain(&p);
-        tracing::debug!(%name, "defining domain:\n{xml}");
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            let redacted = xml::redact_graphics_passwords(&xml);
+            tracing::debug!(%name, "defining domain:\n{redacted}");
+        }
         conn.define_domain_xml_flags(&xml, sys::VIR_DOMAIN_DEFINE_VALIDATE)
             .map_err(|e| from_virt(&e, &format!("define '{name}'")))?;
         Ok(())

@@ -17,6 +17,12 @@ use crate::config::{WorkerConfig, write_atomic_file};
 pub const SYSTEMD_UNIT_PATH: &str = "/etc/systemd/system/lab-node.service";
 /// Optional companion systemd unit path for Docker `DOCKER-USER` rules on Linux.
 pub const DOCKER_USER_UNIT_PATH: &str = "/etc/systemd/system/testlab-docker-user.service";
+/// Installed path of the `testlab-docker-user` helper script on Linux KVM hosts.
+pub const DOCKER_USER_HELPER_PATH: &str = "/usr/local/libexec/testlab/testlab-docker-user";
+/// Embedded `deploy/libexec/testlab-docker-user` helper script so remote Linux KVM workers
+/// work standalone via `lab-node service install --with-docker-user` without `deploy/install.sh`.
+pub const DOCKER_USER_HELPER_SCRIPT: &str =
+    include_str!("../../../deploy/libexec/testlab-docker-user");
 /// LaunchAgent label on macOS.
 pub const LAUNCHD_LABEL: &str = "io.testlab.node";
 /// Standard Homebrew + system `PATH` embedded in the macOS LaunchAgent plist.
@@ -174,6 +180,11 @@ WantedBy=docker.service
     .to_owned()
 }
 
+/// Atomically install the embedded `testlab-docker-user` helper script at `dest` with mode `0755`.
+pub fn write_docker_user_helper(dest: &Path) -> anyhow::Result<()> {
+    write_atomic_file(dest, DOCKER_USER_HELPER_SCRIPT.as_bytes(), 0o755)
+}
+
 /// Resolve the macOS LaunchAgent plist path under `$HOME`.
 pub fn launchd_plist_path(home_dir: &Path) -> PathBuf {
     home_dir
@@ -295,6 +306,7 @@ pub async fn install_service(
             writeln!(out, "# Would write {SYSTEMD_UNIT_PATH}")?;
             write!(out, "{unit}")?;
             if let Some(du) = docker_unit {
+                writeln!(out, "\n# Would write {DOCKER_USER_HELPER_PATH} (0755)")?;
                 writeln!(out, "\n# Would write {DOCKER_USER_UNIT_PATH}")?;
                 write!(out, "{du}")?;
             }
@@ -302,10 +314,15 @@ pub async fn install_service(
         }
 
         write_atomic_file(Path::new(SYSTEMD_UNIT_PATH), unit.as_bytes(), 0o644)?;
-        if let Some(du) = docker_unit {
+        if let Some(du) = &docker_unit {
+            write_docker_user_helper(Path::new(DOCKER_USER_HELPER_PATH))?;
             write_atomic_file(Path::new(DOCKER_USER_UNIT_PATH), du.as_bytes(), 0o644)?;
         }
         run_service_cmd("systemctl", &["daemon-reload"]).await?;
+        if docker_unit.is_some() {
+            run_service_cmd("systemctl", &["enable", "testlab-docker-user.service"]).await?;
+            let _ = run_service_cmd("systemctl", &["start", "testlab-docker-user.service"]).await;
+        }
         run_service_cmd("systemctl", &["enable", "--now", "lab-node.service"]).await?;
         writeln!(out, "Installed and started {SYSTEMD_UNIT_PATH}")?;
         Ok(())
@@ -350,6 +367,12 @@ pub async fn uninstall_service(dry_run: bool, out: &mut dyn Write) -> anyhow::Re
         if unit.exists() {
             std::fs::remove_file(unit)
                 .with_context(|| format!("failed to remove {}", unit.display()))?;
+        }
+        let docker_unit = Path::new(DOCKER_USER_UNIT_PATH);
+        if docker_unit.exists() {
+            let _ = run_service_cmd("systemctl", &["disable", "testlab-docker-user.service"]).await;
+            std::fs::remove_file(docker_unit)
+                .with_context(|| format!("failed to remove {}", docker_unit.display()))?;
         }
         let _ = run_service_cmd("systemctl", &["daemon-reload"]).await;
         writeln!(out, "Removed {SYSTEMD_UNIT_PATH}")?;
@@ -487,5 +510,47 @@ mod tests {
             launchd_plist_path(Path::new("/Users/alice")),
             PathBuf::from("/Users/alice/Library/LaunchAgents/io.testlab.node.plist")
         );
+    }
+
+    #[test]
+    fn embeds_and_writes_docker_user_helper_atomically_as_0755() {
+        assert!(DOCKER_USER_HELPER_SCRIPT.starts_with("#!/usr/bin/env bash"));
+        assert!(DOCKER_USER_HELPER_SCRIPT.contains("DOCKER-USER"));
+        assert!(DOCKER_USER_HELPER_SCRIPT.contains("virbr+"));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("libexec/testlab/testlab-docker-user");
+        write_docker_user_helper(&dest).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&dest).unwrap(),
+            DOCKER_USER_HELPER_SCRIPT
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755);
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn install_service_dry_run_with_docker_user_lists_helper_and_unit() {
+        let cfg = WorkerConfig::default();
+        let mut out = Vec::new();
+        install_service(
+            Path::new("/etc/lab-node/config.toml"),
+            &cfg,
+            true,
+            true,
+            &mut out,
+        )
+        .await
+        .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains(DOCKER_USER_HELPER_PATH), "{text}");
+        assert!(text.contains(DOCKER_USER_UNIT_PATH), "{text}");
+        assert!(text.contains(SYSTEMD_UNIT_PATH), "{text}");
     }
 }

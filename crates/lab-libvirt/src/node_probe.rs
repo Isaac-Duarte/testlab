@@ -194,7 +194,7 @@ pub fn resolve_console_target(
                     None,
                 )
             })?;
-            if is_disallowed_guest_ip(ip) {
+            if lab_node::ssrf::is_disallowed_guest_ip(ip) {
                 return Err(LabError::invalid(
                     format!("refusing disallowed guest IP {ip} for '{backend_ref}'"),
                     None,
@@ -205,18 +205,6 @@ pub fn resolve_console_target(
         ConsoleProtocol::Webrtc => Err(LabError::unsupported(
             "WebRTC TCP console dialing on libvirt worker",
         )),
-    }
-}
-
-fn is_disallowed_guest_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            v4.is_loopback() || v4.is_link_local() || v4.is_unspecified() || v4.is_multicast()
-        }
-        IpAddr::V6(v6) => {
-            let is_link_local = (v6.segments()[0] & 0xffc0) == 0xfe80;
-            v6.is_loopback() || is_link_local || v6.is_unspecified() || v6.is_multicast()
-        }
     }
 }
 
@@ -942,5 +930,33 @@ mod tests {
         assert!(caps.flatten_disk);
         assert!(caps.archive_export);
         assert!(caps.domain_stats);
+    }
+
+    #[test]
+    fn resolve_console_target_rejects_v4_mapped_v6_and_link_local_guest_ips() {
+        let facts = DomainFacts::default();
+        for bad in [
+            "127.0.0.1",
+            "169.254.169.254",
+            "0.0.0.0",
+            "::1",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "::ffff:0.0.0.0",
+        ] {
+            let err = resolve_console_target("tl-vm", &facts, Some(bad), ConsoleProtocol::Ssh)
+                .unwrap_err();
+            assert_eq!(err.code(), "invalid", "expected invalid for {bad}: {err}");
+        }
+
+        let ok = resolve_console_target(
+            "tl-vm",
+            &facts,
+            Some("192.168.122.42"),
+            ConsoleProtocol::Ssh,
+        )
+        .unwrap();
+        assert_eq!(ok, "192.168.122.42:22".parse().unwrap());
     }
 }

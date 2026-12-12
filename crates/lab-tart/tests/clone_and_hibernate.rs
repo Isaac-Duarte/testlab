@@ -403,6 +403,15 @@ esac
         let mut cfg = common::test_node_config(2);
         cfg.tart_bin = fake_tart.display().to_string();
         cfg.data_dir = tmp.path().join("data");
+        tokio::fs::create_dir_all(cfg.data_dir.join("meta"))
+            .await
+            .unwrap();
+        tokio::fs::write(
+            cfg.data_dir.join("meta").join("tl-alice-src.json"),
+            r#"{"instance_id":"inst-1","oci_image":null,"created_at":"2026-01-01T00:00:00Z"}"#,
+        )
+        .await
+        .unwrap();
         let runner = RealTartRunner::new(&cfg).with_tart_home(tart_home.clone());
 
         // Take an offline snapshot while stopped.
@@ -542,6 +551,15 @@ esac
         cfg.tart_bin = fake_tart.display().to_string();
         cfg.data_dir = tmp.path().join("data");
         cfg.suspendable = true;
+        tokio::fs::create_dir_all(cfg.data_dir.join("meta"))
+            .await
+            .unwrap();
+        tokio::fs::write(
+            cfg.data_dir.join("meta").join("tl-alice-hib.json"),
+            r#"{"instance_id":"inst-1","oci_image":null,"created_at":"2026-01-01T00:00:00Z"}"#,
+        )
+        .await
+        .unwrap();
         let runner = RealTartRunner::new(&cfg).with_tart_home(tart_home.clone());
 
         // Start with suspendable=true passes `--suspendable`.
@@ -648,6 +666,15 @@ esac
         cfg.tart_bin = fake_tart.display().to_string();
         cfg.data_dir = tmp.path().join("data");
         cfg.suspendable = true;
+        tokio::fs::create_dir_all(cfg.data_dir.join("meta"))
+            .await
+            .unwrap();
+        tokio::fs::write(
+            cfg.data_dir.join("meta").join("tl-alice-hib.json"),
+            r#"{"instance_id":"inst-1","oci_image":null,"created_at":"2026-01-01T00:00:00Z"}"#,
+        )
+        .await
+        .unwrap();
         let runner = RealTartRunner::new(&cfg).with_tart_home(tart_home.clone());
 
         // Seed ownership metadata for golden VM under inst-1.
@@ -686,7 +713,7 @@ esac
             )
             .await
             .unwrap_err();
-        assert_eq!(cross_tenant.code, RpcErrorCode::Invalid);
+        assert_eq!(cross_tenant.code, RpcErrorCode::Forbidden);
 
         // Reserved `--snap--` names are rejected in clone targets.
         let bad_target = runner

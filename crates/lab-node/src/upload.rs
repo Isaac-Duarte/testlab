@@ -18,6 +18,7 @@ use std::fs::File;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 
+use bytes::Bytes;
 use lab_core::node::{
     CompleteUploadRequest, CompletedPart, SignPartsRequest, SignPartsResponse, StartUploadRequest,
     StartUploadResponse, UploadMode, UploadPurpose,
@@ -359,7 +360,7 @@ async fn upload_presigned_multipart(
                 upload_id,
                 part_number,
                 &mut current_url,
-                &data,
+                data,
                 cancel,
             )
             .await?;
@@ -382,7 +383,7 @@ async fn put_single_part_with_retry(
     upload_id: Uuid,
     part_number: u32,
     current_url: &mut String,
-    data: &[u8],
+    data: Bytes,
     cancel: &CancellationToken,
 ) -> LabResult<String> {
     let mut backoff = clients.retry_backoff();
@@ -396,7 +397,7 @@ async fn put_single_part_with_retry(
         let req = clients
             .object_request(reqwest::Method::PUT, current_url)?
             .header(CONTENT_LENGTH, data.len())
-            .body(data.to_vec());
+            .body(data.clone());
 
         let send_res = tokio::select! {
             r = req.send() => r,
@@ -672,12 +673,12 @@ async fn read_file_slice(
     offset: u64,
     len: usize,
     cancel: &CancellationToken,
-) -> LabResult<Vec<u8>> {
+) -> LabResult<Bytes> {
     if cancel.is_cancelled() {
         return Err(LabError::backend("Artifact upload cancelled", None));
     }
     let path = path.to_path_buf();
-    tokio::task::spawn_blocking(move || -> LabResult<Vec<u8>> {
+    tokio::task::spawn_blocking(move || -> LabResult<Bytes> {
         let mut f = File::open(&path).map_err(|e| {
             LabError::backend(format!("Couldn't open {}: {e}", path.display()), None)
         })?;
@@ -691,7 +692,7 @@ async fn read_file_slice(
                 None,
             )
         })?;
-        Ok(buf)
+        Ok(Bytes::from(buf))
     })
     .await
     .map_err(|e| LabError::backend(format!("read slice task panicked: {e}"), None))?

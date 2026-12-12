@@ -78,6 +78,7 @@ pub use lab_core::NodeCapabilities;
 pub enum RpcErrorCode {
     NotFound,
     Invalid,
+    Forbidden,
     Capacity,
     Conflict,
     Unsupported,
@@ -114,6 +115,10 @@ impl RpcError {
         Self::new(RpcErrorCode::Invalid, message, hint)
     }
 
+    pub fn forbidden(message: impl Into<String>, hint: Option<&str>) -> Self {
+        Self::new(RpcErrorCode::Forbidden, message, hint)
+    }
+
     pub fn capacity(message: impl Into<String>, hint: Option<&str>) -> Self {
         Self::new(RpcErrorCode::Capacity, message, hint)
     }
@@ -146,6 +151,10 @@ impl RpcError {
                 message: self.message,
                 hint: self.hint,
                 field: None,
+            },
+            RpcErrorCode::Forbidden => LabError::Forbidden {
+                message: self.message,
+                hint: self.hint,
             },
             RpcErrorCode::Capacity => LabError::Capacity {
                 message: self.message,
@@ -190,7 +199,7 @@ impl From<&LabError> for RpcError {
                 Self::backend("Remote node authentication error", Some(hint))
             }
             LabError::Forbidden { message, hint } => {
-                Self::backend(message.clone(), hint.as_deref())
+                Self::forbidden(message.clone(), hint.as_deref())
             }
             LabError::Other(err) => Self::backend(err.to_string(), None),
         }

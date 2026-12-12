@@ -13,7 +13,7 @@ use lab_core::{ConsoleProtocol, LabError, LabResult};
 use virt::connect::Connect;
 use virt::sys;
 
-use crate::connection::{Inner, class_of, facts, is_active, lookup_for, not_running};
+use crate::connection::{Inner, is_active, lookup_for_with_facts, not_running};
 use crate::guard::{Access, DomainClass};
 use crate::inspect::{self, DomainFacts};
 
@@ -84,8 +84,9 @@ pub(crate) fn resolve_loopback_vnc_blocking(
     name: &str,
     access: Access,
 ) -> LabResult<Option<LoopbackVncTarget>> {
-    let dom = lookup_for(inner, conn, name, access)?;
-    if class_of(inner, &dom, name)? != DomainClass::Ours {
+    let (dom, class, f) =
+        lookup_for_with_facts(inner, conn, name, access, sys::VIR_DOMAIN_XML_SECURE)?;
+    if class != DomainClass::Ours {
         return Err(LabError::forbidden(
             format!("'{name}' wasn't created by this Testlab, so its display can't be accessed"),
             None,
@@ -94,7 +95,6 @@ pub(crate) fn resolve_loopback_vnc_blocking(
     if !is_active(&dom, name)? {
         return Err(not_running(name));
     }
-    let f = facts(&dom, sys::VIR_DOMAIN_XML_SECURE, name)?;
     match extract_loopback_vnc_target(name, &f) {
         Ok(target) => Ok(Some(target)),
         Err(err) => {

@@ -637,6 +637,25 @@ pub fn convert(
             LabError::backend(format!("could not run qemu-img: {e}"), Some(QEMU_IMG_HINT))
         })?;
     let mut stdout = child.stdout.take().expect("piped stdout");
+    let stderr_handle = child.stderr.take().map(|mut stderr| {
+        std::thread::spawn(move || {
+            const MAX_STDERR_BYTES: usize = 64 * 1024;
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                match stderr.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if buf.len() < MAX_STDERR_BYTES {
+                            let take = (MAX_STDERR_BYTES - buf.len()).min(n);
+                            buf.extend_from_slice(&chunk[..take]);
+                        }
+                    }
+                }
+            }
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    });
     let mut buf = [0u8; 256];
     let mut tail = String::new();
     loop {
@@ -653,10 +672,9 @@ pub fn convert(
             }
         }
     }
-    let mut err = String::new();
-    if let Some(mut e) = child.stderr.take() {
-        let _ = e.read_to_string(&mut err);
-    }
+    let err = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
     let status = child
         .wait()
         .map_err(|e| LabError::backend(format!("qemu-img didn't finish: {e}"), None))?;
@@ -1047,6 +1065,7 @@ pub(crate) fn flatten_disk_blocking(
 }
 
 pub(crate) fn export_size_blocking(inner: &Inner, conn: &Connect, name: &str) -> LabResult<u64> {
+    let _dom = lookup_for(inner, conn, name, crate::guard::Access::Use)?;
     let mdir = inner.machine_dir(name);
     let def = read_definition(conn, name)?;
     let (files, _) = export_plan(&def.xml, &mdir)?;
@@ -1055,6 +1074,35 @@ pub(crate) fn export_size_blocking(inner: &Inner, conn: &Connect, name: &str) ->
         total += measure_required(&src).unwrap_or_else(|_| allocated_bytes(&src));
     }
     Ok(total)
+}
+
+/// Validate that an archive's XML `<name>` matches `export.backend_ref` and carries ADR-0003
+/// ownership metadata belonging to this Testlab instance before importing.
+pub(crate) fn validate_import_definition(
+    export: &MachineExport,
+    name_prefix: &str,
+    instance_id: &str,
+) -> LabResult<()> {
+    let name = &export.backend_ref;
+    crate::guard::validate_new_name(name, name_prefix)?;
+    let facts = crate::inspect::parse_domain(&export.definition)?;
+    if facts.name != *name {
+        return Err(LabError::invalid(
+            format!(
+                "archive domain <name> '{}' does not match backend_ref '{name}'",
+                facts.name
+            ),
+            Some("Archive XML metadata must match its declared backend_ref."),
+        ));
+    }
+    let class = crate::guard::classify(name, facts.testlab.as_ref(), name_prefix, instance_id);
+    if class != crate::guard::DomainClass::Ours {
+        return Err(LabError::forbidden(
+            format!("archive '{name}' does not belong to this Testlab instance"),
+            Some("Only archives exported by this Testlab instance may be imported."),
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn import_blocking(
@@ -1066,7 +1114,7 @@ pub(crate) fn import_blocking(
     progress: &(dyn Fn(f32) + Send + Sync),
 ) -> LabResult<String> {
     let name = &export.backend_ref;
-    crate::guard::validate_new_name(name, &inner.cfg.name_prefix)?;
+    validate_import_definition(export, &inner.cfg.name_prefix, &inner.cfg.instance_id)?;
     if conn.lookup_domain_by_name(name).is_ok() {
         return Err(LabError::conflict(
             format!("a machine called '{name}' already exists on the host"),
@@ -1501,5 +1549,54 @@ mod tests {
             "expected {base_path:?} in {paths:?}"
         );
         assert!(shas.contains(&base_sha), "expected {base_sha} in {shas:?}");
+    }
+
+    #[test]
+    fn validate_import_definition_enforces_name_and_instance_id() {
+        let make_export = |backend_ref: &str, xml_name: &str, instance_attr: &str| MachineExport {
+            backend_ref: backend_ref.into(),
+            definition: format!(
+                "<domain type='kvm'><name>{xml_name}</name><metadata>\
+                 <testlab:machine xmlns:testlab='{}' os='linux'{instance_attr}/>\
+                 </metadata></domain>",
+                crate::xml::TESTLAB_NS
+            ),
+            files: vec![],
+            base_image: None,
+            size_bytes: 0,
+        };
+
+        // Matching name and instance succeeds.
+        assert!(
+            validate_import_definition(
+                &make_export("tl-a", "tl-a", " instance='inst-1'"),
+                "tl-",
+                "inst-1"
+            )
+            .is_ok()
+        );
+
+        // Mismatched XML <name> is rejected as Invalid.
+        let err = validate_import_definition(
+            &make_export("tl-a", "win11-legacy", " instance='inst-1'"),
+            "tl-",
+            "inst-1",
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "invalid");
+
+        // Foreign instance_id is rejected as Forbidden.
+        let err = validate_import_definition(
+            &make_export("tl-a", "tl-a", " instance='other-inst'"),
+            "tl-",
+            "inst-1",
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "forbidden");
+
+        // Missing instance_id (legacy/unowned) is rejected as Forbidden.
+        let err = validate_import_definition(&make_export("tl-a", "tl-a", ""), "tl-", "inst-1")
+            .unwrap_err();
+        assert_eq!(err.code(), "forbidden");
     }
 }

@@ -349,6 +349,26 @@ impl TartRunner for MockTartRunner {
         Ok(out)
     }
 
+    async fn vm_ownership(
+        &self,
+        backend_ref: &str,
+        labd_instance_id: &str,
+    ) -> Result<lab_tart::node::VmOwnership, RpcError> {
+        let map = self.vms.lock().unwrap();
+        Ok(
+            match map
+                .get(backend_ref)
+                .and_then(|v| v.owner_instance.as_deref())
+            {
+                Some(id) if id == labd_instance_id => lab_tart::node::VmOwnership::Ours,
+                Some(id) => lab_tart::node::VmOwnership::Foreign {
+                    instance_id: id.to_owned(),
+                },
+                None => lab_tart::node::VmOwnership::Unmanaged,
+            },
+        )
+    }
+
     async fn cached_oci_images(&self) -> Vec<String> {
         self.cached_images.clone()
     }

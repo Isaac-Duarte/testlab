@@ -14,18 +14,38 @@
 
 use std::collections::HashMap;
 use std::io::Write;
+use std::net::IpAddr;
 use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, bail};
+use futures_util::StreamExt as _;
+use lab_node::ssrf::{SafeDnsResolver, is_forbidden_hostname, is_forbidden_ip};
 use minisign_verify::{PublicKey, Signature};
 use semver::Version;
 
 use crate::config::write_atomic_file;
-use crate::http::build_control_client;
 
 /// Pinned official HTTPS release download origin for `lab-node upgrade`.
 pub const OFFICIAL_RELEASE_ORIGIN: &str =
     "https://github.com/testlab-dev/testlab/releases/download";
+
+/// Allowlisted HTTPS hosts that `lab-node upgrade` may follow via `302` redirects when fetching
+/// release binaries and `.minisig` files from GitHub Releases.
+pub const RELEASE_ALLOWED_HOSTS: &[&str] = &[
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+];
+
+const RELEASE_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const RELEASE_READ_TIMEOUT: Duration = Duration::from_secs(60);
+const RELEASE_TOTAL_TIMEOUT: Duration = Duration::from_secs(300);
+const MAX_RELEASE_REDIRECTS: usize = 3;
+const MAX_RELEASE_SIG_BYTES: usize = 64 * 1024;
+const MAX_RELEASE_BINARY_BYTES: usize = 256 * 1024 * 1024;
+const RELEASE_USER_AGENT: &str = concat!("lab-node/", env!("CARGO_PKG_VERSION"));
 
 /// Embedded Minisign Ed25519 release signing public key (`minisign.pub` base64 line).
 pub const EMBEDDED_RELEASE_PUBLIC_KEY: &str =
@@ -191,6 +211,131 @@ pub fn atomic_replace_binary(dest_binary: &Path, new_binary: &[u8]) -> anyhow::R
     write_atomic_file(dest_binary, new_binary, 0o755)
 }
 
+/// Validate a release download / redirect target URL against `allowed_hosts`, HTTPS-only scheme
+/// (unless `allow_private` is enabled in unit tests), absence of embedded credentials, and SSRF
+/// host/IP guards.
+pub fn validate_release_redirect_url(
+    url: &reqwest::Url,
+    allowed_hosts: &[String],
+    allow_private: bool,
+) -> anyhow::Result<()> {
+    let scheme_ok = if allow_private {
+        matches!(url.scheme(), "https" | "http")
+    } else {
+        url.scheme() == "https"
+    };
+    if !scheme_ok {
+        bail!("release redirect must use https://, got {:?}", url.scheme());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        bail!("release redirect URL must not contain embedded credentials");
+    }
+    let host = url
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("release redirect URL is missing a host"))?;
+    let norm_host = host.trim_end_matches('.');
+    if !allowed_hosts
+        .iter()
+        .any(|allowed| norm_host.eq_ignore_ascii_case(allowed.trim_end_matches('.')))
+    {
+        bail!("release redirect target host {host:?} is not in allowlist");
+    }
+    if !allow_private {
+        if is_forbidden_hostname(norm_host) {
+            bail!("release redirect target host {host:?} is forbidden");
+        }
+        let bare = norm_host.trim_start_matches('[').trim_end_matches(']');
+        if let Ok(ip) = bare.parse::<IpAddr>()
+            && is_forbidden_ip(ip)
+        {
+            bail!("release redirect target IP {ip} is not allowed");
+        }
+    }
+    Ok(())
+}
+
+/// Build the dedicated unauthenticated HTTP client for `lab-node upgrade`.
+///
+/// Enforces [`SafeDnsResolver`], explicit connect/read/total timeouts, zero controller auth
+/// headers, and a strict HTTPS allowlisted-host redirect policy (`<= 3` hops across
+/// [`RELEASE_ALLOWED_HOSTS`]).
+pub fn build_release_client(ca_cert: Option<&Path>) -> anyhow::Result<reqwest::Client> {
+    let allowed: Vec<String> = RELEASE_ALLOWED_HOSTS
+        .iter()
+        .map(|h| (*h).to_owned())
+        .collect();
+    build_release_client_with_policy(ca_cert, allowed, false)
+}
+
+fn build_release_client_with_policy(
+    ca_cert: Option<&Path>,
+    allowed_hosts: Vec<String>,
+    allow_private: bool,
+) -> anyhow::Result<reqwest::Client> {
+    let policy = reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= MAX_RELEASE_REDIRECTS {
+            return attempt.error("too many release redirects");
+        }
+        if let Err(err) =
+            validate_release_redirect_url(attempt.url(), &allowed_hosts, allow_private)
+        {
+            return attempt.error(err.to_string());
+        }
+        attempt.follow()
+    });
+
+    let mut builder = reqwest::Client::builder()
+        .redirect(policy)
+        .connect_timeout(RELEASE_CONNECT_TIMEOUT)
+        .read_timeout(RELEASE_READ_TIMEOUT)
+        .timeout(RELEASE_TOTAL_TIMEOUT)
+        .user_agent(RELEASE_USER_AGENT);
+
+    if !allow_private {
+        builder = builder.dns_resolver(Arc::new(SafeDnsResolver));
+    }
+
+    if let Some(path) = ca_cert {
+        let pem = std::fs::read(path)
+            .with_context(|| format!("failed to read CA certificate {}", path.display()))?;
+        let certs = reqwest::Certificate::from_pem_bundle(&pem)
+            .with_context(|| format!("failed to parse PEM certificates in {}", path.display()))?;
+        if certs.is_empty() {
+            bail!("no certificates found in {}", path.display());
+        }
+        for cert in certs {
+            builder = builder.add_root_certificate(cert);
+        }
+    }
+
+    builder
+        .build()
+        .context("failed to build release download HTTP client")
+}
+
+async fn read_capped_body(
+    resp: reqwest::Response,
+    max_bytes: usize,
+    label: &str,
+) -> anyhow::Result<Vec<u8>> {
+    if let Some(cl) = resp.content_length()
+        && cl > max_bytes as u64
+    {
+        bail!("{label} exceeds maximum allowed size ({max_bytes} bytes)");
+    }
+    let mut out = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.with_context(|| format!("failed streaming {label} response body"))?;
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            bail!("{label} exceeds maximum allowed size ({max_bytes} bytes)");
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
 /// Execute `lab-node upgrade`: download binary + `.minisig` from the pinned official release
 /// origin, verify signature + trusted comment + semver monotonicity, and atomically swap.
 pub async fn run_upgrade(
@@ -218,7 +363,7 @@ pub async fn run_upgrade(
         return Ok(());
     }
 
-    let client = build_control_client(ca_cert)?;
+    let client = build_release_client(ca_cert)?;
     let sig_resp = client
         .get(&sig_url)
         .send()
@@ -230,10 +375,9 @@ pub async fn run_upgrade(
             sig_resp.status()
         );
     }
-    let minisig_text = sig_resp
-        .text()
-        .await
-        .context("failed reading .minisig response body")?;
+    let sig_bytes = read_capped_body(sig_resp, MAX_RELEASE_SIG_BYTES, ".minisig").await?;
+    let minisig_text =
+        String::from_utf8(sig_bytes).context("release .minisig body is not valid UTF-8")?;
 
     let bin_resp = client
         .get(&bin_url)
@@ -243,10 +387,8 @@ pub async fn run_upgrade(
     if !bin_resp.status().is_success() {
         bail!("release binary download failed: HTTP {}", bin_resp.status());
     }
-    let binary_bytes = bin_resp
-        .bytes()
-        .await
-        .context("failed reading release binary body")?;
+    let binary_bytes =
+        read_capped_body(bin_resp, MAX_RELEASE_BINARY_BYTES, "release binary").await?;
 
     verify_signed_release(
         EMBEDDED_RELEASE_PUBLIC_KEY,
@@ -540,5 +682,167 @@ mod tests {
             let mode = std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o755);
         }
+    }
+
+    #[test]
+    fn release_redirect_policy_allows_github_cdn_and_blocks_evil_or_private_targets() {
+        let allowed: Vec<String> = RELEASE_ALLOWED_HOSTS
+            .iter()
+            .map(|h| (*h).to_owned())
+            .collect();
+
+        for ok in [
+            "https://github.com/testlab-dev/testlab/releases/download/v1.0.0/bin",
+            "https://objects.githubusercontent.com/github-production-release-asset/123",
+            "https://release-assets.githubusercontent.com/github-production-release-asset/456",
+        ] {
+            let url = reqwest::Url::parse(ok).unwrap();
+            assert!(
+                validate_release_redirect_url(&url, &allowed, false).is_ok(),
+                "{ok} must be allowed"
+            );
+        }
+
+        for bad in [
+            "http://objects.githubusercontent.com/downgraded-to-http",
+            "https://evil.example.com/trojan",
+            "https://127.0.0.1/ssrf",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://[::ffff:127.0.0.1]/ssrf",
+            "https://user:pass@objects.githubusercontent.com/creds",
+        ] {
+            let url = reqwest::Url::parse(bad).unwrap();
+            assert!(
+                validate_release_redirect_url(&url, &allowed, false).is_err(),
+                "{bad} must be rejected"
+            );
+        }
+
+        // Even if a private IP were placed in an allowlist, non-test mode still rejects it.
+        let bad_ip_url = reqwest::Url::parse("https://127.0.0.1/asset").unwrap();
+        assert!(validate_release_redirect_url(&bad_ip_url, &["127.0.0.1".into()], false).is_err());
+    }
+
+    #[tokio::test]
+    async fn release_client_follows_allowlisted_redirects_and_rejects_disallowed_or_oversized() {
+        use axum::Router;
+        use axum::http::{StatusCode, header::LOCATION};
+        use axum::response::IntoResponse;
+        use axum::routing::get;
+
+        let cdn_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cdn_addr = cdn_listener.local_addr().unwrap();
+        let cdn_app = Router::new()
+            .route(
+                "/asset",
+                get(|| async { (StatusCode::OK, b"signed-bin".to_vec()) }),
+            )
+            .route(
+                "/huge",
+                get(|| async { (StatusCode::OK, vec![b'z'; 4096]) }),
+            );
+        tokio::spawn(async move {
+            let _ = axum::serve(cdn_listener, cdn_app).await;
+        });
+
+        let origin_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin_listener.local_addr().unwrap();
+        let origin_app = Router::new()
+            .route(
+                "/ok-redirect",
+                get(move || async move {
+                    (
+                        StatusCode::FOUND,
+                        [(
+                            LOCATION,
+                            format!("http://127.0.0.1:{}/asset", cdn_addr.port()),
+                        )],
+                    )
+                        .into_response()
+                }),
+            )
+            .route(
+                "/evil-redirect",
+                get(|| async {
+                    (
+                        StatusCode::FOUND,
+                        [(LOCATION, "https://evil.example.com/malware")],
+                    )
+                        .into_response()
+                }),
+            )
+            .route(
+                "/loop",
+                get(move || async move {
+                    (
+                        StatusCode::FOUND,
+                        [(
+                            LOCATION,
+                            format!("http://127.0.0.1:{}/loop", origin_addr.port()),
+                        )],
+                    )
+                        .into_response()
+                }),
+            );
+        tokio::spawn(async move {
+            let _ = axum::serve(origin_listener, origin_app).await;
+        });
+
+        // 1. Allowlisted host redirect succeeds.
+        let test_client =
+            build_release_client_with_policy(None, vec!["127.0.0.1".into()], true).unwrap();
+        let resp = test_client
+            .get(format!("http://{origin_addr}/ok-redirect"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = read_capped_body(resp, 1024, "test asset").await.unwrap();
+        assert_eq!(body, b"signed-bin");
+
+        // 2. Disallowed redirect host is rejected.
+        let err = test_client
+            .get(format!("http://{origin_addr}/evil-redirect"))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(
+            err.is_redirect() || err.to_string().contains("allowlist"),
+            "{err}"
+        );
+
+        // 3. >3 redirect hops are rejected.
+        let err = test_client
+            .get(format!("http://{origin_addr}/loop"))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(
+            err.is_redirect() || err.to_string().contains("too many"),
+            "{err}"
+        );
+
+        // 4. Streaming size cap rejects oversized responses.
+        let huge_resp = test_client
+            .get(format!("http://{cdn_addr}/huge"))
+            .send()
+            .await
+            .unwrap();
+        let cap_err = read_capped_body(huge_resp, 1024, "release binary")
+            .await
+            .unwrap_err();
+        assert!(cap_err.to_string().contains("exceeds maximum"), "{cap_err}");
+
+        // 5. Production release client (with SafeDnsResolver) blocks loopback/private IPs.
+        let prod_client = build_release_client(None).unwrap();
+        let ssrf_err = prod_client
+            .get(format!("http://localhost:{}/asset", cdn_addr.port()))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(
+            ssrf_err.is_connect() || ssrf_err.to_string().contains("blocked"),
+            "{ssrf_err}"
+        );
     }
 }

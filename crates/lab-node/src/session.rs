@@ -815,7 +815,12 @@ impl NodeSession {
         };
 
         if let Some(reason) = close_notice {
-            let _ = ws_sink.send(WsFrame::Close(Some(reason))).await;
+            const CLOSE_SEND_TIMEOUT: Duration = Duration::from_secs(2);
+            let _ = tokio::time::timeout(
+                CLOSE_SEND_TIMEOUT,
+                ws_sink.send(WsFrame::Close(Some(reason))),
+            )
+            .await;
         }
 
         // 5. Clean teardown without clobbering a newer replacement session.

@@ -35,7 +35,8 @@ use uuid::Uuid;
 
 use self::rfb_session::RfbSlot;
 use crate::node::runner::{
-    TartRunner, create_private_file, ensure_private_dir, validate_safe_ident,
+    Access, TartRunner, create_private_file, ensure_private_dir, ensure_tart_access,
+    validate_safe_ident,
 };
 use crate::{MAX_MACOS_CONCURRENT_VMS, RpcError as TartRpcError};
 
@@ -137,28 +138,23 @@ impl LocalTartProvider {
         })
     }
 
-    /// Verify that `backend_ref` is a valid VM identifier visible to this `labd_instance_id`
-    /// (rejecting foreign instances' VMs and nonexistent VMs before console dialing).
-    pub async fn verify_instance_ownership(&self, backend_ref: &str) -> LabResult<()> {
+    /// Enforce ADR-0003 instance-ownership access rules (`Read`, `Use`, `Destroy`) for
+    /// `backend_ref` before touching the underlying Tart VM.
+    pub async fn ensure_access(&self, backend_ref: &str, access: Access) -> LabResult<()> {
         validate_safe_ident(backend_ref, "VM name").map_err(tart_err_to_lab)?;
         let instance_id = self.require_instance_id()?;
-        let visible = self
+        let ownership = self
             .runner
-            .list(&instance_id)
+            .vm_ownership(backend_ref, &instance_id)
             .await
             .map_err(tart_err_to_lab)?;
-        if visible.iter().any(|m| m.backend_ref == backend_ref) {
-            Ok(())
-        } else {
-            Err(LabError::invalid(
-                format!(
-                    "'{backend_ref}' is not accessible to this Testlab instance (missing or owned by another labd)"
-                ),
-                Some(
-                    "Only VMs owned by this controller instance or unmanaged local VMs may be accessed.",
-                ),
-            ))
-        }
+        ensure_tart_access(backend_ref, &ownership, access).map_err(tart_err_to_lab)
+    }
+
+    /// Verify that `backend_ref` is owned by this `labd_instance_id` (`Access::Use`) before
+    /// interactive console dialing or display/input access.
+    pub async fn verify_instance_ownership(&self, backend_ref: &str) -> LabResult<()> {
+        self.ensure_access(backend_ref, Access::Use).await
     }
 }
 
@@ -174,7 +170,7 @@ impl Provider for LocalTartProvider {
     }
 
     async fn state(&self, backend_ref: &str) -> LabResult<MachineState> {
-        let _ = self.require_instance_id()?;
+        self.ensure_access(backend_ref, Access::Read).await?;
         self.runner
             .state(backend_ref)
             .await
@@ -187,7 +183,15 @@ impl Provider for LocalTartProvider {
     }
 
     async fn clone_machine(&self, spec: &CloneSpec, progress: ProgressFn<'_>) -> LabResult<String> {
+        validate_safe_ident(&spec.source_backend_ref, "source VM name").map_err(tart_err_to_lab)?;
+        validate_safe_ident(&spec.target_backend_name, "target VM name")
+            .map_err(tart_err_to_lab)?;
+        if let Some(snap) = spec.snapshot.as_deref() {
+            validate_safe_ident(snap, "snapshot name").map_err(tart_err_to_lab)?;
+        }
         let id = self.require_instance_id()?;
+        self.ensure_access(&spec.source_backend_ref, Access::Use)
+            .await?;
         let created = self
             .runner
             .clone_machine(spec, &id)
@@ -198,7 +202,7 @@ impl Provider for LocalTartProvider {
     }
 
     async fn start(&self, backend_ref: &str) -> LabResult<()> {
-        let _ = self.require_instance_id()?;
+        self.ensure_access(backend_ref, Access::Use).await?;
         self.runner
             .start(backend_ref, self.effective_max_vms())
             .await
@@ -206,7 +210,7 @@ impl Provider for LocalTartProvider {
     }
 
     async fn stop(&self, backend_ref: &str, force: bool) -> LabResult<()> {
-        let _ = self.require_instance_id()?;
+        self.ensure_access(backend_ref, Access::Use).await?;
         self.invalidate_rfb_session(backend_ref).await;
         self.runner
             .stop(backend_ref, force, self.stop_timeout_secs)
@@ -215,7 +219,7 @@ impl Provider for LocalTartProvider {
     }
 
     async fn hibernate(&self, backend_ref: &str) -> LabResult<()> {
-        let _ = self.require_instance_id()?;
+        self.ensure_access(backend_ref, Access::Use).await?;
         self.invalidate_rfb_session(backend_ref).await;
         self.runner
             .hibernate(backend_ref)
@@ -224,7 +228,7 @@ impl Provider for LocalTartProvider {
     }
 
     async fn discard_saved_state(&self, backend_ref: &str) -> LabResult<()> {
-        let _ = self.require_instance_id()?;
+        self.ensure_access(backend_ref, Access::Use).await?;
         self.runner
             .discard_saved_state(backend_ref)
             .await
@@ -232,7 +236,7 @@ impl Provider for LocalTartProvider {
     }
 
     async fn reboot(&self, backend_ref: &str) -> LabResult<()> {
-        let _ = self.require_instance_id()?;
+        self.ensure_access(backend_ref, Access::Use).await?;
         self.invalidate_rfb_session(backend_ref).await;
         self.runner
             .reboot(backend_ref)
@@ -241,7 +245,7 @@ impl Provider for LocalTartProvider {
     }
 
     async fn delete(&self, backend_ref: &str) -> LabResult<()> {
-        let _ = self.require_instance_id()?;
+        self.ensure_access(backend_ref, Access::Destroy).await?;
         self.invalidate_rfb_session(backend_ref).await;
         self.runner
             .delete(backend_ref)
@@ -250,7 +254,7 @@ impl Provider for LocalTartProvider {
     }
 
     async fn snapshots(&self, backend_ref: &str) -> LabResult<Vec<Snapshot>> {
-        let _ = self.require_instance_id()?;
+        self.ensure_access(backend_ref, Access::Read).await?;
         self.runner
             .snapshots(backend_ref)
             .await
@@ -258,7 +262,7 @@ impl Provider for LocalTartProvider {
     }
 
     async fn snapshot(&self, backend_ref: &str, name: &str, description: &str) -> LabResult<()> {
-        let _ = self.require_instance_id()?;
+        self.ensure_access(backend_ref, Access::Use).await?;
         self.runner
             .snapshot(backend_ref, name, description)
             .await
@@ -266,7 +270,7 @@ impl Provider for LocalTartProvider {
     }
 
     async fn revert(&self, backend_ref: &str, name: &str) -> LabResult<()> {
-        let _ = self.require_instance_id()?;
+        self.ensure_access(backend_ref, Access::Use).await?;
         self.invalidate_rfb_session(backend_ref).await;
         self.runner
             .revert(backend_ref, name)
@@ -275,7 +279,7 @@ impl Provider for LocalTartProvider {
     }
 
     async fn delete_snapshot(&self, backend_ref: &str, name: &str) -> LabResult<()> {
-        let _ = self.require_instance_id()?;
+        self.ensure_access(backend_ref, Access::Use).await?;
         self.runner
             .delete_snapshot(backend_ref, name)
             .await
@@ -283,7 +287,7 @@ impl Provider for LocalTartProvider {
     }
 
     async fn consoles(&self, backend_ref: &str) -> LabResult<Vec<ConsoleEndpoint>> {
-        let _ = self.require_instance_id()?;
+        self.ensure_access(backend_ref, Access::Use).await?;
         let mut out = Vec::new();
         let info = self
             .runner
@@ -319,7 +323,7 @@ impl Provider for LocalTartProvider {
     }
 
     async fn ip_address(&self, backend_ref: &str) -> LabResult<Option<String>> {
-        let _ = self.require_instance_id()?;
+        self.ensure_access(backend_ref, Access::Read).await?;
         self.runner
             .ip_address(backend_ref)
             .await
@@ -327,7 +331,7 @@ impl Provider for LocalTartProvider {
     }
 
     async fn guest_ping(&self, backend_ref: &str) -> LabResult<bool> {
-        let _ = self.require_instance_id()?;
+        self.ensure_access(backend_ref, Access::Read).await?;
         self.runner
             .guest_ping(backend_ref)
             .await
@@ -341,7 +345,7 @@ impl Provider for LocalTartProvider {
         args: &[String],
         timeout: Option<Duration>,
     ) -> LabResult<ExecOutput> {
-        let _ = self.require_instance_id()?;
+        self.ensure_access(backend_ref, Access::Use).await?;
         let secs = timeout.map_or(self.default_exec_timeout_secs, |d| d.as_secs().max(1));
         self.runner
             .exec(backend_ref, program, args, secs)
@@ -350,7 +354,7 @@ impl Provider for LocalTartProvider {
     }
 
     async fn push_file(&self, backend_ref: &str, local: &Path, guest_path: &str) -> LabResult<u64> {
-        let _ = self.require_instance_id()?;
+        self.ensure_access(backend_ref, Access::Use).await?;
         let stage_dir = self
             .runner
             .checked_staging_dir(backend_ref)
@@ -400,7 +404,7 @@ impl Provider for LocalTartProvider {
     }
 
     async fn pull_file(&self, backend_ref: &str, guest_path: &str, local: &Path) -> LabResult<u64> {
-        let _ = self.require_instance_id()?;
+        self.ensure_access(backend_ref, Access::Use).await?;
         let stage_dir = self
             .runner
             .checked_staging_dir(backend_ref)
@@ -490,7 +494,7 @@ impl Provider for LocalTartProvider {
     }
 
     async fn resize(&self, backend_ref: &str, resources: &Resources) -> LabResult<()> {
-        let _ = self.require_instance_id()?;
+        self.ensure_access(backend_ref, Access::Use).await?;
         self.runner
             .resize(backend_ref, resources)
             .await

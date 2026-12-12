@@ -45,6 +45,9 @@ const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 const STABLE_SESSION_RESET: Duration = Duration::from_secs(30);
 const CONSOLE_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+/// Maximum UTF-8 byte length of a WebSocket Close frame reason (RFC 6455: 125 - 2 byte code).
+const MAX_WS_CLOSE_REASON_BYTES: usize = 123;
 
 /// Build the jittered exponential reconnect backoff iterator powered by `backon`.
 pub fn reconnect_backoff() -> ExponentialBackoff {
@@ -122,11 +125,29 @@ impl ConsoleDialer for ProviderConsoleDialer {
                 None,
             )
         })?;
-        if ep.scope == ConsoleScope::HostLoopback && !ip.is_loopback() {
-            return Err(RpcError::invalid(
-                "Refusing to dial non-loopback HostLoopback console endpoint",
-                None,
-            ));
+        match ep.scope {
+            ConsoleScope::HostLoopback => {
+                let is_loopback = match ip {
+                    IpAddr::V4(v4) => v4.is_loopback(),
+                    IpAddr::V6(v6) => {
+                        v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+                    }
+                };
+                if !is_loopback {
+                    return Err(RpcError::invalid(
+                        "Refusing to dial non-loopback HostLoopback console endpoint",
+                        None,
+                    ));
+                }
+            }
+            ConsoleScope::GuestNetwork => {
+                if crate::ssrf::is_disallowed_guest_ip(ip) {
+                    return Err(RpcError::invalid(
+                        format!("Refusing to dial disallowed GuestNetwork console IP {ip}"),
+                        None,
+                    ));
+                }
+            }
         }
 
         let addr = SocketAddr::new(ip, ep.port);
@@ -450,21 +471,27 @@ impl NodeClient {
                 "connecting to controller"
             );
 
-            let connected = match &tls_connector {
-                Some(conn) => {
-                    tokio_tungstenite::connect_async_tls_with_config(
-                        req,
-                        None,
-                        false,
-                        Some(conn.clone()),
-                    )
-                    .await
+            let connect_fut = async {
+                match &tls_connector {
+                    Some(conn) => {
+                        tokio_tungstenite::connect_async_tls_with_config(
+                            req,
+                            None,
+                            false,
+                            Some(conn.clone()),
+                        )
+                        .await
+                    }
+                    None => tokio_tungstenite::connect_async(req).await,
                 }
-                None => tokio_tungstenite::connect_async(req).await,
+            };
+            let connected = tokio::select! {
+                () = shutdown.cancelled() => break,
+                res = tokio::time::timeout(WS_CONNECT_TIMEOUT, connect_fut) => res,
             };
 
             match connected {
-                Ok((ws, _resp)) => {
+                Ok(Ok((ws, _resp))) => {
                     tracing::info!(
                         url = %self.config.server_url,
                         node_id = %self.config.node_id,
@@ -480,12 +507,20 @@ impl NodeClient {
                         }
                     }
                 }
-                Err(e) => {
+                Ok(Err(e)) => {
                     tracing::warn!(
                         url = %self.config.server_url,
                         node_id = %self.config.node_id,
                         error = %e,
                         "failed to connect to controller"
+                    );
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        url = %self.config.server_url,
+                        node_id = %self.config.node_id,
+                        timeout_secs = WS_CONNECT_TIMEOUT.as_secs(),
+                        "timed out connecting to controller"
                     );
                 }
             }
@@ -568,7 +603,13 @@ where
             WsFrame::Binary(b) => TungMessage::Binary(b),
             WsFrame::Ping(p) => TungMessage::Ping(p),
             WsFrame::Pong(p) => TungMessage::Pong(p),
-            WsFrame::Close(_) => TungMessage::Close(None),
+            WsFrame::Close(reason) => TungMessage::Close(reason.map(|r| {
+                tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                    code:
+                        tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Normal,
+                    reason: truncate_close_reason(&r).into(),
+                }
+            })),
         }))
     });
     let mapped_stream = stream.filter_map(|item| {
@@ -637,9 +678,134 @@ impl<Si: Sink<WsFrame> + Unpin, St: Unpin> Sink<WsFrame> for Combined<Si, St> {
     }
 }
 
+fn truncate_close_reason(reason: &str) -> &str {
+    if reason.len() <= MAX_WS_CLOSE_REASON_BYTES {
+        return reason;
+    }
+    let mut end = MAX_WS_CLOSE_REASON_BYTES;
+    while end > 0 && !reason.is_char_boundary(end) {
+        end -= 1;
+    }
+    &reason[..end]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lab_core::{
+        ConsoleEndpoint, CreateSpec, DiscoveredMachine, ExecOutput, MachineState, ProviderKind,
+        Snapshot,
+    };
+
+    struct StaticConsoleProvider {
+        endpoints: Vec<ConsoleEndpoint>,
+    }
+
+    #[async_trait]
+    impl Provider for StaticConsoleProvider {
+        fn kind(&self) -> ProviderKind {
+            ProviderKind::Libvirt
+        }
+        async fn list(&self) -> LabResult<Vec<DiscoveredMachine>> {
+            Ok(vec![])
+        }
+        async fn state(&self, _r: &str) -> LabResult<MachineState> {
+            Ok(MachineState::Running)
+        }
+        async fn create(&self, _spec: &CreateSpec) -> LabResult<String> {
+            Err(LabError::unsupported("create"))
+        }
+        async fn start(&self, _r: &str) -> LabResult<()> {
+            Err(LabError::unsupported("start"))
+        }
+        async fn stop(&self, _r: &str, _f: bool) -> LabResult<()> {
+            Err(LabError::unsupported("stop"))
+        }
+        async fn reboot(&self, _r: &str) -> LabResult<()> {
+            Err(LabError::unsupported("reboot"))
+        }
+        async fn delete(&self, _r: &str) -> LabResult<()> {
+            Err(LabError::unsupported("delete"))
+        }
+        async fn snapshots(&self, _r: &str) -> LabResult<Vec<Snapshot>> {
+            Ok(vec![])
+        }
+        async fn snapshot(&self, _r: &str, _n: &str, _d: &str) -> LabResult<()> {
+            Err(LabError::unsupported("snapshot"))
+        }
+        async fn revert(&self, _r: &str, _n: &str) -> LabResult<()> {
+            Err(LabError::unsupported("revert"))
+        }
+        async fn delete_snapshot(&self, _r: &str, _n: &str) -> LabResult<()> {
+            Err(LabError::unsupported("delete_snapshot"))
+        }
+        async fn consoles(&self, _r: &str) -> LabResult<Vec<ConsoleEndpoint>> {
+            Ok(self.endpoints.clone())
+        }
+        async fn ip_address(&self, _r: &str) -> LabResult<Option<String>> {
+            Ok(None)
+        }
+        async fn exec(
+            &self,
+            _r: &str,
+            _p: &str,
+            _a: &[String],
+            _t: Option<Duration>,
+        ) -> LabResult<ExecOutput> {
+            Err(LabError::unsupported("exec"))
+        }
+        async fn push_file(&self, _r: &str, _l: &std::path::Path, _g: &str) -> LabResult<u64> {
+            Err(LabError::unsupported("push_file"))
+        }
+        async fn pull_file(&self, _r: &str, _g: &str, _l: &std::path::Path) -> LabResult<u64> {
+            Err(LabError::unsupported("pull_file"))
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_console_dialer_rejects_disallowed_guest_network_ips() {
+        for bad_ip in [
+            "127.0.0.1",
+            "169.254.169.254",
+            "0.0.0.0",
+            "::1",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "::ffff:0.0.0.0",
+        ] {
+            let provider = Arc::new(StaticConsoleProvider {
+                endpoints: vec![ConsoleEndpoint {
+                    protocol: ConsoleProtocol::Ssh,
+                    host: bad_ip.to_owned(),
+                    port: 22,
+                    username: None,
+                    password: None,
+                    scope: ConsoleScope::GuestNetwork,
+                }],
+            });
+            let dialer = ProviderConsoleDialer::new(provider);
+            let err = dialer
+                .dial_console("vm-1", ConsoleProtocol::Ssh)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.code,
+                crate::protocol::RpcErrorCode::Invalid,
+                "expected Invalid for guest IP {bad_ip}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn truncate_close_reason_respects_rfc6455_utf8_boundary() {
+        let short = "node shutting down";
+        assert_eq!(truncate_close_reason(short), short);
+        let long = "é".repeat(100);
+        let truncated = truncate_close_reason(&long);
+        assert!(truncated.len() <= MAX_WS_CLOSE_REASON_BYTES);
+        assert_eq!(truncated.len() % 2, 0);
+    }
 
     #[test]
     fn backon_reconnect_backoff_grows_within_bounds() {

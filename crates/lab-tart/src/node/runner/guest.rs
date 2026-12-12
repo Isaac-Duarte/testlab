@@ -10,7 +10,7 @@ use lab_core::{MachineState, Snapshot};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::parse::{is_snapshot_clone, snap_vm_name, validate_safe_ident};
+use super::parse::{SNAP_SEPARATOR, is_snapshot_clone, snap_vm_name, validate_safe_ident};
 use super::process::{GUEST_VIRTIOFS_DIR, SnapMetadata, create_private_file, ensure_private_dir};
 use super::{RealTartRunner, TartRunner as _};
 use crate::RpcError;
@@ -146,30 +146,79 @@ impl RealTartRunner {
         } else if st != MachineState::Stopped {
             self.stop(backend_ref, false, 30).await?;
         }
-        let del = self
-            .run_tart(
-                &["delete".into(), backend_ref.to_owned()],
-                Duration::from_secs(60),
-            )
-            .await?;
-        if del.exit_code != 0 {
-            return Err(RpcError::backend(
-                format!("Couldn't replace VM during revert: {}", del.stderr.trim()),
-                None,
-            ));
-        }
+
+        // Stage the reverted VM clone BEFORE modifying or deleting the live VM so a failed
+        // `tart clone` (disk full, corrupted snapshot, interrupted) never destroys the live VM.
+        let suffix = Uuid::new_v4().simple().to_string();
+        let staged_name = format!("{backend_ref}{SNAP_SEPARATOR}revert-{suffix}");
         let cl = self
             .run_tart(
-                &["clone".into(), clone_name, backend_ref.to_owned()],
+                &["clone".into(), clone_name.clone(), staged_name.clone()],
                 Duration::from_secs(90),
             )
             .await?;
         if cl.exit_code != 0 {
+            let _ = self
+                .run_tart(&["delete".into(), staged_name], Duration::from_secs(30))
+                .await;
             return Err(RpcError::backend(
                 format!("Couldn't clone snapshot back: {}", cl.stderr.trim()),
                 None,
             ));
         }
+
+        // Atomically swap live VM -> backup -> staged -> live via `tart rename`, rolling back
+        // on failure and only deleting the old backup after the restored VM is in place.
+        let backup_name = format!("{backend_ref}{SNAP_SEPARATOR}backup-{suffix}");
+        let move_old = self
+            .run_tart(
+                &["rename".into(), backend_ref.to_owned(), backup_name.clone()],
+                Duration::from_secs(60),
+            )
+            .await?;
+        if move_old.exit_code == 0 {
+            let move_new = self
+                .run_tart(
+                    &["rename".into(), staged_name.clone(), backend_ref.to_owned()],
+                    Duration::from_secs(60),
+                )
+                .await?;
+            if move_new.exit_code != 0 {
+                // Roll back the live VM name so it is never lost.
+                let _ = self
+                    .run_tart(
+                        &["rename".into(), backup_name, backend_ref.to_owned()],
+                        Duration::from_secs(60),
+                    )
+                    .await;
+                let _ = self
+                    .run_tart(&["delete".into(), staged_name], Duration::from_secs(30))
+                    .await;
+                return Err(RpcError::backend(
+                    format!(
+                        "Couldn't promote reverted snapshot into '{backend_ref}': {}",
+                        move_new.stderr.trim()
+                    ),
+                    None,
+                ));
+            }
+            let _ = self
+                .run_tart(&["delete".into(), backup_name], Duration::from_secs(60))
+                .await;
+        } else {
+            // `tart rename` failed: keep the live VM intact and clean up our staging clone.
+            let _ = self
+                .run_tart(&["delete".into(), staged_name], Duration::from_secs(30))
+                .await;
+            return Err(RpcError::backend(
+                format!(
+                    "Couldn't move live VM aside during revert: {}",
+                    move_old.stderr.trim()
+                ),
+                None,
+            ));
+        }
+
         // Clean up any stale saved memory image or VirtioFS transfer staging files while
         // preserving `<data_dir>/meta/<backend_ref>.json` instance ownership intact.
         let _ = self.discard_saved_state(backend_ref).await;
@@ -395,5 +444,65 @@ impl RealTartRunner {
                 ),
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::node::config::NodeConfig;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn revert_does_not_delete_live_vm_when_clone_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log_file = tmp.path().join("tart.log");
+        let script = tmp.path().join("fake-tart.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n\
+                 echo \"$*\" >> '{}'\n\
+                 case \"$1\" in\n\
+                   get)\n\
+                     echo '{{\"CPU\":4,\"Memory\":8192,\"Disk\":50,\"State\":\"stopped\",\"Running\":false,\"OS\":\"darwin\"}}'\n\
+                     exit 0\n\
+                     ;;\n\
+                   clone)\n\
+                     echo 'simulated ENOSPC during clone' >&2\n\
+                     exit 1\n\
+                     ;;\n\
+                   delete)\n\
+                     exit 0\n\
+                     ;;\n\
+                   *)\n\
+                     exit 0\n\
+                     ;;\n\
+                 esac\n",
+                log_file.display()
+            ),
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let cfg = NodeConfig {
+            tart_bin: script.to_string_lossy().into_owned(),
+            data_dir: tmp.path().join("data"),
+            ..NodeConfig::default()
+        };
+        let runner = RealTartRunner::new(&cfg).with_tart_home(tmp.path().join("tart-home"));
+
+        let err = runner.revert_impl("tl-live-vm", "clean").await.unwrap_err();
+        assert!(
+            err.message.contains("Couldn't clone snapshot back"),
+            "{err:?}"
+        );
+        let calls = std::fs::read_to_string(&log_file).unwrap();
+        assert!(
+            !calls.lines().any(|l| l == "delete tl-live-vm"),
+            "revert must never delete live VM when clone fails; calls:\n{calls}"
+        );
     }
 }

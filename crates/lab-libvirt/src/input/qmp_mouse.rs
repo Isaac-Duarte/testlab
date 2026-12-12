@@ -10,7 +10,7 @@ use lab_core::{DisplayGeometry, LabError, LabResult, MouseButton, MouseInputEven
 use serde_json::{Value, json};
 use virt::connect::Connect;
 
-use crate::connection::{Inner, class_of, is_active, lookup_for, not_running};
+use crate::connection::{Inner, is_active, lookup_for_with_facts, not_running};
 use crate::error::from_virt;
 use crate::guard::{Access, DomainClass};
 
@@ -314,8 +314,8 @@ pub(crate) fn verify_running_ours_blocking(
     conn: &Connect,
     name: &str,
 ) -> LabResult<virt::domain::Domain> {
-    let dom = lookup_for(inner, conn, name, Access::Destroy)?;
-    if class_of(inner, &dom, name)? != DomainClass::Ours {
+    let (dom, class, _) = lookup_for_with_facts(inner, conn, name, Access::Destroy, 0)?;
+    if class != DomainClass::Ours {
         return Err(LabError::forbidden(
             format!("'{name}' wasn't created by this Testlab, so input can't be sent to it"),
             None,

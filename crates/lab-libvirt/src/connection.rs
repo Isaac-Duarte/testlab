@@ -99,6 +99,33 @@ pub(crate) fn class_of(inner: &Inner, dom: &Domain, name: &str) -> LabResult<Dom
     ))
 }
 
+/// Look up `name`, dump XML once with `xml_flags`, classify it, and verify this instance may
+/// perform `access` ([`guard::ensure_access`]).
+///
+/// For [`Access::Destroy`], the name-prefix check runs before any libvirt call so unmanaged
+/// domains fail fast even if the host is unreachable.
+pub(crate) fn lookup_for_with_facts(
+    inner: &Inner,
+    conn: &Connect,
+    name: &str,
+    access: Access,
+    xml_flags: sys::virDomainXMLFlags,
+) -> LabResult<(Domain, DomainClass, DomainFacts)> {
+    if access == Access::Destroy {
+        guard::ensure_managed(name, &inner.cfg.name_prefix)?;
+    }
+    let dom = lookup(conn, name)?;
+    let f = facts(&dom, xml_flags, name)?;
+    let class = guard::classify(
+        name,
+        f.testlab.as_ref(),
+        &inner.cfg.name_prefix,
+        &inner.cfg.instance_id,
+    );
+    guard::ensure_access(name, &class, access)?;
+    Ok((dom, class, f))
+}
+
 /// Look up `name` and verify this instance may perform `access` ([`guard::ensure_access`]).
 ///
 /// For [`Access::Destroy`], the name-prefix check runs before any libvirt call so unmanaged
@@ -109,12 +136,7 @@ pub(crate) fn lookup_for(
     name: &str,
     access: Access,
 ) -> LabResult<Domain> {
-    if access == Access::Destroy {
-        guard::ensure_managed(name, &inner.cfg.name_prefix)?;
-    }
-    let dom = lookup(conn, name)?;
-    guard::ensure_access(name, &class_of(inner, &dom, name)?, access)?;
-    Ok(dom)
+    lookup_for_with_facts(inner, conn, name, access, 0).map(|(dom, _, _)| dom)
 }
 
 /// Write this instance's id into the domain's Testlab metadata (preserving existing

@@ -274,13 +274,13 @@ pub(super) async fn patch_chunk_common(
         }
         return Err(resp);
     }
-    let Some(staging_path) = session.staging_path.as_deref() else {
+    if session.staging_path.is_none() {
         return Err(AppError::from(LabError::backend(
             "LocalFS upload session is missing staging_path",
             None,
         ))
         .into_response());
-    };
+    }
     let expected_chunk_sha = match headers
         .get("x-chunk-sha256")
         .and_then(|v| v.to_str().ok())
@@ -347,6 +347,66 @@ pub(super) async fn patch_chunk_common(
     }
 
     let new_offset = offset.saturating_add(data.len() as u64);
+
+    // Serialize offset validation, staging file write+fsync, and DB CAS per upload_id so
+    // concurrent or retried PATCH requests at the same offset cannot overwrite committed bytes.
+    let session_lock = st.uploads.session_lock(session.id);
+    let _guard = session_lock.lock().await;
+
+    let fresh = match db::get_upload_session(&st.db, session.id).await {
+        Ok(Some(s)) => s,
+        Ok(None) => {
+            return Err(json_error(
+                StatusCode::CONFLICT,
+                "conflict",
+                "Upload session is no longer active",
+                Some("Start a new upload session if this upload did not finish."),
+            ));
+        }
+        Err(e) => return Err(AppError::from(e).into_response()),
+    };
+    if db::now() >= fresh.expires_at {
+        return Err(AppError::from(LabError::conflict(
+            "Upload session has expired",
+            Some("Start a new upload session."),
+        ))
+        .into_response());
+    }
+    if offset != fresh.written_bytes {
+        let mut resp = json_error(
+            StatusCode::CONFLICT,
+            "conflict",
+            &format!(
+                "Chunk offset mismatch: expected offset {}, got {offset}",
+                fresh.written_bytes
+            ),
+            Some(
+                "Query HEAD .../uploads/{id} for the current Upload-Offset and resume from there.",
+            ),
+        );
+        if let Ok(v) = HeaderValue::from_str(&fresh.written_bytes.to_string()) {
+            resp.headers_mut().insert("upload-offset", v);
+        }
+        return Err(resp);
+    }
+    if new_offset > fresh.max_bytes {
+        return Err(AppError::from(LabError::invalid(
+            format!(
+                "Chunk exceeds allowed maximum of {} bytes",
+                fresh.max_bytes.saturating_sub(offset)
+            ),
+            None,
+        ))
+        .into_response());
+    }
+    let Some(staging_path) = fresh.staging_path.as_deref() else {
+        return Err(AppError::from(LabError::backend(
+            "LocalFS upload session is missing staging_path",
+            None,
+        ))
+        .into_response());
+    };
+
     let mut file = match tokio::fs::OpenOptions::new()
         .write(true)
         .open(staging_path)
@@ -407,7 +467,7 @@ pub(super) async fn patch_chunk_common(
     }
 
     st.storage
-        .update_reservation_remaining(session.id, session.max_bytes.saturating_sub(new_offset));
+        .update_reservation_remaining(session.id, fresh.max_bytes.saturating_sub(new_offset));
     Ok(new_offset)
 }
 
@@ -447,7 +507,22 @@ pub(super) async fn finalize_upload_blob(
         ));
     }
 
-    match session.storage_backend {
+    // Serialize finalization with any in-flight PATCH chunks and guard against double-complete.
+    let session_lock = st.uploads.session_lock(session.id);
+    let _guard = session_lock.lock().await;
+    let session = db::get_upload_session(&st.db, session.id)
+        .await?
+        .ok_or_else(|| {
+            LabError::conflict("Upload session was already completed or removed", None)
+        })?;
+    if db::now() >= session.expires_at {
+        return Err(LabError::conflict(
+            "Upload session has expired",
+            Some("Start a new upload session."),
+        ));
+    }
+
+    let result = match session.storage_backend {
         ArtifactBackend::R2 => {
             let Some(r2_upload_id) = session.r2_upload_id.as_deref() else {
                 return Err(LabError::backend(
@@ -475,7 +550,13 @@ pub(super) async fn finalize_upload_blob(
             } else {
                 session.object_key.clone()
             };
-            let _ = db::delete_upload_session(&st.db, session.id).await;
+            let deleted = db::delete_upload_session(&st.db, session.id).await?;
+            if deleted.is_none() {
+                return Err(LabError::conflict(
+                    "Upload session was already completed or removed",
+                    None,
+                ));
+            }
             Ok(FinalizedBlob {
                 object_key: resolved_key,
                 local_path: None,
@@ -526,7 +607,13 @@ pub(super) async fn finalize_upload_blob(
                 .promote_staging(&staging_path, &final_object_key, read_only)
                 .await?;
             st.storage.release_reservation(session.id);
-            let _ = db::delete_upload_session(&st.db, session.id).await;
+            let deleted = db::delete_upload_session(&st.db, session.id).await?;
+            if deleted.is_none() {
+                return Err(LabError::conflict(
+                    "Upload session was already completed or removed",
+                    None,
+                ));
+            }
             Ok(FinalizedBlob {
                 object_key: final_object_key,
                 local_path: Some(promoted),
@@ -534,7 +621,11 @@ pub(super) async fn finalize_upload_blob(
                 size_bytes: actual_size,
             })
         }
+    };
+    if result.is_ok() {
+        st.uploads.remove_session_lock(session.id);
     }
+    result
 }
 
 async fn hash_and_peek_file(path: &Path) -> LabResult<(u64, String, Vec<u8>)> {

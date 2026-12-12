@@ -555,10 +555,11 @@ pub fn rebase_copies(p: &Plan) -> anyhow::Result<usize> {
     Ok(n)
 }
 
-/// Rewrite every stored path under `from` in labd's database.
+/// Rewrite every stored path under `from` in labd's database inside a single transaction so
+/// a mid-loop failure leaves every table untouched.
 pub async fn rewrite_db(db: &crate::db::Db, from: &Path, to: &Path) -> anyhow::Result<u64> {
     // (select, update) per column holding a path. Literal SQL only.
-    const COLUMNS: [(&str, &str); 3] = [
+    const COLUMNS: [(&str, &str); 4] = [
         (
             "SELECT id, path FROM images",
             "UPDATE images SET path = $1 WHERE id = $2",
@@ -571,22 +572,29 @@ pub async fn rewrite_db(db: &crate::db::Db, from: &Path, to: &Path) -> anyhow::R
             "SELECT machine_id, path FROM machine_archives",
             "UPDATE machine_archives SET path = $1 WHERE machine_id = $2",
         ),
+        (
+            "SELECT id, staging_path FROM upload_sessions",
+            "UPDATE upload_sessions SET staging_path = $1 WHERE id = $2",
+        ),
     ];
+    let mut tx = db.begin().await?;
     let mut n = 0;
     for (select, update) in COLUMNS {
-        let rows: Vec<(uuid::Uuid, Option<String>)> = sqlx::query_as(select).fetch_all(db).await?;
+        let rows: Vec<(uuid::Uuid, Option<String>)> =
+            sqlx::query_as(select).fetch_all(&mut *tx).await?;
         for (id, path) in rows {
             let Some(path) = path else { continue };
             if let Some(np) = moved(Path::new(&path), from, to) {
                 sqlx::query(update)
                     .bind(np.to_string_lossy().into_owned())
                     .bind(id)
-                    .execute(db)
+                    .execute(&mut *tx)
                     .await?;
                 n += 1;
             }
         }
     }
+    tx.commit().await?;
     Ok(n)
 }
 
@@ -1325,6 +1333,107 @@ mod tests {
             cfg.archive_dir(),
             new,
             "explicit archive outside data stays"
+        );
+    }
+
+    #[tokio::test]
+    async fn rewrite_db_updates_upload_sessions_and_rolls_back_atomically_on_failure() {
+        let test_db = crate::db::TestDb::create().await.unwrap();
+        let db = &test_db.pool;
+        let from = PathBuf::from("/old/store");
+        let to = PathBuf::from("/new/store");
+
+        let img_id = uuid::Uuid::new_v4();
+        let img_old = "/old/store/images/iso/a.iso";
+        sqlx::query(
+            "INSERT INTO images (id, catalog_id, kind, name, path, state, managed, created_at)
+             VALUES ($1, 'ubuntu-24.04-server', 'iso', 'Ubuntu', $2, 'ready', TRUE, NOW())",
+        )
+        .bind(img_id)
+        .bind(img_old)
+        .execute(db)
+        .await
+        .unwrap();
+
+        let upload_id = uuid::Uuid::new_v4();
+        let staging_old = "/old/store/images/iso/.staging/u1.part";
+        crate::db::insert_upload_session(
+            db,
+            &crate::db::NewUploadSession {
+                id: upload_id,
+                node_id: None,
+                user_id: None,
+                job_id: None,
+                purpose: lab_core::UploadPurpose::Iso,
+                target_kind: crate::db::UploadTargetKind::Library,
+                storage_backend: crate::config::ArtifactBackend::LocalFs,
+                object_key: "library/sha256/abc.iso",
+                r2_upload_id: None,
+                part_size_bytes: 64 << 20,
+                expected_sha256: None,
+                max_bytes: 1024,
+                staging_path: Some(staging_old),
+                expires_at: crate::db::now() + time::Duration::hours(1),
+            },
+        )
+        .await
+        .unwrap();
+
+        // Add a CHECK constraint that fails when upload_sessions.staging_path is updated so
+        // images (updated first in the loop) would be left half-migrated without a transaction.
+        sqlx::query(
+            "ALTER TABLE upload_sessions
+             ADD CONSTRAINT fail_new_staging_path
+             CHECK (staging_path IS NULL OR staging_path NOT LIKE '/new/%')",
+        )
+        .execute(db)
+        .await
+        .unwrap();
+
+        let err = rewrite_db(db, &from, &to).await;
+        assert!(
+            err.is_err(),
+            "mid-loop constraint error must fail rewrite_db"
+        );
+
+        // Transaction rolled back: images.path and upload_sessions.staging_path are unchanged.
+        let img_after_fail: String = sqlx::query_scalar("SELECT path FROM images WHERE id = $1")
+            .bind(img_id)
+            .fetch_one(db)
+            .await
+            .unwrap();
+        assert_eq!(img_after_fail, img_old, "images.path must roll back");
+        let staging_after_fail: Option<String> =
+            sqlx::query_scalar("SELECT staging_path FROM upload_sessions WHERE id = $1")
+                .bind(upload_id)
+                .fetch_one(db)
+                .await
+                .unwrap();
+        assert_eq!(staging_after_fail.as_deref(), Some(staging_old));
+
+        // Drop the artificial constraint and verify both tables rewrite atomically.
+        sqlx::query("ALTER TABLE upload_sessions DROP CONSTRAINT fail_new_staging_path")
+            .execute(db)
+            .await
+            .unwrap();
+        let rewritten = rewrite_db(db, &from, &to).await.unwrap();
+        assert_eq!(rewritten, 2);
+
+        let img_after: String = sqlx::query_scalar("SELECT path FROM images WHERE id = $1")
+            .bind(img_id)
+            .fetch_one(db)
+            .await
+            .unwrap();
+        assert_eq!(img_after, "/new/store/images/iso/a.iso");
+        let staging_after: Option<String> =
+            sqlx::query_scalar("SELECT staging_path FROM upload_sessions WHERE id = $1")
+                .bind(upload_id)
+                .fetch_one(db)
+                .await
+                .unwrap();
+        assert_eq!(
+            staging_after.as_deref(),
+            Some("/new/store/images/iso/.staging/u1.part")
         );
     }
 }

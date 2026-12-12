@@ -203,9 +203,17 @@ fn warn_if_readable_by_others(path: &Path) {
 
 // ---------- redaction ----------
 
-/// Secret values worth scrubbing (skips empty and very short ones, which would mangle text).
-fn scrubbable<'a>(secrets: &'a [&'a str]) -> impl Iterator<Item = &'a str> {
-    secrets.iter().copied().filter(|s| s.trim().len() >= 3)
+/// Secret values worth scrubbing (skips empty and very short ones, which would mangle text),
+/// ordered longest-first so shorter substrings cannot leave fragments of longer secrets unredacted.
+fn scrubbable<'a>(secrets: &'a [&'a str]) -> Vec<&'a str> {
+    let mut vals: Vec<&'a str> = secrets
+        .iter()
+        .copied()
+        .filter(|s| s.trim().len() >= 3)
+        .collect();
+    vals.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    vals.dedup();
+    vals
 }
 
 /// `text` with every secret replaced by [`REDACTED`].
@@ -241,7 +249,13 @@ pub fn redact_error(e: LabError, secrets: &[&str]) -> LabError {
                 .to_owned(),
             hint,
         },
-        LabError::Unsupported { .. } | LabError::Unauthenticated { .. } => e,
+        LabError::Unsupported { action, hint } => LabError::Unsupported {
+            action: redact(&action, secrets),
+            hint: hint.map(|h| redact(&h, secrets)),
+        },
+        LabError::Unauthenticated { hint } => LabError::Unauthenticated {
+            hint: redact(&hint, secrets),
+        },
         LabError::Other(_) => LabError::Other(message.into()),
     }
 }
@@ -392,5 +406,53 @@ mod tests {
         )
         .unwrap();
         assert_eq!(back, "x=<redacted>;t=<redacted>");
+    }
+
+    #[test]
+    fn redaction_orders_longest_first_and_redacts_all_error_variants() {
+        // Shorter substring secret listed first must not leak the suffix of the longer secret.
+        let secrets = ["secret", "secret-full-token-999"];
+        assert_eq!(
+            redact("token=secret-full-token-999 short=secret", &secrets),
+            "token=<redacted> short=<redacted>"
+        );
+
+        let mut bytes = b"token=secret-full-token-999 short=secret".to_vec();
+        let n = redact_bytes(&mut bytes, &secrets);
+        assert_eq!(n, 2);
+        assert_eq!(bytes, b"token=<redacted> short=<redacted>");
+
+        let mut utf16: Vec<u8> = "token=secret-full-token-999"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let n16 = redact_bytes(&mut utf16, &secrets);
+        assert_eq!(n16, 1);
+        let decoded = String::from_utf16(
+            &utf16
+                .chunks(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        assert_eq!(decoded, "token=<redacted>");
+
+        let unsup = redact_error(
+            LabError::Unsupported {
+                action: "run secret-full-token-999".into(),
+                hint: Some("do not pass secret".into()),
+            },
+            &secrets,
+        );
+        assert!(!unsup.to_string().contains("secret"), "{unsup}");
+        assert_eq!(unsup.hint(), Some("do not pass <redacted>"));
+
+        let unauth = redact_error(
+            LabError::Unauthenticated {
+                hint: "bad secret-full-token-999".into(),
+            },
+            &secrets,
+        );
+        assert_eq!(unauth.hint(), Some("bad <redacted>"));
     }
 }

@@ -441,6 +441,8 @@ struct Current {
     drive: Option<Arc<RwLock<DriveState>>>,
     /// Holds RAII guards for fixture-seeded simulated active console sessions.
     _console_guards: Vec<crate::console::ActiveConsoleGuard>,
+    /// Isolated PostgreSQL test database; dropped cleanly when replaced by a reset or shutdown.
+    test_db: db::TestDb,
 }
 
 pub struct FakeLab {
@@ -477,7 +479,7 @@ impl FakeLab {
         let fixture = Fixture::load(&self.opts.fixtures_dir, name)?;
         let dir = self.opts.data_dir.join(format!("state-{n}"));
         std::fs::create_dir_all(&dir)?;
-        let (state, provider, drive) = build_state(
+        let (state, provider, drive, test_db) = build_state(
             &dir,
             self.names.clone(),
             fixture.archive_drive,
@@ -515,6 +517,7 @@ impl FakeLab {
         let lifecycle = crate::lifecycle::spawn(state.clone());
         // Network conditions loop: ends with the state's shutdown token.
         drop(crate::netcond::spawn(state.clone()));
+        let db_name = test_db.name().to_owned();
         let old = self.current.write().unwrap().replace(Current {
             state,
             router,
@@ -522,6 +525,7 @@ impl FakeLab {
             lifecycle,
             drive,
             _console_guards: console_guards,
+            test_db,
         });
         if let Some(old) = old {
             // Ends its SSE streams (browsers reconnect to the new state), reconciler and jobs.
@@ -529,18 +533,24 @@ impl FakeLab {
             old.state.jobs.cancel_all();
             old.reconciler.abort();
             old.lifecycle.abort();
+            old.state.db.close().await;
+            // Drop `old` (whose `TestDb::drop` runs `DROP DATABASE ... WITH (FORCE)`) off the
+            // Tokio worker thread so repeated resets never leak PostgreSQL databases or pools.
+            tracing::debug!(db = %old.test_db.name(), "dropping replaced e2e test database");
+            let _ = tokio::task::spawn_blocking(move || drop(old)).await;
         }
-        tracing::info!(fixture = name, "{FAKE_MODE_MARKER}: state reset");
+        tracing::info!(fixture = name, db = %db_name, "{FAKE_MODE_MARKER}: state reset");
         Ok(seeded)
     }
 
     /// Stop the current state's streams, reconciler and jobs (for a graceful exit).
     pub fn shutdown(&self) {
-        if let Some(c) = self.current.read().unwrap().as_ref() {
+        if let Some(c) = self.current.write().unwrap().take() {
             c.state.shutdown.cancel();
             c.state.jobs.cancel_all();
             c.reconciler.abort();
             c.lifecycle.abort();
+            drop(c);
         }
     }
 
@@ -723,13 +733,18 @@ impl Fs for DriveFs {
     }
 }
 
-/// A full labd over `dir`: temp SQLite, `FakeProvider`, fixture images, test identities.
+/// A full labd over `dir`: isolated PostgreSQL `TestDb`, `FakeProvider`, fixture images, test identities.
 async fn build_state(
     dir: &Path,
     names: Arc<RwLock<HashMap<String, String>>>,
     drive: Option<DriveState>,
     net_shaping: bool,
-) -> anyhow::Result<(AppState, Arc<FakeProvider>, Option<Arc<RwLock<DriveState>>>)> {
+) -> anyhow::Result<(
+    AppState,
+    Arc<FakeProvider>,
+    Option<Arc<RwLock<DriveState>>>,
+    db::TestDb,
+)> {
     // The simulated drive's mount point: a folder in the temp dir.
     let drive_dir = drive
         .map(|_| -> anyhow::Result<PathBuf> {
@@ -766,8 +781,6 @@ async fn build_state(
         config.database_url = url;
     }
     let db = test_db.pool.clone();
-    // Keep the isolated test database alive for the lifetime of this e2e server instance.
-    std::mem::forget(test_db);
     db::ensure_local_node(
         &db,
         lab_core::ProviderKind::Libvirt,
@@ -813,7 +826,7 @@ async fn build_state(
         }
         _ => None,
     };
-    Ok((state, provider, drive))
+    Ok((state, provider, drive, test_db))
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1263,4 +1276,75 @@ fn sample_guac_recording(duration_secs: u64) -> Vec<u8> {
         instr.encode_into(&mut out, LengthUnit::CodePoints);
     }
     out.into_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn reset_drops_previous_test_databases_instead_of_leaking() {
+        let dir = tempfile::tempdir().unwrap();
+        let fixtures_dir = dir.path().join("fixtures");
+        std::fs::create_dir_all(&fixtures_dir).unwrap();
+        std::fs::write(fixtures_dir.join("minimal.json"), "{}").unwrap();
+
+        let lab = FakeLab::new(Options {
+            data_dir: dir.path().join("data"),
+            fixtures_dir,
+            job_delay_ms: Some(0),
+        });
+
+        let mut seen_db_names = Vec::new();
+        for _ in 0..4 {
+            lab.reset("minimal", Some(0)).await.unwrap();
+            let current_name = lab
+                .current
+                .read()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .test_db
+                .name()
+                .to_owned();
+            // Every previously replaced DB must already have been dropped from PostgreSQL.
+            if let Some(prev) = seen_db_names.last() {
+                let pool = lab
+                    .current
+                    .read()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .state
+                    .db
+                    .clone();
+                let still_exists: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM pg_database WHERE datname = $1)",
+                )
+                .bind(prev)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                assert!(
+                    !still_exists,
+                    "previous e2e reset database {prev} leaked in PostgreSQL"
+                );
+            }
+            seen_db_names.push(current_name);
+        }
+
+        // Shutdown also drops the final DB cleanly.
+        let last = seen_db_names.pop().unwrap();
+        let probe = db::TestDb::create().await.unwrap();
+        tokio::task::spawn_blocking(move || lab.shutdown())
+            .await
+            .unwrap();
+        let last_exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_database WHERE datname = $1)")
+                .bind(&last)
+                .fetch_one(&probe.pool)
+                .await
+                .unwrap();
+        assert!(!last_exists, "final e2e database {last} leaked on shutdown");
+    }
 }

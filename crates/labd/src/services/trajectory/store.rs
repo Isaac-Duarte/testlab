@@ -106,6 +106,15 @@ pub async fn append_event(st: &AppState, input: NewTrajectoryEvent) -> LabResult
 
     // Allocate the next monotonic 1-based sequence number atomically in PostgreSQL:
     // scoped per `recording_id` when recording, or per `machine_id` otherwise.
+    // Under PostgreSQL READ COMMITTED, concurrent INSERTs using `MAX(seq) + 1` would race
+    // and emit duplicate `seq` values unless serialized via a transaction-scoped advisory lock.
+    let lock_key = trajectory_seq_lock_key(recording_id, input.machine_id);
+    let mut tx = st.db.begin().await.db()?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(lock_key)
+        .execute(&mut *tx)
+        .await
+        .db()?;
     let seq_i64: i64 = if let Some(rid) = recording_id {
         sqlx::query_scalar(
             "INSERT INTO cua_trajectory_events
@@ -132,7 +141,7 @@ pub async fn append_event(st: &AppState, input: NewTrajectoryEvent) -> LabResult
         .bind(input.post_hash.as_deref())
         .bind(input.error.as_deref())
         .bind(created_at)
-        .fetch_one(&st.db)
+        .fetch_one(&mut *tx)
         .await
         .db()?
     } else {
@@ -160,10 +169,11 @@ pub async fn append_event(st: &AppState, input: NewTrajectoryEvent) -> LabResult
         .bind(input.post_hash.as_deref())
         .bind(input.error.as_deref())
         .bind(created_at)
-        .fetch_one(&st.db)
+        .fetch_one(&mut *tx)
         .await
         .db()?
     };
+    tx.commit().await.db()?;
 
     let event = TrajectoryEvent {
         seq: u64::try_from(seq_i64).unwrap_or(1),
@@ -185,6 +195,17 @@ pub async fn append_event(st: &AppState, input: NewTrajectoryEvent) -> LabResult
     }
 
     Ok(event)
+}
+
+fn trajectory_seq_lock_key(recording_id: Option<Uuid>, machine_id: Uuid) -> i64 {
+    let (tag, id) = match recording_id {
+        Some(rid) => (0x5452_4A52_u64, rid),   // "TRJR"
+        None => (0x5452_4A4D_u64, machine_id), // "TRJM"
+    };
+    let b = id.as_bytes();
+    let hi = u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+    let lo = u64::from_be_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
+    (hi ^ lo ^ tag.rotate_left(32)) as i64
 }
 
 async fn append_jsonl_sidecar(st: &AppState, recording_id: Uuid, event: &TrajectoryEvent) {

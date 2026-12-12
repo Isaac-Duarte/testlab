@@ -13,6 +13,7 @@ pub(crate) fn build_ui_tree_script(
     max_elements: u32,
 ) -> String {
     let filter_b64 = B64.encode(window_filter.unwrap_or("").as_bytes());
+    let json_depth = max_depth.saturating_mul(2).saturating_add(4).max(16);
     format!(
         r#"$ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
@@ -187,7 +188,7 @@ $result = [ordered]@{{
     elements = @($elements)
     truncated = [bool]$state.truncated
 }}
-Write-Output ('{UITREE_JSON_PREFIX}' + ($result | ConvertTo-Json -Depth 12 -Compress))
+Write-Output ('{UITREE_JSON_PREFIX}' + ($result | ConvertTo-Json -Depth {json_depth} -Compress))
 "#
     )
 }

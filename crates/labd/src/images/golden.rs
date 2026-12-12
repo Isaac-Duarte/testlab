@@ -1206,4 +1206,31 @@ mod tests {
             BOOT_PROMPT_PRESSES
         );
     }
+
+    #[test]
+    fn win_setup_ps1_never_wipes_existing_hklm_keys_with_unguarded_new_item_force() {
+        let script = include_str!("templates/win-setup.ps1");
+        assert!(
+            script.contains("function Ensure-RegKey($path)"),
+            "win-setup.ps1 must define Ensure-RegKey"
+        );
+        assert!(
+            script.contains("if (-not (Test-Path $path)) { New-Item -Path $path -Force"),
+            "Ensure-RegKey must guard New-Item -Force with Test-Path"
+        );
+        for (idx, line) in script.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('#') {
+                continue;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            assert!(
+                !(lower.contains("new-item")
+                    && lower.contains("hklm:")
+                    && lower.contains("-force")),
+                "line {} has unguarded HKLM New-Item -Force (would wipe existing registry values): {trimmed}",
+                idx + 1
+            );
+        }
+    }
 }

@@ -1389,3 +1389,365 @@ async fn labd_init_dry_run_and_host_user_recovery_cli() {
     .await;
     assert_eq!(s, StatusCode::NO_CONTENT);
 }
+
+async fn run_oidc_login_flow(
+    router: &Router,
+    expected_nonce: &std::sync::Mutex<Option<String>>,
+) -> (StatusCode, HeaderMap, Value) {
+    let (s, login_hdrs, _) = send(
+        router,
+        Request::get("/api/auth/oidc/login")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert!(s.is_redirection(), "expected redirect, got {s}");
+    let loc = login_hdrs.get(header::LOCATION).unwrap().to_str().unwrap();
+    let parsed = reqwest::Url::parse(loc).unwrap();
+    let qp: std::collections::HashMap<String, String> = parsed.query_pairs().into_owned().collect();
+    *expected_nonce.lock().unwrap() = Some(qp["nonce"].clone());
+    let oidc_cookie = extract_set_cookie_pair(&login_hdrs, "__Host-lab_oidc").unwrap();
+    send(
+        router,
+        Request::get(format!(
+            "/api/auth/oidc/callback?code=mock-code&state={}",
+            qp["state"]
+        ))
+        .header(header::COOKIE, &oidc_cookie)
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn oidc_omitted_email_verified_fails_closed_and_unknown_kid_refreshes_jwks() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (kp1, jwk1) = test_rsa_keypair();
+    let (kp2, jwk2) = test_rsa_keypair();
+    let kp1 = Arc::new(kp1);
+    let kp2 = Arc::new(kp2);
+    let n1 = URL_SAFE_NO_PAD.encode(&jwk1.n);
+    let e1 = URL_SAFE_NO_PAD.encode(&jwk1.e);
+    let n2 = URL_SAFE_NO_PAD.encode(&jwk2.n);
+    let e2 = URL_SAFE_NO_PAD.encode(&jwk2.e);
+    let use_key2 = Arc::new(AtomicBool::new(false));
+    let omit_verified = Arc::new(AtomicBool::new(false));
+
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let issuer = format!("http://{mock_addr}");
+    let expected_nonce: Arc<std::sync::Mutex<Option<String>>> =
+        Arc::new(std::sync::Mutex::new(None));
+
+    let mock_idp = axum::Router::new()
+        .route(
+            "/.well-known/openid-configuration",
+            axum::routing::get({
+                let iss = issuer.clone();
+                move || {
+                    let iss = iss.clone();
+                    async move {
+                        axum::Json(json!({
+                            "issuer": iss,
+                            "authorization_endpoint": format!("{iss}/authorize"),
+                            "token_endpoint": format!("{iss}/token"),
+                            "jwks_uri": format!("{iss}/jwks.json"),
+                            "response_types_supported": ["code"],
+                            "subject_types_supported": ["public"],
+                            "id_token_signing_alg_values_supported": ["RS256"],
+                        }))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/jwks.json",
+            axum::routing::get({
+                let n1 = n1.clone();
+                let e1 = e1.clone();
+                let n2 = n2.clone();
+                let e2 = e2.clone();
+                let use_key2 = use_key2.clone();
+                move || {
+                    let n1 = n1.clone();
+                    let e1 = e1.clone();
+                    let n2 = n2.clone();
+                    let e2 = e2.clone();
+                    let use_key2 = use_key2.clone();
+                    async move {
+                        let (kid, n, e) = if use_key2.load(Ordering::SeqCst) {
+                            ("oidc-k2", n2, e2)
+                        } else {
+                            ("oidc-k1", n1, e1)
+                        };
+                        axum::Json(json!({
+                            "keys": [{
+                                "kty": "RSA",
+                                "use": "sig",
+                                "alg": "RS256",
+                                "kid": kid,
+                                "n": n,
+                                "e": e,
+                            }]
+                        }))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/token",
+            axum::routing::post({
+                let kp1 = kp1.clone();
+                let kp2 = kp2.clone();
+                let use_key2 = use_key2.clone();
+                let omit_verified = omit_verified.clone();
+                let iss = issuer.clone();
+                let nonce_box = expected_nonce.clone();
+                move || {
+                    let kp1 = kp1.clone();
+                    let kp2 = kp2.clone();
+                    let use_key2 = use_key2.clone();
+                    let omit_verified = omit_verified.clone();
+                    let iss = iss.clone();
+                    let nonce_box = nonce_box.clone();
+                    async move {
+                        let want_nonce = nonce_box.lock().unwrap().clone().unwrap();
+                        let now = OffsetDateTime::now_utc().unix_timestamp();
+                        let (kid, kp) = if use_key2.load(Ordering::SeqCst) {
+                            ("oidc-k2", &kp2)
+                        } else {
+                            ("oidc-k1", &kp1)
+                        };
+                        let mut claims = json!({
+                            "iss": iss,
+                            "sub": "oidc-sub-rot",
+                            "aud": "testlab-client",
+                            "exp": now + 300,
+                            "iat": now - 5,
+                            "nonce": want_nonce,
+                            "email": "rot.user@example.com",
+                            "name": "Rot User",
+                        });
+                        if !omit_verified.load(Ordering::SeqCst) {
+                            claims["email_verified"] = json!(true);
+                        }
+                        let id_token = sign_rs256_jwt(
+                            kp,
+                            &json!({ "alg": "RS256", "kid": kid, "typ": "JWT" }),
+                            &claims,
+                        );
+                        axum::Json(json!({
+                            "access_token": "mock-access-token",
+                            "token_type": "Bearer",
+                            "expires_in": 300,
+                            "id_token": id_token,
+                        }))
+                    }
+                }
+            }),
+        );
+
+    let mock_task = tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_idp).await;
+    });
+
+    let h = local_auth_app(|c| {
+        c.public_origin = Some("https://testlab.example.com".into());
+        c.auth.oidc = Some(OidcConfig {
+            issuer_url: issuer.clone(),
+            client_id: "testlab-client".into(),
+            client_secret: Some("testlab-secret".into()),
+            redirect_url: Some("https://testlab.example.com/api/auth/oidc/callback".into()),
+            allowed_domains: vec!["example.com".into()],
+            require_verified_email: true,
+            ..OidcConfig::default()
+        });
+    })
+    .await;
+
+    // 1. Warm discovery/JWKS cache with k1 + email_verified=true.
+    let (s, _, _) = run_oidc_login_flow(&h.router, &expected_nonce).await;
+    assert!(s.is_redirection(), "initial k1 login should succeed: {s}");
+
+    // 2. Omitted email_verified claim must fail closed with 403 Forbidden.
+    omit_verified.store(true, Ordering::SeqCst);
+    let (s, _, body) = run_oidc_login_flow(&h.router, &expected_nonce).await;
+    assert_eq!(
+        s,
+        StatusCode::FORBIDDEN,
+        "omitted email_verified must 403: {body}"
+    );
+
+    // 3. Rotate IdP signing key to unknown kid `oidc-k2` -> labd refreshes JWKS and succeeds!
+    omit_verified.store(false, Ordering::SeqCst);
+    use_key2.store(true, Ordering::SeqCst);
+    let (s, _, body) = run_oidc_login_flow(&h.router, &expected_nonce).await;
+    assert!(
+        s.is_redirection(),
+        "unknown kid must trigger JWKS refresh and succeed, got {s}: {body}"
+    );
+
+    mock_task.abort();
+}
+
+#[tokio::test]
+async fn change_password_totp_disable_rate_limits_and_transactional_totp_and_last_admin() {
+    let h = local_auth_app(|_| {}).await;
+    let (alice_cookie, _) = bootstrap_admin(&h, ALICE, "correct-horse-battery-1").await;
+
+    // 1. Rate-limit change_password after 5 wrong current_password attempts.
+    for _ in 0..5 {
+        let (s, _, _) = send(
+            &h.router,
+            Request::post("/api/auth/password")
+                .header(header::COOKIE, &alice_cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "current_password": "wrong-password-1234",
+                        "new_password": "new-valid-password-99"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+    }
+    let (s, hdrs, _) = send(
+        &h.router,
+        Request::post("/api/auth/password")
+            .header(header::COOKIE, &alice_cookie)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "current_password": "correct-horse-battery-1",
+                    "new_password": "new-valid-password-99"
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
+    assert!(hdrs.contains_key(header::RETRY_AFTER));
+
+    // 2. Transactional totp_confirm prevents double-enable overwrite, and totp_disable is rate-limited.
+    let h2 = local_auth_app(|_| {}).await;
+    let (cookie2, _) = bootstrap_admin(&h2, ALICE, "correct-horse-battery-2").await;
+    let (s, _, setup) = send(
+        &h2.router,
+        Request::post("/api/auth/totp/setup")
+            .header(header::COOKIE, &cookie2)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{setup}");
+    let secret = setup["secret_base32"].as_str().unwrap().to_owned();
+    let secret_bytes = data_encoding::BASE32_NOPAD
+        .decode(secret.as_bytes())
+        .unwrap();
+    let now_step = OffsetDateTime::now_utc()
+        .unix_timestamp()
+        .div_euclid(TOTP_PERIOD_SECS);
+    let code = totp_code_for_step(&secret_bytes, now_step);
+
+    // First confirm succeeds.
+    let (s, _, conf) = send(
+        &h2.router,
+        Request::post("/api/auth/totp/confirm")
+            .header(header::COOKIE, &cookie2)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({ "code": code }).to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{conf}");
+
+    // Directly testing transactional DB guard: second enable_user_totp_tx returns Conflict.
+    let alice_rec = db::get_user_auth_record_by_login(&h2.state.db, ALICE)
+        .await
+        .unwrap()
+        .unwrap();
+    let dup = db::enable_user_totp_tx(
+        &h2.state.db,
+        alice_rec.user.id,
+        "sealed-duplicate",
+        now_step + 1,
+        &["hash1".into()],
+    )
+    .await;
+    assert!(
+        matches!(dup, Err(lab_core::LabError::Conflict { .. })),
+        "concurrent second TOTP enable must return Conflict, got {dup:?}"
+    );
+
+    // Rate-limit totp_disable after 5 wrong 2FA codes.
+    for _ in 0..5 {
+        let (s, _, _) = send(
+            &h2.router,
+            Request::post("/api/auth/totp/disable")
+                .header(header::COOKIE, &cookie2)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "password": "correct-horse-battery-2",
+                        "code": "000000"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+    }
+    let (s, hdrs, _) = send(
+        &h2.router,
+        Request::post("/api/auth/totp/disable")
+            .header(header::COOKIE, &cookie2)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "password": "correct-horse-battery-2",
+                    "code": "000000"
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
+    assert!(hdrs.contains_key(header::RETRY_AFTER));
+
+    // 3. Concurrent demotion & disable of the last 2 active admins always preserves >= 1 active admin.
+    let (bob, _) = db::upsert_user(&h2.state.db, "bob@example.com", "Bob")
+        .await
+        .unwrap();
+    db::update_user(&h2.state.db, bob.id, &lab_core::Role::Admin, &bob.quota)
+        .await
+        .unwrap();
+    assert_eq!(db::count_active_admins(&h2.state.db).await.unwrap(), 2);
+
+    let (r1, r2) = tokio::join!(
+        db::update_user_checked(
+            &h2.state.db,
+            alice_rec.user.id,
+            &lab_core::Role::Member,
+            &alice_rec.user.quota
+        ),
+        db::set_user_disabled_checked(&h2.state.db, bob.id, true),
+    );
+    let ok_count = usize::from(r1.is_ok()) + usize::from(r2.is_ok());
+    assert_eq!(
+        ok_count, 1,
+        "concurrent demote+disable of last 2 admins must allow exactly one (got r1={r1:?}, r2={r2:?})"
+    );
+    assert_eq!(
+        db::count_active_admins(&h2.state.db).await.unwrap(),
+        1,
+        "Testlab must always retain at least one active admin"
+    );
+}

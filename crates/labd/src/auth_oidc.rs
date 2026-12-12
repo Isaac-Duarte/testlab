@@ -23,9 +23,10 @@ use cookie::{Cookie, SameSite};
 use lab_core::{LabError, LabResult};
 use openidconnect::core::{CoreAuthenticationFlow, CoreClient, CoreProviderMetadata};
 use openidconnect::{
-    AccessTokenHash, AsyncHttpClient, AuthorizationCode, ClientId, ClientSecret, CsrfToken,
-    HttpClientError, HttpRequest, HttpResponse, IssuerUrl, Nonce, OAuth2TokenResponse as _,
-    PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, Scope, TokenResponse as _,
+    AccessTokenHash, AsyncHttpClient, AuthorizationCode, ClaimsVerificationError, ClientId,
+    ClientSecret, CsrfToken, HttpClientError, HttpRequest, HttpResponse, IssuerUrl, Nonce,
+    OAuth2TokenResponse as _, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, Scope,
+    TokenResponse as _,
 };
 use subtle::ConstantTimeEq as _;
 use zeroize::Zeroizing;
@@ -249,8 +250,8 @@ impl OidcAuth {
         None
     }
 
-    async fn discover_metadata(&self) -> LabResult<CoreProviderMetadata> {
-        {
+    async fn discover_metadata(&self, force_refresh: bool) -> LabResult<CoreProviderMetadata> {
+        if !force_refresh {
             let guard = crate::read_unpoison(&self.metadata);
             if let Some(cached) = guard.as_ref()
                 && cached.fetched_at.elapsed() < DISCOVERY_CACHE_TTL
@@ -260,7 +261,7 @@ impl OidcAuth {
         }
 
         let _lock = self.discover_lock.lock().await;
-        {
+        if !force_refresh {
             let guard = crate::read_unpoison(&self.metadata);
             if let Some(cached) = guard.as_ref()
                 && cached.fetched_at.elapsed() < DISCOVERY_CACHE_TTL
@@ -291,7 +292,7 @@ impl OidcAuth {
     ///
     /// Returns `(authorize_redirect_url, set_cookie_header)`.
     pub async fn begin_login(&self) -> LabResult<(String, HeaderValue)> {
-        let metadata = self.discover_metadata().await?;
+        let metadata = self.discover_metadata(false).await?;
         let client = CoreClient::from_provider_metadata(
             metadata,
             self.client_id.clone(),
@@ -378,7 +379,7 @@ impl OidcAuth {
             ));
         }
 
-        let metadata = self.discover_metadata().await?;
+        let metadata = self.discover_metadata(false).await?;
         let client = CoreClient::from_provider_metadata(
             metadata,
             self.client_id.clone(),
@@ -404,11 +405,52 @@ impl OidcAuth {
         let id_token = token_response
             .id_token()
             .ok_or_else(|| LabError::unauthenticated("OIDC provider did not return an ID token"))?;
-        let verifier = client.id_token_verifier();
-        let claims = id_token.claims(&verifier, &pending.nonce).map_err(|e| {
-            tracing::warn!(error = %e, "OIDC ID token verification failed");
-            LabError::unauthenticated("OIDC ID token verification failed")
-        })?;
+        let first_attempt = {
+            let verifier = client.id_token_verifier();
+            id_token.claims(&verifier, &pending.nonce).cloned()
+        };
+        let (claims, refreshed_client) = match first_attempt {
+            Ok(claims) => (claims, None),
+            Err(ClaimsVerificationError::SignatureVerification(sig_err)) => {
+                // The IdP may have rotated its signing JWKS since discovery was cached (24h TTL).
+                // Refresh discovery + JWKS once and retry verification.
+                tracing::info!(
+                    error = %sig_err,
+                    "OIDC ID token signature verification failed; refreshing provider JWKS"
+                );
+                let refreshed = self.discover_metadata(true).await?;
+                let next_client = CoreClient::from_provider_metadata(
+                    refreshed,
+                    self.client_id.clone(),
+                    self.client_secret
+                        .as_ref()
+                        .map(|s| ClientSecret::new((**s).clone())),
+                )
+                .set_redirect_uri(self.redirect_url.clone());
+                let claims = {
+                    let verifier = next_client.id_token_verifier();
+                    id_token
+                        .claims(&verifier, &pending.nonce)
+                        .cloned()
+                        .map_err(|e| {
+                            tracing::warn!(
+                                error = %e,
+                                "OIDC ID token verification failed after JWKS refresh"
+                            );
+                            LabError::unauthenticated("OIDC ID token verification failed")
+                        })?
+                };
+                (claims, Some(next_client))
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "OIDC ID token verification failed");
+                return Err(LabError::unauthenticated(
+                    "OIDC ID token verification failed",
+                ));
+            }
+        };
+        let active_client = refreshed_client.as_ref().unwrap_or(&client);
+        let verifier = active_client.id_token_verifier();
 
         if let Some(expected_at_hash) = claims.access_token_hash() {
             let alg = id_token.signing_alg().map_err(|e| {
@@ -431,7 +473,7 @@ impl OidcAuth {
             }
         }
 
-        if self.require_verified_email && claims.email_verified() == Some(false) {
+        if self.require_verified_email && claims.email_verified() != Some(true) {
             return Err(LabError::forbidden(
                 "Your OIDC account email is not verified",
                 Some("Verify your email address with your identity provider and try again."),

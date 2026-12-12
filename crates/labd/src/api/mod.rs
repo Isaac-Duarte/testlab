@@ -787,10 +787,6 @@ pub(crate) fn protected_routes(state: AppState) -> Router<AppState> {
         .merge(trajectory::router())
         // Inside require_user: only signed-in, successful actions count as activity.
         .route_layer(from_fn_with_state(state, crate::lifecycle::track_activity))
-        .layer(axum::middleware::from_fn(run_to_completion))
-        .layer(axum::extract::DefaultBodyLimit::max(
-            DEFAULT_API_BODY_LIMIT_BYTES,
-        ))
 }
 
 pub fn router(state: AppState) -> Router<AppState> {

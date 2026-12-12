@@ -16,6 +16,9 @@ function Find-Root($rel) {
     }
     return $null
 }
+function Ensure-RegKey($path) {
+    if (-not (Test-Path $path)) { New-Item -Path $path -Force | Out-Null }
+}
 
 Say 'Testlab setup starting'
 $virtio = Find-Root 'virtio-win-gt-x64.msi'
@@ -49,21 +52,21 @@ Step 'never sleep' {
     powercfg.exe /hibernate off
 }
 Step 'no lock screen or Ctrl+Alt+Del prompt' {
-    New-Item -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Personalization' -Force | Out-Null
+    Ensure-RegKey 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Personalization'
     Set-ItemProperty -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Personalization' -Name NoLockScreen -Value 1 -Type DWord
-    New-Item -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -Force | Out-Null
+    Ensure-RegKey 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
     Set-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -Name DisableCAD -Value 1 -Type DWord
 }
 Step 'UTC timezone and hardware clock' {
     & tzutil.exe /s 'UTC'
-    New-Item -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\TimeZoneInformation' -Force | Out-Null
+    Ensure-RegKey 'HKLM:\SYSTEM\CurrentControlSet\Control\TimeZoneInformation'
     Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\TimeZoneInformation' -Name RealTimeIsUniversal -Value 1 -Type DWord
 }
 Step 'no new-network prompt' {
-    New-Item -Path 'HKLM:\System\CurrentControlSet\Control\Network\NewNetworkWindowOff' -Force | Out-Null
+    Ensure-RegKey 'HKLM:\System\CurrentControlSet\Control\Network\NewNetworkWindowOff'
 }
 Step 'no device encryption' {
-    New-Item -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\BitLocker' -Force | Out-Null
+    Ensure-RegKey 'HKLM:\SYSTEM\CurrentControlSet\Control\BitLocker'
     Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\BitLocker' -Name PreventDeviceEncryption -Value 1 -Type DWord
     # Windows Server has no BitLocker cmdlets unless the feature is installed.
     $v = $null

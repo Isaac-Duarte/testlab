@@ -31,6 +31,10 @@ function envStr(k, defVal) {{
     var v = env.objectForKey(k);
     return v && !v.isNil() ? ObjC.unwrap(v) : defVal;
 }}
+function writeStdout(s) {{
+    var data = $(String(s) + '\n').dataUsingEncoding($.NSUTF8StringEncoding);
+    $.NSFileHandle.fileHandleWithStandardOutput.writeData(data);
+}}
 
 var fltData = $.NSData.alloc.initWithBase64EncodedStringOptions(envStr('FILTER_B64', ''), 0);
 var flt = fltData && !fltData.isNil()
@@ -40,7 +44,7 @@ var maxDepth = parseInt(envStr('MAX_DEPTH', '3'), 10) || 3;
 var maxElements = parseInt(envStr('MAX_ELEMENTS', '150'), 10) || 150;
 
 if (!$.AXIsProcessTrusted()) {{
-    console.log('{MACOS_TCC_DENIED_MARKER}');
+    writeStdout('{MACOS_TCC_DENIED_MARKER}');
     $.exit(0);
 }}
 
@@ -209,7 +213,7 @@ for (var ti = 0; ti < scanTargets.length; ti++) {{
     walk(scanTargets[ti].win, 0, elements);
 }}
 
-console.log('{UITREE_JSON_PREFIX}' + JSON.stringify({{
+writeStdout('{UITREE_JSON_PREFIX}' + JSON.stringify({{
     windows: windows,
     elements: elements,
     truncated: truncated
@@ -236,6 +240,10 @@ function decodeB64Env(k) {{
     if (!d || d.isNil()) return '';
     return ObjC.unwrap($.NSString.alloc.initWithDataEncoding(d, $.NSUTF8StringEncoding)).trim().toLowerCase();
 }}
+function writeStdout(s) {{
+    var data = $(String(s) + '\n').dataUsingEncoding($.NSUTF8StringEncoding);
+    $.NSFileHandle.fileHandleWithStandardOutput.writeData(data);
+}}
 
 var titleFlt = decodeB64Env('TITLE_B64');
 var procFlt = decodeB64Env('PROC_B64');
@@ -259,7 +267,7 @@ for (var pi = 0; pi < procs.length; pi++) {{
         try {{
             p.frontmost = true;
             try {{ w.actions.byName('AXRaise').perform(); }} catch (e) {{}}
-            console.log('{FOCUS_JSON_PREFIX}' + JSON.stringify({{
+            writeStdout('{FOCUS_JSON_PREFIX}' + JSON.stringify({{
                 focused: true,
                 title: wtitle || null,
                 process_name: pname || null
@@ -269,7 +277,7 @@ for (var pi = 0; pi < procs.length; pi++) {{
     }}
 }}
 
-console.log('{FOCUS_JSON_PREFIX}' + JSON.stringify({{ focused: false, title: null, process_name: null }}));
+writeStdout('{FOCUS_JSON_PREFIX}' + JSON.stringify({{ focused: false, title: null, process_name: null }}));
 JXA
 "
     )

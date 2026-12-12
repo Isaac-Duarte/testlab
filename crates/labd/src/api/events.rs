@@ -16,9 +16,9 @@ use tokio::sync::OwnedSemaphorePermit;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 
-use super::jobs::can_view_job;
-use crate::auth::CurrentUser;
-use crate::events::Event;
+use super::jobs::{can_view_job, check_job_token_access};
+use crate::auth::{AuthMethod, CurrentUser};
+use crate::events::{DeletedMachineMeta, Event};
 use crate::hardening::service_unavailable_json;
 use crate::state::AppState;
 
@@ -36,11 +36,24 @@ impl<S: Stream> Stream for PermitStream<S> {
     }
 }
 
-fn visible(user: &CurrentUser, e: &Event) -> bool {
-    match e {
-        Event::Job(j) => can_view_job(user, j),
-        Event::Machine(_) | Event::MachineDeleted { .. } | Event::Resync => true,
+fn can_view_deleted_machine(user: &CurrentUser, meta: Option<&DeletedMachineMeta>) -> bool {
+    let AuthMethod::ApiToken(claims) = user.auth_method() else {
+        return true;
+    };
+    let Some(meta) = meta else {
+        // Without deleted-machine metadata we cannot verify non-imported or prefix ownership;
+        // fail closed for API tokens.
+        return false;
+    };
+    if meta.imported {
+        return false;
     }
+    if let Some(prefix) = &claims.machine_prefix
+        && !meta.name.starts_with(prefix)
+    {
+        return false;
+    }
+    true
 }
 
 #[utoipa::path(get, path = "/api/events", tag = "events",
@@ -76,15 +89,32 @@ pub async fn events(State(st): State<AppState>, user: CurrentUser) -> Response {
                 match item {
                     // Derived fields (idle countdown) as of now, like GET /api/machines.
                     // Respect API token machine_prefix / non-imported isolation.
-                    Ok(Event::Machine(mut m)) => {
-                        if user.check_machine_prefix(&m).is_err() {
-                            return None;
+                    Ok(env) => match env.event {
+                        Event::Machine(mut m) => {
+                            if user.check_machine_prefix(&m).is_err() {
+                                return None;
+                            }
+                            crate::lifecycle::decorate(&st, &mut m);
+                            Some(Event::Machine(m))
                         }
-                        crate::lifecycle::decorate(&st, &mut m);
-                        Some(Event::Machine(m))
-                    }
-                    Ok(e) if visible(&user, &e) => Some(e),
-                    Ok(_) => None,
+                        Event::MachineDeleted { id } => {
+                            if can_view_deleted_machine(&user, env.deleted_machine.as_ref()) {
+                                Some(Event::MachineDeleted { id })
+                            } else {
+                                None
+                            }
+                        }
+                        Event::Job(j) => {
+                            if !can_view_job(&user, &j) {
+                                return None;
+                            }
+                            if check_job_token_access(&st, &user, &j).await.is_err() {
+                                return None;
+                            }
+                            Some(Event::Job(j))
+                        }
+                        Event::Resync => Some(Event::Resync),
+                    },
                     Err(BroadcastStreamRecvError::Lagged(_)) => Some(Event::Resync),
                 }
             }

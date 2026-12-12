@@ -413,6 +413,49 @@ pub struct ResolvedArtifact {
     pub warning: Option<String>,
 }
 
+/// Look up the effective cached [`PackArtifactInfo`] for `(pack_id, profile, os)`:
+/// explicit `profile.os_overrides[os].artifact_id`, then profile-scoped artifact, then pack default.
+pub async fn resolve_cached_artifact(
+    db: &Db,
+    pack_id: Uuid,
+    profile: Option<&PackProfile>,
+    os: OsFamily,
+) -> LabResult<Option<PackArtifactInfo>> {
+    let ov = profile.and_then(|p| p.os_overrides.get(os));
+    if let Some(aid) = ov.and_then(|o| o.artifact_id) {
+        store::get_artifact_by_id(db, aid).await
+    } else if let Some(prof) = profile {
+        match store::get_profile_artifact(db, prof.id, os).await? {
+            Some(a) => Ok(Some(a)),
+            None => store::get_pack_artifact(db, pack_id, os).await,
+        }
+    } else {
+        store::get_pack_artifact(db, pack_id, os).await
+    }
+}
+
+/// Check whether the resolved cached artifact blob is available in the active artifact store
+/// (checking R2 via `head()` first in R2 mode, falling back to the local blob file).
+pub async fn has_cached_artifact_in_store(
+    db: &Db,
+    data_dir: &Path,
+    artifacts: &dyn crate::artifacts::ArtifactStore,
+    pack_id: Uuid,
+    profile: Option<&PackProfile>,
+    os: OsFamily,
+) -> LabResult<bool> {
+    let Some(art) = resolve_cached_artifact(db, pack_id, profile, os).await? else {
+        return Ok(false);
+    };
+    if artifacts.backend() == crate::config::ArtifactBackend::R2 {
+        let key = crate::artifacts::pack_key(&art.sha256)?;
+        if artifacts.head(&key).await?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(artifact_blob_path(data_dir, &art.sha256).is_file())
+}
+
 /// Resolve the effective artifact for installing `manifest` (+ optional `profile`) on `os`,
 /// materializing R2-stored blobs locally if needed when `artifacts` is backed by R2 (§9.3).
 #[expect(
@@ -430,17 +473,7 @@ pub async fn resolve_for_install_with_store(
     allow_private_downloads: bool,
 ) -> LabResult<ResolvedArtifact> {
     if artifacts.backend() == crate::config::ArtifactBackend::R2 {
-        let ov = profile.and_then(|p| p.os_overrides.get(os));
-        let cached = if let Some(aid) = ov.and_then(|o| o.artifact_id) {
-            store::get_artifact_by_id(db, aid).await?
-        } else if let Some(prof) = profile {
-            match store::get_profile_artifact(db, prof.id, os).await? {
-                Some(a) => Some(a),
-                None => store::get_pack_artifact(db, pack_id, os).await?,
-            }
-        } else {
-            store::get_pack_artifact(db, pack_id, os).await?
-        };
+        let cached = resolve_cached_artifact(db, pack_id, profile, os).await?;
         if let Some(ref art) = cached {
             let local_path = artifact_blob_path(data_dir, &art.sha256);
             if !tokio::fs::try_exists(&local_path).await.unwrap_or(false)
@@ -489,16 +522,7 @@ pub async fn resolve_for_install(
     let ov = profile.and_then(|p| p.os_overrides.get(os));
 
     // Look up existing artifact row: explicit profile artifact_id, then profile override, then pack default.
-    let cached = if let Some(aid) = ov.and_then(|o| o.artifact_id) {
-        store::get_artifact_by_id(db, aid).await?
-    } else if let Some(prof) = profile {
-        match store::get_profile_artifact(db, prof.id, os).await? {
-            Some(a) => Some(a),
-            None => store::get_pack_artifact(db, pack_id, os).await?,
-        }
-    } else {
-        store::get_pack_artifact(db, pack_id, os).await?
-    };
+    let cached = resolve_cached_artifact(db, pack_id, profile, os).await?;
 
     let effective_source = match ov.and_then(|o| o.artifact_source) {
         Some(explicit) => explicit,

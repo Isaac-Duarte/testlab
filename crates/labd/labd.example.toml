@@ -1,9 +1,10 @@
-# labd configuration. Copy to /etc/labd/labd.toml (production) or pass with --config.
+# labd pure-controller configuration (ADR-0007).
+# Copy to /etc/labd/labd.toml (production) or pass with --config.
 # Every key is optional; the values below are the defaults unless marked DEV.
-# Each key can also be overridden by an env var: LABD_<KEY IN UPPER CASE>,
-# e.g. LABD_LISTEN=127.0.0.1:7610, LABD_PUBLIC_ORIGIN=https://testlab.example.com
+# Most keys can also be overridden by env vars (`LABD_<KEY IN UPPER CASE>`),
+# e.g. LABD_LISTEN=127.0.0.1:7610, LABD_PUBLIC_ORIGIN=https://testlab.example.com.
 
-# Where the API listens. Keep it on loopback; cloudflared (or Caddy) fronts it.
+# Where the controller API listens. Keep it on loopback; Caddy or cloudflared fronts it.
 listen = "127.0.0.1:7610"
 
 # Allowed HTTP Host header values (DNS rebinding defense). Include your public hostname
@@ -13,30 +14,34 @@ listen = "127.0.0.1:7610"
 # Public browser origin used to validate Origin headers on /api/*, /mcp, and /api/console/ws.
 # public_origin = "https://testlab.example.com"
 
-# Hot data: machine disks, golden images, seed discs and (by default) the database. Keep it
-# on a fast SSD/NVMe. To move it later: `sudo labctl migrate-storage --data-dir <new path>`
-# (see docs/storage.md). After changing any location, re-run `sudo deploy/install.sh` so the
-# systemd unit may write there.
+# Reverse proxy CIDRs/IPs trusted to supply X-Forwarded-For / X-Forwarded-Proto.
+trusted_proxies = ["127.0.0.0/8", "::1/128", "172.16.0.0/12"]
+
+# Controller data directory: seed discs, session recordings, and (in local_fs mode) local
+# golden images / pack artifacts. Keep it on fast SSD/NVMe storage.
+# To move storage later: `sudo labd migrate-storage --data-dir <new path>`.
 data_dir = "/var/lib/testlab"
 
-# ISOs and other downloaded installers. Default: <data_dir>/images/iso.
-# Files you register with `labctl image add` stay where they are.
+# Optional local ISO / installer library directory (local_fs artifact mode).
+# Default: <data_dir>/images/iso.
 # library_dir = "/srv/labstore/library"
-# If library_dir is on a drive that can be missing (USB, `nofail` in /etc/fstab), name its
-# mount point: while it isn't mounted, labd marks the library "unavailable" instead of
-# writing into the empty folder underneath.
+# If library_dir is on a removable/external mount (`nofail` in /etc/fstab), name its mount
+# point so labd refuses writes when unmounted.
 # library_mount = "/srv/labstore"
 
-# Machine archives and golden-image backups. Default: <data_dir>/archive.
+# Optional local machine archive directory (local_fs artifact mode).
+# Default: <data_dir>/archive.
 # archive_dir = "/srv/labstore/archive"
 # archive_mount = "/srv/labstore"
+
+# Optional GitOps directory of Software Pack manifests (`*.pack.toml`) and Runbooks synced on
+# boot and via the Admin UI.
+# packs_dir = "/etc/labd/packs"
 
 # PostgreSQL 17 database connection URL. Can also be set via LABD_DATABASE_URL or DATABASE_URL.
 database_url = "postgres://testlab:testlab@127.0.0.1:5432/testlab"
 
-# RAM (MiB) admission control always leaves free for other services on the host.
-# Admins can change it at runtime on the Team page (PATCH /api/host); that value is kept
-# in the database and wins over this one.
+# Default RAM (MiB) admission control leaves free on compute nodes without a per-node override.
 memory_reserve_mib = 16384
 
 # Background reconcile interval (seconds) and concurrent job workers.
@@ -46,14 +51,13 @@ job_workers = 4
 # Seconds a graceful stop may take before it fails with "Use Force stop".
 stop_timeout_secs = 180
 
-# Seconds a new machine may take to report a network address (its sign of being ready)
-# before labd takes its "clean" snapshot anyway.
+# Seconds a new machine may take to report a network address before labd takes its clean snapshot.
 ready_timeout_secs = 900
 
-# Network new machines are attached to.
+# Default libvirt network name requested on Linux KVM worker nodes.
 network = "default"
 
-# guacd (browser consoles: deploy/guacd/compose.yaml). Keep it on loopback.
+# guacd address for browser consoles (keep on loopback).
 guacd_addr = "127.0.0.1:4822"
 
 # Seconds without keyboard, mouse, or clipboard input before an open browser console
@@ -63,28 +67,22 @@ console_idle_timeout_secs = 1800
 # Maximum size (MiB) of a single .guac console session recording stored under <data_dir>/recordings/.
 max_recording_mib = 256
 
-# libvirt connection; "" disables the libvirt backend.
-libvirt_uri = "qemu:///system"
-
-# Key that encrypts agent registration codes and guest passwords in the database.
-# install.sh creates it (32 random bytes, hex, mode 0600, owned by the labd user) and never
-# replaces it. Back it up together with the database: without it, every registration code
-# must be entered again. See deploy/README.md, "Backing up the key".
+# Key that encrypts pack secrets, TOTP secrets, and guest passwords in PostgreSQL.
+# Back it up together with the database (32 random bytes, hex, mode 0600, owned by labd).
 key_file = "/etc/labd/key"
 
-# Also list VMs that were on the host before Testlab (read-only, owned by the first
-# admin). Off by default: Testlab only shows and manages machines it created.
-import_existing_vms = false
-
-# New Windows machines boot with Secure Boot enforced (Microsoft's keys enrolled). When the
-# firmware package has no such template (Arch's edk2-ovmf), labd makes one in
-# <data_dir>/firmware. false: Secure Boot in setup mode (no keys). Existing machines keep
-# their firmware settings either way.
-secure_boot_keys = true
-
-# How labd runs tc for slow networks: the program, then arguments put before tc's
-# own. labd needs CAP_NET_ADMIN for it; deploy/labd.service grants exactly that.
-tc_command = ["tc"]
+# ---- CENTRAL ARTIFACT STORAGE (local_fs or Cloudflare R2 / S3) ------------
+# Use `local_fs` for single-host LAN / air-gapped deployments, or `r2` for distributed
+# multi-node setups with presigned direct-to-object-storage transfers.
+[artifacts]
+backend = "local_fs"
+# backend = "r2"
+# endpoint = "https://<account-id>.r2.cloudflarestorage.com"  # or set LABD_R2_ACCOUNT_ID
+# bucket = "testlab-artifacts"
+# region = "auto"
+# access_key_id = "<r2-access-key-id>"
+# secret_access_key_file = "/etc/labd/r2_secret_access_key"
+# part_size_mib = 64
 
 # ---- AUTHENTICATION (Local, OIDC, optional Cloudflare Access) -------------
 # Invite-only local authentication (Argon2id + optional TOTP 2FA) is enabled by default.
@@ -106,15 +104,16 @@ tc_command = ["tc"]
 # allowed_emails = ["you@example.com"]
 
 # ---- COMPUTE WORKER NODES (Linux KVM & macOS Tart) ------------------------
-# Compute worker nodes (both Linux KVM/libvirt and Apple Silicon macOS Tart) are
-# enrolled dynamically in PostgreSQL with zero `labd` restart:
-#   1. Mint a one-time join token: `labctl node token create --name kvm-1`
-#   2. On the worker host: `lab-node join https://testlab.example.com --token labjoin_...`
-# Workers connect outbound over WSS to `/api/node/ws`.
+# Compute worker nodes (Linux KVM/libvirt and Apple Silicon macOS Tart) run `lab-node`
+# and connect outbound over WSS to `/api/node/ws` (zero hypervisor privileges in `labd`):
+#   1. Mint a one-time join token in the Web UI (Admin -> Nodes) or on the controller host:
+#        `labd node join-token create --name kvm-1`
+#   2. On the worker host, pass the token over stdin (never in shell argv):
+#        `printf '%s\n' "$JOIN_TOKEN" | lab-node join https://testlab.example.com --token-stdin`
 
 # ---- DEV ONLY -------------------------------------------------------------
 # Every request is this user (no local/OIDC/Cloudflare Access or token check). labd logs a loud warning.
 # dev_user = "alice@example.com"
 
-# Register an in-memory fake provider so the UI can be developed without libvirt.
+# Register an in-memory fake provider so the UI can be developed without worker nodes.
 # dev_fake_provider = true

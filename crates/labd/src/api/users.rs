@@ -46,18 +46,8 @@ pub async fn update_user(
         .ok_or_else(|| LabError::not_found("That user"))?;
     let role = req.role.unwrap_or(target.role);
     let quota = req.quota.clone().unwrap_or(target.quota.clone());
-    if target.role == Role::Admin
-        && role != Role::Admin
-        && db::count_active_admins(&st.db).await? <= 1
-    {
-        return Err(LabError::invalid(
-            "Testlab needs at least one admin",
-            Some("Make someone else an admin first."),
-        )
-        .into());
-    }
     super::team::check_quota(&quota)?;
-    db::update_user(&st.db, id, &role, &quota).await?;
+    db::update_user_checked(&st.db, id, &role, &quota).await?;
     // Role demotion immediately revokes all active browser sessions and tears down SSE/console.
     if target.role == Role::Admin && role != Role::Admin {
         db::revoke_sessions_for_user(&st.db, id).await?;

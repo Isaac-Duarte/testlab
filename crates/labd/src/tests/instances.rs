@@ -194,8 +194,8 @@ async fn adopted_rows_whose_machine_vanished_are_forgotten() {
     assert_eq!(r.missing, 0);
     assert!(all_machines(&app).await.is_empty());
     let mut deleted = 0;
-    while let Ok(ev) = rx.try_recv() {
-        if matches!(ev, crate::events::Event::MachineDeleted { .. }) {
+    while let Ok(env) = rx.try_recv() {
+        if matches!(env.event, crate::events::Event::MachineDeleted { .. }) {
             deleted += 1;
         }
     }

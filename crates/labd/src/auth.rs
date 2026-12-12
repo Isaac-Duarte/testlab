@@ -175,6 +175,7 @@ impl CloudflareAccessAuth {
             .map(|e| e.trim().to_lowercase())
             .collect();
         let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(10))
             .connect_timeout(Duration::from_secs(5))
             .user_agent(concat!("labd/", env!("CARGO_PKG_VERSION")))
@@ -237,7 +238,12 @@ impl CloudflareAccessAuth {
             aud: cfg.aud,
             allowed_emails,
             jwks_url,
-            client: reqwest::Client::new(),
+            client: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(10))
+                .connect_timeout(Duration::from_secs(5))
+                .build()
+                .expect("test reqwest client"),
             jwks: RwLock::new(JwksCache::default()),
             refresh_lock: tokio::sync::Mutex::new(()),
         }
@@ -287,9 +293,12 @@ impl CloudflareAccessAuth {
     }
 
     async fn refresh_jwks(&self) -> LabResult<()> {
+        /// Hard upper bound for a Cloudflare Access JWKS response body (512 KiB).
+        const MAX_JWKS_RESPONSE_BYTES: usize = 512 * 1024;
+
         // Caller holds `self.refresh_lock`.
         {
-            let cache = crate::read_unpoison(&self.jwks);
+            let mut cache = crate::write_unpoison(&self.jwks);
             if cache.static_only {
                 return Ok(());
             }
@@ -298,9 +307,12 @@ impl CloudflareAccessAuth {
             {
                 return Ok(());
             }
+            // Record the attempt timestamp before the outbound request so network errors,
+            // non-200 responses, and invalid payloads still obey the refresh cooldown.
+            cache.last_refresh_attempt = Some(Instant::now());
         }
 
-        let resp = self.client.get(&self.jwks_url).send().await.map_err(|e| {
+        let mut resp = self.client.get(&self.jwks_url).send().await.map_err(|e| {
             tracing::warn!(error = %e, team = %self.team_domain, "Cloudflare Access JWKS fetch failed");
             LabError::backend(
                 "Couldn't fetch Cloudflare Access signing keys",
@@ -315,7 +327,41 @@ impl CloudflareAccessAuth {
                 Some("Verify auth.cloudflare_access.team_domain in labd.toml."),
             ));
         }
-        let doc: JwksDoc = resp.json().await.map_err(|e| {
+        if resp
+            .content_length()
+            .is_some_and(|len| len > MAX_JWKS_RESPONSE_BYTES as u64)
+        {
+            tracing::warn!(
+                team = %self.team_domain,
+                content_length = ?resp.content_length(),
+                "Cloudflare Access JWKS response exceeded size cap"
+            );
+            return Err(LabError::backend(
+                "Cloudflare Access signing keys response was too large",
+                None,
+            ));
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|e| {
+            tracing::warn!(error = %e, team = %self.team_domain, "Cloudflare Access JWKS body read failed");
+            LabError::backend(
+                "Couldn't read Cloudflare Access signing keys",
+                Some("Check outbound HTTPS connectivity to your Cloudflare Access team domain."),
+            )
+        })? {
+            if body.len().saturating_add(chunk.len()) > MAX_JWKS_RESPONSE_BYTES {
+                tracing::warn!(
+                    team = %self.team_domain,
+                    "Cloudflare Access JWKS stream exceeded size cap"
+                );
+                return Err(LabError::backend(
+                    "Cloudflare Access signing keys response was too large",
+                    None,
+                ));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let doc: JwksDoc = serde_json::from_slice(&body).map_err(|e| {
             tracing::warn!(error = %e, "Cloudflare Access JWKS decode failed");
             LabError::backend("Cloudflare Access signing keys were invalid JSON", None)
         })?;
@@ -1618,5 +1664,77 @@ mod tests {
             assert!(rl.guest_input.check("actor-a").is_ok());
         }
         assert!(rl.guest_input.check("actor-a").is_err());
+    }
+
+    #[tokio::test]
+    async fn cloudflare_jwks_records_cooldown_on_error_and_enforces_no_redirect_and_size_cap() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+        let app = axum::Router::new()
+            .route(
+                "/err",
+                axum::routing::get(move || {
+                    let hits = hits_clone.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::INTERNAL_SERVER_ERROR
+                    }
+                }),
+            )
+            .route(
+                "/redirect",
+                axum::routing::get(|| async {
+                    (
+                        StatusCode::FOUND,
+                        [(header::LOCATION, "https://evil.example.com/jwks")],
+                    )
+                }),
+            )
+            .route(
+                "/huge",
+                axum::routing::get(|| async { "x".repeat(600 * 1024) }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let base_cfg = || CloudflareAccessConfig {
+            team_domain: "example.cloudflareaccess.com".into(),
+            aud: vec!["aud-1".into()],
+            allowed_emails: vec!["alice@example.com".into()],
+        };
+
+        // 1. HTTP 500 records last_refresh_attempt so immediate retries obey cooldown.
+        let cf_err = CloudflareAccessAuth::with_jwks_url(base_cfg(), format!("http://{addr}/err"));
+        assert!(cf_err.get_key("k1").await.is_err());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(
+            crate::read_unpoison(&cf_err.jwks)
+                .last_refresh_attempt
+                .is_some(),
+            "failed JWKS refresh must record last_refresh_attempt"
+        );
+        // Second call within cooldown must NOT hit the server again.
+        assert!(cf_err.get_key("k1").await.unwrap().is_none());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // 2. Redirect response is refused (Policy::none()).
+        let cf_redir =
+            CloudflareAccessAuth::with_jwks_url(base_cfg(), format!("http://{addr}/redirect"));
+        assert!(cf_redir.get_key("k1").await.is_err());
+
+        // 3. Oversized JWKS payload (> 512 KiB) is rejected.
+        let cf_huge =
+            CloudflareAccessAuth::with_jwks_url(base_cfg(), format!("http://{addr}/huge"));
+        let err = cf_huge.get_key("k1").await.unwrap_err().to_string();
+        assert!(err.contains("too large"), "{err}");
+
+        srv.abort();
     }
 }

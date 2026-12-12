@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 use lab_core::{LabError, LabResult, OsFamily, UploadPurpose};
 use time::OffsetDateTime;
@@ -60,6 +60,7 @@ pub struct UploadManager {
     grants: RwLock<HashMap<Uuid, UploadGrantRecord>>,
     pending_meta: RwLock<HashMap<Uuid, PendingUploadMeta>>,
     completed: RwLock<HashMap<Uuid, CompletedUploadInfo>>,
+    session_locks: RwLock<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl UploadManager {
@@ -181,6 +182,23 @@ impl UploadManager {
         crate::write_unpoison(&self.completed).remove(&upload_id)
     }
 
+    /// Return the per-`upload_id` serialization mutex guarding chunk writes and finalization.
+    #[must_use]
+    pub fn session_lock(&self, upload_id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
+        if let Some(lock) = crate::read_unpoison(&self.session_locks).get(&upload_id) {
+            return lock.clone();
+        }
+        crate::write_unpoison(&self.session_locks)
+            .entry(upload_id)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    /// Drop the per-`upload_id` lock entry once an upload session has been finalized or reaped.
+    pub fn remove_session_lock(&self, upload_id: Uuid) {
+        crate::write_unpoison(&self.session_locks).remove(&upload_id);
+    }
+
     /// Prune expired grants from memory.
     pub fn prune_expired_grants(&self, now_ts: OffsetDateTime) -> usize {
         let mut grants = crate::write_unpoison(&self.grants);
@@ -248,6 +266,7 @@ pub async fn reap_expired_uploads(st: &AppState) -> LabResult<ReapReport> {
         }
         let _ = db::delete_upload_session(&st.db, rec.id).await;
         st.uploads.take_pending_meta(rec.id);
+        st.uploads.remove_session_lock(rec.id);
     }
 
     st.uploads.prune_expired_grants(now_ts);

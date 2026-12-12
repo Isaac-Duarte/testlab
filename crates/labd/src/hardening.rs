@@ -309,6 +309,12 @@ pub async fn harden(State(st): State<AppState>, req: Request, next: Next) -> Res
                         );
                     }
                 }
+                (Some(_), None) => {
+                    break 'handle forbidden_json(
+                        "Request origin could not be verified",
+                        "Configure public_origin or send a matching Host header.",
+                    );
+                }
                 (None, Some(_)) if is_console_ws => {
                     break 'handle forbidden_json(
                         "WebSocket Origin header is required",

@@ -601,11 +601,23 @@ mod tests {
         assert!(win.contains("ValuePattern"));
         assert!(win.contains("TogglePattern"));
         assert!(win.contains("IsPassword"));
+        assert!(win.contains("ConvertTo-Json -Depth 16 -Compress"));
+
+        let win_deep = windows::build_ui_tree_script(None, 6, 500);
+        assert!(win_deep.contains("ConvertTo-Json -Depth 16 -Compress"));
+        let win_deeper = windows::build_ui_tree_script(None, 8, 500);
+        assert!(win_deeper.contains("ConvertTo-Json -Depth 20 -Compress"));
 
         let mac = macos::build_ui_tree_script(None, 3, 150);
         assert!(mac.contains("AXIsProcessTrusted"));
         assert!(mac.contains("AXManualAccessibility"));
         assert!(mac.contains("AXEnhancedUserInterface"));
         assert!(mac.contains(macos::MACOS_TCC_DENIED_MARKER));
+        assert!(mac.contains("fileHandleWithStandardOutput"));
+        assert!(!mac.contains("console.log"));
+
+        let mac_focus = macos::build_focus_window_script(Some("Terminal"), None);
+        assert!(mac_focus.contains("fileHandleWithStandardOutput"));
+        assert!(!mac_focus.contains("console.log"));
     }
 }

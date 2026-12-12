@@ -313,6 +313,63 @@ pub async fn set_user_password_hash(db: &Db, user_id: Uuid, password_hash: &str)
     Ok(())
 }
 
+/// Atomically enable TOTP 2FA and replace recovery codes inside a single transaction, failing
+/// with `409 Conflict` if TOTP was already enabled concurrently.
+pub async fn enable_user_totp_tx(
+    db: &Db,
+    user_id: Uuid,
+    sealed_secret: &str,
+    initial_step: i64,
+    code_hashes: &[String],
+) -> LabResult<()> {
+    let mut tx = db.begin().await.db()?;
+    let res = sqlx::query(
+        "UPDATE users SET totp_secret_sealed = $2, totp_last_step = $3
+         WHERE id = $1 AND totp_secret_sealed IS NULL",
+    )
+    .bind(user_id)
+    .bind(sealed_secret)
+    .bind(initial_step)
+    .execute(&mut *tx)
+    .await
+    .db()?;
+    if res.rows_affected() == 0 {
+        let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE id = $1)")
+            .bind(user_id)
+            .fetch_one(&mut *tx)
+            .await
+            .db()?;
+        if !exists {
+            return Err(LabError::not_found("Your user record"));
+        }
+        return Err(LabError::conflict(
+            "TOTP 2FA is already enabled on this account",
+            Some("Disable your existing authenticator before enrolling a new one."),
+        ));
+    }
+    sqlx::query("DELETE FROM user_totp_recovery_codes WHERE user_id = $1")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await
+        .db()?;
+    let ts = now();
+    for hash in code_hashes {
+        sqlx::query(
+            "INSERT INTO user_totp_recovery_codes (id, user_id, code_hash, created_at)
+             VALUES ($1, $2, $3, $4)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(user_id)
+        .bind(hash)
+        .bind(ts)
+        .execute(&mut *tx)
+        .await
+        .db()?;
+    }
+    tx.commit().await.db()?;
+    Ok(())
+}
+
 /// Store a `SecretBox`-sealed TOTP secret and initial replay step for `user_id`.
 pub async fn set_user_totp_secret(
     db: &Db,
@@ -360,6 +417,53 @@ pub async fn advance_totp_last_step(db: &Db, user_id: Uuid, step: i64) -> LabRes
     .await
     .db()?;
     Ok(res.rows_affected() == 1)
+}
+
+/// Enable (`disabled = false`) or disable (`disabled = true`) a user account inside a
+/// transaction guarded by [`super::ADMIN_ROLE_GUARD_LOCK`], refusing to disable the last active admin.
+pub async fn set_user_disabled_checked(
+    db: &Db,
+    user_id: Uuid,
+    disabled: bool,
+) -> LabResult<Option<OffsetDateTime>> {
+    let mut tx = db.begin().await.db()?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(super::ADMIN_ROLE_GUARD_LOCK)
+        .execute(&mut *tx)
+        .await
+        .db()?;
+    let current: Option<(String, Option<OffsetDateTime>)> =
+        sqlx::query_as("SELECT role, disabled_at FROM users WHERE id = $1")
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .db()?;
+    let Some((role, current_disabled_at)) = current else {
+        return Err(LabError::not_found("That user"));
+    };
+    if disabled && role == "admin" && current_disabled_at.is_none() {
+        let active_admins: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM users WHERE role = 'admin' AND disabled_at IS NULL",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .db()?;
+        if active_admins <= 1 {
+            return Err(LabError::invalid(
+                "Testlab needs at least one active admin",
+                Some("Promote another user to admin before disabling this account."),
+            ));
+        }
+    }
+    let ts = disabled.then(now);
+    sqlx::query("UPDATE users SET disabled_at = $2 WHERE id = $1")
+        .bind(user_id)
+        .bind(ts)
+        .execute(&mut *tx)
+        .await
+        .db()?;
+    tx.commit().await.db()?;
+    Ok(ts)
 }
 
 /// Enable (`disabled = false`) or disable (`disabled = true`) a user account.

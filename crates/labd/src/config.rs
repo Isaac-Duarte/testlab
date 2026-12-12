@@ -74,7 +74,7 @@ pub struct OidcConfig {
     /// Auto-provision new accounts on first OIDC login (default `true`). When `false`, only
     /// existing users in `users` may sign in via OIDC.
     pub auto_provision: bool,
-    /// Require `email_verified` not to be `false` (default `true`).
+    /// Require `email_verified == true` (default `true`; fails closed if absent or `false`).
     pub require_verified_email: bool,
 }
 
@@ -114,16 +114,8 @@ impl OidcConfig {
             .map(|o| format!("{}/api/auth/oidc/callback", o.trim_end_matches('/')))
     }
 
-    /// Resolve optional client secret from inline `client_secret` or `client_secret_file`.
+    /// Resolve optional client secret, preferring `client_secret_file` over inline `client_secret`.
     pub fn resolve_client_secret(&self) -> anyhow::Result<Option<Zeroizing<String>>> {
-        if let Some(s) = self
-            .client_secret
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return Ok(Some(Zeroizing::new(s.to_owned())));
-        }
         if let Some(path) = &self.client_secret_file {
             let raw = Zeroizing::new(std::fs::read_to_string(path).with_context(|| {
                 format!("can't read auth.oidc.client_secret_file {}", path.display())
@@ -133,6 +125,14 @@ impl OidcConfig {
                 bail!("auth.oidc.client_secret_file {} is empty", path.display());
             }
             return Ok(Some(Zeroizing::new(trimmed.to_owned())));
+        }
+        if let Some(s) = self
+            .client_secret
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Ok(Some(Zeroizing::new(s.to_owned())));
         }
         Ok(None)
     }
@@ -681,6 +681,30 @@ impl Config {
             let trimmed = v.trim();
             self.artifacts.endpoint = (!trimmed.is_empty()).then(|| trimmed.to_owned());
         }
+        if self.artifacts.endpoint.is_none()
+            && let Some(v) = get("LABD_R2_ENDPOINT")
+        {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                self.artifacts.endpoint = Some(trimmed.to_owned());
+            }
+        }
+        if self.artifacts.endpoint.is_none()
+            && let Some(v) = get("LABD_R2_ACCOUNT_ID")
+        {
+            let acct = v.trim();
+            if !acct.is_empty() {
+                if !acct.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                    || acct.starts_with('-')
+                    || acct.ends_with('-')
+                {
+                    bail!(
+                        "LABD_R2_ACCOUNT_ID={acct:?} contains invalid characters (expected Cloudflare account ID)"
+                    );
+                }
+                self.artifacts.endpoint = Some(format!("https://{acct}.r2.cloudflarestorage.com"));
+            }
+        }
         if let Some(v) = get("LABD_ARTIFACTS_BUCKET") {
             let trimmed = v.trim();
             self.artifacts.bucket = (!trimmed.is_empty()).then(|| trimmed.to_owned());
@@ -1222,5 +1246,101 @@ mod tests {
             })
             .unwrap();
         local.validate().unwrap();
+    }
+
+    #[test]
+    fn oidc_resolve_client_secret_prefers_file_over_inline() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret_file = dir.path().join("oidc_secret");
+        std::fs::write(&secret_file, "  from-file-secret \n").unwrap();
+
+        let cfg = OidcConfig {
+            issuer_url: "https://idp.example.com".into(),
+            client_id: "testlab".into(),
+            client_secret: Some("inline-secret".into()),
+            client_secret_file: Some(secret_file),
+            ..OidcConfig::default()
+        };
+        assert_eq!(
+            cfg.resolve_client_secret()
+                .unwrap()
+                .as_deref()
+                .map(String::as_str),
+            Some("from-file-secret")
+        );
+
+        // Missing file errors even if inline secret is present (fail fast, no silent fallback).
+        let missing = OidcConfig {
+            client_secret: Some("inline-secret".into()),
+            client_secret_file: Some(dir.path().join("does-not-exist")),
+            ..cfg
+        };
+        assert!(missing.resolve_client_secret().is_err());
+    }
+
+    #[test]
+    fn r2_account_id_derives_endpoint_when_endpoint_unset() {
+        let mut c = Config::default();
+        c.apply_env(|k| match k {
+            "LABD_ARTIFACTS_BACKEND" => Some("r2".into()),
+            "LABD_ARTIFACTS_ENDPOINT" => Some(String::new()),
+            "LABD_R2_ACCOUNT_ID" => Some("a1b2c3d4e5f6".into()),
+            "LABD_ARTIFACTS_BUCKET" => Some("testlab-artifacts".into()),
+            "LABD_ARTIFACTS_ACCESS_KEY_ID" => Some("akid".into()),
+            "LABD_ARTIFACTS_SECRET_ACCESS_KEY" => Some("secret".into()),
+            _ => None,
+        })
+        .unwrap();
+        c.validate().unwrap();
+        assert_eq!(
+            c.artifacts.endpoint.as_deref(),
+            Some("https://a1b2c3d4e5f6.r2.cloudflarestorage.com")
+        );
+
+        // Explicit LABD_ARTIFACTS_ENDPOINT wins over LABD_R2_ACCOUNT_ID.
+        let mut explicit = Config::default();
+        explicit
+            .apply_env(|k| match k {
+                "LABD_ARTIFACTS_BACKEND" => Some("r2".into()),
+                "LABD_ARTIFACTS_ENDPOINT" => Some("https://custom.r2.example.com".into()),
+                "LABD_R2_ACCOUNT_ID" => Some("ignored".into()),
+                "LABD_ARTIFACTS_BUCKET" => Some("testlab-artifacts".into()),
+                "LABD_ARTIFACTS_ACCESS_KEY_ID" => Some("akid".into()),
+                "LABD_ARTIFACTS_SECRET_ACCESS_KEY" => Some("secret".into()),
+                _ => None,
+            })
+            .unwrap();
+        explicit.validate().unwrap();
+        assert_eq!(
+            explicit.artifacts.endpoint.as_deref(),
+            Some("https://custom.r2.example.com")
+        );
+
+        // Invalid account ID characters are rejected.
+        let mut bad = Config::default();
+        let err = bad
+            .apply_env(|k| match k {
+                "LABD_R2_ACCOUNT_ID" => Some("acct.evil.com/path".into()),
+                _ => None,
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("LABD_R2_ACCOUNT_ID"), "{err}");
+    }
+
+    #[test]
+    fn labd_example_toml_parses_and_validates_for_pure_controller() {
+        let raw = include_str!("../labd.example.toml");
+        let cfg =
+            Config::from_toml(raw).expect("labd.example.toml must parse without unknown fields");
+        cfg.validate()
+            .expect("labd.example.toml must pass validation");
+        assert!(!raw.contains("CAP_NET_ADMIN"));
+        assert!(!raw.contains("libvirt_uri"));
+        assert!(!raw.contains("import_existing_vms"));
+        assert!(!raw.contains("tc_command"));
+        assert!(raw.contains("[artifacts]"));
+        assert!(raw.contains("trusted_proxies"));
+        assert!(raw.contains("packs_dir"));
+        assert!(raw.contains("--token-stdin"));
     }
 }

@@ -270,3 +270,51 @@ async fn headless_recording_end_to_end_with_trajectory_and_pause_blanking() {
     assert_eq!(status, StatusCode::OK);
     assert!(machine_traj_after.as_array().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn concurrent_append_event_allocates_strictly_unique_monotonic_seq_numbers() {
+    use crate::services::hitl::test_helpers::{ALICE, create_ready, get};
+    use crate::test_support::test_app;
+
+    const N: usize = 16;
+
+    let app = test_app().await;
+    get(&app, "/api/me", ALICE).await;
+    let m = create_ready(&app, ALICE, "traj-race").await;
+    let mid: Uuid = m["id"].as_str().unwrap().parse().unwrap();
+
+    let mut set = tokio::task::JoinSet::new();
+    for i in 0..N {
+        let st = app.state.clone();
+        set.spawn(async move {
+            append_event(
+                &st,
+                NewTrajectoryEvent {
+                    machine_id: mid,
+                    actor: ALICE.into(),
+                    tool: "guest_act".into(),
+                    intent: Some(format!("step-{i}")),
+                    args_redacted: serde_json::json!({ "idx": i }),
+                    settled: Some(true),
+                    changed_ratio: Some(0.1),
+                    pre_hash: None,
+                    post_hash: None,
+                    error: None,
+                },
+            )
+            .await
+            .unwrap()
+            .seq
+        });
+    }
+    let mut seqs = Vec::with_capacity(N);
+    while let Some(res) = set.join_next().await {
+        seqs.push(res.unwrap());
+    }
+    seqs.sort_unstable();
+    let expected: Vec<u64> = (1..=(N as u64)).collect();
+    assert_eq!(
+        seqs, expected,
+        "concurrent append_event calls must allocate strictly unique 1..=N seq values"
+    );
+}

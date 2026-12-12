@@ -56,8 +56,11 @@ impl TryFrom<JobRow> for Job {
 pub async fn insert_job(db: &Db, job: &Job) -> LabResult<()> {
     sqlx::query(
         "INSERT INTO jobs (id, kind, state, machine_id, user_id, message, progress, eta_seconds,
-                           error_json, created_at, updated_at, steps_json, step_index, step_label)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+                           error_json, created_at, updated_at, steps_json, step_index, step_label,
+                           machine_name, machine_imported)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
+                 (SELECT name FROM machines WHERE id = $4),
+                 COALESCE((SELECT imported FROM machines WHERE id = $4), FALSE))",
     )
     .bind(job.id)
     .bind(enc(&job.kind)?)
@@ -77,6 +80,21 @@ pub async fn insert_job(db: &Db, job: &Job) -> LabResult<()> {
     .await
     .db()?;
     Ok(())
+}
+
+/// Snapshot `(machine_name, machine_imported)` recorded for a job so token access checks can
+/// enforce `machine_prefix` and non-imported isolation even after the machine row is deleted.
+pub async fn get_job_machine_meta(
+    db: &Db,
+    job_id: Uuid,
+) -> LabResult<Option<(Option<String>, bool)>> {
+    sqlx::query_as::<_, (Option<String>, bool)>(
+        "SELECT machine_name, machine_imported FROM jobs WHERE id = $1",
+    )
+    .bind(job_id)
+    .fetch_optional(db)
+    .await
+    .db()
 }
 
 /// Persist the mutable fields of a job (state, message, progress, ETA, error).

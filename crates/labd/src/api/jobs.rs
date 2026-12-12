@@ -23,9 +23,12 @@ pub fn can_view_job(user: &CurrentUser, job: &Job) -> bool {
 /// When authenticated via an API token:
 /// - If the job targets an existing machine, that machine must satisfy
 ///   [`CurrentUser::check_machine_prefix`].
+/// - If the machine was deleted, fail closed for imported machines and whenever
+///   `machine_prefix.is_some()` unless the job belongs to this user and the recorded
+///   machine name matches the token's `machine_prefix`.
 /// - If the token has a `machine_prefix` restriction, non-machine jobs (`machine_id == None`)
 ///   are refused.
-async fn check_job_token_access(
+pub(crate) async fn check_job_token_access(
     st: &AppState,
     user: &CurrentUser,
     job: &Job,
@@ -37,8 +40,47 @@ async fn check_job_token_access(
         Some(mid) => {
             if let Some(m) = db::get_machine(&st.db, mid).await? {
                 user.check_machine_prefix(&m)?;
+                return Ok(());
             }
-            Ok(())
+            // Machine was deleted (or never existed). Consult the job's recorded machine
+            // snapshot; fail closed whenever the machine was imported or cannot be proven
+            // owned and prefix-matched.
+            let meta = db::get_job_machine_meta(&st.db, job.id).await?;
+            if let Some((machine_name, machine_imported)) = meta {
+                if machine_imported {
+                    return Err(LabError::forbidden(
+                        "Jobs for imported machines cannot be accessed with an API token",
+                        Some("Sign in through the web portal to view imported machine history."),
+                    ));
+                }
+                if let Some(prefix) = &claims.machine_prefix {
+                    let owned_and_matched = job.user_id == user.0.id
+                        && machine_name
+                            .as_deref()
+                            .is_some_and(|n| n.starts_with(prefix));
+                    if !owned_and_matched {
+                        return Err(LabError::forbidden(
+                            format!(
+                                "API token '{}' is restricted to machines starting with '{prefix}' and cannot access this deleted machine's job",
+                                claims.name,
+                            ),
+                            None,
+                        ));
+                    }
+                }
+                Ok(())
+            } else if claims.machine_prefix.is_some() {
+                Err(LabError::forbidden(
+                    format!(
+                        "API token '{}' is restricted to machines starting with '{}' and cannot access jobs for unknown deleted machines",
+                        claims.name,
+                        claims.machine_prefix.as_deref().unwrap_or_default()
+                    ),
+                    None,
+                ))
+            } else {
+                Ok(())
+            }
         }
         None if claims.machine_prefix.is_some() => Err(LabError::forbidden(
             format!(

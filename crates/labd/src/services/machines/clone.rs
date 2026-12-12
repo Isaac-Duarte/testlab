@@ -369,7 +369,7 @@ async fn run_clone(
                 );
             if confirmed_absent {
                 let _ = db::delete_machine(&st.db, child.id).await;
-                st.events.send(Event::MachineDeleted { id: child.id });
+                st.events.send_machine_deleted(&child);
             } else {
                 let _ = db::set_machine_setup_incomplete(&st.db, child.id, true).await;
                 let _ = set_state(&st, child.id, MachineState::Error, None).await;
@@ -380,7 +380,7 @@ async fn run_clone(
             // Deterministic non-disconnect error (backend rolled back partial disk files):
             // remove the placeholder DB row so no broken ghost machine remains.
             let _ = db::delete_machine(&st.db, child.id).await;
-            st.events.send(Event::MachineDeleted { id: child.id });
+            st.events.send_machine_deleted(&child);
             return Err(e);
         }
     };

@@ -32,6 +32,10 @@ pub use tokens::*;
 pub use uploads::*;
 pub use users::*;
 
+/// PostgreSQL transaction-scoped advisory lock key (`"TLADMIN\x01"`) serializing admin role
+/// demotions and account disables so concurrent requests can never leave zero active admins.
+pub(super) const ADMIN_ROLE_GUARD_LOCK: i64 = 0x544C_4144_4D49_4E01;
+
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

@@ -465,3 +465,309 @@ async fn hardening_host_origin_csrf_headers_and_rate_limit() {
     assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
     assert!(resp.headers().contains_key(header::RETRY_AFTER));
 }
+
+#[tokio::test]
+async fn hardening_fails_closed_when_origin_present_without_expected_origin() {
+    let (router, _state, _dir) = composite_app(|c| {
+        c.public_origin = None;
+        c.allowed_hosts = vec![];
+    })
+    .await;
+
+    // Request carries an Origin header with neither public_origin nor a Host header, so
+    // expected_origin is None -> must fail closed with 403 Forbidden.
+    let req = Request::get("/api/me")
+        .header(header::ORIGIN, "https://attacker.example.com")
+        .body(Body::empty())
+        .unwrap();
+    let resp = router.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn deleted_machine_job_isolation_and_sse_event_filtering() {
+    use futures_util::StreamExt as _;
+    use lab_core::{Event, Job, JobKind, JobState};
+
+    let (router, state, _dir) = composite_app(|_| {}).await;
+    let (alice, _) = db::upsert_user(&state.db, ALICE, "Alice").await.unwrap();
+    let (bob, _) = db::upsert_user(&state.db, "bob@example.com", "Bob")
+        .await
+        .unwrap();
+
+    let (_, all_secret) = db::create_token(
+        &state.db,
+        alice.id,
+        "unprefixed",
+        &[TokenScope::Read, TokenScope::Vm],
+        None,
+        Some(db::now() + time::Duration::days(1)),
+    )
+    .await
+    .unwrap();
+    let (_, prefixed_secret) = db::create_token(
+        &state.db,
+        alice.id,
+        "ai-only",
+        &[TokenScope::Read, TokenScope::Vm],
+        Some("ai-"),
+        Some(db::now() + time::Duration::days(1)),
+    )
+    .await
+    .unwrap();
+
+    // Seed three machines: out-of-prefix `prod-box`, in-prefix `ai-mine`, and imported `ai-imported`.
+    let (s, prod) = bearer_call(
+        &router,
+        "POST",
+        "/api/machines",
+        &all_secret,
+        Some(linux("prod-box")),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{prod}");
+    let prod_id: Uuid = prod["machine"]["id"].as_str().unwrap().parse().unwrap();
+    let prod_job_id = prod["job"]["id"].as_str().unwrap().to_owned();
+
+    let (s, mine) = bearer_call(
+        &router,
+        "POST",
+        "/api/machines",
+        &prefixed_secret,
+        Some(linux("ai-mine")),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{mine}");
+    let mine_id: Uuid = mine["machine"]["id"].as_str().unwrap().parse().unwrap();
+    let mine_job_id = mine["job"]["id"].as_str().unwrap().to_owned();
+
+    // Wait for both create jobs to settle before deleting.
+    for jid in [&prod_job_id, &mine_job_id] {
+        let j_uuid: Uuid = jid.parse().unwrap();
+        for _ in 0..100 {
+            if let Some(j) = db::get_job(&state.db, j_uuid).await.unwrap()
+                && j.state != JobState::Queued
+                && j.state != JobState::Running
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    // Insert an imported machine and a job attached to it, plus Bob's in-prefix machine & job.
+    let imported_id = Uuid::new_v4();
+    let imported_machine = lab_core::Machine {
+        id: imported_id,
+        name: "ai-imported".into(),
+        owner_id: alice.id,
+        owner_login: alice.login.clone(),
+        os: lab_core::OsFamily::Linux,
+        os_variant: "ubuntu-24.04-server".into(),
+        provider: lab_core::ProviderKind::Libvirt,
+        node_id: db::LOCAL_NODE_ID.into(),
+        node_name: "Local host".into(),
+        backend_ref: "imported-dom".into(),
+        state: MachineState::Stopped,
+        resources: Resources {
+            vcpus: 2,
+            memory_mib: 2048,
+            disk_gib: 20,
+        },
+        packs: Vec::new(),
+        ip_address: None,
+        notes: String::new(),
+        shared: false,
+        imported: true,
+        created_at: db::now(),
+        expires_at: None,
+        keep_running: false,
+        last_activity_at: None,
+        idle_stop_at: None,
+        idle_stopped_hours: None,
+        state_changed_at: db::now(),
+        disk_used_gib: None,
+        archive: None,
+        network_condition: lab_core::NetworkCondition::default(),
+        network_error: None,
+        stats: None,
+        active_consoles: Vec::new(),
+        forked_from_machine_id: None,
+        forked_from_machine_name: None,
+        forked_from_snapshot: None,
+    };
+    db::insert_machine(&state.db, &imported_machine)
+        .await
+        .unwrap();
+    let imported_job = Job {
+        id: Uuid::new_v4(),
+        kind: JobKind::StopMachine,
+        state: JobState::Succeeded,
+        machine_id: Some(imported_id),
+        user_id: alice.id,
+        message: "stopped".into(),
+        progress: Some(1.0),
+        eta_seconds: None,
+        step_index: None,
+        step_count: None,
+        step_label: None,
+        steps: Vec::new(),
+        error: None,
+        created_at: db::now(),
+        updated_at: db::now(),
+    };
+    db::insert_job(&state.db, &imported_job).await.unwrap();
+
+    let bob_machine_id = Uuid::new_v4();
+    let bob_machine = lab_core::Machine {
+        id: bob_machine_id,
+        name: "ai-bob".into(),
+        owner_id: bob.id,
+        owner_login: bob.login.clone(),
+        backend_ref: "bob-dom".into(),
+        imported: false,
+        ..imported_machine.clone()
+    };
+    db::insert_machine(&state.db, &bob_machine).await.unwrap();
+    let bob_job = Job {
+        id: Uuid::new_v4(),
+        machine_id: Some(bob_machine_id),
+        user_id: bob.id,
+        ..imported_job.clone()
+    };
+    db::insert_job(&state.db, &bob_job).await.unwrap();
+
+    let prod_machine = db::get_machine(&state.db, prod_id).await.unwrap().unwrap();
+    let mine_machine = db::get_machine(&state.db, mine_id).await.unwrap().unwrap();
+
+    // Delete all four machines from DB.
+    db::delete_machine(&state.db, prod_id).await.unwrap();
+    db::delete_machine(&state.db, mine_id).await.unwrap();
+    db::delete_machine(&state.db, imported_id).await.unwrap();
+    db::delete_machine(&state.db, bob_machine_id).await.unwrap();
+
+    // 1. Deleted out-of-prefix machine job is FORBIDDEN for `ai-` prefixed token.
+    let (s, _) = bearer_call(
+        &router,
+        "GET",
+        &format!("/api/jobs/{prod_job_id}"),
+        &prefixed_secret,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    // 2. Deleted imported machine job is FORBIDDEN for BOTH prefixed and unprefixed API tokens.
+    for tok in [&prefixed_secret, &all_secret] {
+        let (s, _) = bearer_call(
+            &router,
+            "GET",
+            &format!("/api/jobs/{}", imported_job.id),
+            tok,
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+    }
+
+    // 3. Another user's deleted `ai-bob` job is FORBIDDEN for Alice's prefixed token.
+    let (s, _) = bearer_call(
+        &router,
+        "GET",
+        &format!("/api/jobs/{}", bob_job.id),
+        &prefixed_secret,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    // 4. Alice's own deleted prefix-matched `ai-mine` job remains readable by her `ai-` token.
+    let (s, _) = bearer_call(
+        &router,
+        "GET",
+        &format!("/api/jobs/{mine_job_id}"),
+        &prefixed_secret,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+
+    // 5. SSE `/api/events` filters Event::Job and Event::MachineDeleted by token visibility & prefix.
+    let sse_req = Request::get("/api/events")
+        .header(header::AUTHORIZATION, format!("Bearer {prefixed_secret}"))
+        .body(Body::empty())
+        .unwrap();
+    let sse_resp = router.clone().oneshot(sse_req).await.unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+
+    let prod_job = db::get_job(&state.db, prod_job_id.parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let mine_job = db::get_job(&state.db, mine_job_id.parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Publish mixed events after subscriber is registered.
+    state.events.send(Event::Job(prod_job.clone()));
+    state.events.send(Event::Job(imported_job.clone()));
+    state.events.send(Event::Job(mine_job.clone()));
+    state.events.send_machine_deleted(&prod_machine);
+    state.events.send_machine_deleted(&imported_machine);
+    state.events.send_machine_deleted(&mine_machine);
+    state.events.send(Event::Resync);
+
+    let mut body_stream = sse_resp.into_body().into_data_stream();
+    let mut received: Vec<Event> = Vec::new();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut buf = String::new();
+    while tokio::time::Instant::now() < deadline {
+        let Ok(Some(Ok(chunk))) =
+            tokio::time::timeout(std::time::Duration::from_millis(500), body_stream.next()).await
+        else {
+            break;
+        };
+        buf.push_str(&String::from_utf8_lossy(&chunk));
+        for line in buf.split('\n') {
+            if let Some(json_str) = line.strip_prefix("data: ")
+                && let Ok(ev) = serde_json::from_str::<Event>(json_str.trim())
+            {
+                let is_resync = matches!(ev, Event::Resync);
+                received.push(ev);
+                if is_resync {
+                    break;
+                }
+            }
+        }
+        buf.clear();
+        if received.iter().any(|e| matches!(e, Event::Resync)) {
+            break;
+        }
+    }
+
+    assert!(
+        received
+            .iter()
+            .any(|e| matches!(e, Event::Job(j) if j.id == mine_job.id)),
+        "expected own prefix-matched job event, got {received:?}"
+    );
+    assert!(
+        received
+            .iter()
+            .any(|e| matches!(e, Event::MachineDeleted { id } if *id == mine_id)),
+        "expected prefix-matched machine_deleted event, got {received:?}"
+    );
+    assert!(
+        !received
+            .iter()
+            .any(|e| matches!(e, Event::Job(j) if j.id == prod_job.id || j.id == imported_job.id)),
+        "out-of-prefix or imported job event leaked into SSE: {received:?}"
+    );
+    assert!(
+        !received.iter().any(
+            |e| matches!(e, Event::MachineDeleted { id } if *id == prod_id || *id == imported_id)
+        ),
+        "out-of-prefix or imported machine_deleted event leaked into SSE: {received:?}"
+    );
+}

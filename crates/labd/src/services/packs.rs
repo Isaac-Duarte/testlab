@@ -28,7 +28,7 @@ use crate::packs::store::{
     self, UpsertMachinePack, effective_mode_and_steps, sanitize_pack_for_caller,
     sanitize_profile_for_caller,
 };
-use crate::packs::{artifact_blob_path, os_label, pack_logs_zip, parse_os, sync_packs_dir};
+use crate::packs::{os_label, pack_logs_zip, parse_os, sync_packs_dir};
 use crate::services::machines::{
     AuditedJobSpec, audited_job, emit_machine, load_usable, load_visible, node_for_machine,
 };
@@ -790,17 +790,15 @@ pub async fn check_create_packs(
         // Validate required parameters are satisfied (either via profile or manifest defaults).
         let _ = resolve_pack_params(st, &pack, profile.as_ref(), os, true).await?;
 
-        let cached_art = if let Some(ref p) = profile {
-            match store::get_profile_artifact(&st.db, p.id, os).await? {
-                Some(a) => Some(a),
-                None => store::get_pack_artifact(&st.db, pack.id, os).await?,
-            }
-        } else {
-            store::get_pack_artifact(&st.db, pack.id, os).await?
-        };
-        let has_artifact = cached_art
-            .as_ref()
-            .is_some_and(|a| artifact_blob_path(&st.config.data_dir, &a.sha256).is_file());
+        let has_artifact = crate::packs::artifacts::has_cached_artifact_in_store(
+            &st.db,
+            &st.config.data_dir,
+            st.artifacts.as_ref(),
+            pack.id,
+            profile.as_ref(),
+            os,
+        )
+        .await?;
 
         let mode = validate_pack_ready_for_create(
             &pack,
@@ -873,17 +871,15 @@ pub async fn start_install_pack(
 
     // Upfront validation before queueing.
     let _ = resolve_pack_params(st, &pack, profile.as_ref(), m.os, true).await?;
-    let cached_art = if let Some(ref p) = profile {
-        match store::get_profile_artifact(&st.db, p.id, m.os).await? {
-            Some(a) => Some(a),
-            None => store::get_pack_artifact(&st.db, pack.id, m.os).await?,
-        }
-    } else {
-        store::get_pack_artifact(&st.db, pack.id, m.os).await?
-    };
-    let has_art = cached_art
-        .as_ref()
-        .is_some_and(|a| artifact_blob_path(&st.config.data_dir, &a.sha256).is_file());
+    let has_art = crate::packs::artifacts::has_cached_artifact_in_store(
+        &st.db,
+        &st.config.data_dir,
+        st.artifacts.as_ref(),
+        pack.id,
+        profile.as_ref(),
+        m.os,
+    )
+    .await?;
     let mode =
         validate_pack_ready_for_create(&pack, profile.as_ref(), m.os, &req.options, has_art)?;
     if mode != PackMode::Automatic {

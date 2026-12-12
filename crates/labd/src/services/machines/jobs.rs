@@ -749,6 +749,6 @@ pub(crate) async fn run_delete(
     db::delete_machine(&st.db, m.id).await?;
     crate::netcond::forget(&st, &m).await;
     st.images.release(guest.as_ref()).await;
-    st.events.send(Event::MachineDeleted { id: m.id });
+    st.events.send_machine_deleted(&m);
     ctx.update(format!("Deleted {}", m.name), Some(1.0)).await
 }

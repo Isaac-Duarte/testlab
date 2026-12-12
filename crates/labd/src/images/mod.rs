@@ -724,6 +724,14 @@ impl ImageLibrary {
                         {
                             return Err(download::mismatch(&name, exp, &sha));
                         }
+                        if st2.artifacts.backend() == crate::config::ArtifactBackend::R2 {
+                            let key = crate::artifacts::iso_key(&sha)?;
+                            ctx.log(format!("Uploading {name} to object storage ({key})"))
+                                .await?;
+                            // Upload the user's host file to R2 without deleting or modifying it.
+                            st2.artifacts.put_local_file(&key, &canon).await?;
+                            store::set_image_path(&st2.db, id, &key).await?;
+                        }
                         store::set_image_result(
                             &st2.db,
                             id,

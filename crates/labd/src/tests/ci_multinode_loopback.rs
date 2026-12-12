@@ -2776,3 +2776,355 @@ async fn loopback_ws_r2_browser_uploads_without_upfront_sha256_and_direct_pack_p
         "worker pack download must 302 to R2 after direct PUT"
     );
 }
+
+#[tokio::test]
+async fn concurrent_same_offset_localfs_patch_and_double_complete_guard() {
+    let cluster = LoopbackCluster::start(ClusterOpts {
+        use_r2: false,
+        use_real_library: true,
+        part_size_bytes: Some(4096),
+        ..ClusterOpts::default()
+    })
+    .await;
+
+    let example_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../docs/examples/endpoint-agent.pack.toml");
+    let example_toml = std::fs::read_to_string(&example_path).unwrap();
+    let import_req = Request::builder()
+        .method("POST")
+        .uri("/api/packs/import")
+        .header(TEST_USER_HEADER, ALICE)
+        .header(header::CONTENT_TYPE, "application/toml")
+        .body(Body::from(example_toml))
+        .unwrap();
+    let import_resp = cluster
+        .app
+        .router
+        .clone()
+        .oneshot(import_req)
+        .await
+        .unwrap();
+    assert_eq!(import_resp.status(), StatusCode::OK);
+    let pack_val: Value = serde_json::from_slice(
+        &axum::body::to_bytes(import_resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let pack_id = pack_val["id"].as_str().unwrap();
+
+    // Two distinct 4096-byte first chunks (both start with valid MSI OLE magic) and a second 4096-byte chunk.
+    let mut chunk0_a = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1".to_vec();
+    chunk0_a.resize(4096, 0xAA);
+    let mut chunk0_b = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1".to_vec();
+    chunk0_b.resize(4096, 0xBB);
+    let chunk1 = vec![0x55u8; 4096];
+
+    let (s, start) = post(
+        &cluster.app,
+        "/api/packs/uploads",
+        ALICE,
+        json!({
+            "purpose": "pack_artifact",
+            "size_bytes": 8192,
+            "pack_id": pack_id,
+            "os": "windows",
+            "file_name": "race-test.msi",
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{start}");
+    let up_id = start["upload_id"].as_str().unwrap().to_owned();
+
+    // Fire two concurrent PATCHes at offset=0 with different payloads.
+    let req_a = Request::builder()
+        .method("PATCH")
+        .uri(format!("/api/packs/uploads/{up_id}?offset=0"))
+        .header(TEST_USER_HEADER, ALICE)
+        .body(Body::from(chunk0_a.clone()))
+        .unwrap();
+    let req_b = Request::builder()
+        .method("PATCH")
+        .uri(format!("/api/packs/uploads/{up_id}?offset=0"))
+        .header(TEST_USER_HEADER, ALICE)
+        .body(Body::from(chunk0_b.clone()))
+        .unwrap();
+    let (resp_a, resp_b) = tokio::join!(
+        cluster.app.router.clone().oneshot(req_a),
+        cluster.app.router.clone().oneshot(req_b),
+    );
+    let resp_a = resp_a.unwrap();
+    let resp_b = resp_b.unwrap();
+    let (winner_chunk, loser_resp) = match (resp_a.status(), resp_b.status()) {
+        (StatusCode::NO_CONTENT, StatusCode::CONFLICT) => (&chunk0_a, resp_b),
+        (StatusCode::CONFLICT, StatusCode::NO_CONTENT) => (&chunk0_b, resp_a),
+        other => panic!("expected one 204 No Content and one 409 Conflict, got {other:?}"),
+    };
+    assert_eq!(
+        loser_resp
+            .headers()
+            .get("upload-offset")
+            .and_then(|v| v.to_str().ok()),
+        Some("4096"),
+        "409 Conflict must advertise current Upload-Offset"
+    );
+
+    // Upload the second chunk at offset=4096.
+    let req_c1 = Request::builder()
+        .method("PATCH")
+        .uri(format!("/api/packs/uploads/{up_id}?offset=4096"))
+        .header(TEST_USER_HEADER, ALICE)
+        .body(Body::from(chunk1.clone()))
+        .unwrap();
+    let resp_c1 = cluster.app.router.clone().oneshot(req_c1).await.unwrap();
+    assert_eq!(resp_c1.status(), StatusCode::NO_CONTENT);
+
+    // Exact SHA-256 must match winner_chunk || chunk1 (no corruption from the losing PATCH).
+    let mut expected_bytes = Vec::with_capacity(8192);
+    expected_bytes.extend_from_slice(winner_chunk);
+    expected_bytes.extend_from_slice(&chunk1);
+    let expected_sha = hex::encode(Sha256::digest(&expected_bytes));
+
+    // Fire two concurrent /complete calls to verify double-complete guard.
+    let complete_body = json!({ "sha256": expected_sha, "parts": [] }).to_string();
+    let comp_a = Request::builder()
+        .method("POST")
+        .uri(format!("/api/packs/uploads/{up_id}/complete"))
+        .header(TEST_USER_HEADER, ALICE)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(complete_body.clone()))
+        .unwrap();
+    let comp_b = Request::builder()
+        .method("POST")
+        .uri(format!("/api/packs/uploads/{up_id}/complete"))
+        .header(TEST_USER_HEADER, ALICE)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(complete_body))
+        .unwrap();
+    let (ca, cb) = tokio::join!(
+        cluster.app.router.clone().oneshot(comp_a),
+        cluster.app.router.clone().oneshot(comp_b),
+    );
+    let statuses = [ca.unwrap().status(), cb.unwrap().status()];
+    assert_eq!(
+        statuses.iter().filter(|&&s| s == StatusCode::OK).count(),
+        1,
+        "exactly one /complete must succeed, got {statuses:?}"
+    );
+    assert_eq!(
+        statuses
+            .iter()
+            .filter(|&&s| s == StatusCode::CONFLICT || s == StatusCode::NOT_FOUND)
+            .count(),
+        1,
+        "duplicate /complete must fail with 409 or 404, got {statuses:?}"
+    );
+
+    let on_disk = std::fs::read(crate::packs::artifact_blob_path(
+        &cluster.app.state.config.data_dir,
+        &expected_sha,
+    ))
+    .unwrap();
+    assert_eq!(on_disk, expected_bytes);
+}
+
+#[tokio::test]
+async fn r2_uploaded_pack_create_install_and_image_register_upload() {
+    let cluster = LoopbackCluster::start(ClusterOpts {
+        use_r2: true,
+        use_real_library: true,
+        part_size_bytes: Some(4096),
+        ..ClusterOpts::default()
+    })
+    .await;
+    let mock_s3 = cluster.s3.as_ref().unwrap();
+
+    // Seed a ready Linux golden image in R2 so machine creation can run on worker_a.
+    let golden_bytes = b"QFI\xfb\x00\x00\x00\x03mock-r2-golden".to_vec();
+    let golden_sha = hex::encode(Sha256::digest(&golden_bytes));
+    let golden_key = crate::artifacts::golden_key(&golden_sha).unwrap();
+    mock_s3.put_object(&golden_key, golden_bytes.clone()).await;
+    let img_rec = crate::images::store::ImageRecord {
+        image: lab_core::Image {
+            id: Uuid::new_v4(),
+            catalog_id: "ubuntu-24.04-server".into(),
+            kind: lab_core::ImageKind::Golden,
+            name: "Ubuntu 24.04 Server".into(),
+            path: golden_key,
+            state: lab_core::ImageState::Ready,
+            size_bytes: Some(golden_bytes.len() as u64),
+            sha256: Some(golden_sha),
+            managed: true,
+            used_by: 0,
+            used_by_names: vec![],
+            job_id: None,
+            error: None,
+            created_at: db::now(),
+            custom: None,
+            baked_packs: Vec::new(),
+        },
+        source_url: None,
+        built_from: None,
+    };
+    crate::images::store::insert_image(&cluster.app.state.db, &img_rec)
+        .await
+        .unwrap();
+
+    // 1. Create a pack requiring an uploaded Linux artifact.
+    let pack_toml = r#"
+schema_version = 1
+slug = "r2-upload-pack"
+name = "R2 Upload Pack"
+description = "Tests R2 uploaded pack create & install"
+category = "ops"
+
+[os.linux]
+mode = "automatic"
+shell = "sh"
+
+[os.linux.artifact]
+default_source = "upload"
+magic_check = "none"
+
+[os.linux.install]
+needs_artifact = true
+script = "echo installed"
+"#;
+    let import_req = Request::builder()
+        .method("POST")
+        .uri("/api/packs/import")
+        .header(TEST_USER_HEADER, ALICE)
+        .header(header::CONTENT_TYPE, "application/toml")
+        .body(Body::from(pack_toml))
+        .unwrap();
+    let import_resp = cluster
+        .app
+        .router
+        .clone()
+        .oneshot(import_req)
+        .await
+        .unwrap();
+    assert_eq!(import_resp.status(), StatusCode::OK);
+    let pack_val: Value = serde_json::from_slice(
+        &axum::body::to_bytes(import_resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let pack_id = pack_val["id"].as_str().unwrap();
+
+    // Upload pack artifact via direct PUT (replicates to R2 and deletes local blob).
+    let art_bytes = b"#!/bin/sh\necho r2-pack-blob\n".to_vec();
+    let art_sha = hex::encode(Sha256::digest(&art_bytes));
+    let put_req = Request::builder()
+        .method("PUT")
+        .uri(format!(
+            "/api/packs/{pack_id}/artifacts/linux?file_name=install.sh"
+        ))
+        .header(TEST_USER_HEADER, ALICE)
+        .body(Body::from(art_bytes.clone()))
+        .unwrap();
+    let put_resp = cluster.app.router.clone().oneshot(put_req).await.unwrap();
+    assert_eq!(put_resp.status(), StatusCode::OK);
+    let local_blob = crate::packs::artifact_blob_path(&cluster.app.state.config.data_dir, &art_sha);
+    assert!(
+        !local_blob.exists(),
+        "replicate_pack_blob_to_r2 removes local blob in R2 mode"
+    );
+    assert_eq!(
+        mock_s3
+            .get_object(&crate::artifacts::pack_key(&art_sha).unwrap())
+            .await
+            .as_deref(),
+        Some(art_bytes.as_slice())
+    );
+
+    // 2. Creating a machine WITH this uploaded pack in R2 mode must succeed (not 400).
+    let (s, created) = post(
+        &cluster.app,
+        "/api/machines",
+        ALICE,
+        json!({
+            "name": "r2-pack-vm",
+            "os": "linux",
+            "os_variant": "ubuntu-24.04-server",
+            "size": "small",
+            "packs": [{ "pack_id": pack_id }]
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{created}");
+    let create_job = wait_job(&cluster.app, created["job"]["id"].as_str().unwrap()).await;
+    assert_eq!(create_job.state, JobState::Succeeded, "{create_job:?}");
+    let machine_id = created["machine"]["id"].as_str().unwrap();
+
+    // Remove any locally materialized cache file to ensure install check queries R2 head().
+    let _ = std::fs::remove_file(&local_blob);
+    assert!(!local_blob.exists());
+
+    // 3. Installing the uploaded pack on the running machine in R2 mode must also succeed (not 400).
+    let (s, inst) = post(
+        &cluster.app,
+        &format!("/api/machines/{machine_id}/packs/{pack_id}/install"),
+        ALICE,
+        json!({}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{inst}");
+    let inst_job = wait_job(&cluster.app, inst["id"].as_str().unwrap()).await;
+    assert_eq!(inst_job.state, JobState::Succeeded, "{inst_job:?}");
+
+    // 4. ImageLibrary::register() in R2 mode uploads the host ISO to R2 without deleting the
+    //    source file, and stores the object key in `images.path`.
+    let src_dir = tempfile::tempdir().unwrap();
+    let src_iso = src_dir.path().join("host-win11.iso");
+    let iso_bytes = b"mock-iso-image-payload-for-r2-register".to_vec();
+    let iso_sha = hex::encode(Sha256::digest(&iso_bytes));
+    std::fs::write(&src_iso, &iso_bytes).unwrap();
+
+    let (s, reg_resp) = post(
+        &cluster.app,
+        "/api/images/register",
+        ALICE,
+        json!({
+            "catalog_id": "win11-24h2",
+            "path": src_iso.to_str().unwrap(),
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{reg_resp}");
+    let reg_done = wait_job(&cluster.app, reg_resp["id"].as_str().unwrap()).await;
+    assert_eq!(reg_done.state, JobState::Succeeded, "{reg_done:?}");
+
+    let expected_iso_key = crate::artifacts::iso_key(&iso_sha).unwrap();
+    assert!(
+        cluster
+            .app
+            .state
+            .artifacts
+            .head(&expected_iso_key)
+            .await
+            .unwrap()
+            .is_some(),
+        "registered ISO must be uploaded to R2"
+    );
+    assert_eq!(
+        mock_s3.get_object(&expected_iso_key).await.as_deref(),
+        Some(iso_bytes.as_slice())
+    );
+    assert!(
+        src_iso.is_file(),
+        "register() must not delete the user's original host ISO file"
+    );
+    let ready_iso = crate::images::store::list_images(&cluster.app.state.db)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|i| {
+            i.image.catalog_id == "win11-24h2"
+                && i.image.kind == lab_core::ImageKind::Iso
+                && i.image.state == lab_core::ImageState::Ready
+        })
+        .expect("registered ISO record");
+    assert_eq!(ready_iso.image.path, expected_iso_key);
+}

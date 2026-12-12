@@ -141,6 +141,55 @@ pub async fn list_users(db: &Db) -> LabResult<Vec<User>> {
         .collect()
 }
 
+/// Atomically update a user's role and quota inside a transaction guarded by
+/// [`super::ADMIN_ROLE_GUARD_LOCK`], refusing to demote the last active admin.
+pub async fn update_user_checked(db: &Db, id: Uuid, role: &Role, quota: &Quota) -> LabResult<()> {
+    let mut tx = db.begin().await.db()?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(super::ADMIN_ROLE_GUARD_LOCK)
+        .execute(&mut *tx)
+        .await
+        .db()?;
+    let current: Option<(String, Option<time::OffsetDateTime>)> =
+        sqlx::query_as("SELECT role, disabled_at FROM users WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .db()?;
+    let Some((current_role, current_disabled_at)) = current else {
+        return Err(LabError::not_found("That user"));
+    };
+    if current_role == "admin" && *role != Role::Admin && current_disabled_at.is_none() {
+        let active_admins: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM users WHERE role = 'admin' AND disabled_at IS NULL",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .db()?;
+        if active_admins <= 1 {
+            return Err(LabError::invalid(
+                "Testlab needs at least one admin",
+                Some("Make someone else an admin first."),
+            ));
+        }
+    }
+    sqlx::query(
+        "UPDATE users SET role = $2, quota_max_vcpus = $3, quota_max_memory_mib = $4,
+                          quota_max_disk_gib = $5, quota_max_running = $6 WHERE id = $1",
+    )
+    .bind(id)
+    .bind(enc(role)?)
+    .bind(i64::from(quota.max_vcpus))
+    .bind(quota.max_memory_mib as i64)
+    .bind(quota.max_disk_gib as i64)
+    .bind(i64::from(quota.max_running))
+    .execute(&mut *tx)
+    .await
+    .db()?;
+    tx.commit().await.db()?;
+    Ok(())
+}
+
 pub async fn update_user(db: &Db, id: Uuid, role: &Role, quota: &Quota) -> LabResult<()> {
     sqlx::query(
         "UPDATE users SET role = $2, quota_max_vcpus = $3, quota_max_memory_mib = $4,

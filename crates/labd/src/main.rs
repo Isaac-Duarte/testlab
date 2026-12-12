@@ -102,17 +102,36 @@ enum Cmd {
         #[command(subcommand)]
         command: TokenCmd,
     },
-    /// Manage remote compute node credentials (e.g. Apple Silicon Mac Tart nodes).
+    /// Manage remote compute worker enrollment tokens directly against PostgreSQL.
     Node {
         #[command(subcommand)]
         command: NodeCmd,
     },
 }
 
-#[derive(Clone, Copy, clap::Subcommand)]
+#[derive(clap::Subcommand)]
 enum NodeCmd {
-    /// Generate a 256-bit remote node bearer token (`labnode_...`) and its SHA-256 digest for `labd.toml`.
-    TokenGen,
+    /// Manage one-time worker enrollment tokens (`labjoin_...`).
+    JoinToken {
+        #[command(subcommand)]
+        command: JoinTokenCmd,
+    },
+}
+
+#[derive(clap::Subcommand)]
+enum JoinTokenCmd {
+    /// Mint a one-time worker join token (`labjoin_...`) in PostgreSQL for `lab-node join --token-stdin`.
+    Create {
+        /// Optional suggested display name for the compute node (e.g. `kvm-1`, `mac-mini-1`).
+        #[arg(long)]
+        name: Option<String>,
+        /// Optional admin email recorded as creator (defaults to the earliest admin in the database).
+        #[arg(long)]
+        user: Option<String>,
+        /// Token lifetime in minutes (1..=1440, default 15).
+        #[arg(long, default_value_t = 15)]
+        ttl_minutes: u32,
+    },
 }
 
 #[derive(clap::Subcommand)]
@@ -210,14 +229,14 @@ async fn main() -> anyhow::Result<()> {
         labd::init::run_init(opts, &mut out)?;
         return Ok(());
     }
-    if let Some(Cmd::Node { command }) = args.command {
-        return run_node_cmd(command);
-    }
     let (path, explicit) = match args.config {
         Some(p) => (p, true),
         None => (PathBuf::from(DEFAULT_CONFIG_PATH), false),
     };
     let config = Config::load(&path, explicit)?;
+    if let Some(Cmd::Node { command }) = args.command {
+        return run_node_cmd(command, config).await;
+    }
     if let Some(Cmd::User { command }) = args.command {
         return run_user_cmd(command, config).await;
     }
@@ -499,7 +518,7 @@ async fn migrate_storage(
     use labd::storage::migrate::NoDomains;
     if !rustix::process::geteuid().is_root() {
         anyhow::bail!(
-            "migrate-storage must run as root (it copies files owned by labd, and changes labd.toml); stop labd, then run `sudo labctl migrate-storage ...` (add --dry-run to see the plan first)"
+            "migrate-storage must run as root (it copies files owned by labd, and changes labd.toml); stop labd, then run `sudo labd migrate-storage ...` (add --dry-run to see the plan first)"
         );
     }
     if !req.config_path.is_file() {
@@ -673,21 +692,87 @@ async fn run_token_cmd(cmd: TokenCmd, config: Config) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `labd node token-gen`: generate a 256-bit remote node bearer token and its SHA-256 digest.
-fn run_node_cmd(cmd: NodeCmd) -> anyhow::Result<()> {
+/// `labd node join-token create`: mint a one-time worker join token directly in PostgreSQL.
+async fn run_node_cmd(cmd: NodeCmd, config: Config) -> anyhow::Result<()> {
+    let db = db::open(&config.database_url)
+        .await
+        .context("can't open PostgreSQL database")?;
     let mut out = std::io::stdout();
-    match cmd {
-        NodeCmd::TokenGen => {
-            let (secret, sha256) = labd::api::nodes::generate_node_token();
+    let res = match cmd {
+        NodeCmd::JoinToken {
+            command:
+                JoinTokenCmd::Create {
+                    name,
+                    user,
+                    ttl_minutes,
+                },
+        } => {
+            if !(1..=1440).contains(&ttl_minutes) {
+                anyhow::bail!("--ttl-minutes must be between 1 and 1440 (default 15)");
+            }
+            let suggested = name.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            if let Some(n) = suggested
+                && n.len() > 64
+            {
+                anyhow::bail!("--name must be at most 64 characters");
+            }
+            let creator = if let Some(raw_email) = user {
+                let email = raw_email.trim().to_lowercase();
+                if email.is_empty() || !email.contains('@') {
+                    anyhow::bail!("--user must be an email address, e.g. admin@example.com");
+                }
+                let display = email.split('@').next().unwrap_or(&email).to_owned();
+                let (u, _) = db::upsert_user(&db, &email, &display).await?;
+                u
+            } else {
+                db::first_admin(&db).await?.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "no admin user exists yet; pass --user <admin@example.com> or complete initial setup first"
+                    )
+                })?
+            };
+            let (rec, secret) = db::create_join_token(
+                &db,
+                creator.id,
+                suggested,
+                None,
+                i64::from(ttl_minutes) * 60,
+            )
+            .await?;
+            db::audit(
+                &db,
+                Some(&creator),
+                "node.join_token.create",
+                "node_join_token",
+                Some(rec.id.to_string()),
+                serde_json::json!({
+                    "auth_method": "host_cli",
+                    "token_prefix": rec.token_prefix,
+                    "suggested_name": rec.suggested_name,
+                    "ttl_minutes": ttl_minutes,
+                }),
+            )
+            .await?;
             writeln!(
                 out,
-                "Remote node token generated (save the token on your Mac; put token_sha256 in labd.toml):"
+                "One-time worker join token created (save this secret — it will not be shown again):"
             )?;
-            writeln!(out, "  token:        {secret}")?;
-            writeln!(out, "  token_sha256: {sha256}")?;
+            writeln!(out, "  id:          {}", rec.id)?;
+            writeln!(out, "  prefix:      {}", rec.token_prefix)?;
+            if let Some(sn) = &rec.suggested_name {
+                writeln!(out, "  name:        {sn}")?;
+            }
+            writeln!(out, "  ttl_minutes: {ttl_minutes}")?;
+            writeln!(out, "  token:       {secret}")?;
+            writeln!(
+                out,
+                "\nEnroll on the worker host:\n  printf '%s\\n' '<token>' | lab-node join <controller-url> --token-stdin"
+            )?;
+            Ok(())
         }
-    }
-    Ok(())
+    };
+    db.close().await;
+    res
 }
 
 /// `labd user reset-password|reset-totp`: local host CLI account recovery.

@@ -600,6 +600,18 @@ pub async fn update_machine_meta(
 }
 
 pub async fn delete_machine(db: &Db, id: Uuid) -> LabResult<()> {
+    // Capture the machine's final name and imported flag onto its historical jobs before deletion
+    // so renamed machines keep accurate post-delete metadata for API-token isolation checks.
+    sqlx::query(
+        "UPDATE jobs j
+         SET machine_name = m.name, machine_imported = m.imported
+         FROM machines m
+         WHERE j.machine_id = $1 AND m.id = $1",
+    )
+    .bind(id)
+    .execute(db)
+    .await
+    .db()?;
     sqlx::query("DELETE FROM machines WHERE id = $1")
         .bind(id)
         .execute(db)

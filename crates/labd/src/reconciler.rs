@@ -308,7 +308,7 @@ async fn forget(st: &AppState, m: &Machine) -> LabResult<()> {
         serde_json::json!({ "backend_ref": m.backend_ref, "name": m.name, "owner": m.owner_login }),
     )
     .await?;
-    st.events.send(Event::MachineDeleted { id: m.id });
+    st.events.send_machine_deleted(m);
     Ok(())
 }
 
@@ -328,7 +328,7 @@ async fn handle_missing(st: &AppState, m: &Machine) -> LabResult<bool> {
             db::delete_machine(&st.db, m.id).await?;
             crate::netcond::forget(st, m).await;
             st.images.release(guest.as_ref()).await;
-            st.events.send(Event::MachineDeleted { id: m.id });
+            st.events.send_machine_deleted(m);
             Ok(true)
         }
         // A create that never produced a backend machine.

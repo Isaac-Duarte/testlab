@@ -29,16 +29,42 @@ impl LocalFsArtifactStore {
         Self { data_dir, storage }
     }
 
+    fn namespace_root(&self, ns: &str) -> Option<(StorageKind, PathBuf)> {
+        match ns {
+            "goldens" => Some((
+                StorageKind::Data,
+                self.data_dir.join("images").join("golden"),
+            )),
+            "library" => Some((
+                StorageKind::Library,
+                self.storage.path(StorageKind::Library).to_path_buf(),
+            )),
+            "archives" => Some((
+                StorageKind::Archive,
+                self.storage.path(StorageKind::Archive).join("archives"),
+            )),
+            "packs" => Some((
+                StorageKind::Data,
+                self.data_dir.join("packs").join("artifacts"),
+            )),
+            _ => None,
+        }
+    }
+
     /// Resolve a logical object key to its `(StorageKind, PathBuf)` strictly within canonical
-    /// controller directories (rejecting traversal and unknown prefixes).
+    /// controller directories (rejecting traversal, empty relative paths, and unknown prefixes).
     pub fn resolve_key(&self, key: &str) -> LabResult<(StorageKind, PathBuf)> {
         let trimmed = key.trim().trim_start_matches('/');
         let rel = Path::new(trimmed);
         if trimmed.is_empty()
+            || trimmed.split('/').any(|seg| seg == "." || seg == "..")
             || rel.components().any(|c| {
                 matches!(
                     c,
-                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                    Component::CurDir
+                        | Component::ParentDir
+                        | Component::RootDir
+                        | Component::Prefix(_)
                 )
             })
         {
@@ -48,35 +74,26 @@ impl LocalFsArtifactStore {
             ));
         }
 
-        if let Some(rest) = trimmed.strip_prefix("goldens/") {
-            Ok((
-                StorageKind::Data,
-                self.data_dir.join("images").join("golden").join(rest),
-            ))
-        } else if let Some(rest) = trimmed.strip_prefix("library/") {
-            Ok((
-                StorageKind::Library,
-                self.storage.path(StorageKind::Library).join(rest),
-            ))
-        } else if let Some(rest) = trimmed.strip_prefix("archives/") {
-            Ok((
-                StorageKind::Archive,
-                self.storage
-                    .path(StorageKind::Archive)
-                    .join("archives")
-                    .join(rest),
-            ))
-        } else if let Some(rest) = trimmed.strip_prefix("packs/") {
-            Ok((
-                StorageKind::Data,
-                self.data_dir.join("packs").join("artifacts").join(rest),
-            ))
-        } else {
-            Err(LabError::invalid(
+        let Some((ns, rest)) = trimmed.split_once('/') else {
+            return Err(LabError::invalid(
                 format!("Unknown artifact key namespace in {key:?}"),
                 None,
-            ))
+            ));
+        };
+        let Some((kind, root)) = self.namespace_root(ns) else {
+            return Err(LabError::invalid(
+                format!("Unknown artifact key namespace in {key:?}"),
+                None,
+            ));
+        };
+        let rest_trimmed = rest.trim_matches('/');
+        if rest_trimmed.is_empty() {
+            return Err(LabError::invalid(
+                format!("Artifact object key {key:?} must include a relative path"),
+                None,
+            ));
         }
+        Ok((kind, root.join(rest_trimmed)))
     }
 
     /// Per-target `.staging` directory paths for startup orphan `.part` sweeping.
@@ -162,28 +179,15 @@ impl ArtifactStore for LocalFsArtifactStore {
     async fn list(&self, prefix: &str) -> LabResult<Vec<ArtifactMeta>> {
         let trimmed = prefix.trim().trim_start_matches('/').trim_end_matches('/');
         let roots: Vec<(String, StorageKind, PathBuf)> = if trimmed.is_empty() {
-            vec![
-                (
-                    "goldens".into(),
-                    StorageKind::Data,
-                    self.data_dir.join("images").join("golden"),
-                ),
-                (
-                    "library".into(),
-                    StorageKind::Library,
-                    self.storage.path(StorageKind::Library).to_path_buf(),
-                ),
-                (
-                    "archives".into(),
-                    StorageKind::Archive,
-                    self.storage.path(StorageKind::Archive).join("archives"),
-                ),
-                (
-                    "packs".into(),
-                    StorageKind::Data,
-                    self.data_dir.join("packs").join("artifacts"),
-                ),
-            ]
+            ["goldens", "library", "archives", "packs"]
+                .into_iter()
+                .filter_map(|ns| {
+                    let (kind, path) = self.namespace_root(ns)?;
+                    Some((ns.to_owned(), kind, path))
+                })
+                .collect()
+        } else if let Some((kind, path)) = self.namespace_root(trimmed) {
+            vec![(trimmed.to_owned(), kind, path)]
         } else {
             let (kind, path) = self.resolve_key(trimmed)?;
             vec![(trimmed.to_owned(), kind, path)]
@@ -191,10 +195,19 @@ impl ArtifactStore for LocalFsArtifactStore {
 
         let mut out = Vec::new();
         for (base_key, kind, root_dir) in roots {
-            if self.storage.status(kind).usable.is_err() || !root_dir.is_dir() {
+            if self.storage.status(kind).usable.is_err() {
                 continue;
             }
-            collect_files_recursive(&root_dir, &root_dir, &base_key, &mut out);
+            if root_dir.is_dir() {
+                collect_files_recursive(&root_dir, &root_dir, &base_key, &mut out);
+            } else if root_dir.is_file()
+                && let Ok(meta) = std::fs::symlink_metadata(&root_dir)
+            {
+                out.push(ArtifactMeta {
+                    key: base_key,
+                    size_bytes: meta.len(),
+                });
+            }
         }
         out.sort_by(|a, b| a.key.cmp(&b.key));
         Ok(out)
@@ -407,5 +420,80 @@ fn collect_files_recursive(root: &Path, dir: &Path, base_key: &str, out: &mut Ve
                 size_bytes: meta.len(),
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    fn test_store() -> (tempfile::TempDir, LocalFsArtifactStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            data_dir: dir.path().to_path_buf(),
+            ..Config::default()
+        };
+        let storage = Arc::new(Storage::new(&cfg, Arc::new(crate::storage::fs::RealFs)));
+        let store = LocalFsArtifactStore::new(cfg.data_dir, storage);
+        (dir, store)
+    }
+
+    #[test]
+    fn resolve_key_rejects_empty_relative_path_and_traversal() {
+        let (_dir, store) = test_store();
+        for bad in [
+            "",
+            "goldens",
+            "goldens/",
+            "goldens///",
+            "library/",
+            "archives/",
+            "packs/",
+            "goldens/.",
+            "goldens/./a",
+            "goldens/../escape",
+            "unknown/file.bin",
+        ] {
+            assert!(
+                store.resolve_key(bad).is_err(),
+                "expected resolve_key({bad:?}) to fail"
+            );
+        }
+
+        let (kind, path) = store.resolve_key("goldens/sha256/abc.qcow2").unwrap();
+        assert_eq!(kind, StorageKind::Data);
+        assert!(path.ends_with("images/golden/sha256/abc.qcow2"));
+    }
+
+    #[tokio::test]
+    async fn list_supports_empty_namespace_roots_and_nested_prefixes() {
+        let (dir, store) = test_store();
+        let golden_dir = dir.path().join("images/golden/sha256");
+        let pack_dir = dir.path().join("packs/artifacts");
+        std::fs::create_dir_all(&golden_dir).unwrap();
+        std::fs::create_dir_all(&pack_dir).unwrap();
+        std::fs::write(golden_dir.join("aaa.qcow2"), b"golden-bytes").unwrap();
+        std::fs::write(pack_dir.join("bbb"), b"pack-bytes").unwrap();
+
+        let all = store.list("").await.unwrap();
+        let all_keys: Vec<&str> = all.iter().map(|m| m.key.as_str()).collect();
+        assert_eq!(all_keys, vec!["goldens/sha256/aaa.qcow2", "packs/bbb"]);
+
+        for prefix in ["goldens", "goldens/", "goldens/sha256", "goldens/sha256/"] {
+            let listed = store.list(prefix).await.unwrap();
+            let keys: Vec<&str> = listed.iter().map(|m| m.key.as_str()).collect();
+            assert_eq!(keys, vec!["goldens/sha256/aaa.qcow2"], "prefix={prefix:?}");
+        }
+
+        let packs = store.list("packs/").await.unwrap();
+        let pack_keys: Vec<&str> = packs.iter().map(|m| m.key.as_str()).collect();
+        assert_eq!(pack_keys, vec!["packs/bbb"]);
+
+        let empty_lib = store.list("library/").await.unwrap();
+        assert!(empty_lib.is_empty());
+
+        let err = store.list("bogus/").await;
+        assert!(err.is_err());
     }
 }

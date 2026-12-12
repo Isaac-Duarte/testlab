@@ -1217,7 +1217,7 @@ pub fn validate_pack_ready_for_create(
     profile: Option<&PackProfile>,
     os: OsFamily,
     options: &BTreeMap<String, serde_json::Value>,
-    has_artifact_on_disk: bool,
+    has_artifact: bool,
 ) -> LabResult<PackMode> {
     let manifest = &pack.manifest;
     let Some(os_spec) = manifest.os.get(os) else {
@@ -1257,7 +1257,7 @@ pub fn validate_pack_ready_for_create(
                     None,
                 ));
             }
-            lab_core::ArtifactSource::Upload if !has_artifact_on_disk => {
+            lab_core::ArtifactSource::Upload if !has_artifact => {
                 return Err(LabError::invalid(
                     format!(
                         "pack '{}' requires an uploaded artifact for {}",
@@ -1267,7 +1267,7 @@ pub fn validate_pack_ready_for_create(
                     Some("Upload the installer artifact before creating machines with this pack."),
                 ));
             }
-            lab_core::ArtifactSource::Download if url.is_none() && !has_artifact_on_disk => {
+            lab_core::ArtifactSource::Download if url.is_none() && !has_artifact => {
                 return Err(LabError::invalid(
                     format!(
                         "pack '{}' has no download URL configured for {}",

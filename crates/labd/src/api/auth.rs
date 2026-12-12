@@ -793,9 +793,16 @@ pub async fn change_password(
     State(st): State<AppState>,
     user: CurrentUser,
     body: Bytes,
-) -> AppResult<StatusCode> {
+) -> AppResult<Response> {
     user.require_human_session()?;
     require_local_auth_enabled(&st)?;
+    let account_key = user.0.login.trim().to_lowercase();
+    if let Some(retry) = st.ratelimit.login_account.is_limited(&account_key) {
+        return Ok(rate_limited_response(
+            retry,
+            "Too many failed password attempts for this account",
+        ));
+    }
     let req: ChangePasswordRequest = parse_body_no_echo(&body)?;
     validate_password(&req.new_password)?;
 
@@ -810,6 +817,7 @@ pub async fn change_password(
         .into());
     };
     if !verify_password(req.current_password, existing_hash).await? {
+        let _ = st.ratelimit.login_account.check(&account_key);
         return Err(LabError::unauthenticated("Current password is incorrect").into());
     }
 
@@ -829,7 +837,7 @@ pub async fn change_password(
         user.audit_detail(serde_json::json!({ "login": user.0.login })),
     )
     .await?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 /// Start TOTP 2FA enrollment: returns a fresh Base32 secret and `otpauth://` URI for client-side
@@ -892,8 +900,7 @@ pub async fn totp_confirm(
 
     let sealed = seal_totp_secret(&st.secrets, user.0.id, &secret_b32)?;
     let (recovery_codes, recovery_hashes) = generate_recovery_codes();
-    db::set_user_totp_secret(&st.db, user.0.id, &sealed, step).await?;
-    db::replace_recovery_codes(&st.db, user.0.id, &recovery_hashes).await?;
+    db::enable_user_totp_tx(&st.db, user.0.id, &sealed, step, &recovery_hashes).await?;
     st.local_auth.clear_pending_totp(user.0.id);
 
     let keep = user.session_id();
@@ -922,9 +929,22 @@ pub async fn totp_disable(
     State(st): State<AppState>,
     user: CurrentUser,
     body: Bytes,
-) -> AppResult<StatusCode> {
+) -> AppResult<Response> {
     user.require_human_session()?;
     require_local_auth_enabled(&st)?;
+    let account_key = user.0.login.trim().to_lowercase();
+    if let Some(retry) = st.ratelimit.login_account.is_limited(&account_key) {
+        return Ok(rate_limited_response(
+            retry,
+            "Too many failed password attempts for this account",
+        ));
+    }
+    if let Some(retry) = st.ratelimit.totp_account.is_limited(&account_key) {
+        return Ok(rate_limited_response(
+            retry,
+            "Too many failed 2FA attempts for this account",
+        ));
+    }
     let req: TotpDisableRequest = parse_body_no_echo(&body)?;
     let record = db::get_user_auth_record(&st.db, user.0.id)
         .await?
@@ -936,6 +956,7 @@ pub async fn totp_disable(
         return Err(LabError::invalid("TOTP 2FA is not enabled on this account", None).into());
     };
     if !verify_password(req.password, pw_hash).await? {
+        let _ = st.ratelimit.login_account.check(&account_key);
         return Err(LabError::unauthenticated("Password is incorrect").into());
     }
     let secret_b32 = open_totp_secret(&st.secrets, user.0.id, sealed_secret)?;
@@ -947,6 +968,7 @@ pub async fn totp_disable(
         db::consume_recovery_code(&st.db, user.0.id, &rec_hash).await?
     };
     if !totp_ok {
+        let _ = st.ratelimit.totp_account.check(&account_key);
         return Err(LabError::unauthenticated("Invalid or already-used 2FA code").into());
     }
 
@@ -965,7 +987,7 @@ pub async fn totp_disable(
         user.audit_detail(serde_json::json!({ "login": user.0.login })),
     )
     .await?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 // ===========================================================================
@@ -1134,19 +1156,7 @@ async fn apply_user_disabled(
     let record = db::get_user_auth_record(&st.db, target_id)
         .await?
         .ok_or_else(|| LabError::not_found("That user"))?;
-    if disabled
-        && record.user.role == Role::Admin
-        && record.disabled_at.is_none()
-        && db::count_active_admins(&st.db).await? <= 1
-    {
-        return Err(LabError::invalid(
-            "Testlab needs at least one active admin",
-            Some("Promote another user to admin before disabling this account."),
-        )
-        .into());
-    }
-
-    let disabled_at = db::set_user_disabled(&st.db, target_id, disabled).await?;
+    let disabled_at = db::set_user_disabled_checked(&st.db, target_id, disabled).await?;
     if disabled {
         let sessions_revoked = db::revoke_sessions_for_user(&st.db, target_id).await?;
         let tokens_revoked = db::revoke_all_api_tokens_for_user(&st.db, target_id).await?;

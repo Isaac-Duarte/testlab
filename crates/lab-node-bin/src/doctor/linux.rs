@@ -1,5 +1,5 @@
-//! Linux KVM/libvirt worker preflight checks (`/dev/kvm`, libvirt, `qemu-img`, `swtpm`, OVMF,
-//! `virbr0`, `DOCKER-USER`, disk space, hibernate save-space, memory).
+//! Linux KVM/libvirt worker preflight checks (`/dev/kvm`, libvirt, `qemu-img`, `xorriso`,
+//! `swtpm`, OVMF, `virbr0`, `DOCKER-USER`, disk space, hibernate save-space, memory).
 
 use std::path::{Path, PathBuf};
 
@@ -66,6 +66,7 @@ pub struct LinuxFacts {
     pub kvm: DevAccess,
     pub virsh_version: Cmd,
     pub qemu_img: Option<PathBuf>,
+    pub xorriso: Option<PathBuf>,
     pub swtpm: Option<PathBuf>,
     pub swtpm_ldd: Cmd,
     pub ovmf: SecureBootVars,
@@ -99,6 +100,7 @@ pub async fn probe(data_dir: &Path) -> LinuxFacts {
 
     let virsh = which::which("virsh").ok();
     let qemu_img = which::which("qemu-img").ok();
+    let xorriso = which::which("xorriso").ok();
     let swtpm = which::which("swtpm").ok();
     let docker_bin = which::which("docker").ok();
 
@@ -169,6 +171,7 @@ pub async fn probe(data_dir: &Path) -> LinuxFacts {
         kvm,
         virsh_version,
         qemu_img,
+        xorriso,
         swtpm,
         swtpm_ldd,
         ovmf,
@@ -220,6 +223,7 @@ pub fn evaluate(f: &LinuxFacts) -> Vec<CheckResult> {
         check_kvm(f),
         lv,
         check_qemu_img(f),
+        check_xorriso(f),
         check_swtpm(f),
         check_ovmf(f),
         check_virbr0(f, lv_ok),
@@ -359,6 +363,20 @@ fn check_qemu_img(f: &LinuxFacts) -> CheckResult {
             T,
             "qemu-img is missing (required for qcow2 linked clones and snapshots).",
             pkg_install(f.distro, "qemu-img", "qemu-utils", "qemu-img"),
+        ),
+    }
+}
+
+fn check_xorriso(f: &LinuxFacts) -> CheckResult {
+    const ID: &str = "xorriso";
+    const T: &str = "xorriso";
+    match &f.xorriso {
+        Some(p) => pass(ID, T, format!("xorriso found at {}.", p.display())),
+        None => fail(
+            ID,
+            T,
+            "xorriso is missing (required to build unattended-install and cloud-init seed ISOs).",
+            pkg_install(f.distro, "xorriso", "xorriso", "xorriso"),
         ),
     }
 }
@@ -688,6 +706,7 @@ mod tests {
                 "Using library: libvirt 10.0.0\nRunning hypervisor: QEMU 8.2.0\n",
             ),
             qemu_img: Some(PathBuf::from("/usr/bin/qemu-img")),
+            xorriso: Some(PathBuf::from("/usr/bin/xorriso")),
             swtpm: Some(PathBuf::from("/usr/bin/swtpm")),
             swtpm_ldd: Cmd::ok("\tlibtpms.so.0 => /usr/lib/libtpms.so.0\n"),
             ovmf: SecureBootVars::Distro(PathBuf::from("/usr/share/OVMF/OVMF_VARS_4M.ms.fd")),
@@ -724,6 +743,7 @@ mod tests {
         assert!(results.iter().any(|r| r.id == "kvm"));
         assert!(results.iter().any(|r| r.id == "libvirt"));
         assert!(results.iter().any(|r| r.id == "qemu-img"));
+        assert!(results.iter().any(|r| r.id == "xorriso"));
         assert!(results.iter().any(|r| r.id == "swtpm"));
         assert!(results.iter().any(|r| r.id == "ovmf"));
         assert!(results.iter().any(|r| r.id == "libvirt-network"));
@@ -817,5 +837,26 @@ mod tests {
             results.iter().find(|r| r.id == "memory").unwrap().status,
             Status::Pass
         );
+    }
+
+    #[test]
+    fn missing_xorriso_fails_with_distro_install_fix() {
+        for (distro, expected_cmd) in [
+            (Distro::Arch, "sudo pacman -S --needed xorriso"),
+            (Distro::Debian, "sudo apt-get install -y xorriso"),
+            (Distro::Fedora, "sudo dnf install -y xorriso"),
+            (Distro::Other, "Install packages: xorriso (or xorriso)"),
+        ] {
+            let mut f = healthy_facts();
+            f.distro = distro;
+            f.xorriso = None;
+
+            let results = evaluate(&f);
+            assert_eq!(lab_core::doctor::report::exit_code(&results), 2);
+            let check = results.iter().find(|r| r.id == "xorriso").unwrap();
+            assert_eq!(check.status, Status::Fail);
+            assert!(check.detail.contains("seed ISOs"), "{}", check.detail);
+            assert_eq!(check.fix.as_deref(), Some(expected_cmd));
+        }
     }
 }

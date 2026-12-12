@@ -25,7 +25,8 @@ use lab_node_proto::protocol::SeedSpec;
 
 /// Actionable hint when `xorriso` is missing on a Linux KVM worker host.
 pub const XORRISO_HINT: &str = "Install xorriso on the worker node (Arch: `sudo pacman -S xorriso`, \
-    Debian/Ubuntu: `sudo apt install xorriso`), then try again.";
+    Debian/Ubuntu: `sudo apt install xorriso`, Fedora: `sudo dnf install xorriso`), then try again. \
+    `lab-node doctor` checks for it.";
 
 /// Maximum combined payload bytes allowed in a single [`SeedSpec`] (16 MiB).
 pub const MAX_SEED_TOTAL_BYTES: usize = 16 * 1024 * 1024;

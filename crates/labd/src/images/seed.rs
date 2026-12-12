@@ -31,7 +31,8 @@ pub const LINUX_SETUP_DONE: &str = "/var/lib/testlab-setup.done";
 pub const GUEST_USER: &str = "labadmin";
 
 pub const XORRISO_HINT: &str = "Install xorriso on the host (Arch: `sudo pacman -S xorriso`, \
-    Debian/Ubuntu: `sudo apt install xorriso`), then try again. `labctl doctor` checks for it.";
+    Debian/Ubuntu: `sudo apt install xorriso`, Fedora: `sudo dnf install xorriso`), then try again. \
+    `lab-node doctor` checks for it.";
 
 /// Escape for XML text.
 pub fn xml_esc(s: &str) -> String {

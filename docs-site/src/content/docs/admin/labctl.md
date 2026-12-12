@@ -13,7 +13,7 @@ labctl doctor
 labctl --json doctor
 
 # Compute worker checks (run on each Linux KVM or macOS Tart worker host):
-sudo lab-node doctor   # Linux KVM: /dev/kvm, libvirt, swtpm, OVMF, DOCKER-USER, save space
+sudo lab-node doctor   # Linux KVM: /dev/kvm, libvirt, qemu-img, xorriso, swtpm, OVMF, DOCKER-USER, save space
 lab-node doctor        # macOS Tart: Apple Silicon, tart binary, APFS space, sleep settings
 ```
 

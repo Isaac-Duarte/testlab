@@ -27,6 +27,11 @@ pub(crate) const NO_SESSION_MARKER: &str = "TESTLAB_NO_SESSION";
 /// Sentinel prefix framing the structured JSON result printed by the Windows interactive wrapper.
 pub(crate) const WIN_IX_RESULT_PREFIX: &str = "TESTLAB_IX_JSON:";
 
+/// Opt-in Windows user-session named-pipe name (`\\.\pipe\testlab-interactive`) used when a
+/// generic reusable interactive helper is running in the guest, falling back to a transient
+/// Scheduled Task when absent (ADR-0008).
+pub(crate) const WIN_INTERACTIVE_PIPE_NAME: &str = "testlab-interactive";
+
 /// PowerShell prelude injected before user commands to suppress verbose `CategoryInfo` formatting
 /// and prevent native command stderr from terminating scripts under PowerShell 7+.
 pub(crate) const POWERSHELL_CLEAN_PRELUDE: &str =
@@ -360,6 +365,38 @@ if (-not $hasActive) {{
     Write-Output '{NO_SESSION_MARKER}'
     exit {NO_SESSION_EXIT_CODE}
 }}
+
+# Fast path: if an opt-in user-session named-pipe helper (\\.\pipe\{WIN_INTERACTIVE_PIPE_NAME})
+# is listening inside the guest, dispatch through it to avoid Scheduled Task spawn latency.
+# Any connection or protocol error falls through transparently to the transient Scheduled Task.
+try {{
+    $pipe = New-Object System.IO.Pipes.NamedPipeClientStream('.', '{WIN_INTERACTIVE_PIPE_NAME}', [System.IO.Pipes.PipeDirection]::InOut)
+    try {{
+        $pipe.Connect(150)
+        $utf8 = [Text.UTF8Encoding]::new($false)
+        $writer = New-Object System.IO.StreamWriter($pipe, $utf8, 4096, $true)
+        $writer.AutoFlush = $true
+        $reader = New-Object System.IO.StreamReader($pipe, $utf8, $false, 4096, $true)
+        $pipeReq = [ordered]@{{
+            run_id = '{run_id}'
+            user = $user
+            kind = '{payload_ext}'
+            payload_b64 = '{payload_b64}'
+            timeout_secs = {timeout_secs}
+        }} | ConvertTo-Json -Compress
+        $writer.WriteLine($pipeReq)
+        $pipeLine = $reader.ReadLine()
+        if (-not [string]::IsNullOrWhiteSpace($pipeLine)) {{
+            $parsedPipe = $pipeLine | ConvertFrom-Json
+            if ($null -ne $parsedPipe.exit_code -and $null -ne $parsedPipe.timed_out) {{
+                Write-Output ('{WIN_IX_RESULT_PREFIX}' + $pipeLine.Trim())
+                exit 0
+            }}
+        }}
+    }} finally {{
+        $pipe.Dispose()
+    }}
+}} catch {{}}
 
 try {{
     [IO.File]::WriteAllBytes($payloadPath, [Convert]::FromBase64String('{payload_b64}'))
@@ -769,6 +806,7 @@ At line:1 char:1\n\
         );
         // Raw command must never be interpolated directly into the outer script.
         assert!(!win.contains("$(whoami)"));
+        assert!(win.contains("NamedPipeClientStream('.', 'testlab-interactive'"));
         assert!(win.contains(
             "New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest"
         ));

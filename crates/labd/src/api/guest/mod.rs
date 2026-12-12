@@ -1,37 +1,50 @@
 //! Thin HTTP handlers for direct guest-interaction endpoints:
 //!
 //! - `POST /api/machines/{id}/exec` — run a command inside the guest via the guest agent.
-//! - `GET /api/machines/{id}/screenshot` — capture the guest's graphical display as PNG.
+//! - `GET  /api/machines/{id}/screenshot` — capture the guest's graphical display as lossless PNG/WebP.
 //! - `POST /api/machines/{id}/files/push` — write a base64-encoded file into the guest.
 //! - `POST /api/machines/{id}/files/pull` — read a file from the guest as base64.
 //! - `POST /api/machines/{id}/unlock` — unlock or sign into the console desktop server-side.
 //! - `POST /api/machines/{id}/keys` — send keyboard chords / text to the virtual keyboard.
-//! - `POST /api/machines/{id}/mouse` — send virtual pointer actions in framebuffer pixels.
+//! - `POST /api/machines/{id}/mouse` — send virtual pointer actions in framebuffer pixels or by ref.
+//! - `POST /api/machines/{id}/release-inputs` — release all held virtual keys/modifiers/buttons.
 //! - `POST /api/machines/{id}/wait-guest` — wait for QEMU guest-agent `guest-ping` readiness.
-//! - `POST /api/machines/{id}/ui-tree` — inspect active desktop windows & UI elements.
+//! - `POST /api/machines/{id}/ui-tree` — inspect active desktop windows & UI elements (JSON/YAML).
+//! - `POST /api/machines/{id}/focus-window` — focus and raise a matching desktop window.
+//! - `POST /api/machines/{id}/act` — execute batched input steps with optional settle & screenshot.
+//! - `POST /api/machines/{id}/wait-for` — wait for visual, UI, port, or process conditions.
 //! - `POST /api/machines/{id}/clipboard` — read or write the active desktop clipboard.
 //!
 //! Access control, validation, interactive desktop orchestration, and audit logging live in
 //! [`crate::services::guest`].
 
+pub mod act;
+pub mod input;
+pub mod screenshot;
+pub mod ui_tree;
+
+use axum::Router;
 use axum::extract::State;
-use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
-use axum::response::IntoResponse;
+use axum::http::StatusCode;
+use axum::routing::{get, post};
 use lab_core::{
     ClipboardRequest, ClipboardResponse, GuestExecRequest, GuestExecResponse, GuestPullFileRequest,
-    GuestPullFileResponse, GuestPushFileRequest, LabError, MouseRequest, MouseResponse,
-    SendKeysRequest, SendKeysResponse, UiTreeRequest, UiTreeResponse, UnlockGuestResponse,
-    WaitGuestRequest, WaitGuestResponse,
+    GuestPullFileResponse, GuestPushFileRequest, LabError, UnlockGuestResponse, WaitGuestRequest,
+    WaitGuestResponse,
 };
-use serde::Deserialize;
-use utoipa::IntoParams;
 use uuid::Uuid;
 
 use crate::auth::CurrentUser;
-use crate::error::{ApiJson, ApiPath, ApiQuery, AppResult};
-use crate::screenshot::CropRegion;
+use crate::error::{ApiJson, ApiPath, AppResult};
 use crate::services::guest as svc;
 use crate::state::AppState;
+
+pub use act::{__path_act, __path_wait_for, act, wait_for};
+pub use input::{
+    __path_mouse, __path_release_inputs, __path_send_keys, mouse, release_inputs, send_keys,
+};
+pub use screenshot::{__path_screenshot, screenshot};
+pub use ui_tree::{__path_focus_window, __path_ui_tree, focus_window, ui_tree};
 
 pub(crate) use svc::PUSH_BODY_LIMIT_BYTES;
 #[cfg(test)]
@@ -39,6 +52,28 @@ pub(crate) use svc::{
     CLIPBOARD_B64_PREFIX, MAX_CLIPBOARD_BYTES, MAX_EXEC_OUTPUT_BYTES, MAX_FILE_BYTES,
     UITREE_JSON_PREFIX,
 };
+
+/// Mount all guest-interaction routes under `/api`.
+pub(crate) fn router() -> Router<AppState> {
+    Router::new()
+        .route("/machines/{id}/exec", post(exec_command))
+        .route("/machines/{id}/screenshot", get(screenshot))
+        .route(
+            "/machines/{id}/files/push",
+            post(push_file).layer(axum::extract::DefaultBodyLimit::max(PUSH_BODY_LIMIT_BYTES)),
+        )
+        .route("/machines/{id}/files/pull", post(pull_file))
+        .route("/machines/{id}/unlock", post(unlock))
+        .route("/machines/{id}/keys", post(send_keys))
+        .route("/machines/{id}/mouse", post(mouse))
+        .route("/machines/{id}/release-inputs", post(release_inputs))
+        .route("/machines/{id}/wait-guest", post(wait_guest))
+        .route("/machines/{id}/ui-tree", post(ui_tree))
+        .route("/machines/{id}/focus-window", post(focus_window))
+        .route("/machines/{id}/act", post(act))
+        .route("/machines/{id}/wait-for", post(wait_for))
+        .route("/machines/{id}/clipboard", post(clipboard))
+}
 
 /// Run a command inside a running machine via the guest agent.
 #[utoipa::path(
@@ -62,85 +97,6 @@ pub async fn exec_command(
     ApiJson(req): ApiJson<GuestExecRequest>,
 ) -> AppResult<ApiJson<GuestExecResponse>> {
     Ok(ApiJson(svc::exec_command(&st, &user, id, &req).await?))
-}
-
-/// Optional query parameters for `GET /api/machines/{id}/screenshot`.
-#[derive(Debug, Default, Deserialize, IntoParams)]
-pub struct ScreenshotQuery {
-    /// When `true`, overlay 50px/100px alignment grid lines and full-screen pixel labels.
-    #[serde(default)]
-    pub grid: Option<bool>,
-    /// Crop origin X in full-screen pixels (must be paired with `y`, `w`, and `h`).
-    #[serde(default)]
-    pub x: Option<u32>,
-    /// Crop origin Y in full-screen pixels (must be paired with `x`, `w`, and `h`).
-    #[serde(default)]
-    pub y: Option<u32>,
-    /// Crop width in pixels (must be > 0 and paired with `x`, `y`, and `h`).
-    #[serde(default)]
-    pub w: Option<u32>,
-    /// Crop height in pixels (must be > 0 and paired with `x`, `y`, and `w`).
-    #[serde(default)]
-    pub h: Option<u32>,
-}
-
-/// Capture a PNG screenshot of a running machine's graphical display, with optional cropping and
-/// full-screen coordinate grid overlay.
-#[utoipa::path(
-    get,
-    path = "/api/machines/{id}/screenshot",
-    tag = "machines",
-    params(
-        ("id" = Uuid, Path, description = "Machine id"),
-        ScreenshotQuery,
-    ),
-    responses(
-        (status = 200, content_type = "image/png", body = Vec<u8>),
-        (status = 400, body = lab_core::ApiError, description = "Invalid or out-of-bounds crop parameters"),
-        (status = 403, body = lab_core::ApiError, description = "Not owner/admin/shared, or imported machine"),
-        (status = 404, body = lab_core::ApiError, description = "Machine not found"),
-        (status = 409, body = lab_core::ApiError, description = "Machine is archived or not running"),
-    )
-)]
-pub async fn screenshot(
-    State(st): State<AppState>,
-    user: CurrentUser,
-    ApiPath(id): ApiPath<Uuid>,
-    ApiQuery(q): ApiQuery<ScreenshotQuery>,
-) -> AppResult<impl IntoResponse> {
-    let crop = match (q.x, q.y, q.w, q.h) {
-        (None, None, None, None) => None,
-        (Some(x), Some(y), Some(w), Some(h)) => Some(CropRegion { x, y, w, h }),
-        _ => {
-            return Err(LabError::invalid(
-                "Crop requires all four query parameters: x, y, w, and h",
-                Some("Provide x, y, w, and h together (e.g. ?x=100&y=100&w=400&h=300), or omit all four."),
-            )
-            .into());
-        }
-    };
-    let grid = q.grid.unwrap_or(false);
-    let processed = svc::capture_screenshot(&st, &user, id, crop, grid).await?;
-
-    let mut headers = HeaderMap::new();
-    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    if processed.width > 0 && processed.height > 0 {
-        for (name, val) in [
-            ("x-image-width", processed.width),
-            ("x-image-height", processed.height),
-            ("x-full-width", processed.full_width),
-            ("x-full-height", processed.full_height),
-            ("x-crop-x", processed.crop_x),
-            ("x-crop-y", processed.crop_y),
-        ] {
-            if let Ok(hv) = HeaderValue::from_str(&val.to_string()) {
-                headers.insert(HeaderName::from_static(name), hv);
-            }
-        }
-    }
-
-    Ok((StatusCode::OK, headers, processed.png))
 }
 
 /// Write a base64-encoded file into a running machine via the guest agent (max 16 MiB decoded).
@@ -215,55 +171,6 @@ pub async fn unlock(
     Ok(ApiJson(svc::unlock(&st, &user, id).await?))
 }
 
-/// Send named keyboard chords and/or printable ASCII text to a running machine's virtual keyboard.
-#[utoipa::path(
-    post,
-    path = "/api/machines/{id}/keys",
-    tag = "machines",
-    params(("id" = Uuid, Path, description = "Machine id")),
-    request_body = SendKeysRequest,
-    responses(
-        (status = 200, body = SendKeysResponse),
-        (status = 400, body = lab_core::ApiError, description = "Empty input, unknown key name, unsupported text char, or limit exceeded"),
-        (status = 403, body = lab_core::ApiError, description = "Not owner/admin/shared, or imported machine"),
-        (status = 404, body = lab_core::ApiError, description = "Machine not found"),
-        (status = 409, body = lab_core::ApiError, description = "Machine is archived or not running"),
-    )
-)]
-pub async fn send_keys(
-    State(st): State<AppState>,
-    user: CurrentUser,
-    ApiPath(id): ApiPath<Uuid>,
-    ApiJson(req): ApiJson<SendKeysRequest>,
-) -> AppResult<ApiJson<SendKeysResponse>> {
-    Ok(ApiJson(svc::send_keys(&st, &user, id, &req).await?))
-}
-
-/// Send virtual pointer actions (click, double-click, right/middle-click, move, drag, scroll)
-/// in framebuffer pixel coordinates to a running machine's console.
-#[utoipa::path(
-    post,
-    path = "/api/machines/{id}/mouse",
-    tag = "machines",
-    params(("id" = Uuid, Path, description = "Machine id")),
-    request_body = MouseRequest,
-    responses(
-        (status = 200, body = MouseResponse),
-        (status = 400, body = lab_core::ApiError, description = "Invalid coordinates, screen dimensions, drag target, or scroll_delta"),
-        (status = 403, body = lab_core::ApiError, description = "Not owner/admin/shared, or imported machine"),
-        (status = 404, body = lab_core::ApiError, description = "Machine not found"),
-        (status = 409, body = lab_core::ApiError, description = "Machine is archived or not running"),
-    )
-)]
-pub async fn mouse(
-    State(st): State<AppState>,
-    user: CurrentUser,
-    ApiPath(id): ApiPath<Uuid>,
-    ApiJson(req): ApiJson<MouseRequest>,
-) -> AppResult<ApiJson<MouseResponse>> {
-    Ok(ApiJson(svc::mouse(&st, &user, id, &req).await?))
-}
-
 /// Wait until a running machine's QEMU guest agent answers `guest-ping`.
 #[utoipa::path(
     post,
@@ -296,40 +203,6 @@ pub async fn wait_guest(
         })?
     };
     Ok(ApiJson(svc::wait_guest(&st, &user, id, &req).await?))
-}
-
-/// Inspect visible desktop windows and interactive UI elements inside the active guest desktop.
-#[utoipa::path(
-    post,
-    path = "/api/machines/{id}/ui-tree",
-    tag = "machines",
-    params(("id" = Uuid, Path, description = "Machine id")),
-    request_body(content = Option<UiTreeRequest>, description = "Optional window filter and traversal limits"),
-    responses(
-        (status = 200, body = UiTreeResponse),
-        (status = 400, body = lab_core::ApiError, description = "Invalid window filter"),
-        (status = 403, body = lab_core::ApiError, description = "Not owner/admin/shared, or imported machine"),
-        (status = 404, body = lab_core::ApiError, description = "Machine not found"),
-        (status = 409, body = lab_core::ApiError, description = "Machine not running, guest agent unavailable, or no active desktop session"),
-    )
-)]
-pub async fn ui_tree(
-    State(st): State<AppState>,
-    user: CurrentUser,
-    ApiPath(id): ApiPath<Uuid>,
-    body: axum::body::Bytes,
-) -> AppResult<ApiJson<UiTreeResponse>> {
-    let req: UiTreeRequest = if body.iter().all(u8::is_ascii_whitespace) {
-        UiTreeRequest::default()
-    } else {
-        serde_json::from_slice(&body).map_err(|e| {
-            LabError::invalid(
-                format!("Invalid request body: {e}"),
-                Some("Send {\"window\": \"...\", \"max_depth\": 3, \"max_elements\": 150}."),
-            )
-        })?
-    };
-    Ok(ApiJson(svc::ui_tree(&st, &user, id, &req).await?))
 }
 
 /// Read or write the active guest desktop clipboard (`POST /api/machines/{id}/clipboard`).

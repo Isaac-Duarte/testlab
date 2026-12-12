@@ -1,9 +1,11 @@
-//! Server-side graphical desktop unlock service for Windows and Linux guests.
+//! Server-side graphical desktop unlock service for Windows, Linux, and macOS guests.
 
 use std::time::Duration;
 
 use lab_core::keymap::{self, code as keycode};
-use lab_core::{LabError, LabResult, Machine, OsFamily, Provider, UnlockGuestResponse};
+use lab_core::{
+    KeyChordStep, LabError, LabResult, Machine, OsFamily, Provider, UnlockGuestResponse,
+};
 use uuid::Uuid;
 
 use super::input::send_chord_sequence;
@@ -175,6 +177,63 @@ printf 'UNLOCKED=%s;LOCKED=%s;GREETER=%s\\n' \"$unlocked\" \"$locked\" \"$greete
         .flatten()
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct MacOsSessionState {
+    unlocked: bool,
+    locked: bool,
+}
+
+fn parse_macos_probe(stdout: &str) -> Option<MacOsSessionState> {
+    for line in stdout.lines().rev() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with("MACOS_UNLOCKED=") {
+            continue;
+        }
+        let mut st = MacOsSessionState::default();
+        for part in trimmed.split(';') {
+            if let Some((k, v)) = part.split_once('=') {
+                match k {
+                    "MACOS_UNLOCKED" => st.unlocked = v == "1",
+                    "MACOS_LOCKED" => st.locked = v == "1",
+                    _ => {}
+                }
+            }
+        }
+        return Some(st);
+    }
+    None
+}
+
+async fn probe_macos_session(
+    provider: &dyn Provider,
+    backend_ref: &str,
+) -> Option<MacOsSessionState> {
+    let script = "\
+locked=0; unlocked=0; \
+if pgrep -x ScreenSaverEngine >/dev/null 2>&1; then locked=1; fi; \
+if command -v python3 >/dev/null 2>&1; then \
+  py_state=$(python3 -c 'import Quartz; d = Quartz.CGSessionCopyCurrentDictionary() or {}; print(1 if d.get(\"CGSSessionScreenIsLocked\") else 0, 1 if d.get(\"kCGSSessionOnConsoleKey\") else 0)' 2>/dev/null || true); \
+  case \"$py_state\" in \
+    \"1 \"*) locked=1 ;; \
+    \"0 1\") unlocked=1 ;; \
+  esac; \
+elif ioreg -n Root -d1 -a 2>/dev/null | grep -q 'CGSSessionScreenIsLocked'; then \
+  locked=1; \
+elif pgrep -x Finder >/dev/null 2>&1; then \
+  unlocked=1; \
+fi; \
+if [ \"$locked\" = \"1\" ]; then unlocked=0; fi; \
+printf 'MACOS_UNLOCKED=%s;MACOS_LOCKED=%s\\n' \"$unlocked\" \"$locked\"";
+    let args = vec!["-lc".into(), script.into()];
+    let out = provider
+        .exec(backend_ref, "/bin/sh", &args, Some(Duration::from_secs(15)))
+        .await
+        .ok()?;
+    (out.exit_code == 0)
+        .then(|| parse_macos_probe(&out.stdout))
+        .flatten()
+}
+
 async fn unlock_windows(
     st: &AppState,
     m: &Machine,
@@ -241,33 +300,43 @@ async fn unlock_windows(
 
     // Dismiss Windows Server Secure Attention Sequence (Ctrl+Alt+Del) or Win10/11 lock curtain.
     provider
-        .send_key(
+        .send_key_sequence(
             &m.backend_ref,
-            &[keycode::LEFTCTRL, keycode::LEFTALT, keycode::DELETE],
+            &[KeyChordStep::press(vec![
+                keycode::LEFTCTRL,
+                keycode::LEFTALT,
+                keycode::DELETE,
+            ])],
+            0,
         )
         .await?;
     tokio::time::sleep(Duration::from_millis(UNLOCK_CURTAIN_SETTLE_MS)).await;
 
-    provider.send_key(&m.backend_ref, &[keycode::SPACE]).await?;
+    provider
+        .send_key_sequence(
+            &m.backend_ref,
+            &[KeyChordStep::press(vec![keycode::SPACE])],
+            0,
+        )
+        .await?;
     tokio::time::sleep(Duration::from_millis(UNLOCK_SHORT_SETTLE_MS)).await;
 
     // Clear any stray characters in the password box before typing the password.
     provider
-        .send_key(&m.backend_ref, &[keycode::LEFTCTRL, keycode::A])
-        .await?;
-    provider
-        .send_key(&m.backend_ref, &[keycode::BACKSPACE])
+        .send_key_sequence(
+            &m.backend_ref,
+            &[
+                KeyChordStep::press(vec![keycode::LEFTCTRL, keycode::A]),
+                KeyChordStep::press(vec![keycode::BACKSPACE]),
+            ],
+            0,
+        )
         .await?;
     tokio::time::sleep(Duration::from_millis(UNLOCK_SHORT_SETTLE_MS)).await;
 
-    send_chord_sequence(
-        provider,
-        &m.backend_ref,
-        &password_chords,
-        UNLOCK_KEY_PACE_MS,
-    )
-    .await?;
-    provider.send_key(&m.backend_ref, &[keycode::ENTER]).await?;
+    let mut submit_chords = password_chords;
+    submit_chords.push(vec![keycode::ENTER]);
+    send_chord_sequence(provider, &m.backend_ref, &submit_chords, UNLOCK_KEY_PACE_MS).await?;
 
     for _ in 0..UNLOCK_POLL_ATTEMPTS {
         tokio::time::sleep(Duration::from_millis(UNLOCK_POLL_INTERVAL_MS)).await;
@@ -345,27 +414,31 @@ async fn unlock_linux(
             ),
         ));
     };
-    let password_chords = keymap::text_to_keycodes(&guest.password)?;
+    let mut submit_chords = keymap::text_to_keycodes(&guest.password)?;
+    submit_chords.push(vec![keycode::ENTER]);
 
-    provider.send_key(&m.backend_ref, &[keycode::ENTER]).await?;
+    provider
+        .send_key_sequence(
+            &m.backend_ref,
+            &[KeyChordStep::press(vec![keycode::ENTER])],
+            0,
+        )
+        .await?;
     tokio::time::sleep(Duration::from_millis(UNLOCK_CURTAIN_SETTLE_MS)).await;
 
     provider
-        .send_key(&m.backend_ref, &[keycode::LEFTCTRL, keycode::A])
-        .await?;
-    provider
-        .send_key(&m.backend_ref, &[keycode::BACKSPACE])
+        .send_key_sequence(
+            &m.backend_ref,
+            &[
+                KeyChordStep::press(vec![keycode::LEFTCTRL, keycode::A]),
+                KeyChordStep::press(vec![keycode::BACKSPACE]),
+            ],
+            0,
+        )
         .await?;
     tokio::time::sleep(Duration::from_millis(UNLOCK_SHORT_SETTLE_MS)).await;
 
-    send_chord_sequence(
-        provider,
-        &m.backend_ref,
-        &password_chords,
-        UNLOCK_KEY_PACE_MS,
-    )
-    .await?;
-    provider.send_key(&m.backend_ref, &[keycode::ENTER]).await?;
+    send_chord_sequence(provider, &m.backend_ref, &submit_chords, UNLOCK_KEY_PACE_MS).await?;
 
     for _ in 0..UNLOCK_POLL_ATTEMPTS {
         tokio::time::sleep(Duration::from_millis(UNLOCK_POLL_INTERVAL_MS)).await;
@@ -392,6 +465,82 @@ async fn unlock_linux(
     })
 }
 
+async fn unlock_macos(
+    st: &AppState,
+    m: &Machine,
+    provider: &dyn Provider,
+) -> LabResult<UnlockGuestResponse> {
+    let initial = probe_macos_session(provider, &m.backend_ref).await;
+    if initial.as_ref().is_some_and(|s| s.unlocked && !s.locked) {
+        return Ok(UnlockGuestResponse {
+            unlocked: true,
+            method: "already_unlocked".into(),
+            detail: "macOS graphical console desktop is already unlocked.".into(),
+        });
+    }
+
+    let guest = crate::images::store::get_guest(&st.db, &st.secrets, m.id).await?;
+    let Some(guest) = guest.filter(|g| !g.password.is_empty()) else {
+        return Err(LabError::conflict(
+            format!("{} has no stored guest password to unlock with", m.name),
+            Some(
+                "Only Testlab-provisioned machines with a local guest login can be unlocked automatically.",
+            ),
+        ));
+    };
+    let mut submit_chords = keymap::text_to_keycodes(&guest.password)?;
+    submit_chords.push(vec![keycode::ENTER]);
+
+    // Wake display / dismiss screen saver, clear any stray characters with Cmd+A + Backspace,
+    // then type the server-decrypted password and press Enter in a single batched RPC.
+    provider
+        .send_key_sequence(
+            &m.backend_ref,
+            &[KeyChordStep::press(vec![keycode::SPACE])],
+            0,
+        )
+        .await?;
+    tokio::time::sleep(Duration::from_millis(UNLOCK_CURTAIN_SETTLE_MS)).await;
+
+    provider
+        .send_key_sequence(
+            &m.backend_ref,
+            &[
+                KeyChordStep::press(vec![keycode::LEFTMETA, keycode::A]),
+                KeyChordStep::press(vec![keycode::BACKSPACE]),
+            ],
+            0,
+        )
+        .await?;
+    tokio::time::sleep(Duration::from_millis(UNLOCK_SHORT_SETTLE_MS)).await;
+
+    send_chord_sequence(provider, &m.backend_ref, &submit_chords, UNLOCK_KEY_PACE_MS).await?;
+
+    for _ in 0..UNLOCK_POLL_ATTEMPTS {
+        tokio::time::sleep(Duration::from_millis(UNLOCK_POLL_INTERVAL_MS)).await;
+        if probe_macos_session(provider, &m.backend_ref)
+            .await
+            .is_some_and(|s| s.unlocked && !s.locked)
+        {
+            return Ok(UnlockGuestResponse {
+                unlocked: true,
+                method: "send_key".into(),
+                detail: "Unlocked macOS console desktop via virtual keyboard.".into(),
+            });
+        }
+    }
+
+    Ok(UnlockGuestResponse {
+        unlocked: false,
+        method: "send_key".into(),
+        detail: if initial.is_none() {
+            "Sent sign-in keystrokes via virtual keyboard, but the guest agent was unavailable to verify macOS unlock.".into()
+        } else {
+            "Sent sign-in keystrokes via virtual keyboard, but macOS still appears to be on the lock or login screen.".into()
+        },
+    })
+}
+
 /// Unlock or sign into a running machine's graphical console desktop server-side without exposing
 /// guest credentials to the caller.
 pub(crate) async fn unlock(
@@ -405,9 +554,7 @@ pub(crate) async fn unlock(
     let resp = match m.os {
         OsFamily::Windows => unlock_windows(st, &m, provider.as_ref()).await?,
         OsFamily::Linux => unlock_linux(st, &m, provider.as_ref()).await?,
-        OsFamily::MacOs => {
-            return Err(LabError::unsupported("Unlocking macOS guests"));
-        }
+        OsFamily::MacOs => unlock_macos(st, &m, provider.as_ref()).await?,
     };
 
     audit(
@@ -423,4 +570,28 @@ pub(crate) async fn unlock(
     .await?;
 
     Ok(resp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_macos_probe_distinguishes_locked_and_unlocked() {
+        assert_eq!(
+            parse_macos_probe("MACOS_UNLOCKED=1;MACOS_LOCKED=0\n"),
+            Some(MacOsSessionState {
+                unlocked: true,
+                locked: false
+            })
+        );
+        assert_eq!(
+            parse_macos_probe("noise\nMACOS_UNLOCKED=0;MACOS_LOCKED=1\n"),
+            Some(MacOsSessionState {
+                unlocked: false,
+                locked: true
+            })
+        );
+        assert_eq!(parse_macos_probe("unrelated"), None);
+    }
 }

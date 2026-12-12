@@ -74,6 +74,10 @@ pub struct Inner {
     pub lifecycle: crate::lifecycle::Lifecycle,
     /// Network conditions: what was applied, one apply at a time per machine.
     pub net: crate::netcond::NetState,
+    /// Per-machine monotonic accessibility-tree epoch store for `target_ref` resolution.
+    pub ui_epochs: crate::services::guest::ui_tree::epoch::UiEpochStore,
+    /// Bounded per-machine authoritative display geometry cache.
+    pub display_geometry_cache: crate::services::guest::input::DisplayGeometryCache,
     /// In-memory rate limiters (auth failures, machine create, guest exec).
     pub ratelimit: Arc<RateLimiters>,
     /// Pre-parsed `trusted_proxies` CIDRs for rightmost-untrusted XFF / proxy header checks.
@@ -215,6 +219,8 @@ impl AppState {
             active_consoles: ActiveConsoles::default(),
             lifecycle: crate::lifecycle::Lifecycle::new(),
             net: crate::netcond::NetState::default(),
+            ui_epochs: crate::services::guest::ui_tree::epoch::UiEpochStore::default(),
+            display_geometry_cache: crate::services::guest::input::DisplayGeometryCache::default(),
             ratelimit: Arc::new(RateLimiters::default()),
             trusted_proxies: backends.trusted_proxies,
             session_revocations: Arc::new(SessionRevocationHub::default()),

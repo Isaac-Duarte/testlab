@@ -1,15 +1,20 @@
-//! Virtual keyboard and pointer (USB tablet) input services.
+//! Virtual keyboard and pointer (USB tablet) input services, batched sequencing,
+//! Unicode clipboard paste, and per-machine display geometry caching.
 
-use std::time::Duration;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use lab_core::keymap;
-use lab_core::mouse::{png_dimensions, scale_to_tablet};
+use lab_core::mouse::scale_to_tablet;
 use lab_core::{
-    LabError, LabResult, MouseAction, MouseButton, MouseInputEvent, MouseRequest, MouseResponse,
-    Provider, SendKeysRequest, SendKeysResponse,
+    DisplayGeometry, KeyAction, KeyChordStep, LabError, LabResult, Machine, MouseAction,
+    MouseButton, MouseInputEvent, MouseRequest, MouseResponse, MouseStep, Provider,
+    SendKeysRequest, SendKeysResponse, UnicodeMode,
 };
 use uuid::Uuid;
 
+use super::clipboard::{self, CLIPBOARD_PASTE_SETTLE_MS, MAX_CLIPBOARD_BYTES};
 use super::{load_running_guest, pause_ms};
 use crate::auth::CurrentUser;
 use crate::services::machines::{audit, node_for_machine};
@@ -17,85 +22,240 @@ use crate::state::AppState;
 
 /// Maximum key chords accepted per `POST /api/machines/{id}/keys` call.
 const MAX_KEYS_COUNT: usize = 64;
-/// Maximum ASCII characters accepted in `SendKeysRequest::text`.
+/// Maximum ASCII characters accepted in `SendKeysRequest::text` in direct `Ascii` mode.
 const MAX_TEXT_LEN: usize = 256;
+/// Character threshold above which `UnicodeMode::Auto` switches to clipboard paste.
+const AUTO_CLIPBOARD_CHAR_THRESHOLD: usize = 64;
 /// Default delay between keyboard events (milliseconds).
 const DEFAULT_KEY_DELAY_MS: u32 = 40;
 /// Maximum delay between keyboard events (milliseconds).
 const MAX_KEY_DELAY_MS: u32 = 500;
-/// Maximum scroll wheel ticks per `POST /api/machines/{id}/mouse` call.
+/// Maximum key hold duration accepted per request (milliseconds).
+const MAX_KEY_HOLD_MS: u32 = 5_000;
+/// Maximum scroll wheel ticks per axis per `POST /api/machines/{id}/mouse` call.
 const MAX_SCROLL_DELTA: i32 = 20;
+/// Number of interpolated drag waypoints (smooth 8–12 step drags).
+const DRAG_STEPS: u32 = 10;
+
+/// Maximum entries retained in [`DisplayGeometryCache`].
+const MAX_GEOMETRY_CACHE_ENTRIES: usize = 512;
+/// TTL for cached display geometry entries before re-querying the worker node.
+const GEOMETRY_CACHE_TTL: Duration = Duration::from_secs(30);
 
 #[cfg(not(test))]
-const MOUSE_MOVE_SETTLE_MS: u64 = 30;
+const MOUSE_MOVE_SETTLE_MS: u32 = 30;
 #[cfg(test)]
-const MOUSE_MOVE_SETTLE_MS: u64 = 0;
+const MOUSE_MOVE_SETTLE_MS: u32 = 0;
 
 #[cfg(not(test))]
-const MOUSE_CLICK_HOLD_MS: u64 = 40;
+const MOUSE_CLICK_HOLD_MS: u32 = 40;
 #[cfg(test)]
-const MOUSE_CLICK_HOLD_MS: u64 = 0;
+const MOUSE_CLICK_HOLD_MS: u32 = 0;
 
 #[cfg(not(test))]
-const MOUSE_DOUBLE_CLICK_GAP_MS: u64 = 80;
+const MOUSE_DOUBLE_CLICK_GAP_MS: u32 = 80;
 #[cfg(test)]
-const MOUSE_DOUBLE_CLICK_GAP_MS: u64 = 0;
+const MOUSE_DOUBLE_CLICK_GAP_MS: u32 = 0;
+
+/// Initial press dwell before moving on drag (40ms in production).
+#[cfg(not(test))]
+const MOUSE_DRAG_PRESS_DWELL_MS: u32 = 40;
+#[cfg(test)]
+const MOUSE_DRAG_PRESS_DWELL_MS: u32 = 0;
 
 #[cfg(not(test))]
-const MOUSE_DRAG_STEP_MS: u64 = 20;
+const MOUSE_DRAG_STEP_MS: u32 = 15;
 #[cfg(test)]
-const MOUSE_DRAG_STEP_MS: u64 = 0;
+const MOUSE_DRAG_STEP_MS: u32 = 0;
 
 #[cfg(not(test))]
-const MOUSE_DRAG_RELEASE_SETTLE_MS: u64 = 50;
+const MOUSE_DRAG_RELEASE_SETTLE_MS: u32 = 50;
 #[cfg(test)]
-const MOUSE_DRAG_RELEASE_SETTLE_MS: u64 = 0;
+const MOUSE_DRAG_RELEASE_SETTLE_MS: u32 = 0;
 
 #[cfg(not(test))]
-const MOUSE_SCROLL_GAP_MS: u64 = 25;
+const MOUSE_SCROLL_GAP_MS: u32 = 25;
 #[cfg(test)]
-const MOUSE_SCROLL_GAP_MS: u64 = 0;
+const MOUSE_SCROLL_GAP_MS: u32 = 0;
 
+#[derive(Debug, Clone, Copy)]
+struct CachedGeometry {
+    geometry: DisplayGeometry,
+    cached_at: Instant,
+}
+
+#[derive(Debug, Default)]
+struct GeometryCacheInner {
+    entries: HashMap<Uuid, CachedGeometry>,
+    lru: VecDeque<Uuid>,
+}
+
+/// Bounded in-memory cache of authoritative per-machine [`DisplayGeometry`].
+///
+/// Updated on every screenshot and `display_geometry` query, avoiding hidden screenshot dumps on
+/// `guest_mouse` / `guest_act`, and invalidated on stop, revert, reboot, or resize.
+#[derive(Debug, Default)]
+pub struct DisplayGeometryCache {
+    inner: Mutex<GeometryCacheInner>,
+}
+
+impl DisplayGeometryCache {
+    /// Return a fresh cached [`DisplayGeometry`] for `machine_id`, if within TTL.
+    pub fn get(&self, machine_id: Uuid) -> Option<DisplayGeometry> {
+        let mut inner = crate::lock_unpoison(&self.inner);
+        let entry = inner.entries.get(&machine_id).copied()?;
+        if entry.cached_at.elapsed() >= GEOMETRY_CACHE_TTL {
+            inner.entries.remove(&machine_id);
+            return None;
+        }
+        Some(entry.geometry)
+    }
+
+    /// Store or refresh `geometry` for `machine_id`.
+    pub fn put(&self, machine_id: Uuid, geometry: DisplayGeometry) {
+        if geometry.width == 0 || geometry.height == 0 {
+            return;
+        }
+        let mut inner = crate::lock_unpoison(&self.inner);
+        inner.entries.insert(
+            machine_id,
+            CachedGeometry {
+                geometry,
+                cached_at: Instant::now(),
+            },
+        );
+        if let Some(pos) = inner.lru.iter().position(|&id| id == machine_id) {
+            inner.lru.remove(pos);
+        }
+        inner.lru.push_back(machine_id);
+        while inner.entries.len() > MAX_GEOMETRY_CACHE_ENTRIES {
+            if let Some(oldest) = inner.lru.pop_front() {
+                if oldest == machine_id {
+                    inner.lru.push_back(oldest);
+                    break;
+                }
+                inner.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Invalidate cached geometry for `machine_id` (e.g. on stop, revert, reboot, or resize).
+    pub fn invalidate(&self, machine_id: Uuid) {
+        let mut inner = crate::lock_unpoison(&self.inner);
+        inner.entries.remove(&machine_id);
+        if let Some(pos) = inner.lru.iter().position(|&id| id == machine_id) {
+            inner.lru.remove(pos);
+        }
+    }
+}
+
+/// Resolve authoritative [`DisplayGeometry`] for a running guest without taking a hidden
+/// screenshot: uses [`DisplayGeometryCache`] first (skipped in unit tests where mock screens may
+/// change mid-test) and falls back to the lightweight `Provider::display_geometry` RPC.
+pub(crate) async fn resolve_display_geometry(
+    st: &AppState,
+    m: &Machine,
+    provider: &dyn Provider,
+) -> LabResult<DisplayGeometry> {
+    if !cfg!(test)
+        && let Some(cached) = st.display_geometry_cache.get(m.id)
+    {
+        return Ok(cached);
+    }
+    let geom = provider.display_geometry(&m.backend_ref).await?;
+    st.display_geometry_cache.put(m.id, geom);
+    Ok(geom)
+}
+
+/// Rescale `(x, y)` from a downscaled/logical coordinate space `(src_w, src_h)` into authoritative
+/// physical framebuffer coordinates `(full_w, full_h)` when `(src_w, src_h)` is a strict downscale
+/// of `(full_w, full_h)`.
+#[must_use]
+pub(crate) fn rescale_downscaled_point(
+    x: u32,
+    y: u32,
+    src_w: u32,
+    src_h: u32,
+    full_w: u32,
+    full_h: u32,
+) -> (u32, u32, u32, u32) {
+    if src_w == 0
+        || src_h == 0
+        || full_w == 0
+        || full_h == 0
+        || (src_w == full_w && src_h == full_h)
+        || src_w > full_w
+        || src_h > full_h
+    {
+        return (x, y, src_w, src_h);
+    }
+    let rx = ((f64::from(x) * f64::from(full_w)) / f64::from(src_w))
+        .round()
+        .clamp(0.0, f64::from(full_w - 1)) as u32;
+    let ry = ((f64::from(y) * f64::from(full_h)) / f64::from(src_h))
+        .round()
+        .clamp(0.0, f64::from(full_h - 1)) as u32;
+    (rx, ry, full_w, full_h)
+}
+
+/// Send a sequence of key chords via a single batched `provider.send_key_sequence` RPC.
 pub(super) async fn send_chord_sequence(
     provider: &dyn Provider,
     backend_ref: &str,
     chords: &[Vec<u32>],
     delay_ms: u64,
 ) -> LabResult<()> {
-    for (idx, chord) in chords.iter().enumerate() {
-        provider.send_key(backend_ref, chord).await?;
-        if delay_ms > 0 && idx + 1 < chords.len() {
-            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+    if chords.is_empty() {
+        return Ok(());
+    }
+    let steps: Vec<KeyChordStep> = chords.iter().cloned().map(KeyChordStep::press).collect();
+    let default_delay_ms = u32::try_from(delay_ms).unwrap_or(MAX_KEY_DELAY_MS);
+    provider
+        .send_key_sequence(backend_ref, &steps, default_delay_ms)
+        .await
+}
+
+/// Decide whether `text` should be delivered via save->set->paste->restore clipboard path.
+pub(crate) fn should_use_clipboard_paste(text: &str, mode: UnicodeMode) -> bool {
+    if text.is_empty() {
+        return false;
+    }
+    match mode {
+        UnicodeMode::Ascii => false,
+        UnicodeMode::Clipboard => true,
+        UnicodeMode::Auto => {
+            !text.is_ascii()
+                || text.chars().count() > AUTO_CLIPBOARD_CHAR_THRESHOLD
+                || keymap::text_to_keycodes(text).is_err()
         }
     }
-    Ok(())
 }
 
-async fn mouse_click_once(
+/// Save guest clipboard, write `text`, send the OS paste chord, and best-effort restore the prior
+/// clipboard. Never logs `text` or clipboard contents anywhere.
+async fn paste_text_via_clipboard(
+    st: &AppState,
+    m: &Machine,
     provider: &dyn Provider,
-    backend_ref: &str,
-    button: MouseButton,
+    text: &str,
 ) -> LabResult<()> {
-    provider
-        .send_mouse(
-            backend_ref,
-            &[MouseInputEvent::Button { button, down: true }],
-        )
-        .await?;
-    pause_ms(MOUSE_CLICK_HOLD_MS).await;
-    provider
-        .send_mouse(
-            backend_ref,
-            &[MouseInputEvent::Button {
-                button,
-                down: false,
-            }],
-        )
-        .await?;
-    Ok(())
+    let saved = clipboard::get_clipboard_raw(st, m, provider).await.ok();
+    clipboard::set_clipboard_raw(st, m, provider, text).await?;
+    pause_ms(CLIPBOARD_PASTE_SETTLE_MS).await;
+    let paste_step = KeyChordStep::press(clipboard::paste_chord(m.os));
+    let paste_res = provider
+        .send_key_sequence(&m.backend_ref, &[paste_step], 0)
+        .await;
+    if let Some(prev) = saved {
+        pause_ms(CLIPBOARD_PASTE_SETTLE_MS).await;
+        let _ = clipboard::set_clipboard_raw(st, m, provider, &prev).await;
+    }
+    paste_res
 }
 
-/// Validate and send named keyboard chords and/or printable ASCII text to a running guest.
+/// Validate and send named keyboard chords and/or text to a running guest via batched RPC.
 pub(crate) async fn send_keys(
     st: &AppState,
     user: &CurrentUser,
@@ -103,9 +263,11 @@ pub(crate) async fn send_keys(
     req: &SendKeysRequest,
 ) -> LabResult<SendKeysResponse> {
     let text = req.text.as_deref().unwrap_or("");
-    if req.keys.is_empty() && text.is_empty() {
+    let release_all = req.release_all.unwrap_or(false);
+
+    if req.keys.is_empty() && text.is_empty() && !release_all {
         return Err(LabError::invalid(
-            "Provide at least one key in `keys` or non-empty `text`",
+            "Provide at least one key in `keys`, non-empty `text`, or `release_all: true`",
             Some("Example: {\"keys\": [\"Enter\"]} or {\"text\": \"hello\\n\"}."),
         )
         .on_field("keys"));
@@ -117,13 +279,27 @@ pub(crate) async fn send_keys(
         )
         .on_field("keys"));
     }
+
+    let unicode_mode = req.unicode_mode.unwrap_or_default();
+    let use_clipboard = should_use_clipboard_paste(text, unicode_mode);
     let text_chars = text.chars().count();
-    if text_chars > MAX_TEXT_LEN {
-        return Err(
-            LabError::invalid(format!("Text exceeds {MAX_TEXT_LEN} characters"), None)
-                .on_field("text"),
-        );
+
+    if use_clipboard {
+        if text.len() > MAX_CLIPBOARD_BYTES {
+            return Err(LabError::invalid(
+                format!("Text exceeds {MAX_CLIPBOARD_BYTES} bytes for clipboard paste"),
+                None,
+            )
+            .on_field("text"));
+        }
+    } else if text_chars > MAX_TEXT_LEN {
+        return Err(LabError::invalid(
+            format!("Text exceeds {MAX_TEXT_LEN} characters"),
+            Some("Pass unicode_mode: \"auto\" or \"clipboard\" to paste longer text."),
+        )
+        .on_field("text"));
     }
+
     let delay_ms = req.delay_ms.unwrap_or(DEFAULT_KEY_DELAY_MS);
     if delay_ms > MAX_KEY_DELAY_MS {
         return Err(LabError::invalid(
@@ -133,23 +309,44 @@ pub(crate) async fn send_keys(
         .on_field("delay_ms"));
     }
 
-    // Parse and validate every chord and character before touching the VM.
-    let mut chords = Vec::with_capacity(req.keys.len() + text_chars);
+    let key_action = resolve_key_action(req.action, req.hold_ms)?;
+
+    // Parse and validate every chord and ASCII character before touching the VM.
+    let mut steps = Vec::with_capacity(req.keys.len() + if use_clipboard { 0 } else { text_chars });
     for spec in &req.keys {
-        chords.push(keymap::parse_key_chord(spec)?);
+        steps.push(KeyChordStep {
+            keycodes: keymap::parse_key_chord(spec)?,
+            action: key_action,
+            delay_ms: None,
+        });
     }
-    if !text.is_empty() {
-        chords.extend(keymap::text_to_keycodes(text)?);
+    if !text.is_empty() && !use_clipboard {
+        for chord in keymap::text_to_keycodes(text)? {
+            steps.push(KeyChordStep::press(chord));
+        }
     }
 
     let m = load_running_guest(st, user, id).await?;
     let provider = node_for_machine(st, &m).await?.provider();
 
-    let pace = if cfg!(test) { 0 } else { u64::from(delay_ms) };
-    send_chord_sequence(provider.as_ref(), &m.backend_ref, &chords, pace).await?;
+    if release_all {
+        provider.release_all_inputs(&m.backend_ref).await?;
+    }
 
-    let events_sent = chords.len() as u32;
-    // Never log raw `text` or key names in audit logs (caller may type sensitive input).
+    let pace = if cfg!(test) { 0 } else { delay_ms };
+    if !steps.is_empty() {
+        provider
+            .send_key_sequence(&m.backend_ref, &steps, pace)
+            .await?;
+    }
+
+    let mut events_sent = steps.len() as u32;
+    if use_clipboard {
+        paste_text_via_clipboard(st, &m, provider.as_ref(), text).await?;
+        events_sent = events_sent.saturating_add(1);
+    }
+
+    // Never log raw `text`, clipboard contents, or key names in audit logs.
     audit(
         st,
         user,
@@ -159,6 +356,9 @@ pub(crate) async fn send_keys(
             "key_count": req.keys.len(),
             "text_len": text_chars,
             "events_sent": events_sent,
+            "unicode_mode": unicode_mode,
+            "clipboard_paste": use_clipboard,
+            "release_all": release_all,
         }),
     )
     .await?;
@@ -166,7 +366,255 @@ pub(crate) async fn send_keys(
     Ok(SendKeysResponse { events_sent })
 }
 
-/// Validate and send virtual pointer actions in framebuffer pixel coordinates to a running guest.
+fn resolve_key_action(action: Option<KeyAction>, hold_ms: Option<u32>) -> LabResult<KeyAction> {
+    if let Some(h) = hold_ms
+        && (h == 0 || h > MAX_KEY_HOLD_MS)
+    {
+        return Err(LabError::invalid(
+            format!("hold_ms must be between 1 and {MAX_KEY_HOLD_MS}"),
+            None,
+        )
+        .on_field("hold_ms"));
+    }
+    match (action, hold_ms) {
+        (Some(KeyAction::Hold { hold_ms: h }), _) => {
+            if h == 0 || h > MAX_KEY_HOLD_MS {
+                return Err(LabError::invalid(
+                    format!("hold_ms must be between 1 and {MAX_KEY_HOLD_MS}"),
+                    None,
+                )
+                .on_field("hold_ms"));
+            }
+            Ok(KeyAction::Hold { hold_ms: h })
+        }
+        (None | Some(KeyAction::Press), Some(h)) => Ok(KeyAction::Hold { hold_ms: h }),
+        (Some(a), _) => Ok(a),
+        (None, None) => Ok(KeyAction::Press),
+    }
+}
+
+/// Release all held virtual keyboard keys, modifiers, and mouse buttons on a running guest.
+pub(crate) async fn release_inputs(st: &AppState, user: &CurrentUser, id: Uuid) -> LabResult<()> {
+    let m = load_running_guest(st, user, id).await?;
+    let provider = node_for_machine(st, &m).await?.provider();
+    provider.release_all_inputs(&m.backend_ref).await?;
+    audit(
+        st,
+        user,
+        "machine.release_inputs",
+        &m,
+        serde_json::json!({}),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Build the batched [`MouseStep`] list for a pointer action in tablet coordinates (`0..=32767`).
+pub(crate) fn build_mouse_steps(
+    action: MouseAction,
+    tx: u32,
+    ty: u32,
+    drag_target: Option<(u32, u32)>,
+    scroll_dy: i32,
+    scroll_dx: i32,
+) -> Vec<MouseStep> {
+    let opt_dwell = |ms: u32| (ms > 0).then_some(ms);
+    let move_dwell = if action == MouseAction::Move {
+        None
+    } else {
+        opt_dwell(MOUSE_MOVE_SETTLE_MS)
+    };
+    let mut steps = vec![MouseStep::new(
+        vec![MouseInputEvent::AbsMove { x: tx, y: ty }],
+        move_dwell,
+    )];
+
+    let push_click = |steps: &mut Vec<MouseStep>, button: MouseButton, gap_after: Option<u32>| {
+        steps.push(MouseStep::new(
+            vec![MouseInputEvent::Button { button, down: true }],
+            opt_dwell(MOUSE_CLICK_HOLD_MS),
+        ));
+        steps.push(MouseStep::new(
+            vec![MouseInputEvent::Button {
+                button,
+                down: false,
+            }],
+            gap_after,
+        ));
+    };
+
+    match action {
+        MouseAction::Move => {}
+        MouseAction::Click => push_click(&mut steps, MouseButton::Left, None),
+        MouseAction::RightClick => push_click(&mut steps, MouseButton::Right, None),
+        MouseAction::MiddleClick => push_click(&mut steps, MouseButton::Middle, None),
+        MouseAction::DoubleClick => {
+            push_click(
+                &mut steps,
+                MouseButton::Left,
+                opt_dwell(MOUSE_DOUBLE_CLICK_GAP_MS),
+            );
+            push_click(&mut steps, MouseButton::Left, None);
+        }
+        MouseAction::TripleClick => {
+            push_click(
+                &mut steps,
+                MouseButton::Left,
+                opt_dwell(MOUSE_DOUBLE_CLICK_GAP_MS),
+            );
+            push_click(
+                &mut steps,
+                MouseButton::Left,
+                opt_dwell(MOUSE_DOUBLE_CLICK_GAP_MS),
+            );
+            push_click(&mut steps, MouseButton::Left, None);
+        }
+        MouseAction::MouseDown => {
+            steps.push(MouseStep::new(
+                vec![MouseInputEvent::Button {
+                    button: MouseButton::Left,
+                    down: true,
+                }],
+                None,
+            ));
+        }
+        MouseAction::MouseUp => {
+            steps.push(MouseStep::new(
+                vec![MouseInputEvent::Button {
+                    button: MouseButton::Left,
+                    down: false,
+                }],
+                None,
+            ));
+        }
+        MouseAction::Drag => {
+            let (t2x, t2y) = drag_target.unwrap_or((tx, ty));
+            steps.push(MouseStep::new(
+                vec![MouseInputEvent::Button {
+                    button: MouseButton::Left,
+                    down: true,
+                }],
+                opt_dwell(MOUSE_DRAG_PRESS_DWELL_MS),
+            ));
+            for step in 1..=DRAG_STEPS {
+                let ix = (i64::from(tx)
+                    + (i64::from(t2x) - i64::from(tx)) * i64::from(step) / i64::from(DRAG_STEPS))
+                    as u32;
+                let iy = (i64::from(ty)
+                    + (i64::from(t2y) - i64::from(ty)) * i64::from(step) / i64::from(DRAG_STEPS))
+                    as u32;
+                let dwell = if step < DRAG_STEPS {
+                    opt_dwell(MOUSE_DRAG_STEP_MS)
+                } else {
+                    opt_dwell(MOUSE_DRAG_RELEASE_SETTLE_MS)
+                };
+                steps.push(MouseStep::new(
+                    vec![MouseInputEvent::AbsMove { x: ix, y: iy }],
+                    dwell,
+                ));
+            }
+            steps.push(MouseStep::new(
+                vec![MouseInputEvent::Button {
+                    button: MouseButton::Left,
+                    down: false,
+                }],
+                None,
+            ));
+        }
+        MouseAction::Scroll => {
+            let push_wheel =
+                |steps: &mut Vec<MouseStep>, button: MouseButton, ticks: u32, more: bool| {
+                    for i in 0..ticks {
+                        let has_next = (i + 1 < ticks) || more;
+                        steps.push(MouseStep::new(
+                            vec![
+                                MouseInputEvent::Button { button, down: true },
+                                MouseInputEvent::Button {
+                                    button,
+                                    down: false,
+                                },
+                            ],
+                            if has_next {
+                                opt_dwell(MOUSE_SCROLL_GAP_MS)
+                            } else {
+                                None
+                            },
+                        ));
+                    }
+                };
+            if scroll_dy != 0 {
+                let btn = if scroll_dy > 0 {
+                    MouseButton::WheelUp
+                } else {
+                    MouseButton::WheelDown
+                };
+                push_wheel(&mut steps, btn, scroll_dy.unsigned_abs(), scroll_dx != 0);
+            }
+            if scroll_dx != 0 {
+                let btn = if scroll_dx > 0 {
+                    MouseButton::WheelRight
+                } else {
+                    MouseButton::WheelLeft
+                };
+                push_wheel(&mut steps, btn, scroll_dx.unsigned_abs(), false);
+            }
+        }
+    }
+
+    steps
+}
+
+fn parse_modifier_keycodes(modifiers: &[String]) -> LabResult<Vec<u32>> {
+    let mut codes = Vec::new();
+    for spec in modifiers {
+        for code in keymap::parse_key_chord(spec).map_err(|e| e.on_field("modifiers"))? {
+            if !codes.contains(&code) {
+                codes.push(code);
+            }
+        }
+    }
+    Ok(codes)
+}
+
+/// Execute `op` while holding `modifier_codes` down via `KeyAction::Down` -> `op` -> `KeyAction::Up`.
+/// On any failure, invokes `provider.release_all_inputs` best-effort so modifiers never stick.
+async fn with_modifiers<F>(
+    provider: &dyn Provider,
+    backend_ref: &str,
+    modifier_codes: &[u32],
+    op: F,
+) -> LabResult<()>
+where
+    F: std::future::Future<Output = LabResult<()>>,
+{
+    if modifier_codes.is_empty() {
+        return op.await;
+    }
+    let down = KeyChordStep {
+        keycodes: modifier_codes.to_vec(),
+        action: KeyAction::Down,
+        delay_ms: None,
+    };
+    let up = KeyChordStep {
+        keycodes: modifier_codes.to_vec(),
+        action: KeyAction::Up,
+        delay_ms: None,
+    };
+    provider.send_key_sequence(backend_ref, &[down], 0).await?;
+    let res = op.await;
+    if let Err(err) = res {
+        let _ = provider.release_all_inputs(backend_ref).await;
+        return Err(err);
+    }
+    if let Err(err) = provider.send_key_sequence(backend_ref, &[up], 0).await {
+        let _ = provider.release_all_inputs(backend_ref).await;
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Validate and send virtual pointer actions in framebuffer pixel coordinates (or epoch-scoped
+/// `target_ref`) to a running guest via a single batched `send_mouse_sequence` RPC.
 pub(crate) async fn mouse(
     st: &AppState,
     user: &CurrentUser,
@@ -204,178 +652,123 @@ pub(crate) async fn mouse(
         .on_field("to_x"));
     }
 
-    let scroll_delta = if req.action == MouseAction::Scroll {
-        let Some(delta) = req.scroll_delta else {
+    let (scroll_dy, scroll_dx) = if req.action == MouseAction::Scroll {
+        let dy = req.scroll_delta.unwrap_or(0);
+        let dx = req.scroll_dx.unwrap_or(0);
+        if dy == 0 && dx == 0 {
             return Err(LabError::invalid(
-                "scroll_delta is required for scroll",
-                Some("Pass a non-zero integer in -20..=20 (positive = up, negative = down)."),
+                "scroll_delta or scroll_dx must be non-zero for scroll",
+                Some("Pass scroll_delta (vertical) and/or scroll_dx (horizontal) in -20..=20."),
             )
             .on_field("scroll_delta"));
-        };
-        if delta == 0 || !(-MAX_SCROLL_DELTA..=MAX_SCROLL_DELTA).contains(&delta) {
+        }
+        if !(-MAX_SCROLL_DELTA..=MAX_SCROLL_DELTA).contains(&dy) {
             return Err(LabError::invalid(
-                format!("scroll_delta must be non-zero and between -{MAX_SCROLL_DELTA} and {MAX_SCROLL_DELTA}"),
+                format!("scroll_delta must be between -{MAX_SCROLL_DELTA} and {MAX_SCROLL_DELTA}"),
                 None,
             )
             .on_field("scroll_delta"));
         }
-        Some(delta)
+        if !(-MAX_SCROLL_DELTA..=MAX_SCROLL_DELTA).contains(&dx) {
+            return Err(LabError::invalid(
+                format!("scroll_dx must be between -{MAX_SCROLL_DELTA} and {MAX_SCROLL_DELTA}"),
+                None,
+            )
+            .on_field("scroll_dx"));
+        }
+        (dy, dx)
     } else {
-        None
+        (0, 0)
     };
+
+    let modifier_codes = parse_modifier_keycodes(&req.modifiers)?;
 
     let m = load_running_guest(st, user, id).await?;
     let provider = node_for_machine(st, &m).await?.provider();
 
-    let (screen_width, screen_height) = if let Some(dims) = explicit_dims {
-        dims
+    // Resolve `target_ref` + `epoch` when supplied (returns 409 Conflict with "stale_ref" on mismatch).
+    let ref_point = if let Some(ref target_ref) = req.target_ref {
+        let bounds = st.ui_epochs.resolve(m.id, req.epoch, target_ref)?;
+        Some(bounds.click_point()?)
     } else {
-        let png = provider.screenshot(&m.backend_ref).await?;
-        png_dimensions(&png).ok_or_else(|| {
-            LabError::backend(
-                "Couldn't determine guest screen dimensions from screenshot",
-                Some("Pass screen_width and screen_height explicitly."),
-            )
-        })?
+        None
     };
 
-    let tx = scale_to_tablet(req.x, screen_width).map_err(|e| e.on_field("x"))?;
-    let ty = scale_to_tablet(req.y, screen_height).map_err(|e| e.on_field("y"))?;
-    let drag_target = match req.action {
-        MouseAction::Drag => {
-            let to_x = req.to_x.unwrap_or(req.x);
-            let to_y = req.to_y.unwrap_or(req.y);
+    // Query lightweight display_geometry (cached or worker RPC — no hidden screenshot dump!).
+    let (raw_x, raw_y, screen_width, screen_height, drag_pixels) = if let Some((rx, ry)) = ref_point
+    {
+        let geom = resolve_display_geometry(st, &m, provider.as_ref()).await?;
+        let drag = match req.action {
+            MouseAction::Drag => {
+                let to_x = req.to_x.unwrap_or(rx);
+                let to_y = req.to_y.unwrap_or(ry);
+                Some((to_x, to_y))
+            }
+            _ => None,
+        };
+        (rx, ry, geom.width, geom.height, drag)
+    } else if let Some((sw, sh)) = explicit_dims {
+        // Validate inbound coordinates in the caller's declared image space first.
+        scale_to_tablet(req.x, sw).map_err(|e| e.on_field("x"))?;
+        scale_to_tablet(req.y, sh).map_err(|e| e.on_field("y"))?;
+        if req.action == MouseAction::Drag {
+            scale_to_tablet(req.to_x.unwrap_or(req.x), sw).map_err(|e| e.on_field("to_x"))?;
+            scale_to_tablet(req.to_y.unwrap_or(req.y), sh).map_err(|e| e.on_field("to_y"))?;
+        }
+
+        // Transparently rescale when (sw, sh) represents a downscaled screenshot of a larger display.
+        let geom_opt = resolve_display_geometry(st, &m, provider.as_ref())
+            .await
+            .ok();
+        let (fx, fy, fw, fh) = if let Some(geom) = geom_opt {
+            rescale_downscaled_point(req.x, req.y, sw, sh, geom.width, geom.height)
+        } else {
+            (req.x, req.y, sw, sh)
+        };
+        let drag = match req.action {
+            MouseAction::Drag => {
+                let to_x = req.to_x.unwrap_or(req.x);
+                let to_y = req.to_y.unwrap_or(req.y);
+                let (ftx, fty, _, _) = if let Some(geom) = geom_opt {
+                    rescale_downscaled_point(to_x, to_y, sw, sh, geom.width, geom.height)
+                } else {
+                    (to_x, to_y, sw, sh)
+                };
+                Some((ftx, fty))
+            }
+            _ => None,
+        };
+        (fx, fy, fw, fh, drag)
+    } else {
+        let geom = resolve_display_geometry(st, &m, provider.as_ref()).await?;
+        let drag = match req.action {
+            MouseAction::Drag => {
+                let to_x = req.to_x.unwrap_or(req.x);
+                let to_y = req.to_y.unwrap_or(req.y);
+                Some((to_x, to_y))
+            }
+            _ => None,
+        };
+        (req.x, req.y, geom.width, geom.height, drag)
+    };
+
+    let tx = scale_to_tablet(raw_x, screen_width).map_err(|e| e.on_field("x"))?;
+    let ty = scale_to_tablet(raw_y, screen_height).map_err(|e| e.on_field("y"))?;
+    let drag_target = match drag_pixels {
+        Some((to_x, to_y)) => {
             let t2x = scale_to_tablet(to_x, screen_width).map_err(|e| e.on_field("to_x"))?;
             let t2y = scale_to_tablet(to_y, screen_height).map_err(|e| e.on_field("to_y"))?;
             Some((t2x, t2y))
         }
-        _ => None,
+        None => None,
     };
 
-    // Move to the target coordinate first for every action.
-    provider
-        .send_mouse(&m.backend_ref, &[MouseInputEvent::AbsMove { x: tx, y: ty }])
-        .await?;
+    let steps = build_mouse_steps(req.action, tx, ty, drag_target, scroll_dy, scroll_dx);
 
-    match req.action {
-        MouseAction::Move => {}
-        MouseAction::Click => {
-            pause_ms(MOUSE_MOVE_SETTLE_MS).await;
-            mouse_click_once(provider.as_ref(), &m.backend_ref, MouseButton::Left).await?;
-        }
-        MouseAction::RightClick => {
-            pause_ms(MOUSE_MOVE_SETTLE_MS).await;
-            mouse_click_once(provider.as_ref(), &m.backend_ref, MouseButton::Right).await?;
-        }
-        MouseAction::MiddleClick => {
-            pause_ms(MOUSE_MOVE_SETTLE_MS).await;
-            mouse_click_once(provider.as_ref(), &m.backend_ref, MouseButton::Middle).await?;
-        }
-        MouseAction::DoubleClick => {
-            pause_ms(MOUSE_MOVE_SETTLE_MS).await;
-            mouse_click_once(provider.as_ref(), &m.backend_ref, MouseButton::Left).await?;
-            pause_ms(MOUSE_DOUBLE_CLICK_GAP_MS).await;
-            mouse_click_once(provider.as_ref(), &m.backend_ref, MouseButton::Left).await?;
-        }
-        MouseAction::TripleClick => {
-            pause_ms(MOUSE_MOVE_SETTLE_MS).await;
-            mouse_click_once(provider.as_ref(), &m.backend_ref, MouseButton::Left).await?;
-            pause_ms(MOUSE_DOUBLE_CLICK_GAP_MS).await;
-            mouse_click_once(provider.as_ref(), &m.backend_ref, MouseButton::Left).await?;
-            pause_ms(MOUSE_DOUBLE_CLICK_GAP_MS).await;
-            mouse_click_once(provider.as_ref(), &m.backend_ref, MouseButton::Left).await?;
-        }
-        MouseAction::MouseDown => {
-            pause_ms(MOUSE_MOVE_SETTLE_MS).await;
-            provider
-                .send_mouse(
-                    &m.backend_ref,
-                    &[MouseInputEvent::Button {
-                        button: MouseButton::Left,
-                        down: true,
-                    }],
-                )
-                .await?;
-        }
-        MouseAction::MouseUp => {
-            pause_ms(MOUSE_MOVE_SETTLE_MS).await;
-            provider
-                .send_mouse(
-                    &m.backend_ref,
-                    &[MouseInputEvent::Button {
-                        button: MouseButton::Left,
-                        down: false,
-                    }],
-                )
-                .await?;
-        }
-        MouseAction::Drag => {
-            const STEPS: u32 = 4;
-            let (t2x, t2y) = drag_target.unwrap_or((tx, ty));
-            pause_ms(MOUSE_MOVE_SETTLE_MS).await;
-            provider
-                .send_mouse(
-                    &m.backend_ref,
-                    &[MouseInputEvent::Button {
-                        button: MouseButton::Left,
-                        down: true,
-                    }],
-                )
-                .await?;
-            pause_ms(MOUSE_CLICK_HOLD_MS).await;
-            for step in 1..=STEPS {
-                let ix = (i64::from(tx)
-                    + (i64::from(t2x) - i64::from(tx)) * i64::from(step) / i64::from(STEPS))
-                    as u32;
-                let iy = (i64::from(ty)
-                    + (i64::from(t2y) - i64::from(ty)) * i64::from(step) / i64::from(STEPS))
-                    as u32;
-                provider
-                    .send_mouse(&m.backend_ref, &[MouseInputEvent::AbsMove { x: ix, y: iy }])
-                    .await?;
-                if step < STEPS {
-                    pause_ms(MOUSE_DRAG_STEP_MS).await;
-                }
-            }
-            pause_ms(MOUSE_DRAG_RELEASE_SETTLE_MS).await;
-            provider
-                .send_mouse(
-                    &m.backend_ref,
-                    &[MouseInputEvent::Button {
-                        button: MouseButton::Left,
-                        down: false,
-                    }],
-                )
-                .await?;
-        }
-        MouseAction::Scroll => {
-            let delta = scroll_delta.unwrap_or(0);
-            let button = if delta > 0 {
-                MouseButton::WheelUp
-            } else {
-                MouseButton::WheelDown
-            };
-            let ticks = delta.unsigned_abs();
-            pause_ms(MOUSE_MOVE_SETTLE_MS).await;
-            for i in 0..ticks {
-                provider
-                    .send_mouse(
-                        &m.backend_ref,
-                        &[
-                            MouseInputEvent::Button { button, down: true },
-                            MouseInputEvent::Button {
-                                button,
-                                down: false,
-                            },
-                        ],
-                    )
-                    .await?;
-                if i + 1 < ticks {
-                    pause_ms(MOUSE_SCROLL_GAP_MS).await;
-                }
-            }
-        }
-    }
+    with_modifiers(provider.as_ref(), &m.backend_ref, &modifier_codes, async {
+        provider.send_mouse_sequence(&m.backend_ref, &steps).await
+    })
+    .await?;
 
     audit(
         st,
@@ -384,17 +777,115 @@ pub(crate) async fn mouse(
         &m,
         serde_json::json!({
             "action": req.action,
-            "x": req.x,
-            "y": req.y,
+            "x": raw_x,
+            "y": raw_y,
+            "used_target_ref": req.target_ref.is_some(),
         }),
     )
     .await?;
 
     Ok(MouseResponse {
         action: req.action,
-        x: req.x,
-        y: req.y,
+        x: raw_x,
+        y: raw_y,
         screen_width,
         screen_height,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rescale_downscaled_point_maps_downscaled_to_full_framebuffer() {
+        // 1920x1080 downscaled to 1280x720 -> (640, 360) maps to (960, 540).
+        assert_eq!(
+            rescale_downscaled_point(640, 360, 1280, 720, 1920, 1080),
+            (960, 540, 1920, 1080)
+        );
+        // Exact match is identity.
+        assert_eq!(
+            rescale_downscaled_point(100, 200, 1280, 800, 1280, 800),
+            (100, 200, 1280, 800)
+        );
+        // Larger caller space than framebuffer (e.g. fake 1x1) is not squashed.
+        assert_eq!(
+            rescale_downscaled_point(100, 200, 1280, 800, 1, 1),
+            (100, 200, 1280, 800)
+        );
+    }
+
+    #[test]
+    fn build_mouse_steps_generates_smooth_drag_triple_click_and_horizontal_scroll() {
+        // Smooth drag uses 8..=12 interpolated move steps (10 moves + initial move + down + up = 13).
+        let drag = build_mouse_steps(MouseAction::Drag, 0, 0, Some((32767, 32767)), 0, 0);
+        assert_eq!(drag.len(), (DRAG_STEPS as usize) + 3);
+        assert!((8..=12).contains(&DRAG_STEPS));
+        assert_eq!(
+            drag[1].events,
+            vec![MouseInputEvent::Button {
+                button: MouseButton::Left,
+                down: true,
+            }]
+        );
+        assert_eq!(
+            drag[drag.len() - 2].events,
+            vec![MouseInputEvent::AbsMove { x: 32767, y: 32767 }]
+        );
+        assert_eq!(
+            drag.last().unwrap().events,
+            vec![MouseInputEvent::Button {
+                button: MouseButton::Left,
+                down: false,
+            }]
+        );
+
+        // Triple click = 1 move + 3 * (down + up) = 7 steps.
+        let triple = build_mouse_steps(MouseAction::TripleClick, 100, 200, None, 0, 0);
+        assert_eq!(triple.len(), 7);
+
+        // Horizontal + vertical scroll emits WheelDown + WheelLeft.
+        let scroll = build_mouse_steps(MouseAction::Scroll, 500, 500, None, -1, -2);
+        assert_eq!(scroll.len(), 4);
+        assert_eq!(
+            scroll[1].events[0],
+            MouseInputEvent::Button {
+                button: MouseButton::WheelDown,
+                down: true,
+            }
+        );
+        assert_eq!(
+            scroll[2].events[0],
+            MouseInputEvent::Button {
+                button: MouseButton::WheelLeft,
+                down: true,
+            }
+        );
+    }
+
+    #[test]
+    fn unicode_mode_routing_handles_ascii_clipboard_and_auto() {
+        assert!(!should_use_clipboard_paste("hello", UnicodeMode::Ascii));
+        assert!(!should_use_clipboard_paste("café", UnicodeMode::Ascii));
+        assert!(should_use_clipboard_paste("hello", UnicodeMode::Clipboard));
+        assert!(!should_use_clipboard_paste("hello", UnicodeMode::Auto));
+        assert!(should_use_clipboard_paste("café", UnicodeMode::Auto));
+        assert!(should_use_clipboard_paste(
+            &"a".repeat(65),
+            UnicodeMode::Auto
+        ));
+    }
+
+    #[test]
+    fn display_geometry_cache_stores_and_invalidates() {
+        let cache = DisplayGeometryCache::default();
+        let mid = Uuid::new_v4();
+        let geom = DisplayGeometry::from_physical_with_scale(2880, 1800, 2.0);
+        assert!(cache.get(mid).is_none());
+        cache.put(mid, geom);
+        assert_eq!(cache.get(mid), Some(geom));
+        cache.invalidate(mid);
+        assert!(cache.get(mid).is_none());
+    }
 }

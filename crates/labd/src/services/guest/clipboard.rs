@@ -6,7 +6,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use lab_core::keymap::code as keycode;
 use lab_core::{
-    ClipboardAction, ClipboardRequest, ClipboardResponse, ExecShell, LabError, LabResult, OsFamily,
+    ClipboardAction, ClipboardRequest, ClipboardResponse, ExecShell, KeyChordStep, LabError,
+    LabResult, Machine, OsFamily, Provider,
 };
 use uuid::Uuid;
 
@@ -22,9 +23,105 @@ pub(crate) const MAX_CLIPBOARD_BYTES: usize = 65_536;
 pub(crate) const CLIPBOARD_B64_PREFIX: &str = "TESTLAB_CLIP_B64:";
 
 #[cfg(not(test))]
-const CLIPBOARD_PASTE_SETTLE_MS: u64 = 50;
+pub(super) const CLIPBOARD_PASTE_SETTLE_MS: u64 = 50;
 #[cfg(test)]
-const CLIPBOARD_PASTE_SETTLE_MS: u64 = 0;
+pub(super) const CLIPBOARD_PASTE_SETTLE_MS: u64 = 0;
+
+/// Return the OS-appropriate paste keyboard chord (`Cmd+V` on macOS, `Ctrl+V` on Windows/Linux).
+#[must_use]
+pub(crate) fn paste_chord(os: OsFamily) -> Vec<u32> {
+    match os {
+        OsFamily::MacOs => vec![keycode::LEFTMETA, keycode::V],
+        OsFamily::Windows | OsFamily::Linux => vec![keycode::LEFTCTRL, keycode::V],
+    }
+}
+
+/// Read the active guest desktop clipboard without auditing (used internally by Unicode paste).
+pub(super) async fn get_clipboard_raw(
+    st: &AppState,
+    m: &Machine,
+    provider: &dyn Provider,
+) -> LabResult<String> {
+    let (shell, script) = match m.os {
+        OsFamily::Windows => (ExecShell::PowerShell, build_windows_clipboard_get_script()),
+        OsFamily::Linux => (ExecShell::Sh, build_linux_clipboard_get_script()),
+        OsFamily::MacOs => (ExecShell::Sh, build_macos_clipboard_get_script()),
+    };
+
+    let out = match session::run_interactive_script(
+        st,
+        m,
+        provider,
+        shell,
+        &script,
+        Duration::from_secs(20),
+    )
+    .await
+    {
+        Ok(out) => out,
+        Err(e) => return Err(crate::guest::explain_no_agent(st, m, e).await),
+    };
+
+    if out.exit_code != 0 {
+        return Err(LabError::backend(
+            format!(
+                "Clipboard operation failed inside guest (exit {})",
+                out.exit_code
+            ),
+            Some(
+                "Ensure the guest desktop is unlocked (call guest_unlock first) and a clipboard utility (wl-clipboard/xclip/xsel on Linux) is available.",
+            ),
+        ));
+    }
+
+    parse_clipboard_get_output(&out.stdout)
+}
+
+/// Write UTF-8 text to the active guest desktop clipboard without auditing (zero content logging).
+pub(super) async fn set_clipboard_raw(
+    st: &AppState,
+    m: &Machine,
+    provider: &dyn Provider,
+    text: &str,
+) -> LabResult<()> {
+    let (shell, script) = match m.os {
+        OsFamily::Windows => (
+            ExecShell::PowerShell,
+            build_windows_clipboard_set_script(text),
+        ),
+        OsFamily::Linux => (ExecShell::Sh, build_linux_clipboard_set_script(text)),
+        OsFamily::MacOs => (ExecShell::Sh, build_macos_clipboard_set_script(text)),
+    };
+
+    let out = match session::run_interactive_script(
+        st,
+        m,
+        provider,
+        shell,
+        &script,
+        Duration::from_secs(20),
+    )
+    .await
+    {
+        Ok(out) => out,
+        Err(e) => return Err(crate::guest::explain_no_agent(st, m, e).await),
+    };
+
+    if out.exit_code != 0 {
+        // Never echo clipboard text in error messages; only include safe tool diagnostics.
+        return Err(LabError::backend(
+            format!(
+                "Clipboard operation failed inside guest (exit {})",
+                out.exit_code
+            ),
+            Some(
+                "Ensure the guest desktop is unlocked (call guest_unlock first) and a clipboard utility (wl-clipboard/xclip/xsel on Linux) is available.",
+            ),
+        ));
+    }
+
+    Ok(())
+}
 
 /// Read or write the active guest desktop clipboard.
 ///
@@ -73,70 +170,22 @@ pub(crate) async fn clipboard(
     let m = load_running_guest(st, user, id).await?;
     let provider = node_for_machine(st, &m).await?.provider();
 
-    let (shell, script) = match (m.os, req.action) {
-        (OsFamily::Windows, ClipboardAction::Get) => {
-            (ExecShell::PowerShell, build_windows_clipboard_get_script())
-        }
-        (OsFamily::Windows, ClipboardAction::Set) => (
-            ExecShell::PowerShell,
-            build_windows_clipboard_set_script(req.text.as_deref().unwrap_or("")),
-        ),
-        (OsFamily::Linux, ClipboardAction::Get) => {
-            (ExecShell::Sh, build_linux_clipboard_get_script())
-        }
-        (OsFamily::Linux, ClipboardAction::Set) => (
-            ExecShell::Sh,
-            build_linux_clipboard_set_script(req.text.as_deref().unwrap_or("")),
-        ),
-        (OsFamily::MacOs, ClipboardAction::Get) => {
-            (ExecShell::Sh, build_macos_clipboard_get_script())
-        }
-        (OsFamily::MacOs, ClipboardAction::Set) => (
-            ExecShell::Sh,
-            build_macos_clipboard_set_script(req.text.as_deref().unwrap_or("")),
-        ),
-    };
-
-    let out = match session::run_interactive_script(
-        st,
-        &m,
-        provider.as_ref(),
-        shell,
-        &script,
-        Duration::from_secs(20),
-    )
-    .await
-    {
-        Ok(out) => out,
-        Err(e) => return Err(crate::guest::explain_no_agent(st, &m, e).await),
-    };
-
-    if out.exit_code != 0 {
-        // Never echo clipboard text in error messages; only include safe tool diagnostics.
-        return Err(LabError::backend(
-            format!(
-                "Clipboard operation failed inside guest (exit {})",
-                out.exit_code
-            ),
-            Some(
-                "Ensure the guest desktop is unlocked (call guest_unlock first) and a clipboard utility (wl-clipboard/xclip/xsel on Linux) is available.",
-            ),
-        ));
-    }
-
     let (resp_text, text_len, pasted) = match req.action {
         ClipboardAction::Get => {
-            let text = parse_clipboard_get_output(&out.stdout)?;
+            let text = get_clipboard_raw(st, &m, provider.as_ref()).await?;
             let len = text.len();
             (Some(text), len, false)
         }
         ClipboardAction::Set => {
-            let len = req.text.as_ref().map_or(0, String::len);
+            let text = req.text.as_deref().unwrap_or("");
+            set_clipboard_raw(st, &m, provider.as_ref(), text).await?;
+            let len = text.len();
             let do_paste = req.paste.unwrap_or(false);
             if do_paste {
                 pause_ms(CLIPBOARD_PASTE_SETTLE_MS).await;
+                let step = KeyChordStep::press(paste_chord(m.os));
                 provider
-                    .send_key(&m.backend_ref, &[keycode::LEFTCTRL, keycode::V])
+                    .send_key_sequence(&m.backend_ref, &[step], 0)
                     .await?;
             }
             (None, len, do_paste)
@@ -254,4 +303,25 @@ fn parse_clipboard_get_output(stdout: &str) -> LabResult<String> {
         bytes.truncate(MAX_CLIPBOARD_BYTES);
     }
     Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paste_chord_uses_command_v_on_macos_and_ctrl_v_elsewhere() {
+        assert_eq!(
+            paste_chord(OsFamily::MacOs),
+            vec![keycode::LEFTMETA, keycode::V]
+        );
+        assert_eq!(
+            paste_chord(OsFamily::Windows),
+            vec![keycode::LEFTCTRL, keycode::V]
+        );
+        assert_eq!(
+            paste_chord(OsFamily::Linux),
+            vec![keycode::LEFTCTRL, keycode::V]
+        );
+    }
 }

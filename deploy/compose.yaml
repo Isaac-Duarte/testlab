@@ -2,16 +2,20 @@
 #
 # Quick start:
 #   1. cp deploy/.env.example deploy/.env && $EDITOR deploy/.env
-#   2. Create the secret files (mode 0600; back up labd_key with Postgres!):
+#   2. Create the encryption key secret file (mode 0600, readable by container UID/GID 10001;
+#      back up labd_key with Postgres!):
 #        mkdir -p deploy/secrets && chmod 700 deploy/secrets
 #        od -An -tx1 -N32 /dev/urandom | tr -d ' \n' > deploy/secrets/labd_key
 #        printf '\n' >> deploy/secrets/labd_key
 #        chmod 600 deploy/secrets/labd_key
-#        # Optional R2/S3 secret access key (leave empty when using LocalFS):
-#        : > deploy/secrets/labd_artifacts_secret_access_key
+#   3. Start the control plane (LocalFS default):
+#        docker compose -f deploy/compose.yaml up -d
+#   4. Optional Cloudflare R2 / S3 artifact storage (recommended primary):
+#        printf '%s\n' '<r2-secret-access-key>' > deploy/secrets/labd_artifacts_secret_access_key
 #        chmod 600 deploy/secrets/labd_artifacts_secret_access_key
-#   3. docker compose -f deploy/compose.yaml up -d
-#   4. Optional Cloudflare Tunnel (CGNAT / no inbound port 443):
+#        docker compose -f deploy/compose.yaml -f deploy/compose.r2.yaml up -d
+#      (Or set COMPOSE_FILE=deploy/compose.yaml:deploy/compose.r2.yaml.)
+#   5. Optional Cloudflare Tunnel (CGNAT / no inbound port 443):
 #        docker compose -f deploy/compose.yaml --profile cloudflared up -d
 #
 # Artifact storage sizing:
@@ -25,8 +29,9 @@
 #
 # Security invariants:
 # - `labd` loads its 32-byte ChaCha20-Poly1305 encryption key from Docker secret
-#   `/run/secrets/labd_key` (mode 0600) and its optional R2/S3 artifact secret access key
-#   from Docker secret `/run/secrets/labd_artifacts_secret_access_key` (mode 0600).
+#   `/run/secrets/labd_key` (host file mode 0600, readable by UID/GID 10001). When using
+#   Cloudflare R2 / S3, include `deploy/compose.r2.yaml` to mount the R2 secret access key
+#   via Docker secret `/run/secrets/labd_artifacts_secret_access_key` (mode 0600).
 #   Never pass these secrets as env vars (env vars leak into `docker inspect`).
 # - `guacd` shares `labd`'s container loopback via `network_mode: service:labd`
 #   (zero host networking, zero host ports exposed). `labd` dials `127.0.0.1:4822` and
@@ -73,17 +78,11 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+    # Non-Swarm Docker Compose bind-mounts secret files using host ownership/mode.
+    # Ensure deploy/secrets/labd_key is mode 0600 and readable by container UID/GID 10001 (`labd`).
     secrets:
       - source: labd_key
         target: /run/secrets/labd_key
-        uid: "10001"
-        gid: "10001"
-        mode: 0600
-      - source: labd_artifacts_secret_access_key
-        target: /run/secrets/labd_artifacts_secret_access_key
-        uid: "10001"
-        gid: "10001"
-        mode: 0600
     environment:
       LABD_LISTEN: 0.0.0.0:7610
       LABD_DATA_DIR: /var/lib/testlab
@@ -96,12 +95,12 @@ services:
       LABD_TRUSTED_PROXIES: ${LABD_TRUSTED_PROXIES:-127.0.0.1/32,::1/128,172.16.0.0/12}
       RUST_LOG: ${RUST_LOG:-info,sqlx=warn}
       # Optional Cloudflare R2 / S3-compatible artifact store (leave unset for LocalFS fallback).
-      # See deploy/.env.example and deploy/README.md for required R2 CORS & 1-day lifecycle rules.
+      # To enable R2, also include `deploy/compose.r2.yaml` so the R2 secret access key is mounted
+      # via Docker `secrets:` (never an env var). See deploy/.env.example and deploy/README.md.
       LABD_ARTIFACTS_BACKEND: ${LABD_ARTIFACTS_BACKEND:-local_fs}
       LABD_ARTIFACTS_ENDPOINT: ${LABD_ARTIFACTS_ENDPOINT:-${LABD_R2_ENDPOINT:-}}
       LABD_ARTIFACTS_BUCKET: ${LABD_ARTIFACTS_BUCKET:-${LABD_R2_BUCKET:-}}
       LABD_ARTIFACTS_ACCESS_KEY_ID: ${LABD_ARTIFACTS_ACCESS_KEY_ID:-${LABD_R2_ACCESS_KEY_ID:-}}
-      LABD_ARTIFACTS_SECRET_ACCESS_KEY_FILE: /run/secrets/labd_artifacts_secret_access_key
       LABD_R2_ACCOUNT_ID: ${LABD_R2_ACCOUNT_ID:-}
       # Optional Cloudflare Access auth adapter (used with --profile cloudflared).
       LABD_CF_TEAM_DOMAIN: ${LABD_CF_TEAM_DOMAIN:-}
@@ -225,8 +224,6 @@ services:
 secrets:
   labd_key:
     file: ${LABD_KEY_HOST_PATH:-./secrets/labd_key}
-  labd_artifacts_secret_access_key:
-    file: ${LABD_ARTIFACTS_SECRET_ACCESS_KEY_HOST_PATH:-./secrets/labd_artifacts_secret_access_key}
 
 volumes:
   postgres_data:

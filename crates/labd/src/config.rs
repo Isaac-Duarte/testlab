@@ -920,7 +920,7 @@ impl Config {
                 .is_some_and(|s| !s.trim().is_empty());
             if !has_inline && self.artifacts.secret_access_key_file.is_none() {
                 bail!(
-                    "artifacts.secret_access_key or artifacts.secret_access_key_file is required when artifacts.backend = \"r2\""
+                    "artifacts.secret_access_key_file (LABD_ARTIFACTS_SECRET_ACCESS_KEY_FILE; in Docker Compose include deploy/compose.r2.yaml) or artifacts.secret_access_key is required when artifacts.backend = \"r2\""
                 );
             }
         }
@@ -1172,7 +1172,45 @@ mod tests {
         let err = c.artifacts.resolve_secret_access_key().unwrap_err();
         assert!(err.to_string().contains("can't read"), "{err}");
 
-        // In LocalFS mode, having `_FILE` set (e.g. Compose default mount) validates cleanly.
+        // R2 mode without secret_access_key_file or inline secret fails fast with actionable error.
+        let mut r2_missing_secret = Config::default();
+        r2_missing_secret
+            .apply_env(|k| match k {
+                "LABD_ARTIFACTS_BACKEND" => Some("r2".into()),
+                "LABD_ARTIFACTS_ENDPOINT" => Some("https://acct.r2.cloudflarestorage.com".into()),
+                "LABD_ARTIFACTS_BUCKET" => Some("testlab-artifacts".into()),
+                "LABD_ARTIFACTS_ACCESS_KEY_ID" => Some("akid".into()),
+                _ => None,
+            })
+            .unwrap();
+        let err = r2_missing_secret.validate().unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("LABD_ARTIFACTS_SECRET_ACCESS_KEY_FILE"),
+            "{msg}"
+        );
+        assert!(msg.contains("secret_access_key_file"), "{msg}");
+        assert!(msg.contains("compose.r2.yaml"), "{msg}");
+
+        // In LocalFS mode, leaving `_FILE` unset validates cleanly and resolves to None.
+        let mut local_unset = Config::default();
+        local_unset
+            .apply_env(|k| match k {
+                "LABD_ARTIFACTS_BACKEND" => Some("local_fs".into()),
+                _ => None,
+            })
+            .unwrap();
+        local_unset.validate().unwrap();
+        assert_eq!(local_unset.artifacts.secret_access_key_file, None);
+        assert!(
+            local_unset
+                .artifacts
+                .resolve_secret_access_key()
+                .unwrap()
+                .is_none()
+        );
+
+        // In LocalFS mode, having `_FILE` set (e.g. if an overlay is left mounted) also validates cleanly.
         let mut local = Config::default();
         local
             .apply_env(|k| match k {

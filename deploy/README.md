@@ -15,7 +15,7 @@ Testlab separates the **central control plane (`labd`)** from **compute worker n
 
 | Service | Image | Role |
 |---|---|---|
-| `labd` | `ghcr.io/testlab-dev/labd:latest` (or built via [`deploy/Dockerfile`](./Dockerfile)) | Pure controller (non-root `labd` user, reads `/run/secrets/labd_key` and `/run/secrets/labd_artifacts_secret_access_key`, mode `0600`) |
+| `labd` | `ghcr.io/testlab-dev/labd:latest` (or built via [`deploy/Dockerfile`](./Dockerfile)) | Pure controller (non-root `labd` user, UID/GID `10001`; reads `/run/secrets/labd_key`, plus `/run/secrets/labd_artifacts_secret_access_key` when using [`deploy/compose.r2.yaml`](./compose.r2.yaml)) |
 | `postgres` | `postgres:17-alpine` | Primary PostgreSQL 17 database (`postgres_data` named volume + healthcheck) |
 | `guacd` | `guacamole/guacd:1.6.0` | Browser console proxy using `network_mode: service:labd` (shares container loopback; **zero** host networking or published ports) |
 | `caddy` | `caddy:2-alpine` | Automatic Let's Encrypt HTTPS on ports `80`/`443` fronting `labd:7610` via [`deploy/labd.Caddyfile`](./labd.Caddyfile) |
@@ -29,7 +29,7 @@ chmod 600 deploy/.env
 $EDITOR deploy/.env   # set TESTLAB_DOMAIN, POSTGRES_PASSWORD, and optional R2 settings
 ```
 
-Generate the 32-byte ChaCha20-Poly1305 encryption key file and initialize the R2/S3 secret access key file (mounted read-only via Docker `secrets:` at `/run/secrets/labd_key` and `/run/secrets/labd_artifacts_secret_access_key`, mode `0600` — **never** pass either secret as an environment variable):
+Generate the 32-byte ChaCha20-Poly1305 encryption key file (mounted read-only via Docker `secrets:` at `/run/secrets/labd_key`, mode `0600`, readable by container UID/GID `10001` — **never** pass secrets as environment variables):
 
 ```sh
 mkdir -p deploy/secrets
@@ -37,10 +37,9 @@ chmod 700 deploy/secrets
 od -An -tx1 -N32 /dev/urandom | tr -d ' \n' > deploy/secrets/labd_key
 printf '\n' >> deploy/secrets/labd_key
 chmod 600 deploy/secrets/labd_key
-# Put your R2/S3 secret access key here if using LABD_ARTIFACTS_BACKEND=r2 (leave empty for LocalFS):
-: > deploy/secrets/labd_artifacts_secret_access_key
-chmod 600 deploy/secrets/labd_artifacts_secret_access_key
 ```
+
+> On standard Linux Docker hosts, Docker Compose bind-mounts non-Swarm secret files with their host ownership and permissions, so ensure `deploy/secrets/labd_key` is readable by container UID/GID `10001` (e.g. `sudo chown 10001:10001 deploy/secrets/labd_key`).
 
 > **Back up `deploy/secrets/labd_key` together with PostgreSQL!** Losing this key makes sealed pack secrets, TOTP secrets, and stored guest passwords unreadable.
 
@@ -49,6 +48,9 @@ chmod 600 deploy/secrets/labd_artifacts_secret_access_key
 ```sh
 # Pull the official image (or build locally with `--build`):
 docker compose -f deploy/compose.yaml up -d
+
+# Or, if using Cloudflare R2 artifact storage, include the R2 secrets overlay:
+docker compose -f deploy/compose.yaml -f deploy/compose.r2.yaml up -d
 
 # Inspect startup logs for the first-boot admin bootstrap link:
 docker compose -f deploy/compose.yaml logs -f labd
@@ -71,7 +73,19 @@ Open `https://<TESTLAB_DOMAIN>` and complete first-boot admin setup.
 
 ### Cloudflare R2 (Recommended Primary)
 
-With Cloudflare R2 enabled (`LABD_ARTIFACTS_BACKEND=r2`), write the R2 secret access key to `deploy/secrets/labd_artifacts_secret_access_key` (mode `0600`, mounted at `/run/secrets/labd_artifacts_secret_access_key` via `LABD_ARTIFACTS_SECRET_ACCESS_KEY_FILE`) and set the non-secret bucket/endpoint/access-key-ID values in `deploy/.env`. `labd` then acts as a lightweight metadata and presigning control plane:
+With Cloudflare R2 enabled (`LABD_ARTIFACTS_BACKEND=r2`), set the non-secret bucket/endpoint/access-key-ID values in `deploy/.env`, write the R2 secret access key to `deploy/secrets/labd_artifacts_secret_access_key` (mode `0600`, readable by container UID/GID `10001`), and start Compose with the optional [`deploy/compose.r2.yaml`](./compose.r2.yaml) overlay so the key is mounted strictly via Docker `secrets:` at `/run/secrets/labd_artifacts_secret_access_key` (`LABD_ARTIFACTS_SECRET_ACCESS_KEY_FILE`) and never leaks into `docker inspect`:
+
+```sh
+printf '%s\n' '<r2-secret-access-key>' > deploy/secrets/labd_artifacts_secret_access_key
+chmod 600 deploy/secrets/labd_artifacts_secret_access_key
+# On standard Linux Docker hosts, ensure container UID/GID 10001 can read it:
+# sudo chown 10001:10001 deploy/secrets/labd_artifacts_secret_access_key
+
+docker compose -f deploy/compose.yaml -f deploy/compose.r2.yaml up -d
+# Or export COMPOSE_FILE=deploy/compose.yaml:deploy/compose.r2.yaml
+```
+
+`labd` then acts as a lightweight metadata and presigning control plane:
 
 - **Controller disk footprint:** Only **~1–5 GiB** locally (PostgreSQL, logs, short `.guac` recordings).
 - **Zero WAN hairpinning & zero egress fees:** Multi-GiB ISOs, golden `.qcow2` images, archives, and pack artifacts transfer directly between `lab-node` / browsers / `labctl` and R2 via 15-minute presigned URLs using fixed `64 MiB` multipart parts.

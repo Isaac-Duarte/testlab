@@ -679,7 +679,7 @@ fi
 step
 run install -d -m 755 "${DESTDIR}$BIN_DIR" "${DESTDIR}$SHARE_DIR/guacd" "${DESTDIR}$LIBEXEC_DIR"
 run install -m 755 "$TARGET_DIR/release/labd" "$TARGET_DIR/release/labctl" "${DESTDIR}$BIN_DIR/"
-run install -m 644 "$DEPLOY/README.md" "$DEPLOY/compose.yaml" "$DEPLOY/.env.example" "${DESTDIR}$SHARE_DIR/"
+run install -m 644 "$DEPLOY/README.md" "$DEPLOY/compose.yaml" "$DEPLOY/compose.r2.yaml" "$DEPLOY/.env.example" "${DESTDIR}$SHARE_DIR/"
 run install -m 644 "$DEPLOY/guacd/compose.yaml" "$DEPLOY/guacd/README.md" "${DESTDIR}$SHARE_DIR/guacd/"
 run install -m 644 "$DEPLOY/labd.Caddyfile" "${DESTDIR}$SHARE_DIR/labd.Caddyfile"
 run install -m 644 "$DEPLOY/cloudflared-testlab.service" "${DESTDIR}$SHARE_DIR/cloudflared-testlab.service"

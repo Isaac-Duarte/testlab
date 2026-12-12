@@ -13,7 +13,7 @@ Testlab separates the **central control plane (`labd`)** from **compute worker n
 
 | Service | Image | Role |
 | --- | --- | --- |
-| `labd` | `ghcr.io/testlab-dev/labd:latest` | Pure controller (reads `/run/secrets/labd_key` and `/run/secrets/labd_artifacts_secret_access_key`, mode `0600`, binds `127.0.0.1:7610`) |
+| `labd` | `ghcr.io/testlab-dev/labd:latest` | Pure controller (reads `/run/secrets/labd_key`, plus `/run/secrets/labd_artifacts_secret_access_key` via `deploy/compose.r2.yaml` when R2 is enabled, binds `127.0.0.1:7610`) |
 | `postgres` | `postgres:17-alpine` | Primary PostgreSQL 17 database (`postgres_data` volume) |
 | `guacd` | `guacamole/guacd:1.6.0` | Browser console proxy using `network_mode: service:labd` (zero host networking) |
 | `caddy` | `caddy:2-alpine` | Automatic Let's Encrypt HTTPS on ports `80`/`443` (`deploy/labd.Caddyfile`) |
@@ -26,14 +26,12 @@ git clone https://github.com/testlab-dev/testlab.git && cd testlab
 cp deploy/.env.example deploy/.env && chmod 600 deploy/.env
 $EDITOR deploy/.env   # set TESTLAB_DOMAIN, POSTGRES_PASSWORD, and optional R2 settings
 
-# Generate the 32-byte ChaCha20-Poly1305 SecretBox key and R2 secret file (mounted via Docker secrets, never env vars):
+# Generate the 32-byte ChaCha20-Poly1305 SecretBox key (mounted via Docker secrets, never env vars;
+# keep mode 0600 and readable by container UID/GID 10001):
 mkdir -p deploy/secrets && chmod 700 deploy/secrets
 od -An -tx1 -N32 /dev/urandom | tr -d ' \n' > deploy/secrets/labd_key
 printf '\n' >> deploy/secrets/labd_key
 chmod 600 deploy/secrets/labd_key
-# Put your R2/S3 secret access key here if using LABD_ARTIFACTS_BACKEND=r2 (leave empty for LocalFS):
-: > deploy/secrets/labd_artifacts_secret_access_key
-chmod 600 deploy/secrets/labd_artifacts_secret_access_key
 ```
 
 Back up `deploy/secrets/labd_key` together with PostgreSQL. See [Backups](/docs/admin/backups/).
@@ -41,9 +39,17 @@ Back up `deploy/secrets/labd_key` together with PostgreSQL. See [Backups](/docs/
 ### 2. Start the stack and complete first-boot setup
 
 ```sh
+# LocalFS default:
 docker compose -f deploy/compose.yaml up -d
+
+# Or, with Cloudflare R2 artifact storage (mounts deploy/secrets/labd_artifacts_secret_access_key):
+docker compose -f deploy/compose.yaml -f deploy/compose.r2.yaml up -d
+# (or set COMPOSE_FILE=deploy/compose.yaml:deploy/compose.r2.yaml)
+
 docker compose -f deploy/compose.yaml logs -f labd
 ```
+
+For Cloudflare R2 secret setup, CORS, and lifecycle rules, see [Storage and Cloudflare R2](/docs/admin/storage/).
 
 Open the one-time admin bootstrap URL printed in the startup logs (`https://<TESTLAB_DOMAIN>/bootstrap#token=...`) to create the initial admin account.
 
@@ -80,6 +86,7 @@ sudo deploy/install.sh \
   ```sh
   docker compose -f deploy/compose.yaml pull
   docker compose -f deploy/compose.yaml up -d
+  # Include `-f deploy/compose.r2.yaml` (or set COMPOSE_FILE) if Cloudflare R2 is enabled.
   ```
 - **Bare metal:**
   ```sh

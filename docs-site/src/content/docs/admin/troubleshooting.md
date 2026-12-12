@@ -10,7 +10,7 @@ Start with `labctl doctor` on the controller, `lab-node doctor` on compute worke
 | Symptom | Fix |
 | --- | --- |
 | `labd` exits at startup with advisory leader-lock error | Another `labd` process already holds the single-active PostgreSQL lock (`PgAdvisoryLock`). Stop the duplicate instance before starting. |
-| `labd` refuses to boot with R2 config error | Check `LABD_R2_*` / `[artifacts]` settings and confirm `secret_access_key_file` is readable (`0600`). `labd` fails fast rather than silently falling back to local disk. |
+| `labd` refuses to boot with R2 config error | Check `LABD_R2_*` / `[artifacts]` settings and confirm `secret_access_key_file` is readable (`0600`; in Docker Compose, include `deploy/compose.r2.yaml`). `labd` fails fast rather than silently falling back to local disk. |
 | `401` / "Sign in required" | Sign in at `https://<TESTLAB_DOMAIN>`, or open the first-boot bootstrap link logged by `labd` on an empty database. |
 | Lost password or TOTP authenticator | An admin can issue a single-use reset link or clear TOTP from **Team and capacity**, or run `labd user reset-password <email>` / `labd user reset-totp <email>` on the controller. |
 | `403` on browser, `labctl`, or `/mcp` | Verify `allowed_hosts` / `public_origin`, confirm `labd.Caddyfile` strips `CF-Connecting-IP`, check token scopes (`lab:read`, `lab:vm`, `lab:packs`, `lab:guest`) and `machine_prefix`, and note that admin/node/pack-authoring/console routes reject Bearer tokens. |

@@ -29,7 +29,15 @@ async fn audit_image(
     target: Option<String>,
     detail: serde_json::Value,
 ) -> LabResult<()> {
-    db::audit(&st.db, Some(&user.0), action, "image", target, detail).await
+    db::audit(
+        &st.db,
+        Some(&user.0),
+        action,
+        "image",
+        target,
+        user.audit_detail(detail),
+    )
+    .await
 }
 
 /// What can be created right now (with the reason when not), and the size presets.
@@ -68,6 +76,7 @@ pub async fn download_image(
     user: CurrentUser,
     ApiJson(req): ApiJson<DownloadImageRequest>,
 ) -> AppResult<(StatusCode, ApiJson<Job>)> {
+    user.require_human_session()?;
     user.require_admin()?;
     let job = library(&st)?
         .start_download(&st, user.0.id, &req.catalog_id)
@@ -93,6 +102,7 @@ pub async fn register_image(
     user: CurrentUser,
     ApiJson(req): ApiJson<RegisterImageRequest>,
 ) -> AppResult<(StatusCode, ApiJson<Job>)> {
+    user.require_human_session()?;
     user.require_admin()?;
     let job = library(&st)?
         .register(&st, user.0.id, &req.catalog_id, &req.path)
@@ -118,6 +128,7 @@ pub async fn build_image(
     user: CurrentUser,
     ApiJson(req): ApiJson<BuildImageRequest>,
 ) -> AppResult<(StatusCode, ApiJson<Job>)> {
+    user.require_human_session()?;
     user.require_admin()?;
     let job = library(&st)?
         .start_build(&st, user.0.id, &req.catalog_id, req.keep_vm_on_failure)
@@ -176,6 +187,7 @@ pub async fn delete_image(
     user: CurrentUser,
     ApiPath(id): ApiPath<Uuid>,
 ) -> AppResult<StatusCode> {
+    user.require_human_session()?;
     load_changeable(&st, &user, id, "delete").await?;
     let img = library(&st)?.delete(&st, id).await?;
     audit_image(
@@ -201,6 +213,7 @@ pub async fn update_image(
     ApiPath(id): ApiPath<Uuid>,
     ApiJson(req): ApiJson<UpdateImageRequest>,
 ) -> AppResult<ApiJson<Image>> {
+    user.require_human_session()?;
     let img = load_changeable(&st, &user, id, "change").await?;
     if img.custom.is_none() {
         return Err(LabError::invalid(
@@ -286,6 +299,7 @@ pub async fn build_log(
     user: CurrentUser,
     ApiPath(job_id): ApiPath<Uuid>,
 ) -> AppResult<impl IntoResponse> {
+    user.require_human_session()?;
     user.require_admin()?;
     let path = library(&st)?.log_path(job_id);
     let text = tokio::fs::read_to_string(&path)
@@ -305,6 +319,7 @@ pub async fn machine_login(
     user: CurrentUser,
     ApiPath(id): ApiPath<Uuid>,
 ) -> AppResult<ApiJson<MachineLogin>> {
+    user.require_human_session()?;
     let m = load_usable(&st, &user, id).await?;
     let g = store::get_guest(&st.db, &st.secrets, m.id)
         .await?

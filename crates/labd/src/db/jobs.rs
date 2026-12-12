@@ -328,7 +328,8 @@ pub async fn fail_interrupted_jobs(db: &Db) -> LabResult<u64> {
 }
 
 /// Mark a job that has no backing task (see [`crate::jobs::JobManager::reap_orphans`])
-/// failed if it is still queued/running, returning the updated row.
+/// failed if it is still queued/running, returning the updated row — or `Ok(None)` if the job
+/// already reached a terminal state before this update ran.
 pub async fn fail_orphaned_job(db: &Db, id: Uuid) -> LabResult<Option<Job>> {
     let err = ApiError {
         code: "interrupted".into(),
@@ -338,16 +339,18 @@ pub async fn fail_orphaned_job(db: &Db, id: Uuid) -> LabResult<Option<Job>> {
         ),
         field: None,
     };
-    sqlx::query(
+    sqlx::query_as::<_, JobRow>(
         "UPDATE jobs SET state = 'failed', error_json = $2, updated_at = $3,
                          message = 'Stopped unexpectedly'
-         WHERE id = $1 AND state IN ('running', 'queued')",
+         WHERE id = $1 AND state IN ('running', 'queued')
+         RETURNING *",
     )
     .bind(id)
     .bind(Json(&err))
     .bind(now())
-    .execute(db)
+    .fetch_optional(db)
     .await
-    .db()?;
-    get_job(db, id).await
+    .db()?
+    .map(Job::try_from)
+    .transpose()
 }

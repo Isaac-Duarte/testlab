@@ -201,7 +201,8 @@ pub async fn get_user_auth_record_by_login(
     .transpose()
 }
 
-/// Returns `true` if the user has a non-null `disabled_at` timestamp.
+/// Returns `true` if the user has a non-null `disabled_at` timestamp, or if the user UUID does
+/// not exist (fail closed).
 pub async fn is_user_disabled(db: &Db, id: Uuid) -> LabResult<bool> {
     let disabled: Option<bool> =
         sqlx::query_scalar("SELECT disabled_at IS NOT NULL FROM users WHERE id = $1")
@@ -209,7 +210,7 @@ pub async fn is_user_disabled(db: &Db, id: Uuid) -> LabResult<bool> {
             .fetch_optional(db)
             .await
             .db()?;
-    Ok(disabled.unwrap_or(false))
+    Ok(disabled.unwrap_or(true))
 }
 
 /// Create a local user account with an Argon2id password hash.

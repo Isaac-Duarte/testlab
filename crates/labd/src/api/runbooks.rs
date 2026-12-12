@@ -48,6 +48,7 @@ pub async fn create_runbook(
     user: CurrentUser,
     body: Bytes,
 ) -> AppResult<(StatusCode, ApiJson<RunbookScript>)> {
+    user.require_human_session()?;
     let req: CreateRunbookRequest = parse_body_no_echo(&body)?;
     let rb = svc::create_runbook(&st, &user, &req).await?;
     Ok((StatusCode::CREATED, ApiJson(rb)))
@@ -65,6 +66,7 @@ pub async fn update_runbook(
     ApiPath(id): ApiPath<Uuid>,
     body: Bytes,
 ) -> AppResult<ApiJson<RunbookScript>> {
+    user.require_human_session()?;
     let req: UpdateRunbookRequest = parse_body_no_echo(&body)?;
     Ok(ApiJson(svc::update_runbook(&st, &user, id, &req).await?))
 }
@@ -78,6 +80,7 @@ pub async fn delete_runbook(
     user: CurrentUser,
     ApiPath(id): ApiPath<Uuid>,
 ) -> AppResult<StatusCode> {
+    user.require_human_session()?;
     svc::delete_runbook(&st, &user, id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -93,6 +96,7 @@ pub async fn import_runbook(
     headers: HeaderMap,
     body: Bytes,
 ) -> AppResult<ApiJson<RunbookScript>> {
+    user.require_human_session()?;
     let raw = extract_toml_body(&headers, &body)?;
     Ok(ApiJson(svc::import_runbook_toml(&st, &user, &raw).await?))
 }
@@ -107,6 +111,7 @@ pub async fn export_runbook(
     user: CurrentUser,
     ApiPath(id): ApiPath<Uuid>,
 ) -> AppResult<impl IntoResponse> {
+    user.require_human_session()?;
     let (file_name, toml) = svc::export_runbook_toml(&st, &user, id).await?;
     Ok((
         [

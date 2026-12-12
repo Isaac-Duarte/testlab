@@ -11,16 +11,59 @@
 //! - Structured `tracing::warn!` on `401`/`403`/`429` responses (with `client_ip` and path only)
 
 use std::net::SocketAddr;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 
+use axum::body::{Body, HttpBody};
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use futures_util::Stream;
 use lab_core::ApiError;
+use tokio::sync::OwnedSemaphorePermit;
 
 use crate::auth_local::has_session_cookie;
 use crate::ratelimit::{is_trusted_proxy, resolve_client_ip};
 use crate::state::AppState;
+
+/// Stream wrapper holding an [`OwnedSemaphorePermit`] for the exact lifetime of a streaming
+/// response body (until EOF or client disconnect).
+struct PermitStream<S> {
+    inner: Pin<Box<S>>,
+    permit: Option<OwnedSemaphorePermit>,
+}
+
+impl<S: Stream> Stream for PermitStream<S> {
+    type Item = S::Item;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let poll = self.inner.as_mut().poll_next(cx);
+        if matches!(poll, Poll::Ready(None)) {
+            self.permit = None;
+        }
+        poll
+    }
+}
+
+/// Attach `permit` to `resp`'s body so the semaphore permit stays held until the streaming body
+/// finishes transferring or is dropped on disconnect.
+///
+/// If the response body is already at end-of-stream (for example a `302 Found` presigned redirect
+/// or `204 No Content`), the permit is released immediately.
+pub(crate) fn attach_body_permit(resp: Response, permit: OwnedSemaphorePermit) -> Response {
+    if resp.body().is_end_stream() {
+        drop(permit);
+        return resp;
+    }
+    resp.map(|body| {
+        let stream = PermitStream {
+            inner: Box::pin(body.into_data_stream()),
+            permit: Some(permit),
+        };
+        Body::from_stream(stream)
+    })
+}
 
 /// Strict CSP applied to JSON/API and `/mcp` responses.
 pub const API_CSP: &str = "default-src 'none'; frame-ancestors 'none'; sandbox";
@@ -215,6 +258,7 @@ pub async fn harden(State(st): State<AppState>, req: Request, next: Next) -> Res
         // 0. Concurrency guard: bulk artifact transfers, resumable uploads, and worker WebSockets
         //    use dedicated bounded semaphores OUTSIDE the 256-permit `http_concurrency` cap so
         //    multi-GiB transfers never starve interactive UI/API traffic (§6.4, §8.2).
+        let mut streaming_body_permit: Option<OwnedSemaphorePermit> = None;
         let _concurrency_permit = if is_node_ws {
             // `/api/node/ws` acquires `st.node_ws_concurrency` in its upgrade handler.
             None
@@ -225,7 +269,10 @@ pub async fn harden(State(st): State<AppState>, req: Request, next: Next) -> Res
                     "Try again in a moment.",
                 );
             };
-            Some(p)
+            // Keep the node artifact permit attached to the response body so multi-GiB LocalFS
+            // `ServeFile` downloads hold the permit until streaming finishes or disconnects.
+            streaming_body_permit = Some(p);
+            None
         } else if is_admin_uploads {
             let Ok(p) = st.uploads_concurrency.clone().try_acquire_owned() else {
                 break 'handle service_unavailable_json(
@@ -357,7 +404,11 @@ pub async fn harden(State(st): State<AppState>, req: Request, next: Next) -> Res
             }
         }
 
-        next.run(req).await
+        let resp = next.run(req).await;
+        match streaming_body_permit {
+            Some(permit) => attach_body_permit(resp, permit),
+            None => resp,
+        }
     };
 
     apply_security_headers(
@@ -428,6 +479,65 @@ mod tests {
         assert!(
             dev_csp.contains("connect-src 'self' wss: ws:;"),
             "{dev_csp}"
+        );
+    }
+
+    #[tokio::test]
+    async fn attach_body_permit_holds_until_stream_drains_or_drops() {
+        use axum::body::Bytes;
+        use std::sync::Arc;
+        use tokio::sync::{Semaphore, mpsc};
+        use tokio_stream::wrappers::ReceiverStream;
+
+        let sem = Arc::new(Semaphore::new(1));
+
+        // 1. Streaming response holds permit until EOF.
+        let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(2);
+        tx.send(Ok(Bytes::from_static(b"chunk-1"))).await.unwrap();
+        let permit = sem.clone().try_acquire_owned().unwrap();
+        let resp = attach_body_permit(
+            Response::new(Body::from_stream(ReceiverStream::new(rx))),
+            permit,
+        );
+        assert_eq!(
+            sem.available_permits(),
+            0,
+            "permit must stay held while streaming"
+        );
+
+        // Close sender and drain body -> permit released on EOF.
+        drop(tx);
+        let collected = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+        assert_eq!(&collected[..], b"chunk-1");
+        assert_eq!(
+            sem.available_permits(),
+            1,
+            "permit must release once stream finishes"
+        );
+
+        // 2. Dropping response mid-stream (client disconnect) releases permit immediately.
+        let (_tx2, rx2) = mpsc::channel::<Result<Bytes, std::io::Error>>(1);
+        let permit2 = sem.clone().try_acquire_owned().unwrap();
+        let resp2 = attach_body_permit(
+            Response::new(Body::from_stream(ReceiverStream::new(rx2))),
+            permit2,
+        );
+        assert_eq!(sem.available_permits(), 0);
+        drop(resp2);
+        assert_eq!(
+            sem.available_permits(),
+            1,
+            "permit must release on client disconnect"
+        );
+
+        // 3. Empty/redirect response releases permit immediately.
+        let permit3 = sem.clone().try_acquire_owned().unwrap();
+        let redirect = attach_body_permit(StatusCode::FOUND.into_response(), permit3);
+        assert_eq!(redirect.status(), StatusCode::FOUND);
+        assert_eq!(
+            sem.available_permits(),
+            1,
+            "empty redirect must not hold permit"
         );
     }
 }

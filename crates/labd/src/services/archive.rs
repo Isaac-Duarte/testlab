@@ -207,7 +207,33 @@ const ARCHIVE_STEPS: [&str; 4] = [
     "Removing the machine's disk from the host",
 ];
 
+/// Strictly validate a single backup filename from `manifest.json` (`man.file`), rejecting
+/// empty names, path separators, traversal (`..`), drive colons (`:`), and control characters.
+fn validate_backup_file_name(file: &str) -> LabResult<()> {
+    if file.is_empty()
+        || file.contains('/')
+        || file.contains('\\')
+        || file.contains("..")
+        || file.contains(':')
+        || file.chars().any(char::is_control)
+    {
+        return Err(LabError::invalid(
+            format!("Invalid backup file name {file:?}"),
+            None,
+        ));
+    }
+    let mut comps = Path::new(file).components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Ok(()),
+        _ => Err(LabError::invalid(
+            format!("Invalid backup file name {file:?}"),
+            None,
+        )),
+    }
+}
+
 pub async fn archive_machine(st: &AppState, user: &CurrentUser, id: Uuid) -> LabResult<Job> {
+    user.require_human_session()?;
     let m = load_manageable(st, user, id, "archive this machine").await?;
     if m.state == MachineState::Archived {
         return Err(LabError::conflict(
@@ -519,6 +545,7 @@ pub async fn restore_machine(
     id: Uuid,
     req: RestoreMachineRequest,
 ) -> LabResult<Job> {
+    user.require_human_session()?;
     let m = load_manageable(st, user, id, "restore this machine").await?;
     let Some(archive) = m
         .archive
@@ -771,6 +798,7 @@ pub async fn discard_archive(
 // ------------------------------------------------------ image backups ---
 
 pub async fn backup_image(st: &AppState, user: &CurrentUser, id: Uuid) -> LabResult<Job> {
+    user.require_human_session()?;
     user.require_admin()?;
     let rec = image_store::get_image(&st.db, id)
         .await?
@@ -785,12 +813,38 @@ pub async fn backup_image(st: &AppState, user: &CurrentUser, id: Uuid) -> LabRes
             ),
         ));
     }
-    let src = PathBuf::from(&img.path);
     let root = st.storage.require(StorageKind::Archive)?;
-    let size = tokio::fs::metadata(&src)
-        .await
-        .map_err(|e| io_err("read", &src, &e))?
-        .len();
+    let is_r2 = st.artifacts.backend() == crate::config::ArtifactBackend::R2;
+    let r2_key = if is_r2 {
+        let key = if crate::artifacts::is_valid_r2_image_key(&img.path) {
+            img.path.clone()
+        } else if let Some(ref sha) = img.sha256 {
+            crate::artifacts::golden_key(sha)?
+        } else {
+            return Err(LabError::invalid(
+                format!("{} has no valid R2 object key or SHA-256", img.name),
+                None,
+            ));
+        };
+        Some(key)
+    } else {
+        None
+    };
+
+    let (size, src_local) = if let Some(ref key) = r2_key {
+        let meta = st.artifacts.head(key).await?.ok_or_else(|| {
+            LabError::not_found(format!("Golden image object {key} in artifact store"))
+        })?;
+        (meta.size_bytes, None)
+    } else {
+        let src = PathBuf::from(&img.path);
+        let len = tokio::fs::metadata(&src)
+            .await
+            .map_err(|e| io_err("read", &src, &e))?
+            .len();
+        (len, Some(src))
+    };
+
     st.storage.require_space(
         StorageKind::Archive,
         size,
@@ -805,9 +859,10 @@ pub async fn backup_image(st: &AppState, user: &CurrentUser, id: Uuid) -> LabRes
         "image.backup",
         "image",
         Some(id.to_string()),
-        serde_json::json!({ "name": img.name, "path": dir.to_string_lossy() }),
+        user.audit_detail(serde_json::json!({ "name": img.name, "path": dir.to_string_lossy() })),
     )
     .await?;
+    let artifacts = st.artifacts.clone();
     st.jobs
         .submit_with_steps(
             JobKind::BackupImage,
@@ -816,13 +871,56 @@ pub async fn backup_image(st: &AppState, user: &CurrentUser, id: Uuid) -> LabRes
             format!("Waiting to back up {}", img.name),
             vec!["Copying the image".into(), "Checking the copy".into()],
             move |ctx| async move {
-                let file = src.file_name().map_or_else(
-                    || "golden.qcow2".into(),
-                    |f| f.to_string_lossy().into_owned(),
-                );
+                let raw_file = if let Some(ref key) = r2_key {
+                    key.rsplit('/').next().unwrap_or("golden.qcow2").to_owned()
+                } else if let Some(ref src) = src_local {
+                    src.file_name().map_or_else(
+                        || "golden.qcow2".into(),
+                        |f| f.to_string_lossy().into_owned(),
+                    )
+                } else {
+                    "golden.qcow2".into()
+                };
+                let file = if validate_backup_file_name(&raw_file).is_ok() {
+                    raw_file
+                } else {
+                    "golden.qcow2".into()
+                };
                 let part = dir.with_extension("part");
-                let r = copy_and_check(&ctx, &src, &part.join(&file), img.sha256.as_deref(), size)
-                    .await;
+                let dest = part.join(&file);
+                let r = if let Some(ref key) = r2_key {
+                    async {
+                        if let Some(d) = dest.parent() {
+                            tokio::fs::create_dir_all(d)
+                                .await
+                                .map_err(|e| io_err("create", d, &e))?;
+                        }
+                        ctx.step(0, Some(0.0)).await?;
+                        artifacts.get_to_local_file(key, &dest).await?;
+                        ctx.step(1, Some(0.5)).await?;
+                        let (_, got) =
+                            crate::images::download::hash_file(Some(&ctx), &dest, "the copy")
+                                .await?;
+                        if let Some(exp) = img.sha256.as_deref()
+                            && !exp.eq_ignore_ascii_case(&got)
+                        {
+                            let _ = tokio::fs::remove_file(&dest).await;
+                            return Err(LabError::backend(
+                                format!(
+                                    "the downloaded copy of {key} doesn't match the expected SHA-256"
+                                ),
+                                Some("Retry the backup or check the object store."),
+                            ));
+                        }
+                        Ok(())
+                    }
+                    .await
+                } else {
+                    let src = src_local
+                        .as_ref()
+                        .ok_or_else(|| LabError::Other("missing local image source".into()))?;
+                    copy_and_check(&ctx, src, &dest, img.sha256.as_deref(), size).await
+                };
                 let r = match r {
                     Ok(()) => {
                         write_json(
@@ -942,6 +1040,7 @@ pub async fn restore_image(
     user: &CurrentUser,
     req: &RestoreImageRequest,
 ) -> LabResult<Job> {
+    user.require_human_session()?;
     user.require_admin()?;
     let root = st.storage.require(StorageKind::Archive)?;
     let dir = PathBuf::from(&req.path);
@@ -974,61 +1073,99 @@ pub async fn restore_image(
             ),
         ));
     }
+    validate_backup_file_name(&man.file)?;
     let src = dir.join(&man.file);
-    if man.file.contains('/') || !src.is_file() {
+    if !tokio::fs::metadata(&src).await.is_ok_and(|m| m.is_file()) {
         return Err(LabError::invalid(
             format!("{} is missing from the backup", man.file),
             None,
-        ));
-    }
-    let golden_dir = st
-        .storage
-        .require(StorageKind::Data)?
-        .join("images")
-        .join("golden");
-    let dest = golden_dir.join(&man.file);
-    if dest.exists() {
-        return Err(LabError::conflict(
-            format!("{} already exists", dest.display()),
-            Some("Another image has that file name; remove it first."),
         ));
     }
     let size = tokio::fs::metadata(&src)
         .await
         .map_err(|e| io_err("read", &src, &e))?
         .len();
-    st.storage.require_space(
-        StorageKind::Data,
-        size,
-        &format!("Restoring {}", man.image.name),
-    )?;
+    let is_r2 = st.artifacts.backend() == crate::config::ArtifactBackend::R2;
+    let local_dest = if is_r2 {
+        None
+    } else {
+        let golden_dir = st
+            .storage
+            .require(StorageKind::Data)?
+            .join("images")
+            .join("golden");
+        let dest = golden_dir.join(&man.file);
+        if dest.exists() {
+            return Err(LabError::conflict(
+                format!("{} already exists", dest.display()),
+                Some("Another image has that file name; remove it first."),
+            ));
+        }
+        st.storage.require_space(
+            StorageKind::Data,
+            size,
+            &format!("Restoring {}", man.image.name),
+        )?;
+        Some(dest)
+    };
     db::audit(
         &st.db,
         Some(&user.0),
         "image.restore",
         "image",
         Some(man.image.id.to_string()),
-        serde_json::json!({ "name": man.image.name, "from": req.path }),
+        user.audit_detail(serde_json::json!({ "name": man.image.name, "from": req.path })),
     )
     .await?;
     let st2 = st.clone();
+    let steps = if is_r2 {
+        vec!["Checking the backup".into(), "Uploading the image".into()]
+    } else {
+        vec!["Copying the image".into(), "Checking the copy".into()]
+    };
     st.jobs
         .submit_with_steps(
             JobKind::RestoreImage,
             None,
             user.0.id,
             format!("Waiting to restore {}", man.image.name),
-            vec!["Copying the image".into(), "Checking the copy".into()],
+            steps,
             move |ctx| async move {
-                let part = dest.with_extension("qcow2.part");
-                let _ = tokio::fs::remove_file(&part).await;
-                copy_and_check(&ctx, &src, &part, man.image.sha256.as_deref(), size).await?;
-                tokio::fs::rename(&part, &dest)
-                    .await
-                    .map_err(|e| io_err("finish", &dest, &e))?;
-                crate::images::golden::make_read_only(&dest).await?;
                 let mut image = man.image.clone();
-                image.path = dest.to_string_lossy().into_owned();
+                if is_r2 {
+                    ctx.step(0, Some(0.0)).await?;
+                    let (_, got) =
+                        crate::images::download::hash_file(Some(&ctx), &src, "the backup").await?;
+                    if let Some(exp) = man.image.sha256.as_deref()
+                        && !exp.eq_ignore_ascii_case(&got)
+                    {
+                        return Err(LabError::backend(
+                            format!(
+                                "the backup file {} doesn't match the manifest SHA-256",
+                                src.display()
+                            ),
+                            Some("The backup archive may be corrupted."),
+                        ));
+                    }
+                    let key = crate::artifacts::golden_key(&got)?;
+                    ctx.step(1, Some(0.5)).await?;
+                    let uploaded_size = st2.artifacts.put_local_file(&key, &src).await?;
+                    image.path = key;
+                    image.sha256 = Some(got);
+                    image.size_bytes = Some(uploaded_size);
+                } else {
+                    let dest = local_dest.as_ref().ok_or_else(|| {
+                        LabError::Other("missing local restore destination".into())
+                    })?;
+                    let part = dest.with_extension("qcow2.part");
+                    let _ = tokio::fs::remove_file(&part).await;
+                    copy_and_check(&ctx, &src, &part, man.image.sha256.as_deref(), size).await?;
+                    tokio::fs::rename(&part, dest)
+                        .await
+                        .map_err(|e| io_err("finish", dest, &e))?;
+                    crate::images::golden::make_read_only(dest).await?;
+                    image.path = dest.to_string_lossy().into_owned();
+                }
                 image.state = ImageState::Ready;
                 image.job_id = None;
                 image.error = None;
@@ -1104,5 +1241,292 @@ mod tests {
         let decoded_legacy: ImageManifest = serde_json::from_value(legacy).unwrap();
         assert_eq!(decoded_legacy.built_from, Some(iso));
         assert!(decoded_legacy.built_from_ids.is_empty());
+    }
+
+    #[test]
+    fn validate_backup_file_name_rejects_traversal_and_special_chars() {
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../escape.qcow2",
+            "..\\escape.qcow2",
+            "sub/file.qcow2",
+            "sub\\file.qcow2",
+            "C:golden.qcow2",
+            "bad\x00name.qcow2",
+            "bad\nname.qcow2",
+            "a..b.qcow2",
+        ] {
+            assert!(
+                validate_backup_file_name(bad).is_err(),
+                "expected {bad:?} to be rejected"
+            );
+        }
+        for good in ["golden.qcow2", "win11-24h2.qcow2", "abcdef0123456789.qcow2"] {
+            assert!(
+                validate_backup_file_name(good).is_ok(),
+                "expected {good:?} to be accepted"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn backup_and_restore_image_r2_round_trip_and_traversal_rejection() {
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+
+        use axum::Router;
+        use axum::body::Bytes;
+        use axum::extract::{Path as AxumPath, State as AxumState};
+        use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+        use axum::response::{IntoResponse, Response};
+        use axum::routing::get;
+        use lab_core::JobState;
+        use sha2::{Digest as _, Sha256};
+
+        use crate::auth::AuthMethod;
+        use crate::capacity::FixedProbe;
+        use crate::config::{ArtifactBackend, ArtifactsConfig, Config};
+        use crate::db::TestDb;
+        use crate::events::Event;
+        use crate::images::FakeImages;
+        use crate::providers::NodeRegistry;
+        use crate::secrets::SecretBox;
+        use crate::state::Deps;
+        use crate::test_support::{HeaderIdentity, roomy_host};
+
+        struct AbortOnDrop(tokio::task::JoinHandle<()>);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+
+        type StoreMap = Arc<Mutex<HashMap<String, Vec<u8>>>>;
+
+        async fn s3_head(
+            AxumState(store): AxumState<StoreMap>,
+            AxumPath((_bucket, key)): AxumPath<(String, String)>,
+        ) -> Response {
+            let guard = store.lock().unwrap();
+            match guard.get(&key) {
+                Some(data) => {
+                    let mut headers = HeaderMap::new();
+                    headers.insert(
+                        header::CONTENT_LENGTH,
+                        HeaderValue::from_str(&data.len().to_string()).unwrap(),
+                    );
+                    headers.insert(header::ETAG, HeaderValue::from_static("\"test-etag\""));
+                    (StatusCode::OK, headers).into_response()
+                }
+                None => StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+
+        async fn s3_get(
+            AxumState(store): AxumState<StoreMap>,
+            AxumPath((_bucket, key)): AxumPath<(String, String)>,
+        ) -> Response {
+            let guard = store.lock().unwrap();
+            match guard.get(&key) {
+                Some(data) => (
+                    StatusCode::OK,
+                    [(header::ETAG, HeaderValue::from_static("\"test-etag\""))],
+                    data.clone(),
+                )
+                    .into_response(),
+                None => StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+
+        async fn s3_put(
+            AxumState(store): AxumState<StoreMap>,
+            AxumPath((_bucket, key)): AxumPath<(String, String)>,
+            body: Bytes,
+        ) -> Response {
+            store.lock().unwrap().insert(key, body.to_vec());
+            (
+                StatusCode::OK,
+                [(header::ETAG, HeaderValue::from_static("\"test-etag\""))],
+            )
+                .into_response()
+        }
+
+        async fn s3_delete(
+            AxumState(store): AxumState<StoreMap>,
+            AxumPath((_bucket, key)): AxumPath<(String, String)>,
+        ) -> Response {
+            store.lock().unwrap().remove(&key);
+            StatusCode::NO_CONTENT.into_response()
+        }
+
+        let store: StoreMap = Arc::new(Mutex::new(HashMap::new()));
+        let app = Router::new()
+            .route(
+                "/{bucket}/{*key}",
+                get(s3_get).head(s3_head).put(s3_put).delete(s3_delete),
+            )
+            .with_state(store.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = AbortOnDrop(tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        }));
+
+        let tdb = TestDb::create().await.unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let archive_dir = tmp.path().join("archive");
+        tokio::fs::create_dir_all(&archive_dir).await.unwrap();
+        let config = Config {
+            data_dir: tmp.path().join("data"),
+            archive_dir: Some(archive_dir.clone()),
+            artifacts: ArtifactsConfig {
+                backend: ArtifactBackend::R2,
+                endpoint: Some(format!("http://{addr}")),
+                bucket: Some("testlab".into()),
+                region: "auto".into(),
+                access_key_id: Some("test-ak".into()),
+                secret_access_key: Some("test-sk".into()),
+                allow_http: true,
+                ..ArtifactsConfig::default()
+            },
+            ..Config::default()
+        };
+        tokio::fs::create_dir_all(&config.data_dir).await.unwrap();
+        let st = AppState::try_new(Deps {
+            config,
+            db: tdb.pool.clone(),
+            nodes: Arc::new(NodeRegistry::new()),
+            auth: Arc::new(HeaderIdentity),
+            probe: Arc::new(FixedProbe::new(roomy_host())),
+            images: Arc::new(FakeImages),
+            secrets: Arc::new(SecretBox::ephemeral()),
+        })
+        .unwrap();
+
+        let (admin_user, _) = db::upsert_user(&tdb, "admin@example.com", "Admin")
+            .await
+            .unwrap();
+        let admin = CurrentUser::new(admin_user, AuthMethod::Dev);
+
+        // Seed a golden image object in mock R2 and in PostgreSQL (path = R2 object key).
+        let payload = b"qcow2-fake-r2-golden-image-bytes".to_vec();
+        let sha = hex::encode(Sha256::digest(&payload));
+        let key = crate::artifacts::golden_key(&sha).unwrap();
+        store.lock().unwrap().insert(key.clone(), payload.clone());
+
+        let img_id = Uuid::new_v4();
+        image_store::insert_image(
+            &tdb,
+            &image_store::ImageRecord {
+                image: Image {
+                    id: img_id,
+                    catalog_id: "ubuntu-24.04".into(),
+                    kind: ImageKind::Golden,
+                    name: "Ubuntu Golden".into(),
+                    path: key.clone(),
+                    state: ImageState::Ready,
+                    size_bytes: Some(payload.len() as u64),
+                    sha256: Some(sha.clone()),
+                    managed: true,
+                    used_by: 0,
+                    used_by_names: vec![],
+                    job_id: None,
+                    error: None,
+                    created_at: db::now(),
+                    custom: None,
+                    baked_packs: vec![],
+                },
+                source_url: None,
+                built_from: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        // 1. Backup image from R2 -> archive directory.
+        let mut rx = st.events.subscribe();
+        let backup_job = backup_image(&st, &admin, img_id).await.unwrap();
+        loop {
+            let env = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let Event::Job(j) = env.event
+                && j.id == backup_job.id
+                && matches!(j.state, JobState::Succeeded | JobState::Failed)
+            {
+                assert_eq!(j.state, JobState::Succeeded, "backup failed: {:?}", j.error);
+                break;
+            }
+        }
+        let backups = list_backups(&st, &admin).await.unwrap();
+        assert_eq!(backups.len(), 1);
+        let backup_path = backups[0].path.clone();
+
+        // 2. Delete original DB row + R2 object, then restore from backup back into R2.
+        image_store::delete_image(&tdb, img_id).await.unwrap();
+        store.lock().unwrap().remove(&key);
+        assert!(!store.lock().unwrap().contains_key(&key));
+
+        let restore_job = restore_image(
+            &st,
+            &admin,
+            &RestoreImageRequest {
+                path: backup_path.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        loop {
+            let env = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let Event::Job(j) = env.event
+                && j.id == restore_job.id
+                && matches!(j.state, JobState::Succeeded | JobState::Failed)
+            {
+                assert_eq!(
+                    j.state,
+                    JobState::Succeeded,
+                    "restore failed: {:?}",
+                    j.error
+                );
+                break;
+            }
+        }
+        assert_eq!(
+            store.lock().unwrap().get(&key).map(Vec::as_slice),
+            Some(payload.as_slice()),
+            "restored golden image must be uploaded back to R2"
+        );
+        let restored = image_store::get_image(&tdb, img_id).await.unwrap().unwrap();
+        assert_eq!(restored.image.path, key);
+        assert_eq!(restored.image.sha256.as_deref(), Some(sha.as_str()));
+
+        // 3. Traversal in manifest `file` (e.g. `..\\escape.qcow2`) must be rejected.
+        image_store::delete_image(&tdb, img_id).await.unwrap();
+        let bad_dir = archive_dir.join("images").join("bad-manifest");
+        tokio::fs::create_dir_all(&bad_dir).await.unwrap();
+        let mut man: ImageManifest = serde_json::from_str(
+            &tokio::fs::read_to_string(Path::new(&backup_path).join(MANIFEST))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        man.file = "..\\escape.qcow2".into();
+        write_json(&bad_dir.join(MANIFEST), &man).await.unwrap();
+        let err = restore_image(
+            &st,
+            &admin,
+            &RestoreImageRequest {
+                path: bad_dir.to_string_lossy().into_owned(),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, LabError::Invalid { .. }), "got {err:?}");
     }
 }

@@ -260,16 +260,6 @@ pub async fn login(
         return Err(LabError::unauthenticated("Invalid email or password").into());
     };
 
-    if record.disabled_at.is_some() {
-        let _ = verify_password(req.password, DUMMY_ARGON2_HASH.to_owned()).await;
-        let _ = st.ratelimit.login_ip.check(&ip);
-        return Err(LabError::forbidden(
-            "This account has been disabled",
-            Some("Contact your Testlab administrator."),
-        )
-        .into());
-    }
-
     let Some(pw_hash) = record.password_hash else {
         let _ = verify_password(req.password, DUMMY_ARGON2_HASH.to_owned()).await;
         let _ = st.ratelimit.login_ip.check(&ip);
@@ -281,6 +271,16 @@ pub async fn login(
         let _ = st.ratelimit.login_ip.check(&ip);
         let _ = st.ratelimit.login_account.check(&email);
         return Err(LabError::unauthenticated("Invalid email or password").into());
+    }
+
+    // Only disclose disabled status after verifying the password so unauthenticated callers
+    // cannot enumerate disabled accounts.
+    if record.disabled_at.is_some() {
+        return Err(LabError::forbidden(
+            "This account has been disabled",
+            Some("Contact your Testlab administrator."),
+        )
+        .into());
     }
 
     st.ratelimit.login_account.reset(&email);

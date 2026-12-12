@@ -51,6 +51,7 @@ pub async fn get_user(db: &Db, id: Uuid) -> LabResult<Option<User>> {
 }
 
 pub async fn get_user_by_login(db: &Db, login: &str) -> LabResult<Option<User>> {
+    let login = login.trim().to_lowercase();
     sqlx::query_as::<_, UserRow>("SELECT * FROM users WHERE login = $1")
         .bind(login)
         .fetch_optional(db)
@@ -214,10 +215,10 @@ pub async fn count_admins(db: &Db) -> LabResult<i64> {
         .db()
 }
 
-/// The earliest admin: owner of machines the reconciler imports.
+/// The earliest active (non-disabled) admin: owner of machines the reconciler imports.
 pub async fn first_admin(db: &Db) -> LabResult<Option<User>> {
     sqlx::query_as::<_, UserRow>(
-        "SELECT * FROM users WHERE role = 'admin' ORDER BY created_at LIMIT 1",
+        "SELECT * FROM users WHERE role = 'admin' AND disabled_at IS NULL ORDER BY created_at LIMIT 1",
     )
     .fetch_optional(db)
     .await

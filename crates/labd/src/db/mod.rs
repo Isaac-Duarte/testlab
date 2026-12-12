@@ -71,13 +71,39 @@ pub const LEADER_LOCK_KEY: i64 = 0x5445_5354_4C41_4231;
 /// Default interval for the leader-lock keepalive & self-fencing probe.
 pub const LEADER_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 
-/// Statement / lock wait timeout applied to pool connections.
+/// Pool checkout wait and PostgreSQL `statement_timeout` applied to pool connections.
 pub const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Parse PostgreSQL connection options from a `postgres://` URL.
+/// PostgreSQL `lock_timeout` applied to pool connections so blocked DDL/row locks fail fast.
+pub const LOCK_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// PostgreSQL `idle_in_transaction_session_timeout` applied to pool connections.
+pub const IDLE_IN_TRANSACTION_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Upper bound on a single [`LeaderLock::verify_held`] keepalive round-trip before self-fencing.
+const LEADER_VERIFY_TIMEOUT_MAX: Duration = Duration::from_secs(10);
+
+/// Upper bound on [`LeaderLock::release`] during graceful shutdown.
+const LEADER_RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Parse PostgreSQL connection options from a `postgres://` URL without session statement/lock
+/// timeouts (used for migrations and admin operations).
 pub fn connect_options(database_url: &str) -> anyhow::Result<PgConnectOptions> {
     PgConnectOptions::from_str(database_url)
         .with_context(|| "invalid PostgreSQL database_url (expected postgres://...)")
+}
+
+/// Parse PostgreSQL connection options with `statement_timeout`, `lock_timeout`, and
+/// `idle_in_transaction_session_timeout` configured for runtime query pool connections.
+pub fn pool_connect_options(database_url: &str) -> anyhow::Result<PgConnectOptions> {
+    let stmt_ms = ACQUIRE_TIMEOUT.as_millis().to_string();
+    let lock_ms = LOCK_TIMEOUT.as_millis().to_string();
+    let idle_ms = IDLE_IN_TRANSACTION_TIMEOUT.as_millis().to_string();
+    Ok(connect_options(database_url)?.options([
+        ("statement_timeout", stmt_ms),
+        ("lock_timeout", lock_ms),
+        ("idle_in_transaction_session_timeout", idle_ms),
+    ]))
 }
 
 /// Open a PostgreSQL connection pool and run embedded migrations.
@@ -90,17 +116,25 @@ pub async fn open_with_max_connections(
     database_url: &str,
     max_connections: u32,
 ) -> anyhow::Result<Db> {
-    let opts = connect_options(database_url)?;
+    // Run migrations on a connection without statement_timeout/lock_timeout so large DDL upgrades
+    // are never aborted mid-migration, then open the runtime pool with bounded PG timeouts.
+    let mig_opts = connect_options(database_url)?;
+    let mut mig_conn = PgConnection::connect_with(&mig_opts)
+        .await
+        .context("failed to connect to PostgreSQL for migrations")?;
+    MIGRATOR
+        .run(&mut mig_conn)
+        .await
+        .context("failed to run PostgreSQL migrations")?;
+    let _ = mig_conn.close().await;
+
+    let opts = pool_connect_options(database_url)?;
     let pool = PgPoolOptions::new()
         .max_connections(max_connections)
         .acquire_timeout(ACQUIRE_TIMEOUT)
         .connect_with(opts)
         .await
         .context("failed to connect to PostgreSQL")?;
-    MIGRATOR
-        .run(&pool)
-        .await
-        .context("failed to run PostgreSQL migrations")?;
     Ok(pool)
 }
 
@@ -118,19 +152,29 @@ impl LeaderLock {
     ///
     /// Fails immediately with an actionable message if another `labd` already holds the database.
     pub async fn acquire(database_url: &str) -> anyhow::Result<Self> {
-        let opts = connect_options(database_url)?;
-        let conn = PgConnection::connect_with(&opts)
+        let opts = connect_options(database_url)?.options([
+            (
+                "statement_timeout",
+                LEADER_VERIFY_TIMEOUT_MAX.as_millis().to_string(),
+            ),
+            (
+                "lock_timeout",
+                LEADER_RELEASE_TIMEOUT.as_millis().to_string(),
+            ),
+        ]);
+        let conn = tokio::time::timeout(ACQUIRE_TIMEOUT, PgConnection::connect_with(&opts))
             .await
+            .context("timed out opening dedicated leader-lock PostgreSQL connection")?
             .context("failed to open dedicated leader-lock PostgreSQL connection")?;
         let lock = PgAdvisoryLock::with_key(PgAdvisoryLockKey::BigInt(LEADER_LOCK_KEY));
-        match lock
-            .try_acquire(conn)
+        match tokio::time::timeout(ACQUIRE_TIMEOUT, lock.try_acquire(conn))
             .await
+            .context("timed out executing pg_try_advisory_lock for labd leader guard")?
             .context("failed to execute pg_try_advisory_lock for labd leader guard")?
         {
             Either::Left(guard) => Ok(Self { guard }),
             Either::Right(conn) => {
-                let _ = conn.close().await;
+                let _ = tokio::time::timeout(LEADER_RELEASE_TIMEOUT, conn.close()).await;
                 anyhow::bail!(
                     "another labd instance already holds the PostgreSQL leader lock (key 0x{LEADER_LOCK_KEY:016X}); stop the other instance before starting labd"
                 );
@@ -184,6 +228,7 @@ impl LeaderLock {
     ) -> Arc<AtomicBool> {
         let fenced = Arc::new(AtomicBool::new(false));
         let fenced_out = fenced.clone();
+        let verify_timeout = interval.min(LEADER_VERIFY_TIMEOUT_MAX);
         tracker.spawn(async move {
             let mut tick = tokio::time::interval(interval);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -191,15 +236,24 @@ impl LeaderLock {
             loop {
                 tokio::select! {
                     () = shutdown.cancelled() => {
-                        if let Err(e) = self.release().await {
-                            tracing::debug!(error = %e, "leader lock release on shutdown returned error");
+                        match tokio::time::timeout(LEADER_RELEASE_TIMEOUT, self.release()).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(e)) => {
+                                tracing::debug!(error = %e, "leader lock release on shutdown returned error");
+                            }
+                            Err(_) => {
+                                tracing::warn!(
+                                    timeout_secs = LEADER_RELEASE_TIMEOUT.as_secs(),
+                                    "timed out releasing PostgreSQL leader lock on shutdown"
+                                );
+                            }
                         }
                         break;
                     }
                     _ = tick.tick() => {
-                        match self.verify_held().await {
-                            Ok(true) => {}
-                            Ok(false) => {
+                        match tokio::time::timeout(verify_timeout, self.verify_held()).await {
+                            Ok(Ok(true)) => {}
+                            Ok(Ok(false)) => {
                                 tracing::error!(
                                     lock_key = format_args!("0x{LEADER_LOCK_KEY:016X}"),
                                     "PostgreSQL leader advisory lock was lost; self-fencing and shutting down immediately"
@@ -208,10 +262,19 @@ impl LeaderLock {
                                 shutdown.cancel();
                                 break;
                             }
-                            Err(e) => {
+                            Ok(Err(e)) => {
                                 tracing::error!(
                                     error = %e,
                                     "PostgreSQL leader-lock keepalive failed; self-fencing and shutting down immediately"
+                                );
+                                fenced.store(true, Ordering::SeqCst);
+                                shutdown.cancel();
+                                break;
+                            }
+                            Err(_) => {
+                                tracing::error!(
+                                    timeout_ms = verify_timeout.as_millis(),
+                                    "PostgreSQL leader-lock keepalive timed out; self-fencing and shutting down immediately"
                                 );
                                 fenced.store(true, Ordering::SeqCst);
                                 shutdown.cancel();
@@ -304,7 +367,7 @@ impl TestDb {
         );
         test_db_runtime::clone_from_template(&base_url, &template_name, &db_name).await?;
         let url = replace_database_in_url(&base_url, &db_name);
-        let opts = connect_options(&url)?;
+        let opts = pool_connect_options(&url)?;
         let pool = PgPoolOptions::new()
             .max_connections(4)
             .acquire_timeout(ACQUIRE_TIMEOUT)
@@ -1518,5 +1581,401 @@ mod tests {
         );
 
         pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn open_pool_configures_pg_statement_and_lock_timeouts() {
+        let tdb = TestDb::create().await.unwrap();
+        let pool = open_with_max_connections(&tdb.url, 2).await.unwrap();
+        let stmt_timeout: String = sqlx::query_scalar("SHOW statement_timeout")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let lock_timeout: String = sqlx::query_scalar("SHOW lock_timeout")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let idle_timeout: String = sqlx::query_scalar("SHOW idle_in_transaction_session_timeout")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(stmt_timeout, "30s");
+        assert_eq!(lock_timeout, "10s");
+        assert_eq!(idle_timeout, "1min");
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn leader_keepalive_self_fences_promptly_on_blackholed_connection() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+
+        let tdb = TestDb::create().await.unwrap();
+        let upstream_opts = connect_options(&tdb.url).unwrap();
+        let upstream_socket = upstream_opts.get_socket().cloned();
+        let upstream_host = upstream_opts.get_host().to_owned();
+        let upstream_port = upstream_opts.get_port();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let blackhole = Arc::new(AtomicBool::new(false));
+        let blackhole_notify = Arc::new(Notify::new());
+        let bh_flag = blackhole.clone();
+        let bh_notify = blackhole_notify.clone();
+
+        let proxy = tokio::spawn(async move {
+            let Ok((mut client, _)) = listener.accept().await else {
+                return;
+            };
+            #[cfg(unix)]
+            if let Some(sock_dir) = upstream_socket.or_else(|| {
+                upstream_host
+                    .starts_with('/')
+                    .then(|| std::path::PathBuf::from(&upstream_host))
+            }) {
+                let sock = sock_dir.join(format!(".s.PGSQL.{upstream_port}"));
+                let Ok(mut upstream) = tokio::net::UnixStream::connect(&sock).await else {
+                    return;
+                };
+                let (mut cr, mut cw) = client.split();
+                let (mut ur, mut uw) = upstream.split();
+                let mut cbuf = [0u8; 4096];
+                let mut ubuf = [0u8; 4096];
+                loop {
+                    if bh_flag.load(Ordering::SeqCst) {
+                        // Simulate a blackholed TCP partition: keep sockets open without sending FIN/RST.
+                        std::future::pending::<()>().await;
+                    }
+                    tokio::select! {
+                        () = bh_notify.notified() => {
+                            std::future::pending::<()>().await;
+                        }
+                        n = cr.read(&mut cbuf) => match n {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => if uw.write_all(&cbuf[..n]).await.is_err() { break; },
+                        },
+                        n = ur.read(&mut ubuf) => match n {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => if cw.write_all(&ubuf[..n]).await.is_err() { break; },
+                        },
+                    }
+                }
+                return;
+            }
+            let Ok(mut upstream) =
+                tokio::net::TcpStream::connect((upstream_host.as_str(), upstream_port)).await
+            else {
+                return;
+            };
+            let (mut cr, mut cw) = client.split();
+            let (mut ur, mut uw) = upstream.split();
+            let mut cbuf = [0u8; 4096];
+            let mut ubuf = [0u8; 4096];
+            loop {
+                if bh_flag.load(Ordering::SeqCst) {
+                    std::future::pending::<()>().await;
+                }
+                tokio::select! {
+                    () = bh_notify.notified() => {
+                        std::future::pending::<()>().await;
+                    }
+                    n = cr.read(&mut cbuf) => match n {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => if uw.write_all(&cbuf[..n]).await.is_err() { break; },
+                    },
+                    n = ur.read(&mut ubuf) => match n {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => if cw.write_all(&ubuf[..n]).await.is_err() { break; },
+                    },
+                }
+            }
+        });
+
+        let user = upstream_opts.get_username();
+        let db_name = tdb.name();
+        let proxy_url = format!("postgres://{user}:testlab@{proxy_addr}/{db_name}");
+        let mut lock = LeaderLock::acquire(&proxy_url).await.unwrap();
+        assert!(lock.verify_held().await.unwrap());
+
+        let shutdown = CancellationToken::new();
+        let tracker = TaskTracker::new();
+        let fenced = lock.spawn_keepalive(shutdown.clone(), &tracker, Duration::from_millis(150));
+
+        // Blackhole the TCP proxy so `verify_held` hangs without RST/FIN.
+        blackhole.store(true, Ordering::SeqCst);
+        blackhole_notify.notify_waiters();
+
+        tokio::time::timeout(Duration::from_secs(3), shutdown.cancelled())
+            .await
+            .expect("blackholed Postgres connection must trigger leader self-fencing promptly");
+        assert!(fenced.load(Ordering::SeqCst));
+
+        tracker.close();
+        tokio::time::timeout(Duration::from_secs(2), tracker.wait())
+            .await
+            .expect("keepalive task must exit promptly after self-fencing");
+        proxy.abort();
+    }
+
+    #[tokio::test]
+    async fn fail_orphaned_job_is_noop_for_terminal_jobs() {
+        use lab_core::{Job, JobKind, JobState};
+
+        let tdb = TestDb::create().await.unwrap();
+        let (user, _) = upsert_user(&tdb, "ops@example.com", "Ops").await.unwrap();
+        let ts = now();
+
+        let succeeded_id = Uuid::new_v4();
+        insert_job(
+            &tdb,
+            &Job {
+                id: succeeded_id,
+                kind: JobKind::CreateMachine,
+                state: JobState::Succeeded,
+                machine_id: None,
+                user_id: user.id,
+                message: "Done".into(),
+                progress: Some(1.0),
+                eta_seconds: None,
+                step_index: None,
+                step_count: None,
+                step_label: None,
+                steps: vec![],
+                error: None,
+                created_at: ts,
+                updated_at: ts,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            fail_orphaned_job(&tdb, succeeded_id)
+                .await
+                .unwrap()
+                .is_none(),
+            "fail_orphaned_job must return None for already-succeeded jobs"
+        );
+        let unchanged = get_job(&tdb, succeeded_id).await.unwrap().unwrap();
+        assert_eq!(unchanged.state, JobState::Succeeded);
+
+        let running_id = Uuid::new_v4();
+        insert_job(
+            &tdb,
+            &Job {
+                id: running_id,
+                kind: JobKind::CreateMachine,
+                state: JobState::Running,
+                machine_id: None,
+                user_id: user.id,
+                message: "Working".into(),
+                progress: Some(0.5),
+                eta_seconds: None,
+                step_index: None,
+                step_count: None,
+                step_label: None,
+                steps: vec![],
+                error: None,
+                created_at: ts,
+                updated_at: ts,
+            },
+        )
+        .await
+        .unwrap();
+
+        let failed = fail_orphaned_job(&tdb, running_id)
+            .await
+            .unwrap()
+            .expect("running orphaned job must be transitioned to failed");
+        assert_eq!(failed.state, JobState::Failed);
+    }
+
+    #[tokio::test]
+    async fn is_user_disabled_fails_closed_and_first_admin_skips_disabled_admins() {
+        use lab_core::Role;
+
+        let tdb = TestDb::create().await.unwrap();
+        // Missing UUID must fail closed (`true`).
+        assert!(is_user_disabled(&tdb, Uuid::new_v4()).await.unwrap());
+
+        let (admin1, _) = upsert_user(&tdb, "a1@example.com", "Admin 1")
+            .await
+            .unwrap();
+        let (admin2, _) = upsert_user(&tdb, "a2@example.com", "Admin 2")
+            .await
+            .unwrap();
+        update_user(&tdb, admin2.id, &Role::Admin, &admin2.quota)
+            .await
+            .unwrap();
+
+        assert_eq!(first_admin(&tdb).await.unwrap().unwrap().id, admin1.id);
+        assert!(!is_user_disabled(&tdb, admin1.id).await.unwrap());
+
+        // Case-insensitive lookup in `get_user_by_login`.
+        assert_eq!(
+            get_user_by_login(&tdb, "A1@Example.COM")
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            admin1.id
+        );
+
+        // Disabling earliest admin causes `first_admin` to return the next active admin.
+        set_user_disabled_checked(&tdb, admin1.id, true)
+            .await
+            .unwrap();
+        assert!(is_user_disabled(&tdb, admin1.id).await.unwrap());
+        assert_eq!(first_admin(&tdb).await.unwrap().unwrap().id, admin2.id);
+    }
+
+    #[tokio::test]
+    async fn migration_0007_enforces_uniqueness_snapshot_fk_and_token_check() {
+        use lab_core::{Image, ImageKind, ImageState, ProviderKind};
+
+        let tdb = TestDb::create().await.unwrap();
+        let (user, _) = upsert_user(&tdb, "owner@example.com", "Owner")
+            .await
+            .unwrap();
+        ensure_local_node(&tdb, ProviderKind::Libvirt, 4096)
+            .await
+            .unwrap();
+        let ts = now();
+
+        // 1. Case-insensitive machine uniqueness per owner.
+        let m1_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO machines (id, name, os, os_variant, owner_id, provider, backend_ref, state, vcpus, memory_mib, disk_gib, created_at, state_changed_at, node_id)
+             VALUES ($1, 'DevBox', 'linux', 'ubuntu-24.04', $2, 'libvirt', 'tl-devbox-1', 'stopped', 2, 2048, 20, $3, $3, 'local')",
+        )
+        .bind(m1_id)
+        .bind(user.id)
+        .bind(ts)
+        .execute(&*tdb)
+        .await
+        .unwrap();
+
+        let dup_machine = sqlx::query(
+            "INSERT INTO machines (id, name, os, os_variant, owner_id, provider, backend_ref, state, vcpus, memory_mib, disk_gib, created_at, state_changed_at, node_id)
+             VALUES ($1, 'devbox', 'linux', 'ubuntu-24.04', $2, 'libvirt', 'tl-devbox-2', 'stopped', 2, 2048, 20, $3, $3, 'local')",
+        )
+        .bind(Uuid::new_v4())
+        .bind(user.id)
+        .bind(ts)
+        .execute(&*tdb)
+        .await
+        .unwrap_err();
+        assert!(
+            is_unique_violation(&dup_machine),
+            "expected unique violation on case-variant machine name, got {dup_machine:?}"
+        );
+
+        // 2. Case-insensitive custom image name uniqueness.
+        let img1 = crate::images::store::ImageRecord {
+            image: Image {
+                id: Uuid::new_v4(),
+                catalog_id: "ubuntu-24.04".into(),
+                kind: ImageKind::Golden,
+                name: "GoldBase".into(),
+                path: "/tmp/gold1.qcow2".into(),
+                state: ImageState::Ready,
+                size_bytes: Some(1024),
+                sha256: None,
+                managed: true,
+                used_by: 0,
+                used_by_names: vec![],
+                job_id: None,
+                error: None,
+                created_at: ts,
+                custom: Some(lab_core::CustomImageInfo {
+                    os: lab_core::OsFamily::Linux,
+                    description: String::new(),
+                    created_by: user.id,
+                    created_by_login: user.login.clone(),
+                    source_machine_id: m1_id,
+                    source_machine_name: "DevBox".into(),
+                    disk_gib: 20,
+                }),
+                baked_packs: vec![],
+            },
+            source_url: None,
+            built_from: None,
+        };
+        crate::images::store::insert_image(&tdb, &img1)
+            .await
+            .unwrap();
+        let mut img2 = img1.clone();
+        img2.image.id = Uuid::new_v4();
+        img2.image.name = "goldbase".into();
+        img2.image.path = "/tmp/gold2.qcow2".into();
+        assert!(
+            crate::images::store::insert_image(&tdb, &img2)
+                .await
+                .is_err(),
+            "duplicate case-variant custom image name must be rejected by DB unique index"
+        );
+
+        // 3. `snapshot_meta` FK rejects orphan rows and cascades on machine delete.
+        let orphan_snap = sqlx::query(
+            "INSERT INTO snapshot_meta (machine_id, name, created_by, created_at)
+             VALUES ($1, 'clean', 'owner@example.com', $2)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(ts)
+        .execute(&*tdb)
+        .await
+        .unwrap_err();
+        assert!(
+            is_foreign_key_violation(&orphan_snap),
+            "expected FK violation for orphan snapshot_meta, got {orphan_snap:?}"
+        );
+
+        sqlx::query(
+            "INSERT INTO snapshot_meta (machine_id, name, created_by, created_at)
+             VALUES ($1, 'clean', 'owner@example.com', $2)",
+        )
+        .bind(m1_id)
+        .bind(ts)
+        .execute(&*tdb)
+        .await
+        .unwrap();
+        sqlx::query("DELETE FROM machines WHERE id = $1")
+            .bind(m1_id)
+            .execute(&*tdb)
+            .await
+            .unwrap();
+        let remaining_snaps: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM snapshot_meta WHERE machine_id = $1")
+                .bind(m1_id)
+                .fetch_one(&*tdb)
+                .await
+                .unwrap();
+        assert_eq!(
+            remaining_snaps, 0,
+            "snapshot_meta must cascade on machine delete"
+        );
+
+        // 4. `api_tokens.allowed_secret_refs` rejects NULL elements.
+        let (tok, _) = create_token(
+            &tdb,
+            user.id,
+            "t1",
+            &[lab_core::TokenScope::Read],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let null_elem = sqlx::query(
+            "UPDATE api_tokens SET allowed_secret_refs = ARRAY[NULL]::text[] WHERE id = $1",
+        )
+        .bind(tok.id)
+        .execute(&*tdb)
+        .await;
+        assert!(
+            null_elem.is_err(),
+            "api_tokens.allowed_secret_refs must reject NULL array elements"
+        );
     }
 }

@@ -1,5 +1,7 @@
 //! API token persistence (`api_tokens` table) and CSPRNG token generation/hashing.
 
+use std::sync::OnceLock;
+
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chacha20poly1305::Key;
@@ -9,10 +11,32 @@ use sha2::{Digest, Sha256};
 use sqlx::FromRow;
 use sqlx::types::Json;
 use time::OffsetDateTime;
+use tokio::sync::broadcast;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::{Db, DbExt, now};
+
+static TOKEN_REVOCATIONS: OnceLock<broadcast::Sender<Uuid>> = OnceLock::new();
+
+fn token_revocation_tx() -> &'static broadcast::Sender<Uuid> {
+    TOKEN_REVOCATIONS.get_or_init(|| {
+        let (tx, _) = broadcast::channel(256);
+        tx
+    })
+}
+
+/// Subscribe to API token revocation notifications (used to terminate live SSE streams
+/// authenticated with a revoked Bearer token).
+#[must_use]
+pub fn subscribe_token_revocations() -> broadcast::Receiver<Uuid> {
+    token_revocation_tx().subscribe()
+}
+
+/// Broadcast that API token `id` was revoked.
+pub fn notify_token_revoked(id: Uuid) {
+    let _ = token_revocation_tx().send(id);
+}
 
 /// Default lifetime (days) when `expires_in_days` is omitted on token creation.
 pub const DEFAULT_TOKEN_EXPIRES_DAYS: u32 = 90;
@@ -267,5 +291,9 @@ pub async fn revoke_token(db: &Db, id: Uuid) -> LabResult<bool> {
             .execute(db)
             .await
             .db()?;
-    Ok(res.rows_affected() > 0)
+    let revoked = res.rows_affected() > 0;
+    if revoked {
+        notify_token_revoked(id);
+    }
+    Ok(revoked)
 }

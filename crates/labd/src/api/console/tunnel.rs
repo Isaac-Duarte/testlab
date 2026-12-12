@@ -57,23 +57,42 @@ async fn connect_guacd(
     }
     // Lazy TcpBridge binding (§5.3): for remote Protocol v2 nodes, bind a single-use loopback
     // listener right before dialing guacd so POST /api/machines/{id}/console never leaks sockets.
+    // Never fall through to direct controller-local `guacd` dialing if a remote node went offline
+    // or vanished between ticket issuance and WebSocket upgrade.
     let mut endpoint = ticket.endpoint.clone();
-    if let Some(node) = st.nodes.get(&ticket.node_id)
-        && let Some(session) = node.v2_session()
-    {
-        let bridge_port = lab_node::TcpBridge::bind(
-            session,
-            ticket.backend_ref.clone(),
-            endpoint.protocol,
-            CONSOLE_BRIDGE_ACCEPT_TIMEOUT,
-        )
-        .await
-        .map_err(|e| GuacError::Upstream {
-            status: Status::UpstreamError.code(),
-            message: e.to_string(),
-        })?;
-        "127.0.0.1".clone_into(&mut endpoint.host);
-        endpoint.port = bridge_port;
+    match st.nodes.get(&ticket.node_id) {
+        Some(node) => match &node.transport {
+            crate::providers::NodeTransport::RemoteV2 { session, .. } => {
+                if !session.is_online() {
+                    return Err(GuacError::Upstream {
+                        status: Status::UpstreamNotFound.code(),
+                        message: "The compute node is offline".into(),
+                    });
+                }
+                let bridge_port = lab_node::TcpBridge::bind(
+                    session.clone(),
+                    ticket.backend_ref.clone(),
+                    endpoint.protocol,
+                    CONSOLE_BRIDGE_ACCEPT_TIMEOUT,
+                )
+                .await
+                .map_err(|e| GuacError::Upstream {
+                    status: Status::UpstreamError.code(),
+                    message: e.to_string(),
+                })?;
+                "127.0.0.1".clone_into(&mut endpoint.host);
+                endpoint.port = bridge_port;
+            }
+            crate::providers::NodeTransport::Local { .. } => {
+                // Local in-memory provider (dev_fake_provider, e2e, unit tests only).
+            }
+        },
+        None => {
+            return Err(GuacError::Upstream {
+                status: Status::UpstreamNotFound.code(),
+                message: "The compute node is offline".into(),
+            });
+        }
     }
 
     let cfg = lab_guac::connection_config_with_options(&endpoint, ticket.read_only)?;
@@ -185,6 +204,7 @@ pub(super) async fn run_tunnel(
     user: CurrentUser,
     ticket: Result<Ticket, RedeemError>,
     socket: WebSocket,
+    revoked: impl std::future::Future<Output = ()> + Send + 'static,
 ) {
     let (sink, stream) = socket.split();
     let mut tx = sink.with(|f: ServerFrame| {
@@ -299,11 +319,21 @@ pub(super) async fn run_tunnel(
         }
     };
 
-    let (session, protocol, joined) = match connect_guacd(&st, target.display_label(), &ticket)
-        .await
-    {
-        Ok(ok) => ok,
-        Err(e) => {
+    tokio::pin!(revoked);
+    let (session, protocol, joined) = match tokio::select! {
+        res = connect_guacd(&st, target.display_label(), &ticket) => Some(res),
+        () = &mut revoked => None,
+    } {
+        None => {
+            return lab_guac::reject(
+                &mut tx,
+                Status::ClientUnauthorized,
+                "Your session was revoked.",
+            )
+            .await;
+        }
+        Some(Ok(ok)) => ok,
+        Some(Err(e)) => {
             let proto = ticket
                 .join_target
                 .as_ref()
@@ -311,6 +341,11 @@ pub(super) async fn run_tunnel(
             tracing::warn!(target = target.display_label(), protocol = label(proto), error = %e, "console: guacd handshake failed");
             let status = match &e {
                 GuacError::Connect { .. } => Status::UpstreamNotFound,
+                GuacError::Upstream { status, .. }
+                    if *status == Status::UpstreamNotFound.code() =>
+                {
+                    Status::UpstreamNotFound
+                }
                 GuacError::Timeout(_) => Status::UpstreamTimeout,
                 GuacError::ProtocolUnavailable { .. } | GuacError::Unsupported { .. } => {
                     Status::Unsupported
@@ -438,17 +473,10 @@ pub(super) async fn run_tunnel(
     };
 
     let shutdown_token = st.shutdown.clone();
-    let revoked_fut = user
-        .session_id()
-        .map(|sid| st.session_revocations.watch_revoked(user.0.id, sid));
     let stop = async move {
-        if let Some(revoked) = revoked_fut {
-            tokio::select! {
-                () = shutdown_token.cancelled() => {}
-                () = revoked => {}
-            }
-        } else {
-            shutdown_token.cancelled().await;
+        tokio::select! {
+            () = shutdown_token.cancelled() => {}
+            () = revoked => {}
         }
     };
     let stats = lab_guac::relay(session, rx, tx, &cfg, stop).await;
@@ -529,5 +557,88 @@ pub(super) async fn run_tunnel(
                 tracing::warn!(error = %e, %job_id, "build console: audit failed");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use lab_core::{ConsoleEndpoint, ConsoleScope};
+    use lab_guac::ClientInfo;
+
+    use super::*;
+    use crate::capacity::FixedProbe;
+    use crate::config::Config;
+    use crate::db::TestDb;
+    use crate::images::FakeImages;
+    use crate::providers::NodeRegistry;
+    use crate::secrets::SecretBox;
+    use crate::state::Deps;
+    use crate::test_support::{HeaderIdentity, roomy_host};
+
+    #[tokio::test]
+    async fn connect_guacd_fails_cleanly_when_remote_node_offline_without_dialing_guacd() {
+        let guacd_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let guacd_addr = guacd_listener.local_addr().unwrap();
+        let guacd_dialed = Arc::new(AtomicBool::new(false));
+        let dialed_bg = guacd_dialed.clone();
+        let accept_task = tokio::spawn(async move {
+            if guacd_listener.accept().await.is_ok() {
+                dialed_bg.store(true, Ordering::SeqCst);
+            }
+        });
+
+        let tdb = TestDb::create().await.unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let st = AppState::try_new(Deps {
+            config: Config {
+                data_dir: tmp.path().to_path_buf(),
+                guacd_addr: guacd_addr.to_string(),
+                ..Config::default()
+            },
+            db: tdb.pool.clone(),
+            nodes: Arc::new(NodeRegistry::new()),
+            auth: Arc::new(HeaderIdentity),
+            probe: Arc::new(FixedProbe::new(roomy_host())),
+            images: Arc::new(FakeImages),
+            secrets: Arc::new(SecretBox::ephemeral()),
+        })
+        .unwrap();
+
+        let ticket = Ticket {
+            user_id: Uuid::new_v4(),
+            target: TicketTarget::Machine(Uuid::new_v4()),
+            node_id: "offline-remote-node".into(),
+            backend_ref: "tl-vm-1".into(),
+            endpoint: ConsoleEndpoint {
+                protocol: ConsoleProtocol::Vnc,
+                host: "127.0.0.1".into(),
+                port: 5900,
+                password: None,
+                username: None,
+                scope: ConsoleScope::HostLoopback,
+            },
+            client: ClientInfo::default(),
+            read_only: false,
+            join_target: None,
+            record: false,
+            recording_id: None,
+        };
+
+        let err = connect_guacd(&st, "vm-1", &ticket).await.unwrap_err();
+        match err {
+            GuacError::Upstream { status, message } => {
+                assert_eq!(status, Status::UpstreamNotFound.code());
+                assert!(message.contains("offline"), "{message}");
+            }
+            other => panic!("expected GuacError::Upstream(UpstreamNotFound), got {other:?}"),
+        }
+        assert!(
+            !guacd_dialed.load(Ordering::SeqCst),
+            "controller guacd must never be dialed when remote node is offline"
+        );
+        accept_task.abort();
     }
 }

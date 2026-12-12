@@ -45,6 +45,7 @@ pub async fn start_iso_upload(
     user: CurrentUser,
     ApiJson(req): ApiJson<StartUploadRequest>,
 ) -> AppResult<(StatusCode, ApiJson<StartUploadResponse>)> {
+    user.require_human_session()?;
     user.require_admin()?;
     if req.purpose != UploadPurpose::Iso {
         return Err(
@@ -152,6 +153,7 @@ pub async fn sign_iso_upload_parts(
     ApiPath(id): ApiPath<Uuid>,
     ApiJson(req): ApiJson<SignPartsRequest>,
 ) -> AppResult<ApiJson<SignPartsResponse>> {
+    user.require_human_session()?;
     user.require_admin()?;
     let session = load_owned_session(
         &st,
@@ -180,7 +182,10 @@ pub async fn patch_iso_upload_chunk(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    if let Err(e) = user.require_admin() {
+    if let Err(e) = user
+        .require_human_session()
+        .and_then(|()| user.require_admin())
+    {
         return AppError::from(e).into_response();
     }
     let session = match load_owned_session(
@@ -212,7 +217,10 @@ pub async fn head_iso_upload(
     user: CurrentUser,
     ApiPath(id): ApiPath<Uuid>,
 ) -> Response {
-    if let Err(e) = user.require_admin() {
+    if let Err(e) = user
+        .require_human_session()
+        .and_then(|()| user.require_admin())
+    {
         return AppError::from(e).into_response();
     }
     let session = match load_owned_session(
@@ -244,6 +252,7 @@ pub async fn complete_iso_upload(
     ApiPath(id): ApiPath<Uuid>,
     ApiJson(req): ApiJson<CompleteUploadRequest>,
 ) -> AppResult<ApiJson<Image>> {
+    user.require_human_session()?;
     user.require_admin()?;
     let session = load_owned_session(
         &st,
@@ -310,13 +319,13 @@ pub async fn complete_iso_upload(
         "image.register",
         "image",
         Some(catalog_id.to_owned()),
-        serde_json::json!({
+        user.audit_detail(serde_json::json!({
             "image_id": image_id,
             "path": stored_path,
             "sha256": finalized.sha256,
             "size_bytes": finalized.size_bytes,
             "upload_id": id,
-        }),
+        })),
     )
     .await?;
 

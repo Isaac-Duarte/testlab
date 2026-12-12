@@ -435,8 +435,10 @@ pub struct Options {
 struct Current {
     state: AppState,
     router: Router,
+    dir: PathBuf,
     reconciler: tokio::task::JoinHandle<()>,
     lifecycle: tokio::task::JoinHandle<()>,
+    netcond: tokio::task::JoinHandle<()>,
     /// The simulated archive drive's state, when the fixture has one.
     drive: Option<Arc<RwLock<DriveState>>>,
     /// Holds RAII guards for fixture-seeded simulated active console sessions.
@@ -479,14 +481,8 @@ impl FakeLab {
         let fixture = Fixture::load(&self.opts.fixtures_dir, name)?;
         let dir = self.opts.data_dir.join(format!("state-{n}"));
         std::fs::create_dir_all(&dir)?;
-        let (state, provider, drive, test_db) = build_state(
-            &dir,
-            self.names.clone(),
-            fixture.archive_drive,
-            fixture.net_shaping,
-        )
-        .await?;
-        *self.names.write().unwrap() = fixture
+
+        let new_names: HashMap<String, String> = fixture
             .users
             .iter()
             .map(|u| {
@@ -498,14 +494,46 @@ impl FakeLab {
                 (login, name)
             })
             .collect();
-        let router = crate::app(state.clone());
-        let (mut seeded, console_guards) = seed(&state, &router, &fixture).await?;
-        seeded.fixture = name.to_owned();
-        // Seeding's instant fake jobs aren't durations to estimate from: the screens
-        // start with the catalog's figures.
-        sqlx::query("DELETE FROM job_timings")
-            .execute(&state.db)
+        // Keep `self.names` untouched until `seed()` succeeds; the candidate state gets its own
+        // name map so a failed reset never corrupts the currently active fixture's identities.
+        let candidate_names = Arc::new(RwLock::new(new_names.clone()));
+
+        let built = async {
+            let (state, provider, drive, test_db) = build_state(
+                &dir,
+                candidate_names,
+                fixture.archive_drive,
+                fixture.net_shaping,
+            )
             .await?;
+            let router = crate::app(state.clone());
+            let (mut seeded, console_guards) = seed(&state, &router, &fixture).await?;
+            seeded.fixture = name.to_owned();
+            // Seeding's instant fake jobs aren't durations to estimate from: the screens
+            // start with the catalog's figures.
+            sqlx::query("DELETE FROM job_timings")
+                .execute(&state.db)
+                .await?;
+            Ok::<_, anyhow::Error>((
+                state,
+                provider,
+                drive,
+                test_db,
+                router,
+                seeded,
+                console_guards,
+            ))
+        }
+        .await;
+
+        let (state, provider, drive, test_db, router, seeded, console_guards) = match built {
+            Ok(ok) => ok,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                return Err(e);
+            }
+        };
+
         let delay = Duration::from_millis(
             job_delay_ms
                 .or(self.opts.job_delay_ms)
@@ -515,14 +543,16 @@ impl FakeLab {
         *provider.op_delay.lock().unwrap() = delay;
         let reconciler = crate::reconciler::spawn(state.clone());
         let lifecycle = crate::lifecycle::spawn(state.clone());
-        // Network conditions loop: ends with the state's shutdown token.
-        drop(crate::netcond::spawn(state.clone()));
+        let netcond = crate::netcond::spawn(state.clone());
         let db_name = test_db.name().to_owned();
+        *self.names.write().unwrap() = new_names;
         let old = self.current.write().unwrap().replace(Current {
             state,
             router,
+            dir,
             reconciler,
             lifecycle,
+            netcond,
             drive,
             _console_guards: console_guards,
             test_db,
@@ -533,11 +563,18 @@ impl FakeLab {
             old.state.jobs.cancel_all();
             old.reconciler.abort();
             old.lifecycle.abort();
+            old.netcond.abort();
             old.state.db.close().await;
-            // Drop `old` (whose `TestDb::drop` runs `DROP DATABASE ... WITH (FORCE)`) off the
-            // Tokio worker thread so repeated resets never leak PostgreSQL databases or pools.
+            let old_dir = old.dir.clone();
+            // Drop `old` (whose `TestDb::drop` runs `DROP DATABASE ... WITH (FORCE)`) and remove
+            // the old `state-<n>` directory off the Tokio worker thread so repeated resets never
+            // leak PostgreSQL databases, pools, or disk space.
             tracing::debug!(db = %old.test_db.name(), "dropping replaced e2e test database");
-            let _ = tokio::task::spawn_blocking(move || drop(old)).await;
+            let _ = tokio::task::spawn_blocking(move || {
+                drop(old);
+                let _ = std::fs::remove_dir_all(&old_dir);
+            })
+            .await;
         }
         tracing::info!(fixture = name, db = %db_name, "{FAKE_MODE_MARKER}: state reset");
         Ok(seeded)
@@ -550,7 +587,10 @@ impl FakeLab {
             c.state.jobs.cancel_all();
             c.reconciler.abort();
             c.lifecycle.abort();
+            c.netcond.abort();
+            let dir = c.dir.clone();
             drop(c);
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 
@@ -754,7 +794,7 @@ async fn build_state(
         })
         .transpose()?;
     let test_db = db::TestDb::create().await?;
-    let mut config = Config {
+    let config = Config {
         archive_dir: drive_dir.as_ref().map(|d| d.join("testlab-archive")),
         archive_mount: drive_dir.clone(),
         data_dir: dir.to_owned(),
@@ -775,11 +815,6 @@ async fn build_state(
         },
         ..Config::default()
     };
-    if let Ok(url) = std::env::var("LABD_DATABASE_URL").or_else(|_| std::env::var("DATABASE_URL"))
-        && !url.trim().is_empty()
-    {
-        config.database_url = url;
-    }
     let db = test_db.pool.clone();
     db::ensure_local_node(
         &db,
@@ -1346,5 +1381,119 @@ mod tests {
                 .await
                 .unwrap();
         assert!(!last_exists, "final e2e database {last} leaked on shutdown");
+    }
+
+    #[test]
+    fn all_web_e2e_fixtures_deserialize_cleanly() {
+        let fixtures_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/e2e/fixtures");
+        let entries: Vec<_> = std::fs::read_dir(&fixtures_dir)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", fixtures_dir.display()))
+            .filter_map(Result::ok)
+            .filter(|e| e.path().extension().is_some_and(|ext| ext == "json"))
+            .collect();
+        assert!(
+            !entries.is_empty(),
+            "expected at least one JSON fixture in {}",
+            fixtures_dir.display()
+        );
+        for entry in entries {
+            let path = entry.path();
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .expect("UTF-8 fixture stem");
+            Fixture::load(&fixtures_dir, stem).unwrap_or_else(|e| {
+                panic!(
+                    "web/e2e/fixtures/{stem}.json failed to deserialize against e2e::Fixture: {e:#}"
+                )
+            });
+        }
+    }
+
+    #[tokio::test]
+    async fn reset_cleans_old_dirs_preserves_names_on_failure_and_uses_isolated_db_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let fixtures_dir = dir.path().join("fixtures");
+        std::fs::create_dir_all(&fixtures_dir).unwrap();
+        std::fs::write(
+            fixtures_dir.join("good.json"),
+            r#"{"users":[{"login":"alice@example.com","name":"Alice","role":"admin"}]}"#,
+        )
+        .unwrap();
+        // Fixture with a valid user and an invalid machine catalog OS so `seed()` fails.
+        std::fs::write(
+            fixtures_dir.join("broken.json"),
+            r#"{
+                "users":[{"login":"mallory@example.com","name":"Mallory","role":"admin"}],
+                "machines":[{"name":"bad-vm","os":"nonexistent-catalog-id","owner":"mallory@example.com"}]
+            }"#,
+        )
+        .unwrap();
+
+        let data_dir = dir.path().join("data");
+        let lab = FakeLab::new(Options {
+            data_dir: data_dir.clone(),
+            fixtures_dir,
+            job_delay_ms: Some(0),
+        });
+
+        // 1st reset creates state-1 and binds config.database_url to the isolated TestDb URL.
+        lab.reset("good", Some(0)).await.unwrap();
+        {
+            let cur = lab.current.read().unwrap();
+            let cur = cur.as_ref().unwrap();
+            assert_eq!(
+                cur.state.config.database_url, cur.test_db.url,
+                "config.database_url must match the isolated TestDb URL"
+            );
+            assert!(data_dir.join("state-1").is_dir());
+        }
+        assert_eq!(
+            lab.names
+                .read()
+                .unwrap()
+                .get("alice@example.com")
+                .map(String::as_str),
+            Some("Alice")
+        );
+
+        // 2nd reset replaces state-1 and deletes state-1 from disk.
+        lab.reset("good", Some(0)).await.unwrap();
+        assert!(
+            !data_dir.join("state-1").exists(),
+            "old state-1 directory must be removed after reset"
+        );
+        assert!(data_dir.join("state-2").is_dir());
+
+        // 3rd reset fails during `seed()`: `self.names` must stay untouched and state-3 cleaned up.
+        assert!(lab.reset("broken", Some(0)).await.is_err());
+        assert_eq!(
+            lab.names
+                .read()
+                .unwrap()
+                .get("alice@example.com")
+                .map(String::as_str),
+            Some("Alice"),
+            "failed reset must not clobber active fixture names"
+        );
+        assert!(
+            !lab.names
+                .read()
+                .unwrap()
+                .contains_key("mallory@example.com"),
+            "failed reset must not leak new fixture names"
+        );
+        assert!(
+            !data_dir.join("state-3").exists(),
+            "failed reset must remove its temporary state directory"
+        );
+
+        tokio::task::spawn_blocking(move || lab.shutdown())
+            .await
+            .unwrap();
+        assert!(
+            !data_dir.join("state-2").exists(),
+            "shutdown must remove the final state directory"
+        );
     }
 }

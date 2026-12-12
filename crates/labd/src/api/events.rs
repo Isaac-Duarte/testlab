@@ -68,17 +68,11 @@ pub async fn events(State(st): State<AppState>, user: CurrentUser) -> Response {
     };
     let rx = st.events.subscribe();
     let shutdown_token = st.shutdown.clone();
-    let revoked_fut = user
-        .session_id()
-        .map(|sid| st.session_revocations.watch_revoked(user.0.id, sid));
+    let revoked = crate::auth::watch_auth_revoked(&st, &user);
     let stop = async move {
-        if let Some(revoked) = revoked_fut {
-            tokio::select! {
-                () = shutdown_token.cancelled() => {}
-                () = revoked => {}
-            }
-        } else {
-            shutdown_token.cancelled().await;
+        tokio::select! {
+            () = shutdown_token.cancelled() => {}
+            () = revoked => {}
         }
     };
     let stream = BroadcastStream::new(rx)
@@ -137,4 +131,89 @@ pub async fn events(State(st): State<AppState>, user: CurrentUser) -> Response {
         HeaderValue::from_static("no"),
     );
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use axum::extract::State;
+    use lab_core::TokenScope;
+
+    use super::*;
+    use crate::auth::{AuthMethod, CurrentUser, TokenClaims};
+    use crate::capacity::FixedProbe;
+    use crate::config::Config;
+    use crate::db::{self, TestDb};
+    use crate::images::FakeImages;
+    use crate::providers::NodeRegistry;
+    use crate::secrets::SecretBox;
+    use crate::state::Deps;
+    use crate::test_support::{HeaderIdentity, roomy_host};
+
+    #[tokio::test]
+    async fn sse_stream_closes_on_cf_access_disable_and_api_token_revoke() {
+        let tdb = TestDb::create().await.unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let st = AppState::try_new(Deps {
+            config: Config {
+                data_dir: tmp.path().to_path_buf(),
+                ..Config::default()
+            },
+            db: tdb.pool.clone(),
+            nodes: Arc::new(NodeRegistry::new()),
+            auth: Arc::new(HeaderIdentity),
+            probe: Arc::new(FixedProbe::new(roomy_host())),
+            images: Arc::new(FakeImages),
+            secrets: Arc::new(SecretBox::ephemeral()),
+        })
+        .unwrap();
+
+        let (user, _) = db::upsert_user(&tdb, "stream@example.com", "Stream User")
+            .await
+            .unwrap();
+
+        // 1. CF Access user SSE stream terminates promptly on `revoke_user`.
+        let cf_resp = events(
+            State(st.clone()),
+            CurrentUser::new(user.clone(), AuthMethod::CloudflareAccess),
+        )
+        .await;
+        let mut cf_body = cf_resp.into_body().into_data_stream();
+        st.session_revocations.revoke_user(user.id);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while cf_body.next().await.is_some() {}
+        })
+        .await
+        .expect("CF Access SSE stream must close when user is disabled");
+
+        // 2. API token SSE stream terminates promptly on `db::revoke_token`.
+        let (tok, _) =
+            db::create_token(&tdb, user.id, "events-tok", &[TokenScope::Read], None, None)
+                .await
+                .unwrap();
+        let tok_resp = events(
+            State(st.clone()),
+            CurrentUser::new(
+                user.clone(),
+                AuthMethod::ApiToken(TokenClaims {
+                    id: tok.id,
+                    name: tok.name.clone(),
+                    token_prefix: tok.token_prefix.clone(),
+                    scopes: tok.scopes.clone(),
+                    machine_prefix: None,
+                    allowed_secret_refs: None,
+                }),
+            ),
+        )
+        .await;
+        let mut tok_body = tok_resp.into_body().into_data_stream();
+        assert!(db::revoke_token(&tdb, tok.id).await.unwrap());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while tok_body.next().await.is_some() {}
+        })
+        .await
+        .expect("API token SSE stream must close when token is revoked");
+    }
 }

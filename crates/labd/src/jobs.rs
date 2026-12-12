@@ -9,13 +9,14 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use lab_core::{Job, JobKind, JobState, LabError, LabResult};
 use tokio::sync::{Notify, Semaphore, oneshot};
 use tokio::task::AbortHandle;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 use uuid::Uuid;
 
 use crate::db::{self, Db};
@@ -75,6 +76,11 @@ pub struct JobManager {
     active: Arc<Mutex<HashMap<Uuid, Active>>>,
     /// Poked after every job so the reconciler refreshes machine state.
     reconcile: Arc<Notify>,
+    /// Parent shutdown token: every submitted job derives a child token so leader-lock
+    /// self-fencing or graceful shutdown immediately cancels in-flight work.
+    shutdown: Arc<OnceLock<CancellationToken>>,
+    /// Task tracker owning every job task so shutdown drains active jobs cleanly.
+    tracker: Arc<OnceLock<TaskTracker>>,
 }
 
 /// Handed to a job's work function to report progress. Cheap to clone (shared state).
@@ -210,6 +216,32 @@ impl JobManager {
             workers: Arc::new(Semaphore::new(workers.max(1))),
             active: Arc::default(),
             reconcile,
+            shutdown: Arc::new(OnceLock::new()),
+            tracker: Arc::new(OnceLock::new()),
+        }
+    }
+
+    /// Construct a [`JobManager`] already bound to `shutdown` and `tracker`.
+    pub fn with_lifecycle(
+        db: Db,
+        events: EventBus,
+        workers: usize,
+        reconcile: Arc<Notify>,
+        shutdown: &CancellationToken,
+        tracker: TaskTracker,
+    ) -> Self {
+        let mgr = Self::new(db, events, workers, reconcile);
+        mgr.attach_lifecycle(shutdown, tracker);
+        mgr
+    }
+
+    /// Attach the controller's shutdown token and [`TaskTracker`] so every subsequently
+    /// submitted job derives a child cancellation token and is drained on shutdown/self-fence.
+    pub fn attach_lifecycle(&self, shutdown: &CancellationToken, tracker: TaskTracker) {
+        let _ = self.shutdown.set(shutdown.clone());
+        let _ = self.tracker.set(tracker);
+        if shutdown.is_cancelled() {
+            self.cancel_all();
         }
     }
 
@@ -312,7 +344,16 @@ impl JobManager {
             gate,
         } = spec;
         let id = Uuid::new_v4();
-        let token = CancellationToken::new();
+        let token = self
+            .shutdown
+            .get()
+            .map_or_else(CancellationToken::new, CancellationToken::child_token);
+        if token.is_cancelled() {
+            return Err(LabError::conflict(
+                "Server is shutting down",
+                Some("Try again once Testlab has restarted."),
+            ));
+        }
         {
             let mut active = crate::lock_unpoison(&self.active);
             let conflict = machine_id
@@ -361,7 +402,7 @@ impl JobManager {
         // leave a queued row with nothing working on it, nor a busy machine.
         let (queued_tx, queued_rx) = oneshot::channel();
         let this = self.clone();
-        let task = tokio::spawn(async move {
+        let fut = async move {
             if let Err(e) = db::insert_job(&this.db, &job).await {
                 crate::lock_unpoison(&this.active).remove(&id);
                 let _ = queued_tx.send(Err(e));
@@ -373,7 +414,11 @@ impl JobManager {
             this.events.send(Event::Job(job.clone()));
             let _ = queued_tx.send(Ok(job.clone()));
             this.run(job, token, gate, work).await;
-        });
+        };
+        let task = match self.tracker.get() {
+            Some(tracker) => tracker.spawn(fut),
+            None => tokio::spawn(fut),
+        };
         // No await between inserting the entry and this, so nothing can drop us in between.
         if let Some(a) = crate::lock_unpoison(&self.active).get_mut(&id) {
             a.task = Some(task.abort_handle());
@@ -596,5 +641,76 @@ impl JobManager {
         }
         self.events.send(Event::Job(done));
         self.reconcile.notify_one();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn shutdown_cancels_active_jobs_and_tracks_drain() {
+        let tdb = db::TestDb::create().await.unwrap();
+        let (user, _) = db::upsert_user(&tdb, "ops@example.com", "Ops")
+            .await
+            .unwrap();
+        let shutdown = CancellationToken::new();
+        let tracker = TaskTracker::new();
+        let jobs = JobManager::with_lifecycle(
+            tdb.pool.clone(),
+            EventBus::default(),
+            2,
+            Arc::new(Notify::new()),
+            &shutdown,
+            tracker.clone(),
+        );
+
+        let started = Arc::new(Notify::new());
+        let started_bg = started.clone();
+        let job = jobs
+            .submit(
+                JobKind::CreateMachine,
+                None,
+                user.id,
+                "Long-running job",
+                move |ctx| async move {
+                    started_bg.notify_one();
+                    ctx.cancellation().cancelled().await;
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .expect("job should start running");
+        assert_eq!(jobs.active_count(), 1);
+        assert_eq!(tracker.len(), 1);
+
+        // Cancelling the controller shutdown token (e.g. leader-lock self-fence or SIGTERM)
+        // must immediately cancel active child job tokens and drain through TaskTracker.
+        shutdown.cancel();
+        tracker.close();
+        tokio::time::timeout(Duration::from_secs(2), tracker.wait())
+            .await
+            .expect("tracker.wait() must drain cancelled jobs promptly");
+
+        assert_eq!(jobs.active_count(), 0);
+        let stored = db::get_job(&tdb, job.id).await.unwrap().unwrap();
+        assert_eq!(stored.state, JobState::Cancelled);
+
+        // Submitting new jobs once shutdown is cancelled is rejected immediately.
+        let err = jobs
+            .submit(
+                JobKind::CreateMachine,
+                None,
+                user.id,
+                "Post-shutdown job",
+                |_ctx| async { Ok(()) },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, LabError::Conflict { .. }), "got {err:?}");
     }
 }

@@ -105,6 +105,17 @@ pub trait IdentityResolver: Send + Sync {
         peer: Option<SocketAddr>,
         headers: &HeaderMap,
     ) -> LabResult<Option<ResolvedAuth>>;
+
+    /// Fast-path identity resolution that also returns the already-loaded active [`User`] when
+    /// the backing authenticator already fetched and verified `UserAuthRecord` from PostgreSQL,
+    /// avoiding redundant `upsert_user` + `is_user_disabled` queries in [`require_user`].
+    async fn identify_with_user(
+        &self,
+        peer: Option<SocketAddr>,
+        headers: &HeaderMap,
+    ) -> LabResult<Option<(ResolvedAuth, Option<User>)>> {
+        Ok(self.identify(peer, headers).await?.map(|r| (r, None)))
+    }
 }
 
 /// DEV ONLY: every request is this user.
@@ -644,6 +655,18 @@ impl ApiTokenAuth {
 
     /// Verify a raw Bearer token secret against `api_tokens`.
     pub async fn verify_bearer(&self, raw_token: &str) -> LabResult<Option<ResolvedAuth>> {
+        Ok(self
+            .verify_bearer_with_user(raw_token)
+            .await?
+            .map(|(resolved, _)| resolved))
+    }
+
+    /// Verify a raw Bearer token secret against `api_tokens`, returning both [`ResolvedAuth`] and
+    /// the active [`User`] already loaded from PostgreSQL.
+    pub async fn verify_bearer_with_user(
+        &self,
+        raw_token: &str,
+    ) -> LabResult<Option<(ResolvedAuth, User)>> {
         let secret = raw_token.trim();
         if secret.is_empty() || !secret.starts_with("lab_") {
             return Ok(None);
@@ -674,10 +697,10 @@ impl ApiTokenAuth {
         if let Err(e) = db::touch_token_last_used(&self.db, token.id).await {
             tracing::warn!(error = %e, token_id = %token.id, "failed to update token last_used_at");
         }
-        Ok(Some(ResolvedAuth {
+        let resolved = ResolvedAuth {
             identity: Identity {
-                login: owner.login,
-                display_name: owner.display_name,
+                login: owner.login.clone(),
+                display_name: owner.display_name.clone(),
             },
             method: AuthMethod::ApiToken(TokenClaims {
                 id: token.id,
@@ -687,7 +710,8 @@ impl ApiTokenAuth {
                 machine_prefix: token.machine_prefix,
                 allowed_secret_refs: token.allowed_secret_refs,
             }),
-        }))
+        };
+        Ok(Some((resolved, owner)))
     }
 }
 
@@ -742,11 +766,26 @@ impl CompositeAuth {
 impl IdentityResolver for CompositeAuth {
     async fn identify(
         &self,
-        _: Option<SocketAddr>,
+        peer: Option<SocketAddr>,
         headers: &HeaderMap,
     ) -> LabResult<Option<ResolvedAuth>> {
+        Ok(self
+            .identify_with_user(peer, headers)
+            .await?
+            .map(|(resolved, _)| resolved))
+    }
+
+    async fn identify_with_user(
+        &self,
+        _: Option<SocketAddr>,
+        headers: &HeaderMap,
+    ) -> LabResult<Option<(ResolvedAuth, Option<User>)>> {
         if let Some(bearer) = extract_bearer(headers) {
-            return self.tokens.verify_bearer(bearer).await;
+            return Ok(self
+                .tokens
+                .verify_bearer_with_user(bearer)
+                .await?
+                .map(|(resolved, user)| (resolved, Some(user))));
         }
         if let Some(cf) = &self.cf_access
             && let Some(jwt) = headers
@@ -755,10 +794,10 @@ impl IdentityResolver for CompositeAuth {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
         {
-            return cf.verify_jwt(jwt).await;
+            return Ok(cf.verify_jwt(jwt).await?.map(|r| (r, None)));
         }
         if let Some(local) = &self.local {
-            return local.verify_headers(headers).await;
+            return Ok(local.verify_headers(headers).await?.map(|r| (r, None)));
         }
         Ok(None)
     }
@@ -996,7 +1035,8 @@ pub fn check_api_token_route(
             | ["images", "builds", _, "console"],
         )
         | ("DELETE", ["recordings", _])
-        | ("DELETE" | "PATCH", ["images", _]) => return blocked(),
+        | ("DELETE" | "PATCH", ["images", _])
+        | ("PUT", ["me", "tour"]) => return blocked(),
 
         // Guest inspection, execution, CUA input, HITL request, and headless recording (`lab:guest`).
         (
@@ -1148,6 +1188,116 @@ fn too_many_requests(retry_after_secs: u64, message: &str) -> Response {
     resp
 }
 
+/// Subscribe synchronously to revocation events for `user` across ALL authentication methods:
+/// - `SessionRevocation::User(user.0.id)` terminates live sessions for local, Cloudflare Access,
+///   API token, and dev users (e.g. account disablement or role demotion).
+/// - `SessionRevocation::Session(sid)` and `UserExcept` apply to `AuthMethod::LocalSession`.
+/// - Token revocation events (`db::subscribe_token_revocations`) terminate live streams for
+///   `AuthMethod::ApiToken` immediately when the token is revoked.
+///
+/// Subscribing synchronously before yielding eliminates any race window between handler setup
+/// and stream/WebSocket startup; broadcast lag fails closed and ends the stream.
+pub fn watch_auth_revoked(
+    st: &AppState,
+    user: &CurrentUser,
+) -> impl std::future::Future<Output = ()> + Send + 'static {
+    let user_id = user.0.id;
+    let session_id = user.session_id();
+    let token_id = match user.auth_method() {
+        AuthMethod::ApiToken(claims) => Some(claims.id),
+        _ => None,
+    };
+    let mut session_rx = st.session_revocations.subscribe();
+    let mut token_rx = token_id.map(|_| db::subscribe_token_revocations());
+    async move {
+        use tokio::sync::broadcast::error::RecvError;
+
+        let wait_session = async {
+            loop {
+                match session_rx.recv().await {
+                    Ok(ev) => {
+                        let matched = match ev {
+                            crate::auth_local::SessionRevocation::User(uid) => uid == user_id,
+                            crate::auth_local::SessionRevocation::Session(sid) => {
+                                session_id == Some(sid)
+                            }
+                            crate::auth_local::SessionRevocation::UserExcept {
+                                user_id: uid,
+                                keep_session_id,
+                            } => {
+                                uid == user_id
+                                    && match (session_id, keep_session_id) {
+                                        (Some(sid), Some(keep)) => sid != keep,
+                                        (Some(_), None) => true,
+                                        (None, _) => false,
+                                    }
+                            }
+                        };
+                        if matched {
+                            return;
+                        }
+                    }
+                    Err(RecvError::Lagged(_)) => return,
+                    Err(RecvError::Closed) => std::future::pending::<()>().await,
+                }
+            }
+        };
+
+        let wait_token = async {
+            let Some(tid) = token_id else {
+                return std::future::pending::<()>().await;
+            };
+            let Some(rx) = token_rx.as_mut() else {
+                return std::future::pending::<()>().await;
+            };
+            loop {
+                match rx.recv().await {
+                    Ok(revoked_id) if revoked_id == tid => return,
+                    Ok(_) => {}
+                    Err(RecvError::Lagged(_)) => return,
+                    Err(RecvError::Closed) => std::future::pending::<()>().await,
+                }
+            }
+        };
+
+        tokio::select! {
+            () = wait_session => {}
+            () = wait_token => {}
+        }
+    }
+}
+
+/// Returns `true` only when the session cookie carries a syntactically plausible 256-bit
+/// URL-safe base64 session token (43 chars), rejecting trivial dummy values like `x` before
+/// invoking DB/JWKS auth under IP lockout.
+fn has_plausible_session_cookie(headers: &HeaderMap, allow_insecure_lan_cookie: bool) -> bool {
+    crate::auth_local::extract_session_cookie(headers, allow_insecure_lan_cookie).is_some_and(|v| {
+        v.len() == 43
+            && v.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    })
+}
+
+/// Returns `true` when Cloudflare Access is enabled and the request carries a syntactically
+/// plausible 3-segment JWT in `Cf-Access-Jwt-Assertion`.
+fn has_plausible_cf_jwt(headers: &HeaderMap, cf_enabled: bool) -> bool {
+    if !cf_enabled {
+        return false;
+    }
+    headers
+        .get(CF_ACCESS_JWT_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .is_some_and(|jwt| {
+            let mut parts = jwt.split('.');
+            matches!(
+                (parts.next(), parts.next(), parts.next(), parts.next()),
+                (Some(a), Some(b), Some(c), None)
+                    if !a.is_empty() && !b.is_empty() && !c.is_empty()
+            )
+        })
+}
+
 /// Middleware for every protected `/api` route.
 pub async fn require_user(
     State(st): State<AppState>,
@@ -1158,25 +1308,29 @@ pub async fn require_user(
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|c| c.0);
-    let ip_key = resolve_client_ip(
-        peer,
-        req.headers(),
-        &st.trusted_proxies,
-        st.config.auth.cloudflare_access.is_some(),
-    );
+    let cf_enabled = st.config.auth.cloudflare_access.is_some();
+    let ip_key = resolve_client_ip(peer, req.headers(), &st.trusted_proxies, cf_enabled);
 
     let limited_retry = st.ratelimit.auth_failures.is_limited(&ip_key);
+    let lockout_probe_key = limited_retry.map(|_| format!("browser-lockout:{ip_key}"));
     if let Some(retry) = limited_retry {
         // Keep unauthenticated and Bearer-token brute-force traffic hard-blocked by IP lockout,
-        // while allowing already signed-in browser sessions (256-bit session cookie, no Bearer
-        // header) to authenticate so a stale tab or another device behind the same NAT cannot
-        // lock out an active user. Invalid/expired cookies still receive 429 below.
+        // while allowing already signed-in browser sessions (syntactically valid 256-bit session
+        // cookie or Cloudflare Access JWT, no Bearer header) to authenticate so another device
+        // behind the same NAT cannot lock out an active user. Dummy cookies (e.g. `=x`) are
+        // rejected immediately, and bogus probes during lockout are capped tightly via
+        // `lockout_probe_key`.
         let has_bearer = req.headers().contains_key(header::AUTHORIZATION);
-        let has_cookie = crate::auth_local::has_session_cookie(
+        let has_cookie = has_plausible_session_cookie(
             req.headers(),
             st.config.auth.local.allow_insecure_lan_cookie,
         );
-        if has_bearer || !has_cookie {
+        let has_cf_jwt = has_plausible_cf_jwt(req.headers(), cf_enabled);
+        let probe_limited = lockout_probe_key
+            .as_deref()
+            .and_then(|k| st.ratelimit.auth_failures.is_limited(k))
+            .is_some();
+        if has_bearer || (!has_cookie && !has_cf_jwt) || probe_limited {
             return Ok(too_many_requests(
                 retry,
                 "Too many failed authentication attempts",
@@ -1184,8 +1338,15 @@ pub async fn require_user(
         }
     }
 
-    let Some(resolved) = st.auth.identify(peer, req.headers()).await? else {
+    let Some((resolved, preloaded_user)) = st.auth.identify_with_user(peer, req.headers()).await?
+    else {
         if let Some(retry) = limited_retry {
+            // Penalize failed browser-auth probes during IP lockout (2 tokens -> max 5 probes/60s)
+            // so even syntactically valid fake cookies/JWTs cannot hammer DB/JWKS.
+            if let Some(ref probe_key) = lockout_probe_key {
+                let _ = st.ratelimit.auth_failures.check(probe_key);
+                let _ = st.ratelimit.auth_failures.check(probe_key);
+            }
             return Ok(too_many_requests(
                 retry,
                 "Too many failed authentication attempts",
@@ -1199,19 +1360,46 @@ pub async fn require_user(
         check_api_token_route(req.method(), req.uri().path(), claims)?;
     }
 
-    let (user, created) = db::upsert_user(
-        &st.db,
-        &resolved.identity.login,
-        &resolved.identity.display_name,
-    )
-    .await?;
-    if db::is_user_disabled(&st.db, user.id).await? {
-        return Err(LabError::forbidden(
-            "This account has been disabled",
-            Some("Contact your Testlab administrator."),
+    // Avoid redundant `upsert_user` + `is_user_disabled` round-trips when `ApiTokenAuth` already
+    // loaded and verified `UserAuthRecord`, or when `LocalSessionAuth` already verified the user
+    // exists and is enabled.
+    let (user, created) = if let Some(user) = preloaded_user {
+        (user, false)
+    } else if matches!(resolved.method, AuthMethod::LocalSession { .. }) {
+        if let Some(user) = db::get_user_by_login(&st.db, &resolved.identity.login).await? {
+            (user, false)
+        } else {
+            let (u, c) = db::upsert_user(
+                &st.db,
+                &resolved.identity.login,
+                &resolved.identity.display_name,
+            )
+            .await?;
+            if db::is_user_disabled(&st.db, u.id).await? {
+                return Err(LabError::forbidden(
+                    "This account has been disabled",
+                    Some("Contact your Testlab administrator."),
+                )
+                .into());
+            }
+            (u, c)
+        }
+    } else {
+        let (u, c) = db::upsert_user(
+            &st.db,
+            &resolved.identity.login,
+            &resolved.identity.display_name,
         )
-        .into());
-    }
+        .await?;
+        if db::is_user_disabled(&st.db, u.id).await? {
+            return Err(LabError::forbidden(
+                "This account has been disabled",
+                Some("Contact your Testlab administrator."),
+            )
+            .into());
+        }
+        (u, c)
+    };
     if created && user.role == Role::Admin {
         // The very first user: adopt existing backend VMs now (they need an admin owner),
         // so they're already listed on this person's first page load.
@@ -1736,5 +1924,188 @@ mod tests {
         assert!(err.contains("too large"), "{err}");
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn lockout_blocks_dummy_cookie_bypass_and_allows_valid_cf_access_jwt() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use axum::body::Body;
+        use tower::ServiceExt as _;
+
+        struct CountingCfResolver {
+            calls: Arc<AtomicUsize>,
+            cf: CloudflareAccessAuth,
+        }
+
+        #[async_trait]
+        impl IdentityResolver for CountingCfResolver {
+            async fn identify(
+                &self,
+                _: Option<SocketAddr>,
+                headers: &HeaderMap,
+            ) -> LabResult<Option<ResolvedAuth>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if let Some(jwt) = headers
+                    .get(CF_ACCESS_JWT_HEADER)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return self.cf.verify_jwt(jwt).await;
+                }
+                Ok(None)
+            }
+        }
+
+        let (kp, jwk) = test_rsa_keypair();
+        let cf_cfg = CloudflareAccessConfig {
+            team_domain: "your-team.cloudflareaccess.com".into(),
+            aud: vec!["aud-web-123".into()],
+            allowed_emails: vec!["isaac@example.com".into()],
+        };
+        let mut keys = HashMap::new();
+        keys.insert("k1".to_owned(), jwk);
+        let cf = CloudflareAccessAuth::with_static_keys(cf_cfg.clone(), keys);
+
+        let tdb = db::TestDb::create().await.unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut cfg = crate::config::Config {
+            data_dir: tmp.path().to_path_buf(),
+            ..crate::config::Config::default()
+        };
+        cfg.auth.cloudflare_access = Some(cf_cfg);
+        let st = AppState::try_new(crate::state::Deps {
+            config: cfg,
+            db: tdb.pool.clone(),
+            nodes: Arc::new(crate::providers::NodeRegistry::new()),
+            auth: Arc::new(CountingCfResolver {
+                calls: calls.clone(),
+                cf,
+            }),
+            probe: Arc::new(crate::capacity::FixedProbe::new(
+                crate::test_support::roomy_host(),
+            )),
+            images: Arc::new(crate::images::FakeImages),
+            secrets: Arc::new(crate::secrets::SecretBox::ephemeral()),
+        })
+        .unwrap();
+
+        // Exhaust `auth_failures` for the resolved fallback IP so IP lockout is active.
+        let ip_key = resolve_client_ip(None, &HeaderMap::new(), &[], true);
+        while st.ratelimit.auth_failures.check(&ip_key).is_ok() {}
+        assert!(st.ratelimit.auth_failures.is_limited(&ip_key).is_some());
+
+        let app = crate::app(st.clone());
+
+        // 1. Dummy `__Host-lab_session=x` MUST return 429 BEFORE invoking `identify`.
+        let dummy_resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/me")
+                    .header(header::COOKIE, "__Host-lab_session=x")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dummy_resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "dummy session cookie must not bypass early 429 lockout"
+        );
+
+        // 2. Valid CF Access user behind the same locked-out NAT IP MUST succeed (200 OK).
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let valid_jwt = sign_jwt(
+            &kp,
+            &serde_json::json!({ "alg": "RS256", "kid": "k1" }),
+            &serde_json::json!({
+                "iss": "https://your-team.cloudflareaccess.com",
+                "aud": ["aud-web-123"],
+                "exp": now + 300,
+                "iat": now - 10,
+                "type": "app",
+                "sub": "user-sub-1",
+                "email": "isaac@example.com",
+            }),
+        );
+        let cf_resp = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/me")
+                    .header(CF_ACCESS_JWT_HEADER, valid_jwt)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            cf_resp.status(),
+            StatusCode::OK,
+            "valid CF Access user behind locked-out NAT IP should not be blocked"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn watch_auth_revoked_fires_for_cf_access_disable_and_api_token_revoke() {
+        use std::sync::Arc;
+
+        let tdb = db::TestDb::create().await.unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let st = AppState::try_new(crate::state::Deps {
+            config: crate::config::Config {
+                data_dir: tmp.path().to_path_buf(),
+                ..crate::config::Config::default()
+            },
+            db: tdb.pool.clone(),
+            nodes: Arc::new(crate::providers::NodeRegistry::new()),
+            auth: Arc::new(crate::test_support::HeaderIdentity),
+            probe: Arc::new(crate::capacity::FixedProbe::new(
+                crate::test_support::roomy_host(),
+            )),
+            images: Arc::new(crate::images::FakeImages),
+            secrets: Arc::new(crate::secrets::SecretBox::ephemeral()),
+        })
+        .unwrap();
+
+        let (user, _) = db::upsert_user(&tdb, "cf@example.com", "CF User")
+            .await
+            .unwrap();
+
+        // 1. CF Access user disablement triggers `watch_auth_revoked`.
+        let cf_user = CurrentUser::new(user.clone(), AuthMethod::CloudflareAccess);
+        let cf_watch = watch_auth_revoked(&st, &cf_user);
+        st.session_revocations.revoke_user(user.id);
+        tokio::time::timeout(Duration::from_secs(1), cf_watch)
+            .await
+            .expect("disabling CF Access user must trigger watch_auth_revoked");
+
+        // 2. API token revocation triggers `watch_auth_revoked`.
+        let (tok, _secret) =
+            db::create_token(&tdb, user.id, "sse-tok", &[TokenScope::Read], None, None)
+                .await
+                .unwrap();
+        let tok_user = CurrentUser::new(
+            user.clone(),
+            AuthMethod::ApiToken(TokenClaims {
+                id: tok.id,
+                name: tok.name.clone(),
+                token_prefix: tok.token_prefix.clone(),
+                scopes: tok.scopes.clone(),
+                machine_prefix: None,
+                allowed_secret_refs: None,
+            }),
+        );
+        let tok_watch = watch_auth_revoked(&st, &tok_user);
+        assert!(db::revoke_token(&tdb, tok.id).await.unwrap());
+        tokio::time::timeout(Duration::from_secs(1), tok_watch)
+            .await
+            .expect("revoking API token must trigger watch_auth_revoked");
     }
 }

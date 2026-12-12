@@ -395,6 +395,9 @@ async fn main() -> anyhow::Result<()> {
         },
         backends,
     );
+    state
+        .jobs
+        .attach_lifecycle(&state.shutdown, state.tracker.clone());
 
     if state.config.auth.local.enabled
         && state.config.dev_user.is_none()
@@ -460,6 +463,7 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("listening on http://{listen}");
 
     let shutdown = state.shutdown.clone();
+    let shutdown_jobs = state.jobs.clone();
     axum::serve(
         listener,
         labd::app(state.clone()).into_make_service_with_connect_info::<SocketAddr>(),
@@ -469,17 +473,34 @@ async fn main() -> anyhow::Result<()> {
             () = wait_for_signal() => {
                 tracing::info!("shutting down");
                 shutdown.cancel();
+                shutdown_jobs.cancel_all();
             }
             () = shutdown.cancelled() => {
                 tracing::warn!("shutdown triggered internally (e.g. leader lock lost)");
+                shutdown_jobs.cancel_all();
             }
         }
     })
     .await?;
 
-    // Drain every tracked background task before closing the DB pool.
+    // Cancel all active jobs and drain every tracked background task before closing the DB pool.
+    state.jobs.cancel_all();
     state.tracker.close();
-    state.tracker.wait().await;
+    let drain_timeout = if fenced.load(Ordering::SeqCst) {
+        std::time::Duration::from_secs(10)
+    } else {
+        std::time::Duration::from_secs(30)
+    };
+    if tokio::time::timeout(drain_timeout, state.tracker.wait())
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            timeout_secs = drain_timeout.as_secs(),
+            remaining = state.tracker.len(),
+            "timed out waiting for background tasks to drain on shutdown"
+        );
+    }
 
     // Jobs still running are marked failed (with a "try again" hint) on next startup.
     if state.jobs.active_count() > 0 {

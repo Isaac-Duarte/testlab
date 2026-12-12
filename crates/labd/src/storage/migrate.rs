@@ -271,6 +271,31 @@ pub fn blocked_ancestors(p: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// Canonicalize `p`, or if `p` does not exist yet, canonicalize its nearest existing ancestor
+/// and re-append the non-existent trailing path components. Prevents symlink bypasses when
+/// checking whether a non-existent destination lies inside the source tree or under `--mount`.
+fn canonicalize_with_tail(p: &Path) -> PathBuf {
+    let lex = lexical(p);
+    if let Ok(c) = std::fs::canonicalize(&lex) {
+        return c;
+    }
+    let mut tail = Vec::new();
+    let mut cur = lex.as_path();
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if let Ok(mut base) = std::fs::canonicalize(parent) {
+            for seg in tail.into_iter().rev() {
+                base.push(seg);
+            }
+            return base;
+        }
+        cur = parent;
+    }
+    lex
+}
+
 /// Check everything and work out what to do. Changes nothing.
 pub fn plan(
     req: &Request,
@@ -290,8 +315,8 @@ pub fn plan(
             req.to.display()
         );
     }
-    let from_c = std::fs::canonicalize(&from).unwrap_or_else(|_| lexical(&from));
-    let to_c = std::fs::canonicalize(&to).unwrap_or_else(|_| to.clone());
+    let from_c = canonicalize_with_tail(&from);
+    let to_c = canonicalize_with_tail(&to);
     if from_c == to_c {
         bail!("{} is already {}", label(req.kind), from.display());
     }
@@ -323,7 +348,8 @@ pub fn plan(
 
     // The new folder: on the drive, empty, room.
     if let Some(m) = &req.mount {
-        if !to.starts_with(m) {
+        let m_c = canonicalize_with_tail(m);
+        if !to_c.starts_with(&m_c) {
             bail!(
                 "{} isn't on the drive mounted at {}",
                 to.display(),
@@ -559,7 +585,7 @@ pub fn rebase_copies(p: &Plan) -> anyhow::Result<usize> {
 /// a mid-loop failure leaves every table untouched.
 pub async fn rewrite_db(db: &crate::db::Db, from: &Path, to: &Path) -> anyhow::Result<u64> {
     // (select, update) per column holding a path. Literal SQL only.
-    const COLUMNS: [(&str, &str); 4] = [
+    const COLUMNS: [(&str, &str); 5] = [
         (
             "SELECT id, path FROM images",
             "UPDATE images SET path = $1 WHERE id = $2",
@@ -575,6 +601,10 @@ pub async fn rewrite_db(db: &crate::db::Db, from: &Path, to: &Path) -> anyhow::R
         (
             "SELECT id, staging_path FROM upload_sessions",
             "UPDATE upload_sessions SET staging_path = $1 WHERE id = $2",
+        ),
+        (
+            "SELECT id, file_path FROM console_recordings",
+            "UPDATE console_recordings SET file_path = $1 WHERE id = $2",
         ),
     ];
     let mut tx = db.begin().await?;
@@ -1046,7 +1076,7 @@ mod tests {
 
     struct Setup {
         _tmp: tempfile::TempDir,
-        _tdb: crate::db::TestDb,
+        tdb: crate::db::TestDb,
         root: PathBuf,
         cfg: Config,
         config_path: PathBuf,
@@ -1081,7 +1111,7 @@ mod tests {
             .unwrap();
         Setup {
             _tmp: tmp,
-            _tdb: tdb,
+            tdb,
             root,
             cfg,
             config_path,
@@ -1158,6 +1188,109 @@ mod tests {
         assert_eq!(
             image_path(&s.config_path).await,
             new.join("images/iso/x.iso").to_string_lossy()
+        );
+    }
+
+    #[tokio::test]
+    async fn rewrites_console_recordings_and_upload_sessions_and_rejects_symlink_inside_source() {
+        let s = setup().await;
+        let data = s.cfg.data_dir.clone();
+        let new = s.root.join("migrated/data");
+
+        // 1. Symlink whose ancestor points into `data_dir` must be caught even when `to` does not exist yet.
+        #[cfg(unix)]
+        {
+            let link = s.root.join("link-to-data");
+            std::os::unix::fs::symlink(&data, &link).unwrap();
+            let via_symlink = Request {
+                config_path: s.config_path.clone(),
+                kind: StorageKind::Data,
+                to: link.join("nested/nonexistent"),
+                mount: None,
+                dry_run: true,
+            };
+            let err = plan(&via_symlink, &s.cfg, &RealFs, &NoDomains)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("inside one another"),
+                "expected symlink inside-source rejection, got: {err}"
+            );
+        }
+
+        // 2. Seed a machine + console_recordings row + upload_sessions row under `data_dir`.
+        let (user, _) = crate::db::upsert_user(&s.tdb, "ops@example.com", "Ops")
+            .await
+            .unwrap();
+        crate::db::ensure_local_node(&s.tdb, lab_core::ProviderKind::Libvirt, 4096)
+            .await
+            .unwrap();
+        let machine_id = uuid::Uuid::new_v4();
+        let rec_id = uuid::Uuid::new_v4();
+        let upload_id = uuid::Uuid::new_v4();
+        let old_rec_path = data.join(format!("recordings/{rec_id}.guac"));
+        let old_stage_path = data.join(format!("images/iso/.staging/{upload_id}.part"));
+
+        sqlx::query(
+            "INSERT INTO machines (id, name, os, os_variant, owner_id, provider, backend_ref, state, vcpus, memory_mib, disk_gib, created_at, state_changed_at, node_id)
+             VALUES ($1, 'rec-vm', 'linux', 'ubuntu-24.04', $2, 'libvirt', 'tl-rec-vm', 'stopped', 2, 2048, 20, $3, $3, 'local')",
+        )
+        .bind(machine_id)
+        .bind(user.id)
+        .bind(crate::db::now())
+        .execute(&*s.tdb)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO console_recordings (id, machine_id, machine_name, started_by, started_at, protocol, file_path)
+             VALUES ($1, $2, 'rec-vm', 'ops@example.com', $3, 'vnc', $4)",
+        )
+        .bind(rec_id)
+        .bind(machine_id)
+        .bind(crate::db::now())
+        .bind(old_rec_path.to_string_lossy().into_owned())
+        .execute(&*s.tdb)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO upload_sessions (id, purpose, target_kind, storage_backend, object_key, staging_path, part_size_bytes, max_bytes, written_bytes, created_at, expires_at)
+             VALUES ($1, 'iso', 'library', 'local_fs', 'library/pending/test.iso', $2, 67108864, 1024, 0, $3, $4)",
+        )
+        .bind(upload_id)
+        .bind(old_stage_path.to_string_lossy().into_owned())
+        .bind(crate::db::now())
+        .bind(crate::db::now() + time::Duration::hours(1))
+        .execute(&*s.tdb)
+        .await
+        .unwrap();
+
+        let rewritten = rewrite_db(&s.tdb, &data, &new).await.unwrap();
+        assert_eq!(rewritten, 3, "image + console_recording + upload_session");
+
+        let new_rec_path: String =
+            sqlx::query_scalar("SELECT file_path FROM console_recordings WHERE id = $1")
+                .bind(rec_id)
+                .fetch_one(&*s.tdb)
+                .await
+                .unwrap();
+        assert_eq!(
+            new_rec_path,
+            new.join(format!("recordings/{rec_id}.guac"))
+                .to_string_lossy()
+        );
+
+        let new_stage_path: String =
+            sqlx::query_scalar("SELECT staging_path FROM upload_sessions WHERE id = $1")
+                .bind(upload_id)
+                .fetch_one(&*s.tdb)
+                .await
+                .unwrap();
+        assert_eq!(
+            new_stage_path,
+            new.join(format!("images/iso/.staging/{upload_id}.part"))
+                .to_string_lossy()
         );
     }
 

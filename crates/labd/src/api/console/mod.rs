@@ -33,6 +33,8 @@ use crate::services::machines::{can_use, node_for_machine};
 use crate::state::AppState;
 
 pub const WS_PATH: &str = "/api/console/ws";
+/// Maximum incoming Guacamole WebSocket message/frame size (4 MiB).
+const MAX_CONSOLE_WS_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 /// Minimum free space required on `data_dir` (on top of `Storage::MARGIN_BYTES`) before
 /// starting a recorded console session.
 const RECORDING_PREFLIGHT_BYTES: u64 = 64 * 1024 * 1024;
@@ -434,12 +436,17 @@ pub async fn console_ws(
             Some("Connect with guacamole-common-js's WebSocketTunnel."),
         )
     })?;
+    // Subscribe to revocation notifications synchronously BEFORE the WebSocket upgrade and
+    // before `connect_guacd` so revocations arriving during handshake cannot be missed.
+    let revoked = crate::auth::watch_auth_revoked(&st, &user);
     // Redeem now, so the token is spent even if the upgrade never completes.
     let ticket = st.consoles.redeem(&q.token);
     Ok(ws
         .protocols([lab_guac::SUBPROTOCOL])
+        .max_message_size(MAX_CONSOLE_WS_MESSAGE_BYTES)
+        .max_frame_size(MAX_CONSOLE_WS_MESSAGE_BYTES)
         .on_upgrade(move |socket| async move {
             let _ws_permit = ws_permit;
-            tunnel::run_tunnel(st, user, ticket, socket).await;
+            tunnel::run_tunnel(st, user, ticket, socket, revoked).await;
         }))
 }

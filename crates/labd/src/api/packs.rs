@@ -116,6 +116,7 @@ pub async fn create_pack(
     user: CurrentUser,
     body: Bytes,
 ) -> AppResult<(StatusCode, ApiJson<SoftwarePack>)> {
+    user.require_human_session()?;
     let req: CreatePackRequest = parse_body_no_echo(&body)?;
     let pack = svc::create_pack(&st, &user, &req).await?;
     Ok((StatusCode::CREATED, ApiJson(pack)))
@@ -133,6 +134,7 @@ pub async fn update_pack(
     ApiPath(id): ApiPath<Uuid>,
     body: Bytes,
 ) -> AppResult<ApiJson<SoftwarePack>> {
+    user.require_human_session()?;
     let req: UpdatePackRequest = parse_body_no_echo(&body)?;
     Ok(ApiJson(svc::update_pack(&st, &user, id, &req).await?))
 }
@@ -147,6 +149,7 @@ pub async fn delete_pack(
     user: CurrentUser,
     ApiPath(id): ApiPath<Uuid>,
 ) -> AppResult<StatusCode> {
+    user.require_human_session()?;
     svc::delete_pack(&st, &user, id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -162,6 +165,7 @@ pub async fn import_pack(
     headers: HeaderMap,
     body: Bytes,
 ) -> AppResult<ApiJson<SoftwarePack>> {
+    user.require_human_session()?;
     let raw = extract_toml_body(&headers, &body)?;
     Ok(ApiJson(svc::import_pack_toml(&st, &user, &raw).await?))
 }
@@ -176,6 +180,7 @@ pub async fn export_pack(
     user: CurrentUser,
     ApiPath(id): ApiPath<Uuid>,
 ) -> AppResult<impl IntoResponse> {
+    user.require_human_session()?;
     let (file_name, toml) = svc::export_pack_toml(&st, &user, id).await?;
     Ok((
         [
@@ -200,6 +205,7 @@ pub async fn sync_packs(
     State(st): State<AppState>,
     user: CurrentUser,
 ) -> AppResult<ApiJson<PackSyncResponse>> {
+    user.require_human_session()?;
     Ok(ApiJson(svc::sync_packs(&st, &user).await?))
 }
 
@@ -220,6 +226,7 @@ pub async fn upload_pack_artifact(
     ApiQuery(q): ApiQuery<UploadPackArtifactQuery>,
     body: Body,
 ) -> AppResult<ApiJson<PackArtifactInfo>> {
+    user.require_human_session()?;
     Ok(ApiJson(
         svc::upload_pack_artifact(&st, &user, id, &os, &q.file_name, body).await?,
     ))
@@ -240,6 +247,7 @@ pub async fn download_pack_artifact(
     ApiPath((id, os)): ApiPath<(Uuid, String)>,
     body: Bytes,
 ) -> AppResult<ApiJson<PackArtifactInfo>> {
+    user.require_human_session()?;
     let req: DownloadPackArtifactRequest = if body.is_empty() {
         DownloadPackArtifactRequest::default()
     } else {
@@ -288,6 +296,7 @@ pub async fn create_profile(
     user: CurrentUser,
     body: Bytes,
 ) -> AppResult<(StatusCode, ApiJson<PackProfile>)> {
+    user.require_human_session()?;
     let req: CreatePackProfileRequest = parse_body_no_echo(&body)?;
     let profile = svc::create_profile(&st, &user, &req).await?;
     Ok((StatusCode::CREATED, ApiJson(profile)))
@@ -305,6 +314,7 @@ pub async fn update_profile(
     ApiPath(id): ApiPath<Uuid>,
     body: Bytes,
 ) -> AppResult<ApiJson<PackProfile>> {
+    user.require_human_session()?;
     let req: UpdatePackProfileRequest = parse_body_no_echo(&body)?;
     Ok(ApiJson(svc::update_profile(&st, &user, id, &req).await?))
 }
@@ -318,6 +328,7 @@ pub async fn delete_profile(
     user: CurrentUser,
     ApiPath(id): ApiPath<Uuid>,
 ) -> AppResult<StatusCode> {
+    user.require_human_session()?;
     svc::delete_profile(&st, &user, id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -335,6 +346,7 @@ pub async fn reveal_secret(
     user: CurrentUser,
     ApiPath((id, key)): ApiPath<(Uuid, String)>,
 ) -> AppResult<ApiJson<RevealPackSecretResponse>> {
+    user.require_human_session()?;
     Ok(ApiJson(
         svc::reveal_profile_secret(&st, &user, id, &key).await?,
     ))
@@ -357,6 +369,7 @@ pub async fn upload_profile_artifact(
     ApiQuery(q): ApiQuery<UploadPackArtifactQuery>,
     body: Body,
 ) -> AppResult<ApiJson<PackArtifactInfo>> {
+    user.require_human_session()?;
     Ok(ApiJson(
         svc::upload_profile_artifact(&st, &user, id, &os, &q.file_name, body).await?,
     ))
@@ -377,6 +390,7 @@ pub async fn download_profile_artifact(
     ApiPath((id, os)): ApiPath<(Uuid, String)>,
     body: Bytes,
 ) -> AppResult<ApiJson<PackArtifactInfo>> {
+    user.require_human_session()?;
     let req: DownloadPackArtifactRequest = if body.is_empty() {
         DownloadPackArtifactRequest::default()
     } else {

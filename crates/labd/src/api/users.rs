@@ -24,8 +24,10 @@ pub async fn me(user: CurrentUser) -> ApiJson<User> {
 #[utoipa::path(get, path = "/api/users", tag = "admin", responses((status = 200, body = Vec<User>)))]
 pub async fn list_users(
     State(st): State<AppState>,
-    _user: CurrentUser,
+    user: CurrentUser,
 ) -> AppResult<ApiJson<Vec<User>>> {
+    user.require_human_session()?;
+    user.require_admin()?;
     Ok(ApiJson(db::list_users(&st.db).await?))
 }
 
@@ -40,6 +42,7 @@ pub async fn update_user(
     ApiPath(id): ApiPath<Uuid>,
     ApiJson(req): ApiJson<UpdateUserRequest>,
 ) -> AppResult<ApiJson<User>> {
+    user.require_human_session()?;
     user.require_admin()?;
     let target = db::get_user(&st.db, id)
         .await?
@@ -59,11 +62,11 @@ pub async fn update_user(
         "user.update",
         "user",
         Some(id.to_string()),
-        serde_json::json!({
+        user.audit_detail(serde_json::json!({
             "login": target.login,
             "before": { "role": target.role, "quota": target.quota },
             "after": { "role": role, "quota": quota },
-        }),
+        })),
     )
     .await?;
     Ok(ApiJson(
@@ -81,6 +84,7 @@ pub async fn list_audit(
     user: CurrentUser,
     ApiQuery(q): ApiQuery<AuditQuery>,
 ) -> AppResult<ApiJson<Vec<AuditEntry>>> {
+    user.require_human_session()?;
     user.require_admin()?;
     let limit = q.limit.unwrap_or(100).clamp(1, 1000);
     let offset = q.offset.unwrap_or(0);
@@ -103,6 +107,7 @@ pub async fn list_machine_audit(
     ApiPath(id): ApiPath<Uuid>,
     ApiQuery(q): ApiQuery<PageQuery>,
 ) -> AppResult<ApiJson<AuditPage>> {
+    user.require_human_session()?;
     user.require_admin()?;
     load_visible(&st, &user, id).await?;
     let limit = q
@@ -114,4 +119,81 @@ pub async fn list_machine_audit(
     Ok(ApiJson(
         db::list_audit_page(&st.db, Some(&target), limit, offset).await?,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use axum::extract::State;
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse as _;
+    use lab_core::TokenScope;
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::auth::{AuthMethod, TokenClaims};
+    use crate::capacity::FixedProbe;
+    use crate::config::Config;
+    use crate::db::TestDb;
+    use crate::images::FakeImages;
+    use crate::providers::NodeRegistry;
+    use crate::secrets::SecretBox;
+    use crate::state::Deps;
+    use crate::test_support::{HeaderIdentity, roomy_host};
+
+    #[tokio::test]
+    async fn list_users_requires_admin_and_human_session() {
+        let tdb = TestDb::create().await.unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let st = AppState::try_new(Deps {
+            config: Config {
+                data_dir: tmp.path().to_path_buf(),
+                ..Config::default()
+            },
+            db: tdb.pool.clone(),
+            nodes: Arc::new(NodeRegistry::new()),
+            auth: Arc::new(HeaderIdentity),
+            probe: Arc::new(FixedProbe::new(roomy_host())),
+            images: Arc::new(FakeImages),
+            secrets: Arc::new(SecretBox::ephemeral()),
+        })
+        .unwrap();
+
+        let (admin_user, _) = db::upsert_user(&tdb, "admin@example.com", "Admin")
+            .await
+            .unwrap();
+        let (member_user, _) = db::upsert_user(&tdb, "member@example.com", "Member")
+            .await
+            .unwrap();
+
+        // Non-admin member is rejected with 403.
+        let member = CurrentUser::new(member_user, AuthMethod::Dev);
+        let Err(err) = list_users(State(st.clone()), member).await else {
+            panic!("expected member list_users to fail with 403");
+        };
+        assert_eq!(err.into_response().status(), StatusCode::FORBIDDEN);
+
+        // Admin API token is rejected with 403 (handler-level human session guard).
+        let admin_tok = CurrentUser::new(
+            admin_user.clone(),
+            AuthMethod::ApiToken(TokenClaims {
+                id: Uuid::new_v4(),
+                name: "ci".into(),
+                token_prefix: "lab_12345678".into(),
+                scopes: vec![TokenScope::Read],
+                machine_prefix: None,
+                allowed_secret_refs: None,
+            }),
+        );
+        let Err(err) = list_users(State(st.clone()), admin_tok).await else {
+            panic!("expected admin token list_users to fail with 403");
+        };
+        assert_eq!(err.into_response().status(), StatusCode::FORBIDDEN);
+
+        // Admin human session succeeds and returns both users.
+        let admin = CurrentUser::new(admin_user, AuthMethod::Dev);
+        let ApiJson(users) = list_users(State(st), admin).await.unwrap();
+        assert_eq!(users.len(), 2);
+    }
 }

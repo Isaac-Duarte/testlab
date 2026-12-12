@@ -249,9 +249,9 @@ impl TartRunner for RealTartRunner {
         if active >= effective_max {
             return Err(RpcError::capacity(
                 format!(
-                    "the Mac node is at its limit of {effective_max} concurrent macOS VM(s) ({active} already running)"
+                    "the Mac node is at its limit of {effective_max} concurrent macOS VM(s) ({active} already running; Apple Virtualization.framework hard cap is {MAX_MACOS_CONCURRENT_VMS})"
                 ),
-                Some("Stop a running macOS machine first."),
+                Some("Stop or hibernate a running macOS machine first."),
             ));
         }
 

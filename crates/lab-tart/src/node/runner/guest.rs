@@ -10,7 +10,7 @@ use lab_core::{MachineState, Snapshot};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::parse::{snap_vm_name, validate_safe_ident};
+use super::parse::{is_snapshot_clone, snap_vm_name, validate_safe_ident};
 use super::process::{GUEST_VIRTIOFS_DIR, SnapMetadata, create_private_file, ensure_private_dir};
 use super::{RealTartRunner, TartRunner as _};
 use crate::RpcError;
@@ -62,6 +62,12 @@ impl RealTartRunner {
     ) -> Result<(), RpcError> {
         validate_safe_ident(backend_ref, "VM name")?;
         validate_safe_ident(name, "snapshot name")?;
+        if is_snapshot_clone(backend_ref) || is_snapshot_clone(name) {
+            return Err(RpcError::invalid(
+                "VM and snapshot names must not contain reserved snapshot separator",
+                None,
+            ));
+        }
         let st = self.state(backend_ref).await?;
         if st == MachineState::Hibernated {
             return Err(RpcError::conflict(
@@ -78,9 +84,15 @@ impl RealTartRunner {
             ));
         }
         let clone_name = snap_vm_name(backend_ref, name);
+        if self.tart_get(&clone_name).await.is_ok() {
+            return Err(RpcError::conflict(
+                format!("Snapshot {name:?} already exists for {backend_ref}"),
+                Some("Pick a different snapshot name or delete the existing snapshot first."),
+            ));
+        }
         let out = self
             .run_tart(
-                &["clone".into(), backend_ref.to_owned(), clone_name],
+                &["clone".into(), backend_ref.to_owned(), clone_name.clone()],
                 Duration::from_secs(90),
             )
             .await?;
@@ -90,20 +102,34 @@ impl RealTartRunner {
                 None,
             ));
         }
-        tokio::fs::create_dir_all(self.snap_dir(backend_ref))
-            .await
-            .map_err(|e| RpcError::backend(format!("Couldn't create snapshot dir: {e}"), None))?;
-        let meta = SnapMetadata {
-            name: name.to_owned(),
-            description: description.to_owned(),
-            created_at: OffsetDateTime::now_utc(),
-        };
-        let json = serde_json::to_string_pretty(&meta).map_err(|e| {
-            RpcError::backend(format!("Couldn't encode snapshot metadata: {e}"), None)
-        })?;
-        tokio::fs::write(self.snap_meta_path(backend_ref, name), json)
-            .await
-            .map_err(|e| RpcError::backend(format!("Couldn't write snapshot metadata: {e}"), None))
+        let write_res: Result<(), RpcError> = async {
+            tokio::fs::create_dir_all(self.snap_dir(backend_ref))
+                .await
+                .map_err(|e| {
+                    RpcError::backend(format!("Couldn't create snapshot dir: {e}"), None)
+                })?;
+            let meta = SnapMetadata {
+                name: name.to_owned(),
+                description: description.to_owned(),
+                created_at: OffsetDateTime::now_utc(),
+            };
+            let json = serde_json::to_string_pretty(&meta).map_err(|e| {
+                RpcError::backend(format!("Couldn't encode snapshot metadata: {e}"), None)
+            })?;
+            tokio::fs::write(self.snap_meta_path(backend_ref, name), json)
+                .await
+                .map_err(|e| {
+                    RpcError::backend(format!("Couldn't write snapshot metadata: {e}"), None)
+                })
+        }
+        .await;
+        if let Err(err) = write_res {
+            let _ = self
+                .run_tart(&["delete".into(), clone_name], Duration::from_secs(30))
+                .await;
+            return Err(err);
+        }
+        Ok(())
     }
 
     pub(super) async fn revert_impl(&self, backend_ref: &str, name: &str) -> Result<(), RpcError> {
@@ -143,6 +169,12 @@ impl RealTartRunner {
                 format!("Couldn't clone snapshot back: {}", cl.stderr.trim()),
                 None,
             ));
+        }
+        // Clean up any stale saved memory image or VirtioFS transfer staging files while
+        // preserving `<data_dir>/meta/<backend_ref>.json` instance ownership intact.
+        let _ = self.discard_saved_state(backend_ref).await;
+        if let Ok(dir) = self.checked_staging_dir(backend_ref) {
+            let _ = tokio::fs::remove_dir_all(dir).await;
         }
         Ok(())
     }

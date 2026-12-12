@@ -11,17 +11,18 @@
 //! - [`TartWelcomeHooks`]: implements [`lab_node::client::NodeHooks`] to bind `labd_instance_id`
 //!   and `effective_max_vms` from `Welcome` and handle `EnsureImage` (`ImageRef::Oci`) pre-pulls.
 
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use lab_core::{
     CloneSpec, ConsoleEndpoint, ConsoleProtocol, ConsoleScope, CreateSpec, DiscoveredMachine,
-    ExecOutput, LabError, LabResult, MachineState, NodeCapabilities, NodeCapacity, ProgressFn,
-    Provider, ProviderKind, Resources, Snapshot,
+    ExecOutput, LabError, LabResult, MachineState, MouseInputEvent, NodeCapabilities, NodeCapacity,
+    ProgressFn, Provider, ProviderKind, Resources, Snapshot,
 };
 use lab_node::client::{ConsoleDialer, NodeHooks, NodeMetricsProbe, RpcContext, WelcomeInfo};
 use lab_node::protocol::{ImageRef, RpcError as NodeRpcError};
@@ -32,11 +33,80 @@ use crate::node::metrics::HostMetrics;
 use crate::node::runner::{
     TartRunner, create_private_file, ensure_private_dir, validate_safe_ident,
 };
-use crate::{MAX_MACOS_CONCURRENT_VMS, RpcError as TartRpcError};
+use crate::rfb::{
+    RfbClient, RfbError, RfbMouseAction, RgbFrame, chord_to_keysyms, client::DEFAULT_RFB_IO_TIMEOUT,
+};
+use crate::{MAX_MACOS_CONCURRENT_VMS, RpcError as TartRpcError, lock_unpoison};
 
 const DEFAULT_STOP_TIMEOUT_SECS: u64 = 60;
 const DEFAULT_EXEC_TIMEOUT_SECS: u64 = 600;
 const CONSOLE_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[cfg(not(test))]
+const DEFAULT_KEY_HOLD: Duration = Duration::from_millis(25);
+#[cfg(test)]
+const DEFAULT_KEY_HOLD: Duration = Duration::ZERO;
+
+struct CachedRfbSession {
+    endpoint: SocketAddr,
+    client: RfbClient,
+}
+
+type RfbSlot = Arc<tokio::sync::Mutex<Option<CachedRfbSession>>>;
+
+enum RfbCommand<'a> {
+    Geometry,
+    CaptureRgb,
+    CapturePng,
+    KeyChord {
+        keycodes: &'a [u32],
+        hold: Duration,
+    },
+    KeySequence {
+        chords: &'a [Vec<u32>],
+        hold: Duration,
+        delay: Duration,
+    },
+    MouseEvents(&'a [MouseInputEvent]),
+    MouseAction(&'a RfbMouseAction),
+}
+
+enum RfbCommandOutput {
+    Geometry((u32, u32)),
+    Rgb(RgbFrame),
+    Png(Vec<u8>),
+    Unit,
+}
+
+impl RfbCommand<'_> {
+    async fn execute(&self, client: &mut RfbClient) -> Result<RfbCommandOutput, RfbError> {
+        match *self {
+            Self::Geometry => Ok(RfbCommandOutput::Geometry(client.framebuffer_dimensions())),
+            Self::CaptureRgb => client.capture_rgb_frame().await.map(RfbCommandOutput::Rgb),
+            Self::CapturePng => client.capture_png().await.map(RfbCommandOutput::Png),
+            Self::KeyChord { keycodes, hold } => client
+                .send_key_chord(keycodes, hold)
+                .await
+                .map(|()| RfbCommandOutput::Unit),
+            Self::KeySequence {
+                chords,
+                hold,
+                delay,
+            } => client
+                .send_key_sequence(chords, hold, delay)
+                .await
+                .map(|()| RfbCommandOutput::Unit),
+            Self::MouseEvents(events) => client
+                .send_mouse_events(events)
+                .await
+                .map(|()| RfbCommandOutput::Unit),
+            Self::MouseAction(action) => client
+                .send_mouse_action(action)
+                .await
+                .map(|()| RfbCommandOutput::Unit),
+        }
+    }
+}
 
 fn tart_err_to_lab(err: TartRpcError) -> LabError {
     err.into_lab_error()
@@ -56,6 +126,7 @@ pub struct LocalTartProvider {
     effective_max_vms: AtomicU32,
     stop_timeout_secs: u64,
     default_exec_timeout_secs: u64,
+    rfb_sessions: Mutex<HashMap<String, RfbSlot>>,
 }
 
 impl LocalTartProvider {
@@ -67,6 +138,7 @@ impl LocalTartProvider {
             effective_max_vms: AtomicU32::new(max_vms.clamp(1, MAX_MACOS_CONCURRENT_VMS)),
             stop_timeout_secs: DEFAULT_STOP_TIMEOUT_SECS,
             default_exec_timeout_secs: DEFAULT_EXEC_TIMEOUT_SECS,
+            rfb_sessions: Mutex::new(HashMap::new()),
         }
     }
 
@@ -156,6 +228,198 @@ impl LocalTartProvider {
             ))
         }
     }
+
+    fn rfb_slot(&self, backend_ref: &str) -> RfbSlot {
+        let mut map = lock_unpoison(&self.rfb_sessions);
+        map.entry(backend_ref.to_owned())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None)))
+            .clone()
+    }
+
+    async fn invalidate_rfb_session(&self, backend_ref: &str) {
+        let slot = lock_unpoison(&self.rfb_sessions).remove(backend_ref);
+        if let Some(slot) = slot {
+            let mut guard = slot.lock().await;
+            *guard = None;
+        }
+    }
+
+    async fn resolve_loopback_vnc_after_ownership(
+        &self,
+        backend_ref: &str,
+    ) -> LabResult<(SocketAddr, Option<String>)> {
+        let addr = self
+            .runner
+            .vnc_endpoint(backend_ref)
+            .await
+            .map_err(tart_err_to_lab)?;
+        if !addr.ip().is_loopback() {
+            return Err(LabError::invalid(
+                format!(
+                    "Refusing to dial non-loopback Tart VNC address {} for '{backend_ref}'",
+                    addr.ip()
+                ),
+                None,
+            ));
+        }
+        let info = self
+            .runner
+            .console_info(backend_ref)
+            .await
+            .map_err(tart_err_to_lab)?;
+        Ok((addr, info.password))
+    }
+
+    async fn run_rfb(&self, backend_ref: &str, cmd: RfbCommand<'_>) -> LabResult<RfbCommandOutput> {
+        self.verify_instance_ownership(backend_ref).await?;
+        let (addr, password) = self
+            .resolve_loopback_vnc_after_ownership(backend_ref)
+            .await?;
+        self.run_rfb_at(backend_ref, addr, password.as_deref(), &cmd)
+            .await
+    }
+
+    async fn run_rfb_at(
+        &self,
+        backend_ref: &str,
+        addr: SocketAddr,
+        password: Option<&str>,
+        cmd: &RfbCommand<'_>,
+    ) -> LabResult<RfbCommandOutput> {
+        let slot = self.rfb_slot(backend_ref);
+        let mut guard = slot.lock().await;
+
+        let mut reused = false;
+        let needs_connect = match guard.as_ref() {
+            Some(sess) if sess.endpoint == addr => {
+                reused = true;
+                false
+            }
+            _ => true,
+        };
+        if needs_connect {
+            *guard = None;
+            let client = RfbClient::connect_loopback(addr, password, DEFAULT_RFB_IO_TIMEOUT)
+                .await
+                .map_err(RfbError::into_lab_error)?;
+            *guard = Some(CachedRfbSession {
+                endpoint: addr,
+                client,
+            });
+        }
+
+        let Some(sess) = guard.as_mut() else {
+            return Err(LabError::backend("RFB session unexpectedly missing", None));
+        };
+        match cmd.execute(&mut sess.client).await {
+            Ok(val) => Ok(val),
+            Err(err) if reused && err.is_transport_error() => {
+                tracing::debug!(
+                    vm = %backend_ref,
+                    error = %err,
+                    "stale loopback RFB session failed; reconnecting once"
+                );
+                *guard = None;
+                let mut client =
+                    RfbClient::connect_loopback(addr, password, DEFAULT_RFB_IO_TIMEOUT)
+                        .await
+                        .map_err(RfbError::into_lab_error)?;
+                match cmd.execute(&mut client).await {
+                    Ok(val) => {
+                        *guard = Some(CachedRfbSession {
+                            endpoint: addr,
+                            client,
+                        });
+                        Ok(val)
+                    }
+                    Err(retry_err) => Err(retry_err.into_lab_error()),
+                }
+            }
+            Err(err) => {
+                if err.is_transport_error() {
+                    *guard = None;
+                }
+                Err(err.into_lab_error())
+            }
+        }
+    }
+
+    /// Query the running VM's authoritative RFB framebuffer dimensions `(width, height)` without
+    /// transferring a full PNG screenshot.
+    pub async fn display_geometry(&self, backend_ref: &str) -> LabResult<(u32, u32)> {
+        match self.run_rfb(backend_ref, RfbCommand::Geometry).await? {
+            RfbCommandOutput::Geometry(dims) => Ok(dims),
+            _ => Err(LabError::backend("unexpected RFB geometry result", None)),
+        }
+    }
+
+    /// Capture the running VM's raw 8-bit RGB framebuffer over loopback RFB (for Wave 2 visual
+    /// settle diffing and lossless encoding).
+    pub async fn capture_rgb_frame(&self, backend_ref: &str) -> LabResult<RgbFrame> {
+        match self.run_rfb(backend_ref, RfbCommand::CaptureRgb).await? {
+            RfbCommandOutput::Rgb(frame) => Ok(frame),
+            _ => Err(LabError::backend("unexpected RFB frame result", None)),
+        }
+    }
+
+    /// Deliver a batched sequence of Linux evdev key chords over loopback RFB in a single call.
+    pub async fn send_key_sequence(
+        &self,
+        backend_ref: &str,
+        chords: &[Vec<u32>],
+        hold: Duration,
+        delay: Duration,
+    ) -> LabResult<()> {
+        for chord in chords {
+            chord_to_keysyms(chord).map_err(RfbError::into_lab_error)?;
+        }
+        let _ = self
+            .run_rfb(
+                backend_ref,
+                RfbCommand::KeySequence {
+                    chords,
+                    hold,
+                    delay,
+                },
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Execute a high-level pixel-space [`RfbMouseAction`] (`Click`, `DoubleClick`, `Drag`,
+    /// `Scroll`, etc.) over loopback RFB.
+    pub async fn send_mouse_action(
+        &self,
+        backend_ref: &str,
+        action: &RfbMouseAction,
+    ) -> LabResult<()> {
+        let _ = self
+            .run_rfb(backend_ref, RfbCommand::MouseAction(action))
+            .await?;
+        Ok(())
+    }
+
+    /// Release all currently held RFB modifiers and mouse buttons on `backend_ref` (if a session
+    /// is active).
+    pub async fn release_all_inputs(&self, backend_ref: &str) -> LabResult<()> {
+        self.verify_instance_ownership(backend_ref).await?;
+        let slot = {
+            let map = lock_unpoison(&self.rfb_sessions);
+            map.get(backend_ref).cloned()
+        };
+        if let Some(slot) = slot {
+            let mut guard = slot.lock().await;
+            if let Some(sess) = guard.as_mut()
+                && let Err(err) = sess.client.release_all_inputs().await
+            {
+                if err.is_transport_error() {
+                    *guard = None;
+                }
+                return Err(err.into_lab_error());
+            }
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -203,6 +467,7 @@ impl Provider for LocalTartProvider {
 
     async fn stop(&self, backend_ref: &str, force: bool) -> LabResult<()> {
         let _ = self.require_instance_id()?;
+        self.invalidate_rfb_session(backend_ref).await;
         self.runner
             .stop(backend_ref, force, self.stop_timeout_secs)
             .await
@@ -211,6 +476,7 @@ impl Provider for LocalTartProvider {
 
     async fn hibernate(&self, backend_ref: &str) -> LabResult<()> {
         let _ = self.require_instance_id()?;
+        self.invalidate_rfb_session(backend_ref).await;
         self.runner
             .hibernate(backend_ref)
             .await
@@ -227,6 +493,7 @@ impl Provider for LocalTartProvider {
 
     async fn reboot(&self, backend_ref: &str) -> LabResult<()> {
         let _ = self.require_instance_id()?;
+        self.invalidate_rfb_session(backend_ref).await;
         self.runner
             .reboot(backend_ref)
             .await
@@ -235,6 +502,7 @@ impl Provider for LocalTartProvider {
 
     async fn delete(&self, backend_ref: &str) -> LabResult<()> {
         let _ = self.require_instance_id()?;
+        self.invalidate_rfb_session(backend_ref).await;
         self.runner
             .delete(backend_ref)
             .await
@@ -259,6 +527,7 @@ impl Provider for LocalTartProvider {
 
     async fn revert(&self, backend_ref: &str, name: &str) -> LabResult<()> {
         let _ = self.require_instance_id()?;
+        self.invalidate_rfb_session(backend_ref).await;
         self.runner
             .revert(backend_ref, name)
             .await
@@ -439,11 +708,77 @@ impl Provider for LocalTartProvider {
     }
 
     async fn screenshot(&self, backend_ref: &str) -> LabResult<Vec<u8>> {
-        let _ = self.require_instance_id()?;
+        self.verify_instance_ownership(backend_ref).await?;
+
+        // Primary zero-TCC path: capture directly from the VM's authoritative loopback RFB server.
+        match self.resolve_loopback_vnc_after_ownership(backend_ref).await {
+            Ok((addr, password)) => {
+                match self
+                    .run_rfb_at(
+                        backend_ref,
+                        addr,
+                        password.as_deref(),
+                        &RfbCommand::CapturePng,
+                    )
+                    .await
+                {
+                    Ok(RfbCommandOutput::Png(png)) => return Ok(png),
+                    Ok(_) => {}
+                    Err(rfb_err) => {
+                        tracing::debug!(
+                            vm = %backend_ref,
+                            error = %rfb_err,
+                            "loopback RFB screenshot failed; falling back to guest screencapture"
+                        );
+                    }
+                }
+            }
+            Err(vnc_err) => {
+                // Never silently fall back on an explicit SSRF / non-loopback rejection.
+                if matches!(vnc_err, LabError::Invalid { .. }) {
+                    return Err(vnc_err);
+                }
+                tracing::debug!(
+                    vm = %backend_ref,
+                    error = %vnc_err,
+                    "loopback VNC unavailable for screenshot; falling back to guest screencapture"
+                );
+            }
+        }
+
         self.runner
             .screenshot(backend_ref)
             .await
             .map_err(tart_err_to_lab)
+    }
+
+    async fn send_key(&self, backend_ref: &str, keycodes: &[u32]) -> LabResult<()> {
+        if keycodes.is_empty() {
+            self.verify_instance_ownership(backend_ref).await?;
+            return Ok(());
+        }
+        chord_to_keysyms(keycodes).map_err(RfbError::into_lab_error)?;
+        let _ = self
+            .run_rfb(
+                backend_ref,
+                RfbCommand::KeyChord {
+                    keycodes,
+                    hold: DEFAULT_KEY_HOLD,
+                },
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn send_mouse(&self, backend_ref: &str, events: &[MouseInputEvent]) -> LabResult<()> {
+        if events.is_empty() {
+            self.verify_instance_ownership(backend_ref).await?;
+            return Ok(());
+        }
+        let _ = self
+            .run_rfb(backend_ref, RfbCommand::MouseEvents(events))
+            .await?;
+        Ok(())
     }
 
     async fn resize(&self, backend_ref: &str, resources: &Resources) -> LabResult<()> {
@@ -512,8 +847,8 @@ impl NodeMetricsProbe for MacNodeMetricsProbe {
         NodeCapabilities {
             live_snapshots: false,
             hibernate: self.suspendable,
-            send_key: false,
-            send_mouse: false,
+            send_key: true,
+            send_mouse: true,
             net_offline: false,
             net_isolated: false,
             net_slow_tc: false,
@@ -1012,6 +1347,8 @@ mod tests {
         );
         let caps = metrics.probe_capabilities().await;
         assert!(caps.hibernate);
+        assert!(caps.send_key);
+        assert!(caps.send_mouse);
         assert!(!caps.live_snapshots);
         assert!(!caps.net_slow_tc);
     }
@@ -1070,5 +1407,255 @@ mod tests {
         client.read_exact(&mut buf).await.unwrap();
         assert_eq!(&buf, b"RFB 003.008\n");
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn local_provider_rfb_screenshot_keys_mouse_and_ownership_guards() {
+        use lab_core::keymap::code;
+        use lab_core::mouse::{png_dimensions, scale_to_tablet};
+        use lab_core::{MouseButton, MouseInputEvent};
+
+        use crate::rfb::auth::vnc_des_encrypt_challenge;
+        use crate::rfb::frame::PixelFormat;
+        use crate::rfb::keysym::x11;
+        use crate::rfb::{RFB_VERSION_3_8, RfbMouseAction, RfbMouseButton, button_mask};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let runner = Arc::new(FakeTartRunner::new(tmp.path().join("xfer"), "inst-owner"));
+        let provider =
+            Arc::new(LocalTartProvider::with_instance_id(runner.clone(), 2, "inst-owner").unwrap());
+
+        // Without active VNC, screenshot falls back to runner.screenshot().
+        assert_eq!(
+            provider.screenshot("tl-mac-1").await.unwrap(),
+            vec![0x89, b'P', b'N', b'G']
+        );
+
+        // Foreign VM is rejected before RFB or fallback.
+        assert_eq!(
+            provider.screenshot("tl-foreign").await.unwrap_err().code(),
+            "invalid"
+        );
+        assert_eq!(
+            provider
+                .send_key("tl-foreign", &[code::ENTER])
+                .await
+                .unwrap_err()
+                .code(),
+            "invalid"
+        );
+
+        // Non-loopback VNC endpoint is rejected by screenshot and input (zero-SSRF).
+        *runner.vnc_addr.lock().unwrap() = Some("10.0.0.5:5900".parse().unwrap());
+        assert_eq!(
+            provider.screenshot("tl-mac-1").await.unwrap_err().code(),
+            "invalid"
+        );
+        assert_eq!(
+            provider
+                .send_key("tl-mac-1", &[code::ENTER])
+                .await
+                .unwrap_err()
+                .code(),
+            "invalid"
+        );
+
+        // Start a real loopback RFB 3.8 mock server with VNC DES password "vncpass".
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        *runner.vnc_addr.lock().unwrap() = Some(addr);
+
+        let recorded_keys = Arc::new(Mutex::new(Vec::<(bool, u32)>::new()));
+        let recorded_ptrs = Arc::new(Mutex::new(Vec::<(u8, u16, u16)>::new()));
+        let rk = recorded_keys.clone();
+        let rp = recorded_ptrs.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let rk = rk.clone();
+                let rp = rp.clone();
+                tokio::spawn(async move {
+                    if s.write_all(RFB_VERSION_3_8).await.is_err() {
+                        return;
+                    }
+                    let mut cver = [0u8; 12];
+                    if s.read_exact(&mut cver).await.is_err() {
+                        return;
+                    }
+                    if s.write_all(&[1, 2]).await.is_err() {
+                        return;
+                    }
+                    if s.read_u8().await.ok() != Some(2) {
+                        return;
+                    }
+                    let challenge = [0x42u8; 16];
+                    if s.write_all(&challenge).await.is_err() {
+                        return;
+                    }
+                    let mut resp = [0u8; 16];
+                    if s.read_exact(&mut resp).await.is_err() {
+                        return;
+                    }
+                    if resp != vnc_des_encrypt_challenge(b"vncpass", &challenge) {
+                        let _ = s.write_all(&1u32.to_be_bytes()).await;
+                        return;
+                    }
+                    if s.write_all(&0u32.to_be_bytes()).await.is_err() {
+                        return;
+                    }
+                    if s.read_u8().await.is_err() {
+                        return;
+                    }
+                    let mut init = Vec::new();
+                    init.extend_from_slice(&400u16.to_be_bytes());
+                    init.extend_from_slice(&200u16.to_be_bytes());
+                    init.extend_from_slice(&PixelFormat::bgra32_le().to_wire());
+                    init.extend_from_slice(&3u32.to_be_bytes());
+                    init.extend_from_slice(b"mac");
+                    if s.write_all(&init).await.is_err() {
+                        return;
+                    }
+
+                    while let Ok(msg) = s.read_u8().await {
+                        match msg {
+                            0 => {
+                                let mut b = [0u8; 19];
+                                if s.read_exact(&mut b).await.is_err() {
+                                    break;
+                                }
+                            }
+                            2 => {
+                                let _ = s.read_u8().await;
+                                let Ok(n) = s.read_u16().await else {
+                                    break;
+                                };
+                                let mut b = vec![0u8; usize::from(n) * 4];
+                                if s.read_exact(&mut b).await.is_err() {
+                                    break;
+                                }
+                            }
+                            3 => {
+                                let mut req = [0u8; 9];
+                                if s.read_exact(&mut req).await.is_err() {
+                                    break;
+                                }
+                                let mut out = Vec::new();
+                                out.push(0);
+                                out.push(0);
+                                out.extend_from_slice(&1u16.to_be_bytes());
+                                out.extend_from_slice(&0u16.to_be_bytes());
+                                out.extend_from_slice(&0u16.to_be_bytes());
+                                out.extend_from_slice(&400u16.to_be_bytes());
+                                out.extend_from_slice(&200u16.to_be_bytes());
+                                out.extend_from_slice(&0i32.to_be_bytes());
+                                out.resize(out.len() + 400 * 200 * 4, 0x7f);
+                                if s.write_all(&out).await.is_err() {
+                                    break;
+                                }
+                            }
+                            4 => {
+                                let mut b = [0u8; 7];
+                                if s.read_exact(&mut b).await.is_err() {
+                                    break;
+                                }
+                                let ks = u32::from_be_bytes([b[3], b[4], b[5], b[6]]);
+                                rk.lock().unwrap().push((b[0] != 0, ks));
+                            }
+                            5 => {
+                                let mut b = [0u8; 5];
+                                if s.read_exact(&mut b).await.is_err() {
+                                    break;
+                                }
+                                let x = u16::from_be_bytes([b[1], b[2]]);
+                                let y = u16::from_be_bytes([b[3], b[4]]);
+                                rp.lock().unwrap().push((b[0], x, y));
+                            }
+                            _ => break,
+                        }
+                    }
+                });
+            }
+        });
+
+        // Primary RFB screenshot produces a real 400x200 PNG.
+        let png = provider.screenshot("tl-mac-1").await.unwrap();
+        assert_eq!(png_dimensions(&png), Some((400, 200)));
+        assert_eq!(
+            provider.display_geometry("tl-mac-1").await.unwrap(),
+            (400, 200)
+        );
+
+        // Keyboard injection (Cmd+V) via Provider::send_key.
+        provider
+            .send_key("tl-mac-1", &[code::LEFTMETA, code::V])
+            .await
+            .unwrap();
+
+        // Multi-call mouse move -> button down -> button up preserves coordinates across calls.
+        let tx = scale_to_tablet(100, 400).unwrap();
+        let ty = scale_to_tablet(50, 200).unwrap();
+        provider
+            .send_mouse("tl-mac-1", &[MouseInputEvent::AbsMove { x: tx, y: ty }])
+            .await
+            .unwrap();
+        provider
+            .send_mouse(
+                "tl-mac-1",
+                &[MouseInputEvent::Button {
+                    button: MouseButton::Left,
+                    down: true,
+                }],
+            )
+            .await
+            .unwrap();
+        provider
+            .send_mouse(
+                "tl-mac-1",
+                &[MouseInputEvent::Button {
+                    button: MouseButton::Left,
+                    down: false,
+                }],
+            )
+            .await
+            .unwrap();
+
+        // High-level helper action.
+        provider
+            .send_mouse_action(
+                "tl-mac-1",
+                &RfbMouseAction::Click {
+                    x: 20,
+                    y: 30,
+                    button: RfbMouseButton::Right,
+                    hold: Duration::ZERO,
+                },
+            )
+            .await
+            .unwrap();
+
+        // Stopping invalidates cached RFB session cleanly.
+        provider.stop("tl-mac-1", false).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        assert_eq!(
+            *recorded_keys.lock().unwrap(),
+            vec![
+                (true, x11::SUPER_L),
+                (true, u32::from(b'v')),
+                (false, u32::from(b'v')),
+                (false, x11::SUPER_L),
+            ]
+        );
+        assert_eq!(
+            *recorded_ptrs.lock().unwrap(),
+            vec![
+                (0, 100, 50),
+                (button_mask::LEFT, 100, 50),
+                (0, 100, 50),
+                (0, 20, 30),
+                (button_mask::RIGHT, 20, 30),
+                (0, 20, 30),
+            ]
+        );
     }
 }

@@ -73,6 +73,13 @@ pub(super) struct VncRuntime {
 pub(super) struct VmMetadata {
     pub(super) instance_id: String,
     pub(super) oci_image: Option<String>,
+    /// Source VM name if this VM was forked via `clone_machine` (informational lineage only;
+    /// APFS copy-on-write clones are fully independent once created).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) cloned_from: Option<String>,
+    /// Source snapshot name if forked from an offline APFS snapshot/checkpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) cloned_from_snapshot: Option<String>,
     #[serde(with = "time::serde::rfc3339")]
     pub(super) created_at: OffsetDateTime,
 }
@@ -140,11 +147,21 @@ impl RealTartRunner {
             std::fs::create_dir_all(parent).map_err(|e| {
                 RpcError::backend(format!("Couldn't create metadata dir: {e}"), None)
             })?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
         }
         let json = serde_json::to_string_pretty(meta)
             .map_err(|e| RpcError::backend(format!("Couldn't encode metadata: {e}"), None))?;
-        std::fs::write(&path, json)
-            .map_err(|e| RpcError::backend(format!("Couldn't write metadata: {e}"), None))
+        let tmp = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4().simple()));
+        std::fs::write(&tmp, json)
+            .map_err(|e| RpcError::backend(format!("Couldn't write metadata: {e}"), None))?;
+        std::fs::rename(&tmp, &path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            RpcError::backend(format!("Couldn't commit metadata: {e}"), None)
+        })
     }
 
     pub(super) async fn run_tart(

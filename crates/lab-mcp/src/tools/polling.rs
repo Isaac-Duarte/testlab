@@ -157,6 +157,18 @@ pub(super) struct BootWaitOptions {
     pub(super) timeout: Duration,
 }
 
+/// Whether a completed boot/reboot job still needs `guest_wait(wait_for_reboot=true)`
+/// drop-detection.
+///
+/// Normally `labd`'s `RebootMachine` job already waits for the guest agent to come back from the
+/// new boot (finishing with `"<name> restarted (...)"`), so running drop-detection again would
+/// sit through the full 25 s drop timeout waiting for a disconnect that already happened.
+/// Only when `labd` returned immediately without waiting (`!has_agent` or `ready_timeout_secs == 0`,
+/// finishing with `"<name> is rebooting"`) is drop-detection still needed.
+fn needs_reboot_drop_wait(opts: &BootWaitOptions, job: &Job) -> bool {
+    opts.wait_for_reboot && job.message.ends_with(" is rebooting")
+}
+
 pub(super) async fn finish_boot_job<T: ApiTransport + ?Sized>(
     client: &ApiClient<'_, T>,
     config: &McpConfig,
@@ -199,12 +211,13 @@ pub(super) async fn finish_boot_job<T: ApiTransport + ?Sized>(
                 Some(cap) => remaining_secs.min(cap.clamp(1, 600) as u32),
                 None => remaining_secs.min(180),
             };
+            let wait_for_reboot = needs_reboot_drop_wait(&opts, &job);
             let guest_ready = match wait_for_guest_with_progress(
                 client,
                 machine.id,
                 &machine.name,
                 guest_budget,
-                opts.wait_for_reboot,
+                wait_for_reboot,
                 progress,
             )
             .await
@@ -314,5 +327,49 @@ pub(super) async fn wait_for_guest_with_progress<T: ApiTransport + ?Sized>(
                 started.elapsed().as_secs()
             ),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lab_core::JobKind;
+
+    fn sample_reboot_job(message: &str) -> Job {
+        serde_json::from_value(json!({
+            "id": Uuid::nil(),
+            "kind": JobKind::RebootMachine,
+            "state": JobState::Succeeded,
+            "machine_id": Uuid::nil(),
+            "user_id": Uuid::nil(),
+            "message": message,
+            "progress": 1.0,
+            "eta_seconds": null,
+            "error": null,
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:12Z",
+        }))
+        .expect("sample job deserializes")
+    }
+
+    #[test]
+    fn needs_reboot_drop_wait_skips_when_job_already_waited() {
+        let opts = BootWaitOptions {
+            wait: true,
+            wait_for_guest: true,
+            wait_for_reboot: true,
+            timeout: Duration::from_secs(60),
+        };
+        let waited = sample_reboot_job("ubuntu-desk restarted (Linux answered after 11 s)");
+        assert!(!needs_reboot_drop_wait(&opts, &waited));
+
+        let unwaited = sample_reboot_job("ubuntu-desk is rebooting");
+        assert!(needs_reboot_drop_wait(&opts, &unwaited));
+
+        let start_opts = BootWaitOptions {
+            wait_for_reboot: false,
+            ..opts
+        };
+        assert!(!needs_reboot_drop_wait(&start_opts, &unwaited));
     }
 }

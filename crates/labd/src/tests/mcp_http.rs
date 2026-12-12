@@ -1136,7 +1136,10 @@ async fn mcp_http_guest_wait_clean_exec_interactive_and_reboot_wait() {
 
     {
         let mut q = provider.ping_responses.lock().unwrap();
-        q.extend([true, false, true]);
+        // `FakeProvider` answers `uptime` by default, so `run_reboot` already waits for the
+        // new boot (`"ai-win restarted (...)"`). `restart_machine(wait_for_guest=true)` must
+        // NOT double-wait for reboot drop detection, so only the first `true` is consumed.
+        q.extend([true, false]);
     }
     let (s, _, body) = mcp_post(
         &router,
@@ -1158,7 +1161,19 @@ async fn mcp_http_guest_wait_clean_exec_interactive_and_reboot_wait() {
     assert!(v["result"].get("isError").is_none(), "{body}");
     let restarted: Value =
         serde_json::from_str(v["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(
+        restarted["job"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("restarted"),
+        "expected reboot job to wait for new boot: {restarted}"
+    );
     assert_eq!(restarted["guest_ready"]["ready"], true);
+    assert_eq!(
+        provider.ping_responses.lock().unwrap().len(),
+        1,
+        "already-waited reboot job must skip wait_for_reboot drop detection"
+    );
 
     *provider.exec_handler.lock().unwrap() = Some(Arc::new(|prog, args| {
         if prog == crate::services::guest::session::CMD_EXE {
@@ -1196,6 +1211,55 @@ async fn mcp_http_guest_wait_clean_exec_interactive_and_reboot_wait() {
     let exec_res: Value =
         serde_json::from_str(v["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(exec_res["stdout"], "cmd-ok:/d /s /c quser");
+
+    // 3. When `run_reboot` returns without waiting (`!has_agent`, finishing with `"<name> is rebooting"`),
+    //    `restart_machine(wait_for_guest=true)` still performs full drop-and-recover wait_for_reboot.
+    *provider.exec_handler.lock().unwrap() = Some(Arc::new(|prog, args| {
+        if prog == crate::images::golden::POWERSHELL
+            && args.iter().any(|a| a.contains("LastBootUpTime"))
+        {
+            return Some(lab_core::ExecOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: "agent unavailable".into(),
+            });
+        }
+        None
+    }));
+    {
+        let mut q = provider.ping_responses.lock().unwrap();
+        q.clear();
+        q.extend([true, false, true]);
+    }
+    let (s, _, body) = mcp_post(
+        &router,
+        &full_secret,
+        "application/json",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 44,
+            "method": "tools/call",
+            "params": {
+                "name": "restart_machine",
+                "arguments": { "machine": "ai-win", "wait_for_guest": true }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert!(v["result"].get("isError").is_none(), "{body}");
+    let restarted2: Value =
+        serde_json::from_str(v["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        restarted2["job"]["message"].as_str(),
+        Some("ai-win is rebooting")
+    );
+    assert_eq!(restarted2["guest_ready"]["ready"], true);
+    assert!(
+        provider.ping_responses.lock().unwrap().is_empty(),
+        "unwaited reboot job must run full drop-and-recover wait_for_reboot sequence"
+    );
 }
 
 #[tokio::test]

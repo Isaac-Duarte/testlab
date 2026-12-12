@@ -12,17 +12,20 @@ apt() {
 # Don't let the daily apt jobs race the install.
 systemctl stop apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service || true
 
-# Ubuntu's own "minimal installation" desktop: GNOME, GDM, Firefox (snap), NetworkManager.
+# Ubuntu's own "minimal installation" desktop: GNOME, GDM, Firefox (snap), NetworkManager,
+# plus X11/AT-SPI utilities needed by guest_clipboard (xclip) and guest_ui_tree
+# (wmctrl, python3-pyatspi).
 # The download takes a while; if Ubuntu publishes an update meanwhile, the version the index
 # named is gone (404). So: refresh the index and retry, then install from what's downloaded.
 for attempt in 1 2 3 4; do
   apt update
-  if apt install -y --download-only ubuntu-desktop-minimal; then break; fi
+  if apt install -y --download-only ubuntu-desktop-minimal xclip wmctrl python3-pyatspi; then break; fi
   if [ "$attempt" = 4 ]; then echo "testlab: couldn't download the desktop packages" >&2; exit 100; fi
   echo "testlab: download failed (attempt $attempt), refreshing the package index and retrying"
   sleep $((attempt * 30))
 done
-apt install -y ubuntu-desktop-minimal || { apt update; apt install -y --fix-missing ubuntu-desktop-minimal; }
+apt install -y ubuntu-desktop-minimal xclip wmctrl python3-pyatspi \
+  || { apt update; apt install -y --fix-missing ubuntu-desktop-minimal xclip wmctrl python3-pyatspi; }
 # The cloud image's linux-virtual kernel has the virtio display driver; make sure it loads
 # at boot so GDM finds a screen on the console.
 echo virtio_gpu > /etc/modules-load.d/testlab-display.conf
@@ -53,10 +56,14 @@ WaylandEnable=false
 EOF
 systemctl set-default graphical.target
 
-# No screen lock, blanking or suspend while someone tests in the browser console.
+# No screen lock, blanking or suspend while someone tests in the browser console;
+# enable toolkit accessibility so AT-SPI exposes desktop UI trees out of the box.
 mkdir -p /etc/dconf/profile /etc/dconf/db/local.d
 printf 'user-db:user\nsystem-db:local\n' > /etc/dconf/profile/user
 cat > /etc/dconf/db/local.d/00-testlab <<'EOF'
+[org/gnome/desktop/interface]
+toolkit-accessibility=true
+
 [org/gnome/desktop/session]
 idle-delay=uint32 0
 

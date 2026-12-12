@@ -521,6 +521,11 @@ mod tests {
         assert!(script.contains("apt install -y ubuntu-desktop-minimal"));
         // A package replaced mid-download (404) refreshes the index and retries.
         assert!(script.contains("apt install -y --download-only ubuntu-desktop-minimal"));
+        // Clipboard and UI accessibility-tree tools + AT-SPI dconf setting are baked into the image.
+        assert!(script.contains("xclip"));
+        assert!(script.contains("wmctrl"));
+        assert!(script.contains("python3-pyatspi"));
+        assert!(script.contains("toolkit-accessibility=true"));
         assert!(script.contains("AutomaticLogin=labadmin"));
         assert!(script.contains("systemctl mask systemd-networkd-wait-online.service"));
         assert!(!script.contains("{{"));

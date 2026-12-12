@@ -641,6 +641,8 @@ pub(crate) async fn run_reboot(
     let limit = Duration::from_secs(st.config.ready_timeout_secs);
     if !has_agent || limit.is_zero() {
         crate::packs::health::after_boot(&st, &provider, m.id).await;
+        // Note: `lab-mcp`'s `needs_reboot_drop_wait` checks for `" is rebooting"` to tell
+        // whether `run_reboot` returned without waiting vs already waited for the new boot.
         return ctx
             .update(format!("{} is rebooting", m.name), Some(1.0))
             .await;

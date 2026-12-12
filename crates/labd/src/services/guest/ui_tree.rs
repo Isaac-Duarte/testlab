@@ -24,6 +24,18 @@ const MIN_UI_TREE_MAX_ELEMENTS: u32 = 1;
 const MAX_UI_TREE_MAX_ELEMENTS: u32 = 500;
 const MAX_UI_WINDOW_FILTER_LEN: usize = 256;
 
+/// Maximum absolute coordinate or dimension magnitude (in pixels) accepted for a UI window or
+/// element. AT-SPI returns `INT_MIN` (`-2147483648`, sometimes offset by relative child coords)
+/// for offscreen/unmapped widgets; any real desktop coordinate is well within ±1,000,000 px.
+const MAX_VALID_UI_COORD: i32 = 1_000_000;
+
+fn has_valid_bounds(x: i32, y: i32, width: i32, height: i32) -> bool {
+    (1..=MAX_VALID_UI_COORD).contains(&width)
+        && (1..=MAX_VALID_UI_COORD).contains(&height)
+        && (-MAX_VALID_UI_COORD..=MAX_VALID_UI_COORD).contains(&x)
+        && (-MAX_VALID_UI_COORD..=MAX_VALID_UI_COORD).contains(&y)
+}
+
 /// Inspect visible desktop windows and interactive UI elements inside the active guest desktop.
 pub(crate) async fn ui_tree(
     st: &AppState,
@@ -124,9 +136,14 @@ fn parse_ui_tree_output(stdout: &str, stderr: &str, exit_code: i32) -> LabResult
             Some("Ensure the guest desktop is unlocked (call guest_unlock first) and try again."),
         ));
     };
-    serde_json::from_str::<UiTreeResponse>(json_str).map_err(|e| {
+    let mut resp = serde_json::from_str::<UiTreeResponse>(json_str).map_err(|e| {
         LabError::backend(format!("Unreadable UI tree response from guest: {e}"), None)
-    })
+    })?;
+    resp.windows
+        .retain(|w| has_valid_bounds(w.x, w.y, w.width, w.height));
+    resp.elements
+        .retain(|e| has_valid_bounds(e.x, e.y, e.width, e.height));
+    Ok(resp)
 }
 
 fn build_windows_ui_tree_script(
@@ -366,6 +383,7 @@ elif shutil.which("xdotool"):
 
 elements = []
 truncated = False
+MAX_COORD = {MAX_VALID_UI_COORD}
 try:
     import pyatspi
     desktop = pyatspi.Registry.getDesktop(0)
@@ -394,7 +412,13 @@ try:
                 if role in interesting and name:
                     comp = node.queryComponent()
                     ext = comp.getExtents(pyatspi.DESKTOP_COORDS)
-                    if ext.width > 0 and ext.height > 0:
+                    ex, ey, ew, eh = int(ext.x), int(ext.y), int(ext.width), int(ext.height)
+                    if (
+                        0 < ew <= MAX_COORD
+                        and 0 < eh <= MAX_COORD
+                        and -MAX_COORD <= ex <= MAX_COORD
+                        and -MAX_COORD <= ey <= MAX_COORD
+                    ):
                         if len(elements) >= max_elements:
                             truncated = True
                             break
@@ -403,10 +427,10 @@ try:
                             "name": name,
                             "control_type": role,
                             "automation_id": None,
-                            "x": int(ext.x), "y": int(ext.y),
-                            "width": int(ext.width), "height": int(ext.height),
-                            "center_x": int(ext.x + ext.width // 2),
-                            "center_y": int(ext.y + ext.height // 2),
+                            "x": ex, "y": ey,
+                            "width": ew, "height": eh,
+                            "center_x": ex + ew // 2,
+                            "center_y": ey + eh // 2,
                             "enabled": bool(st.contains(pyatspi.STATE_ENABLED)),
                         }})
             except Exception:
@@ -429,4 +453,116 @@ print("{UITREE_JSON_PREFIX}" + json.dumps({{
 PY
 "#
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_ui_tree_filters_int_min_and_invalid_bounds() {
+        let payload = serde_json::json!({
+            "windows": [
+                {
+                    "title": "Terminal",
+                    "class_name": null,
+                    "process_name": "gnome-terminal",
+                    "x": 100, "y": 80, "width": 800, "height": 600,
+                    "center_x": 500, "center_y": 380,
+                    "active": true
+                },
+                {
+                    "title": "Offscreen",
+                    "class_name": null,
+                    "process_name": null,
+                    "x": i32::MIN, "y": i32::MIN, "width": 200, "height": 100,
+                    "center_x": i32::MIN + 100, "center_y": i32::MIN + 50,
+                    "active": false
+                },
+                {
+                    "title": "LeftMonitor",
+                    "class_name": null,
+                    "process_name": null,
+                    "x": -1200, "y": 40, "width": 800, "height": 600,
+                    "center_x": -800, "center_y": 340,
+                    "active": false
+                }
+            ],
+            "elements": [
+                {
+                    "name": "OK",
+                    "control_type": "push button",
+                    "automation_id": null,
+                    "x": 200, "y": 300, "width": 80, "height": 32,
+                    "center_x": 240, "center_y": 316,
+                    "enabled": true
+                },
+                {
+                    "name": "OffscreenBoth",
+                    "control_type": "label",
+                    "automation_id": null,
+                    "x": i32::MIN, "y": i32::MIN, "width": 50, "height": 20,
+                    "center_x": i32::MIN + 25, "center_y": i32::MIN + 10,
+                    "enabled": true
+                },
+                {
+                    "name": "OffscreenXOnly",
+                    "control_type": "push button",
+                    "automation_id": null,
+                    "x": i32::MIN, "y": 100, "width": 50, "height": 20,
+                    "center_x": i32::MIN + 25, "center_y": 110,
+                    "enabled": true
+                },
+                {
+                    "name": "OffscreenChildOffset",
+                    "control_type": "menu item",
+                    "automation_id": null,
+                    "x": i32::MIN + 48, "y": i32::MIN + 12, "width": 60, "height": 24,
+                    "center_x": i32::MIN + 78, "center_y": i32::MIN + 24,
+                    "enabled": true
+                },
+                {
+                    "name": "OverflowMax",
+                    "control_type": "label",
+                    "automation_id": null,
+                    "x": i32::MAX, "y": 10, "width": 40, "height": 20,
+                    "center_x": i32::MAX, "center_y": 20,
+                    "enabled": true
+                },
+                {
+                    "name": "ZeroWidth",
+                    "control_type": "label",
+                    "automation_id": null,
+                    "x": 10, "y": 10, "width": 0, "height": 20,
+                    "center_x": 10, "center_y": 20,
+                    "enabled": true
+                },
+                {
+                    "name": "NegativeMonitorButton",
+                    "control_type": "push button",
+                    "automation_id": null,
+                    "x": -500, "y": 20, "width": 100, "height": 30,
+                    "center_x": -450, "center_y": 35,
+                    "enabled": true
+                }
+            ],
+            "truncated": false
+        });
+        let stdout = format!("{UITREE_JSON_PREFIX}{payload}\n");
+        let resp = parse_ui_tree_output(&stdout, "", 0).expect("valid parse");
+
+        let win_titles: Vec<&str> = resp.windows.iter().map(|w| w.title.as_str()).collect();
+        assert_eq!(win_titles, vec!["Terminal", "LeftMonitor"]);
+
+        let el_names: Vec<&str> = resp.elements.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(el_names, vec!["OK", "NegativeMonitorButton"]);
+    }
+
+    #[test]
+    fn linux_ui_tree_script_filters_int_min_before_quota() {
+        let script = build_linux_ui_tree_script(None, 3, 150);
+        assert!(script.contains(&format!("MAX_COORD = {MAX_VALID_UI_COORD}")));
+        assert!(script.contains("-MAX_COORD <= ex <= MAX_COORD"));
+        assert!(script.contains("-MAX_COORD <= ey <= MAX_COORD"));
+    }
 }

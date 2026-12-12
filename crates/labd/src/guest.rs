@@ -315,10 +315,10 @@ FSTYPE="$(findmnt -n -o FSTYPE /)"
 
 grow_part() {
   PART="$1"
-  PK="$(lsblk -no PKNAME "$PART" 2>/dev/null | head -n1)"
+  PK="$(lsblk -no PKNAME "$PART" 2>/dev/null | head -n1 | tr -d '[:space:]')"
   [ -n "$PK" ] || return 0
   DISK="/dev/$PK"
-  PNUM="$(lsblk -no PARTN "$PART" 2>/dev/null | head -n1)"
+  PNUM="$(lsblk -no PARTN "$PART" 2>/dev/null | head -n1 | tr -d '[:space:]')"
   if [ -z "$PNUM" ]; then
     PNUM="$(printf '%s' "$PART" | sed -n 's/^.*[^0-9]\([0-9][0-9]*\)$/\1/p')"
   fi
@@ -332,7 +332,7 @@ grow_part() {
   fi
 }
 
-DEV_TYPE="$(lsblk -no TYPE "$ROOT_DEV" 2>/dev/null | head -n1)"
+DEV_TYPE="$(lsblk -no TYPE "$ROOT_DEV" 2>/dev/null | head -n1 | tr -d '[:space:]')"
 if [ "$DEV_TYPE" = "lvm" ]; then
   VG="$(lvs --noheadings -o vg_name "$ROOT_DEV" | tr -d '[:space:]')"
   for PV in $(pvs --noheadings -o pv_name -S "vg_name=$VG"); do
@@ -500,13 +500,92 @@ mod tests {
         let script = &args[1];
         assert!(script.contains("findmnt -n -o SOURCE /"));
         assert!(script.contains("findmnt -n -o FSTYPE /"));
-        assert!(script.contains("lsblk -no PKNAME"));
+        assert!(
+            script
+                .contains("lsblk -no PKNAME \"$PART\" 2>/dev/null | head -n1 | tr -d '[:space:]'")
+        );
+        assert!(
+            script.contains("lsblk -no PARTN \"$PART\" 2>/dev/null | head -n1 | tr -d '[:space:]'")
+        );
+        assert!(
+            script.contains(
+                "lsblk -no TYPE \"$ROOT_DEV\" 2>/dev/null | head -n1 | tr -d '[:space:]'"
+            )
+        );
         assert!(script.contains("growpart"));
         assert!(script.contains("pvresize"));
         assert!(script.contains("lvextend -l +100%FREE"));
         assert!(script.contains("resize2fs"));
         assert!(script.contains("xfs_growfs /"));
         assert!(script.contains("btrfs filesystem resize max /"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linux_expand_disk_script_trims_lsblk_whitespace() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log_path = dir.path().join("calls.log");
+
+        let write_stub = |name: &str, body: &str| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, body).expect("write stub");
+            let mut perms = std::fs::metadata(&p).expect("meta").permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&p, perms).expect("chmod");
+        };
+
+        write_stub(
+            "findmnt",
+            "#!/bin/sh\n\
+             case \"$*\" in\n\
+               *SOURCE*) printf '/dev/vda1\\n' ;;\n\
+               *FSTYPE*) printf 'ext4\\n' ;;\n\
+             esac\n",
+        );
+        // Simulate Ubuntu 24.04 util-linux `lsblk` right-aligning PARTN (`" 1"`) and padding columns.
+        write_stub(
+            "lsblk",
+            "#!/bin/sh\n\
+             case \"$*\" in\n\
+               *PKNAME*) printf ' vda \\n' ;;\n\
+               *PARTN*)  printf ' 1\\n' ;;\n\
+               *TYPE*)   printf ' part \\n' ;;\n\
+             esac\n",
+        );
+        write_stub(
+            "growpart",
+            &format!(
+                "#!/bin/sh\n\
+                 printf 'growpart:[%s]:[%s]\\n' \"$1\" \"$2\" >> '{}'\n",
+                log_path.display()
+            ),
+        );
+        write_stub(
+            "resize2fs",
+            &format!(
+                "#!/bin/sh\n\
+                 printf 'resize2fs:[%s]\\n' \"$1\" >> '{}'\n",
+                log_path.display()
+            ),
+        );
+
+        let (prog, args) = expand_disk_command(OsFamily::Linux).expect("linux command");
+        let path_env = format!("{}:/usr/bin:/bin", dir.path().display());
+        let out = std::process::Command::new(prog)
+            .args(&args)
+            .env("PATH", path_env)
+            .output()
+            .expect("run expand script");
+        assert!(
+            out.status.success(),
+            "script failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let calls = std::fs::read_to_string(&log_path).expect("read log");
+        assert_eq!(calls, "growpart:[/dev/vda]:[1]\nresize2fs:[/dev/vda1]\n");
     }
 
     #[test]

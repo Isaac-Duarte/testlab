@@ -404,6 +404,9 @@ async fn main() -> anyhow::Result<()> {
         let _ = reconciler_handle.await;
     });
     labd::api::recordings::finalize_stale_recordings(&state).await;
+    if let Err(e) = state.hitl.ensure_warmed(&state.db).await {
+        tracing::warn!(error = %e, "initial HITL pause cache warm-up failed; will retry on first check");
+    }
     match labd::artifacts::startup_sweep_and_restore_reservations(&state).await {
         Ok(report) => {
             if report.expired_sessions > 0

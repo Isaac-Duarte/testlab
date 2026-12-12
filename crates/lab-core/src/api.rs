@@ -839,6 +839,13 @@ api_type! {
         #[serde(default)]
         #[ts(optional)]
         pub machine_prefix: Option<String>,
+        /// Optional server-enforced allowlist of `secret_ref`s (`pack:<slug>/<key>` or
+        /// `runbook:<slug>/<key>`) this token may inject via `POST /api/machines/{id}/type-secret`.
+        /// `None` permits any secret whose manifest sets `allow_type_secret = true` within
+        /// machine/OS scope; `Some([])` denies all `type-secret` calls for this token.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub allowed_secret_refs: Option<Vec<String>>,
         #[ts(type = "string")]
         #[serde(with = "time::serde::rfc3339")]
         pub created_at: OffsetDateTime,
@@ -867,6 +874,13 @@ api_type! {
         #[serde(default)]
         #[ts(optional)]
         pub machine_prefix: Option<String>,
+        /// Optional server-enforced allowlist of `secret_ref`s (`pack:<slug>/<key>` or
+        /// `runbook:<slug>/<key>`) this token may inject via `POST /api/machines/{id}/type-secret`.
+        /// Omit (`null`) to allow any manifest-opted-in secret within machine/OS scope; pass `[]`
+        /// to deny all `type-secret` calls for this token.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub allowed_secret_refs: Option<Vec<String>>,
         /// Days until expiration (default 90, max 365).
         #[serde(default)]
         #[ts(optional)]

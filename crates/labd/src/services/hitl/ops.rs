@@ -76,10 +76,7 @@ fn parse_status(raw: &str) -> LabResult<HitlStatus> {
     }
 }
 
-pub(super) async fn latest_pending_approval_id(
-    db: &Db,
-    machine_id: Uuid,
-) -> LabResult<Option<Uuid>> {
+async fn latest_pending_approval_id(db: &Db, machine_id: Uuid) -> LabResult<Option<Uuid>> {
     sqlx::query_scalar(
         "SELECT id FROM hitl_approvals
          WHERE machine_id = $1 AND status = 'pending'
@@ -88,6 +85,18 @@ pub(super) async fn latest_pending_approval_id(
     )
     .bind(machine_id)
     .fetch_optional(db)
+    .await
+    .db()
+}
+
+pub(super) async fn all_pending_approval_ids(db: &Db) -> LabResult<Vec<(Uuid, Uuid)>> {
+    sqlx::query_as(
+        "SELECT DISTINCT ON (machine_id) machine_id, id
+         FROM hitl_approvals
+         WHERE status = 'pending'
+         ORDER BY machine_id, created_at DESC",
+    )
+    .fetch_all(db)
     .await
     .db()
 }

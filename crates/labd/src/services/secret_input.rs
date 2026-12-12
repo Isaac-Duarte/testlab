@@ -116,8 +116,16 @@ fn parse_secret_ref(raw: &str) -> LabResult<ParsedSecretRef<'_>> {
     }
 }
 
-/// Resolve and decrypt an allowlisted secret for `machine_id`, enforcing manifest `ParamKind::Secret`
-/// and machine-binding scope checks.
+/// Validate a `secret_ref` string (`pack:<slug>/<key>` or `runbook:<slug>/<key>`) and return its
+/// trimmed canonical form.
+pub(crate) fn validate_secret_ref(raw: &str) -> LabResult<String> {
+    let trimmed = raw.trim();
+    let _ = parse_secret_ref(trimmed)?;
+    Ok(trimmed.to_owned())
+}
+
+/// Resolve and decrypt an allowlisted secret for `machine_id`, enforcing manifest
+/// `ParamKind::Secret` + `allow_type_secret == true` and machine/OS scope checks.
 async fn resolve_secret_plaintext(
     st: &AppState,
     machine_id: Uuid,
@@ -133,17 +141,34 @@ async fn resolve_secret_plaintext(
             let pack = store::get_pack_by_slug(&st.db, pack_slug)
                 .await?
                 .ok_or_else(|| LabError::not_found(format!("Secret reference '{secret_ref}'")))?;
-            let is_declared_secret = pack
-                .manifest
-                .params
-                .iter()
-                .any(|p| p.key == param_key && p.kind == ParamKind::Secret);
-            if !is_declared_secret {
+            let Some(param) = pack.manifest.params.iter().find(|p| p.key == param_key) else {
                 return Err(LabError::forbidden(
                     format!(
                         "Parameter '{param_key}' on pack '{pack_slug}' is not an allowlisted secret"
                     ),
-                    Some("Only manifest parameters with kind = \"secret\" may be injected."),
+                    Some(
+                        "Only manifest parameters with kind = \"secret\" and allow_type_secret = true may be injected.",
+                    ),
+                ));
+            };
+            if param.kind != ParamKind::Secret {
+                return Err(LabError::forbidden(
+                    format!(
+                        "Parameter '{param_key}' on pack '{pack_slug}' is not an allowlisted secret"
+                    ),
+                    Some(
+                        "Only manifest parameters with kind = \"secret\" and allow_type_secret = true may be injected.",
+                    ),
+                ));
+            }
+            if !param.allow_type_secret {
+                return Err(LabError::forbidden(
+                    format!(
+                        "Secret '{param_key}' on pack '{pack_slug}' is not opted in for keyboard injection"
+                    ),
+                    Some(
+                        "Set allow_type_secret = true on this secret parameter in the pack manifest to permit type_secret.",
+                    ),
                 ));
             }
             // Enforce machine scope: the pack must be bound to this machine with a profile.
@@ -182,17 +207,34 @@ async fn resolve_secret_plaintext(
                     None,
                 ));
             }
-            let is_declared_secret = rb
-                .manifest
-                .params
-                .iter()
-                .any(|p| p.key == param_key && p.kind == ParamKind::Secret);
-            if !is_declared_secret {
+            let Some(param) = rb.manifest.params.iter().find(|p| p.key == param_key) else {
                 return Err(LabError::forbidden(
                     format!(
                         "Parameter '{param_key}' on runbook '{runbook_slug}' is not an allowlisted secret"
                     ),
-                    Some("Only runbook parameters with kind = \"secret\" may be injected."),
+                    Some(
+                        "Only runbook parameters with kind = \"secret\" and allow_type_secret = true may be injected.",
+                    ),
+                ));
+            };
+            if param.kind != ParamKind::Secret {
+                return Err(LabError::forbidden(
+                    format!(
+                        "Parameter '{param_key}' on runbook '{runbook_slug}' is not an allowlisted secret"
+                    ),
+                    Some(
+                        "Only runbook parameters with kind = \"secret\" and allow_type_secret = true may be injected.",
+                    ),
+                ));
+            }
+            if !param.allow_type_secret {
+                return Err(LabError::forbidden(
+                    format!(
+                        "Secret '{param_key}' on runbook '{runbook_slug}' is not opted in for keyboard injection"
+                    ),
+                    Some(
+                        "Set allow_type_secret = true on this secret parameter in the runbook manifest to permit type_secret.",
+                    ),
                 ));
             }
             let mut secrets = store::open_runbook_secrets(&st.db, &st.secrets, rb.id).await?;
@@ -227,6 +269,8 @@ pub async fn type_secret(
     let secret_ref = req.secret_ref.trim();
     // Validate syntax upfront before touching machine state.
     let _ = parse_secret_ref(secret_ref)?;
+    // Enforce per-token allowlist BEFORE looking up or decrypting any secret.
+    user.check_secret_ref_allowed(secret_ref)?;
 
     let m = load_running_guest(st, user, machine_id).await?;
     if st.hitl.is_paused_checked(&st.db, m.id).await?.is_some() {
@@ -417,6 +461,13 @@ key = "api_pass"
 label = "API Password"
 kind = "secret"
 required = true
+allow_type_secret = true
+
+[[params]]
+key = "vault_only_pass"
+label = "Vault-only Password"
+kind = "secret"
+required = false
 
 [[params]]
 key = "plain_user"
@@ -434,6 +485,7 @@ mode = "automatic"
         let secret_plaintext = "S3cr3t!Pass";
         let mut secrets = BTreeMap::new();
         secrets.insert("api_pass".into(), secret_plaintext.into());
+        secrets.insert("vault_only_pass".into(), "NeverTypeMe!9".into());
         let profile = insert_profile(
             &app.state.db,
             &app.state.secrets,
@@ -478,7 +530,8 @@ mode = "automatic"
         .await
         .unwrap();
 
-        // 2. Non-secret parameter is rejected with 403.
+        // 2. Non-secret parameter and deny-by-default secret (allow_type_secret = false) are
+        // both rejected with 403.
         let (status, _) = post(
             &app,
             &format!("/api/machines/{mid}/type-secret"),
@@ -487,6 +540,22 @@ mode = "automatic"
         )
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let (status, body) = post(
+            &app,
+            &format!("/api/machines/{mid}/type-secret"),
+            ALICE,
+            json!({ "secret_ref": "pack:corp-app/vault_only_pass" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(
+            body["hint"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("allow_type_secret"),
+            "expected actionable allow_type_secret hint: {body}"
+        );
 
         // 3. Register active headless recording (with a matching console_recordings row so FK holds)
         // and observe pause state DURING send_key!
@@ -560,7 +629,8 @@ mode = "automatic"
         assert!(traj_str.contains("pack:corp-app/api_pass"));
         assert!(!traj_str.contains(secret_plaintext));
 
-        // 4. Runbook secret works for matching OS and is rejected on HITL pause.
+        // 4. Runbook secret requires allow_type_secret = true (deny-by-default otherwise),
+        // works for matching OS when opted in, and is rejected on HITL pause.
         let rb_manifest = RunbookManifest::from_toml(
             r#"
 schema_version = 1
@@ -575,6 +645,13 @@ key = "otp_seed"
 label = "OTP Seed"
 kind = "secret"
 required = true
+allow_type_secret = true
+
+[[params]]
+key = "admin_token"
+label = "Admin Token (not opted in)"
+kind = "secret"
+required = false
 
 [os.linux]
 script = "true"
@@ -583,6 +660,7 @@ script = "true"
         .unwrap();
         let mut rb_secrets = BTreeMap::new();
         rb_secrets.insert("otp_seed".into(), "rbSecret99".into());
+        rb_secrets.insert("admin_token".into(), "rbAdminOnly!7".into());
         insert_runbook(
             &app.state.db,
             &app.state.secrets,
@@ -592,6 +670,23 @@ script = "true"
         )
         .await
         .unwrap();
+
+        // Deny-by-default runbook secret is rejected with 403 and hint.
+        let (status, body) = post(
+            &app,
+            &format!("/api/machines/{mid}/type-secret"),
+            ALICE,
+            json!({ "secret_ref": "runbook:sso-helper/admin_token" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(
+            body["hint"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("allow_type_secret"),
+            "expected actionable allow_type_secret hint: {body}"
+        );
 
         let (status, body) = post(
             &app,
@@ -621,5 +716,311 @@ script = "true"
         .await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert!(body["message"].as_str().unwrap().contains("hitl_paused"));
+    }
+
+    #[tokio::test]
+    async fn type_secret_enforces_per_token_allowed_secret_refs_allowlist() {
+        use std::collections::BTreeMap;
+
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode, header};
+        use lab_core::{
+            HealthState, PackManifest, PackOsOverrides, PackSource, RunbookManifest, TokenScope,
+        };
+        use serde_json::{Value, json};
+        use tower::ServiceExt as _;
+
+        use crate::auth::CompositeAuth;
+        use crate::packs::store::{
+            UpsertMachinePack, insert_pack, insert_profile, insert_runbook, upsert_machine_pack,
+        };
+        use crate::services::hitl::test_helpers::{ALICE, create_ready, get, post};
+        use crate::test_support::test_app;
+
+        let app = test_app().await;
+        let m = create_ready(&app, ALICE, "token-secret-vm").await;
+        let mid: Uuid = m["id"].as_str().unwrap().parse().unwrap();
+
+        // Seed pack + runbook with both allow_type_secret = true and default false params.
+        let pack_manifest = PackManifest::from_toml(
+            r#"
+schema_version = 1
+slug = "app-auth"
+name = "App Auth"
+description = "Test pack"
+version = "1.0.0"
+category = "app"
+
+[[params]]
+key = "login_pass"
+label = "Login Password"
+kind = "secret"
+required = true
+allow_type_secret = true
+
+[[params]]
+key = "internal_key"
+label = "Internal Key"
+kind = "secret"
+required = false
+
+[os.linux]
+mode = "automatic"
+"#,
+        )
+        .unwrap();
+        let pack = insert_pack(&app.state.db, &pack_manifest, PackSource::Ui)
+            .await
+            .unwrap();
+        let mut pack_secrets = BTreeMap::new();
+        pack_secrets.insert("login_pass".into(), "PackPass!1".into());
+        pack_secrets.insert("internal_key".into(), "InternalOnly!2".into());
+        let profile = insert_profile(
+            &app.state.db,
+            &app.state.secrets,
+            pack.id,
+            "default",
+            &BTreeMap::new(),
+            &pack_secrets,
+            &BTreeMap::new(),
+            &PackOsOverrides::default(),
+        )
+        .await
+        .unwrap();
+        upsert_machine_pack(
+            &app.state.db,
+            &UpsertMachinePack {
+                machine_id: mid,
+                pack_id: pack.id,
+                profile_id: Some(profile.id),
+                state: HealthState::Installed,
+                healthy: true,
+                deferred_start: false,
+                version: Some("1.0.0".into()),
+                summary: None,
+                health: None,
+                options: BTreeMap::new(),
+                installed_at: Some(crate::db::now()),
+                checked_at: Some(crate::db::now()),
+            },
+        )
+        .await
+        .unwrap();
+
+        let rb_manifest = RunbookManifest::from_toml(
+            r#"
+schema_version = 1
+slug = "sso-rb"
+name = "SSO Runbook"
+description = "Test runbook"
+version = "1.0.0"
+category = "auth"
+
+[[params]]
+key = "totp_pin"
+label = "TOTP PIN"
+kind = "secret"
+required = true
+allow_type_secret = true
+
+[os.linux]
+script = "true"
+"#,
+        )
+        .unwrap();
+        let mut rb_secrets = BTreeMap::new();
+        rb_secrets.insert("totp_pin".into(), "RbPin!3".into());
+        insert_runbook(
+            &app.state.db,
+            &app.state.secrets,
+            &rb_manifest,
+            PackSource::Ui,
+            &rb_secrets,
+        )
+        .await
+        .unwrap();
+
+        // 1. Validate POST /api/tokens rejects invalid allowed_secret_refs entries with 400.
+        let (s, bad_resp) = post(
+            &app,
+            "/api/tokens",
+            ALICE,
+            json!({
+                "name": "bad-allowlist",
+                "scopes": ["lab:guest"],
+                "allowed_secret_refs": ["env:HOME/secret"]
+            }),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad_resp}");
+
+        // 2. Mint three tokens via POST /api/tokens:
+        //    (a) unrestricted (allowed_secret_refs omitted -> NULL)
+        //    (b) narrowed to ["pack:app-auth/login_pass", "pack:app-auth/internal_key"]
+        //    (c) empty allowlist [] (denies all type_secret calls)
+        let (s, tok_unrestricted) = post(
+            &app,
+            "/api/tokens",
+            ALICE,
+            json!({
+                "name": "guest-unrestricted",
+                "scopes": ["lab:guest"]
+            }),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "{tok_unrestricted}");
+        assert!(
+            tok_unrestricted["token"]
+                .get("allowed_secret_refs")
+                .is_none()
+        );
+        let secret_unrestricted = tok_unrestricted["secret"].as_str().unwrap().to_owned();
+
+        let (s, tok_narrow) = post(
+            &app,
+            "/api/tokens",
+            ALICE,
+            json!({
+                "name": "guest-narrow",
+                "scopes": ["lab:guest"],
+                "allowed_secret_refs": ["pack:app-auth/login_pass", "pack:app-auth/internal_key"]
+            }),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "{tok_narrow}");
+        assert_eq!(
+            tok_narrow["token"]["allowed_secret_refs"],
+            json!(["pack:app-auth/login_pass", "pack:app-auth/internal_key"])
+        );
+        let secret_narrow = tok_narrow["secret"].as_str().unwrap().to_owned();
+
+        let (s, tok_deny_all) = post(
+            &app,
+            "/api/tokens",
+            ALICE,
+            json!({
+                "name": "guest-deny-all",
+                "scopes": ["lab:guest"],
+                "allowed_secret_refs": []
+            }),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "{tok_deny_all}");
+        assert_eq!(tok_deny_all["token"]["allowed_secret_refs"], json!([]));
+        let secret_deny_all = tok_deny_all["secret"].as_str().unwrap().to_owned();
+
+        // Confirm GET /api/tokens round-trips allowed_secret_refs faithfully from PostgreSQL.
+        let (s, listed) = get(&app, "/api/tokens", ALICE).await;
+        assert_eq!(s, StatusCode::OK);
+        let listed_arr = listed.as_array().unwrap();
+        let find_tok = |name: &str| {
+            listed_arr
+                .iter()
+                .find(|t| t["name"] == name)
+                .expect("token should exist")
+        };
+        assert!(
+            find_tok("guest-unrestricted")
+                .get("allowed_secret_refs")
+                .is_none()
+        );
+        assert_eq!(
+            find_tok("guest-narrow")["allowed_secret_refs"],
+            json!(["pack:app-auth/login_pass", "pack:app-auth/internal_key"])
+        );
+        assert_eq!(find_tok("guest-deny-all")["allowed_secret_refs"], json!([]));
+
+        // Build a router backed by real CompositeAuth (Bearer token verification) over the same DB/state.
+        let bearer_state = crate::state::AppState::try_new(crate::state::Deps {
+            config: app.state.config.clone(),
+            db: app.state.db.clone(),
+            nodes: app.state.nodes.clone(),
+            auth: std::sync::Arc::new(CompositeAuth::new(app.state.db.clone(), None)),
+            probe: app.state.probe.clone(),
+            images: app.state.images.clone(),
+            secrets: app.state.secrets.clone(),
+        })
+        .unwrap();
+        let bearer_router = crate::app(bearer_state);
+
+        let bearer_type_secret = |token: &str, secret_ref: &str| {
+            let router = bearer_router.clone();
+            let uri = format!("/api/machines/{mid}/type-secret");
+            let auth_hdr = format!("Bearer {token}");
+            let body = json!({ "secret_ref": secret_ref }).to_string();
+            async move {
+                let req = Request::builder()
+                    .method("POST")
+                    .uri(&uri)
+                    .header(header::AUTHORIZATION, auth_hdr)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body))
+                    .unwrap();
+                let resp = router.oneshot(req).await.unwrap();
+                let status = resp.status();
+                let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let v: Value = serde_json::from_slice(&bytes)
+                    .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into()));
+                (status, v)
+            }
+        };
+
+        // 3a. Unrestricted token (allowed_secret_refs = None) can inject opted-in pack & runbook
+        // secrets, and is still rejected on allow_type_secret = false.
+        let (s, b) = bearer_type_secret(&secret_unrestricted, "pack:app-auth/login_pass").await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        let (s, b) = bearer_type_secret(&secret_unrestricted, "runbook:sso-rb/totp_pin").await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        let (s, b) = bearer_type_secret(&secret_unrestricted, "pack:app-auth/internal_key").await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+
+        // 3b. Narrowed token allows listed + opted-in ref, rejects unlisted runbook ref with 403,
+        // rejects nonexistent unlisted ref with 403 BEFORE lookup (never 404!), and STILL rejects
+        // listed ref whose manifest has allow_type_secret = false.
+        let (s, b) = bearer_type_secret(&secret_narrow, "pack:app-auth/login_pass").await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        let (s, b) = bearer_type_secret(&secret_narrow, "runbook:sso-rb/totp_pin").await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+        let (s, b) = bearer_type_secret(&secret_narrow, "pack:does-not-exist/secret").await;
+        assert_eq!(
+            s,
+            StatusCode::FORBIDDEN,
+            "unlisted nonexistent secret must fail with 403 before lookup, not 404: {b}"
+        );
+        let (s, b) = bearer_type_secret(&secret_narrow, "pack:app-auth/internal_key").await;
+        assert_eq!(
+            s,
+            StatusCode::FORBIDDEN,
+            "manifest allow_type_secret = false must still block even if token lists ref: {b}"
+        );
+
+        // 3c. Empty allowlist Some([]) denies ALL type_secret calls with 403.
+        let (s, b) = bearer_type_secret(&secret_deny_all, "pack:app-auth/login_pass").await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+        let (s, b) = bearer_type_secret(&secret_deny_all, "runbook:sso-rb/totp_pin").await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+
+        // Ensure TokenScope import is exercised for direct DB helper check as well.
+        let alice = crate::db::get_user_by_login(&app.state.db, ALICE)
+            .await
+            .unwrap()
+            .unwrap();
+        let (direct_tok, _) = crate::db::create_token_with_secret_allowlist(
+            &app.state.db,
+            alice.id,
+            "direct-check",
+            &[TokenScope::Guest],
+            None,
+            Some(&["runbook:sso-rb/totp_pin".to_owned()]),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            direct_tok.allowed_secret_refs,
+            Some(vec!["runbook:sso-rb/totp_pin".to_owned()])
+        );
     }
 }

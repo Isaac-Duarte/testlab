@@ -33,6 +33,11 @@ scrub: boolean,
  */
 member_visible: boolean, 
 /**
+ * Whether this `kind = "secret"` parameter may be injected into a running guest via
+ * `POST /api/machines/{id}/type-secret` (deny-by-default: `false`).
+ */
+allow_type_secret?: boolean, 
+/**
  * Optional default value (forbidden for `kind = "secret"`).
  */
 default?: unknown, 

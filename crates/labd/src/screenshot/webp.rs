@@ -849,15 +849,189 @@ mod tests {
         (width, height, rgb)
     }
 
-    #[test]
-    fn lossless_webp_round_trip_matches_every_pixel() {
+    /// Simple deterministic xorshift64* PRNG for repeatable high-entropy test images.
+    struct XorShift64(u64);
+
+    impl XorShift64 {
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+
+        fn next_u8(&mut self) -> u8 {
+            (self.next_u64() >> 56) as u8
+        }
+    }
+
+    /// Detect once whether `python3` + Pillow (`libwebp`) is available on the test host.
+    fn pillow_webp_available() -> bool {
+        static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *AVAILABLE.get_or_init(|| {
+            std::process::Command::new("python3")
+                .args([
+                    "-c",
+                    "from PIL import Image, features; assert features.check('webp')",
+                ])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        })
+    }
+
+    /// Decode a WebP buffer via `libwebp`/Pillow and fail hard if Pillow rejects or mismatches it.
+    fn verify_with_pillow(label: &str, w: u32, h: u32, webp: &[u8], expected_rgb: &[u8]) {
         use std::io::Write as _;
 
-        // Test solid color (1-symbol trees), 2-color checkerboard (2-symbol trees),
-        // rich gradient + desktop UI strips (full Huffman + LZ77 back-refs).
-        let cases: Vec<(u32, u32, Vec<u8>)> = vec![
-            (32, 24, vec![42u8; 32 * 24 * 3]),
+        if !pillow_webp_available() {
+            return;
+        }
+        let mut child = std::process::Command::new("python3")
+            .args([
+                "-c",
+                "import io, sys; from PIL import Image; \
+                 img = Image.open(io.BytesIO(sys.stdin.buffer.read())); \
+                 assert img.format == 'WEBP', f'unexpected format {img.format}'; \
+                 assert img.size == (int(sys.argv[1]), int(sys.argv[2])), f'size mismatch {img.size}'; \
+                 sys.stdout.buffer.write(img.convert('RGB').tobytes())",
+                &w.to_string(),
+                &h.to_string(),
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("python3 + Pillow was detected available");
+
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(webp)
+                .expect("write WebP bytes to python3 stdin");
+        }
+        let out = child.wait_with_output().expect("wait for python3 + Pillow");
+        assert!(
+            out.status.success(),
+            "libwebp/Pillow rejected WebP for {label} ({w}x{h}): {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            out.stdout, expected_rgb,
+            "libwebp/Pillow pixel mismatch on {label} ({w}x{h})"
+        );
+    }
+
+    /// Encode `expected_rgb` as VP8L WebP and cross-verify RIFF framing, internal decoder, and
+    /// `libwebp`/Pillow pixel-for-pixel.
+    fn assert_vp8l_roundtrip(label: &str, w: u32, h: u32, expected_rgb: &[u8]) {
+        let webp = encode_rgb8_webp_lossless(w, h, expected_rgb)
+            .unwrap_or_else(|e| panic!("encode failed on {label} ({w}x{h}): {e}"));
+        assert!(
+            webp.len().is_multiple_of(2),
+            "RIFF WebP output must be even-byte padded on {label} ({w}x{h})"
+        );
+        let riff_size = u32::from_le_bytes(webp[4..8].try_into().unwrap()) as usize;
+        assert_eq!(
+            riff_size + 8,
+            webp.len(),
+            "RIFF header size mismatch on {label} ({w}x{h})"
+        );
+        let (dw, dh, decoded_rgb) = decode_vp8l_test(&webp);
+        assert_eq!((dw, dh), (w, h), "dimension mismatch on {label}");
+        assert_eq!(
+            decoded_rgb, expected_rgb,
+            "internal VP8L pixel mismatch on {label} ({w}x{h})"
+        );
+        verify_with_pillow(label, w, h, &webp, expected_rgb);
+    }
+
+    #[test]
+    fn build_huffman_lengths_enforces_max_bits_and_exact_kraft_sum() {
+        let check = |label: &str, freqs: &[u64], max_bits: u8| {
+            let lens = build_huffman_lengths(freqs, max_bits);
+            assert_eq!(lens.len(), freqs.len(), "{label}");
+            let mut active = 0usize;
+            let mut kraft = 0u64;
+            for (&f, &l) in freqs.iter().zip(&lens) {
+                if f == 0 {
+                    assert_eq!(l, 0, "{label}: inactive symbol got nonzero length");
+                } else {
+                    active += 1;
+                    assert!(
+                        (1..=max_bits).contains(&l),
+                        "{label}: length {l} out of 1..={max_bits}"
+                    );
+                    kraft += 1u64 << u32::from(max_bits - l);
+                }
+            }
+            if active >= 2 {
+                assert_eq!(
+                    kraft,
+                    1u64 << u32::from(max_bits),
+                    "{label}: Kraft sum mismatch (active={active}, max_bits={max_bits})"
+                );
+            }
+            // Verify canonical codes are prefix-free (no overlapping table entries).
+            let codes = canonical_codes(&lens, max_bits);
+            let mut used = vec![false; 1usize << usize::from(max_bits)];
+            for (sym, &len) in lens.iter().enumerate() {
+                if len == 0 {
+                    continue;
+                }
+                let base = codes[sym] as usize;
+                let step = 1usize << usize::from(len);
+                let mut idx = base;
+                while idx < used.len() {
+                    assert!(
+                        !used[idx],
+                        "{label}: prefix collision at slot {idx} for sym {sym}"
+                    );
+                    used[idx] = true;
+                    idx += step;
+                }
+            }
+        };
+
+        // Fibonacci frequencies force raw Huffman depth = N - 1, exceeding max_bits=7 and 15.
+        let mut fib19 = vec![0u64; 19];
+        fib19[0] = 1;
+        fib19[1] = 1;
+        for i in 2..19 {
+            fib19[i] = fib19[i - 1] + fib19[i - 2];
+        }
+        check("fib19_max7", &fib19, 7);
+
+        let mut fib40 = vec![0u64; 40];
+        fib40[0] = 1;
+        fib40[1] = 1;
+        for i in 2..40 {
+            fib40[i] = fib40[i - 1] + fib40[i - 2];
+        }
+        check("fib40_max15", &fib40, 15);
+
+        // Heavily skewed 280-symbol green alphabet forcing overflow > 15 bits.
+        let mut skewed280 = vec![1u64; 280];
+        skewed280[0] = 10_000_000;
+        for (i, slot) in skewed280.iter_mut().enumerate().take(24).skip(1) {
+            *slot = 1u64 << (24 - i);
+        }
+        check("skewed280_max15", &skewed280, 15);
+
+        // Uniform 256-symbol alphabet (every symbol length 8).
+        check("uniform256_max15", &vec![100u64; 256], 15);
+    }
+
+    #[test]
+    fn lossless_webp_round_trip_matches_every_pixel() {
+        // Full PNG -> process_screenshot_with_options -> WebP integration check across
+        // solid color (1-symbol trees), 2-color checkerboard (2-symbol trees), and desktop UI.
+        let cases: Vec<(&str, u32, u32, Vec<u8>)> = vec![
+            ("solid_32x24", 32, 24, vec![42u8; 32 * 24 * 3]),
             (
+                "checker_17x13",
                 17,
                 13,
                 (0..17 * 13)
@@ -876,10 +1050,8 @@ mod tests {
                 for y in 0..h {
                     for x in 0..w {
                         if y < 24 {
-                            // Solid desktop toolbar strip (exercises LZ77 runs).
                             rgb.extend_from_slice(&[24, 24, 28]);
                         } else if (40..90).contains(&x) && (40..70).contains(&y) {
-                            // Repeated button rectangle.
                             rgb.extend_from_slice(&[240, 242, 245]);
                         } else {
                             rgb.push(((x * 3 + y) % 256) as u8);
@@ -888,11 +1060,11 @@ mod tests {
                         }
                     }
                 }
-                (w, h, rgb)
+                ("desktop_160x120", w, h, rgb)
             },
         ];
 
-        for (w, h, expected_rgb) in cases {
+        for (label, w, h, expected_rgb) in cases {
             let png = lab_core::png::encode_rgb8_png(w, h, &expected_rgb).unwrap();
             let res = process_screenshot_with_options(
                 &png,
@@ -906,32 +1078,210 @@ mod tests {
             assert_eq!((res.width, res.height), (w, h));
             let (dw, dh, decoded_rgb) = decode_vp8l_test(&res.bytes);
             assert_eq!((dw, dh), (w, h));
-            assert_eq!(decoded_rgb, expected_rgb, "pixel mismatch on {w}x{h}");
+            assert_eq!(decoded_rgb, expected_rgb, "pixel mismatch on {label}");
+            verify_with_pillow(label, w, h, &res.bytes, &expected_rgb);
+        }
+    }
 
-            // When Pillow (libwebp) is installed on the test host, also cross-verify RFC 9649
-            // interoperability byte-for-pixel against an independent decoder.
-            if let Ok(mut child) = std::process::Command::new("python3")
-                .args([
-                    "-c",
-                    "import io, sys; from PIL import Image; img = Image.open(io.BytesIO(sys.stdin.buffer.read())).convert('RGB'); sys.stdout.buffer.write(img.tobytes())",
-                ])
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-            {
-                if let Some(mut stdin) = child.stdin.take() {
-                    let _ = stdin.write_all(&res.bytes);
-                }
-                if let Ok(out) = child.wait_with_output()
-                    && out.status.success()
-                {
-                    assert_eq!(
-                        out.stdout, expected_rgb,
-                        "libwebp/Pillow pixel mismatch on {w}x{h}"
-                    );
-                }
+    #[test]
+    fn lossless_webp_odd_and_extreme_dimensions() {
+        let dims = [
+            (1u32, 1u32),
+            (1, 17),
+            (17, 1),
+            (2, 2),
+            (3, 5),
+            (7, 11),
+            (127, 63),
+            (128, 1),
+        ];
+        let mut rng = XorShift64(0x9e37_79b9_7f4a_7c15);
+
+        for (w, h) in dims {
+            let n = (w as usize) * (h as usize);
+
+            // 1. Flat single-color (including 0, 1, 255 to exercise 1-bit & 8-bit simple codes).
+            for (cname, px) in [
+                ("black", [0u8, 0, 0]),
+                ("one", [1u8, 1, 1]),
+                ("white", [255u8, 255, 255]),
+                ("rgb", [17u8, 129, 243]),
+            ] {
+                let rgb: Vec<u8> = std::iter::repeat_n(px, n).flatten().collect();
+                assert_vp8l_roundtrip(&format!("flat_{cname}_{w}x{h}"), w, h, &rgb);
+            }
+
+            // 2. 2-color alternating (both low symbols 0/1 and full 8-bit symbols).
+            for (cname, c0, c1) in [
+                ("01", [0u8, 0, 0], [1u8, 1, 1]),
+                ("hi", [12u8, 34, 56], [231u8, 198, 255]),
+            ] {
+                let rgb: Vec<u8> = (0..n)
+                    .flat_map(|i| if i % 2 == 0 { c0 } else { c1 })
+                    .collect();
+                assert_vp8l_roundtrip(&format!("2color_{cname}_{w}x{h}"), w, h, &rgb);
+            }
+
+            // 3. 3-color cycling (forces Normal code-length tree with 3 active symbols).
+            let palette = [[0u8, 0, 0], [128, 64, 32], [255, 255, 255]];
+            let rgb3: Vec<u8> = (0..n).flat_map(|i| palette[i % 3]).collect();
+            assert_vp8l_roundtrip(&format!("3color_{w}x{h}"), w, h, &rgb3);
+
+            // 4. Deterministic high-entropy PRNG noise.
+            let mut noise = Vec::with_capacity(n * 3);
+            for _ in 0..(n * 3) {
+                noise.push(rng.next_u8());
+            }
+            assert_vp8l_roundtrip(&format!("noise_{w}x{h}"), w, h, &noise);
+        }
+    }
+
+    #[test]
+    fn lossless_webp_high_entropy_noise_and_15bit_huffman_overflow() {
+        // 1. Full 256-symbol-per-channel high-entropy deterministic PRNG noise.
+        let mut rng = XorShift64(0xd1b5_4a32_d192_ed03);
+        let (w, h) = (256u32, 128u32);
+        let mut noise = Vec::with_capacity((w as usize) * (h as usize) * 3);
+        let mut seen_r = [false; 256];
+        let mut seen_g = [false; 256];
+        let mut seen_b = [false; 256];
+        for _ in 0..(w as usize * h as usize) {
+            let r = rng.next_u8();
+            let g = rng.next_u8();
+            let b = rng.next_u8();
+            seen_r[usize::from(r)] = true;
+            seen_g[usize::from(g)] = true;
+            seen_b[usize::from(b)] = true;
+            noise.extend_from_slice(&[r, g, b]);
+        }
+        assert!(seen_r.iter().all(|&v| v));
+        assert!(seen_g.iter().all(|&v| v));
+        assert!(seen_b.iter().all(|&v| v));
+        assert_vp8l_roundtrip("prng_256sym_256x128", w, h, &noise);
+
+        // 2. Fibonacci-weighted Green histogram across 128x64 = 8192 pixels with distinct (R, B)
+        // per pixel so LZ77 cannot collapse literals, forcing raw Huffman depth > 15 and
+        // exercising length-limiting + Kraft restoration end-to-end against libwebp/Pillow.
+        let (fw, fh) = (128u32, 64u32);
+        let total = (fw as usize) * (fh as usize);
+        let fib_counts: [usize; 18] = [
+            1, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144, 233, 377, 610, 987, 1597, 2584,
+        ];
+        let mut green_seq = Vec::with_capacity(total);
+        for (sym, &cnt) in fib_counts.iter().enumerate() {
+            green_seq.extend(std::iter::repeat_n((sym * 13) as u8, cnt));
+        }
+        while green_seq.len() < total {
+            green_seq.push(250);
+        }
+        // Deterministically shuffle `green_seq` and assign unique (R, B) pairs so no 2-pixel
+        // back-reference can collapse the skewed Green symbol counts.
+        for i in (1..green_seq.len()).rev() {
+            let j = (rng.next_u64() as usize) % (i + 1);
+            green_seq.swap(i, j);
+        }
+        let mut fib_rgb = Vec::with_capacity(total * 3);
+        for (idx, g) in green_seq.into_iter().enumerate() {
+            let r = (idx & 0xff) as u8;
+            let b = ((idx >> 8) & 0xff) as u8;
+            fib_rgb.extend_from_slice(&[r, g, b]);
+        }
+        assert_vp8l_roundtrip("fib_15bit_overflow_128x64", fw, fh, &fib_rgb);
+    }
+
+    #[test]
+    fn lossless_webp_max_lz77_distance_long_runs_and_tiled_ui() {
+        // 1. Image larger than VP8L_MAX_LZ77_DIST (65_536) with:
+        //    - unique 128-pixel marker at pos 0
+        //    - 5_000-pixel flat run (exceeding VP8L_MAX_MATCH_LEN = 4096)
+        //    - PRNG noise padding to reach exact distances 65_535, 65_536, and 65_537
+        //    - repeated marker copies right at and across the LZ77 max-distance boundary.
+        let (w, h) = (256u32, 280u32);
+        let total = (w as usize) * (h as usize);
+        let mut rng = XorShift64(0xfeed_face_cafe_beef);
+        let mut pixels: Vec<[u8; 3]> = Vec::with_capacity(total);
+
+        let marker: Vec<[u8; 3]> = (0..128)
+            .map(|i| {
+                [
+                    ((i * 7 + 11) % 256) as u8,
+                    ((i * 13 + 3) % 256) as u8,
+                    ((i * 19 + 29) % 256) as u8,
+                ]
+            })
+            .collect();
+        pixels.extend_from_slice(&marker);
+        // Flat run > VP8L_MAX_MATCH_LEN (4096).
+        pixels.extend(std::iter::repeat_n([33u8, 44, 55], 5_000));
+        // Fill with PRNG noise until pos == VP8L_MAX_LZ77_DIST - 1 (65_535).
+        while pixels.len() < VP8L_MAX_LZ77_DIST - 1 {
+            pixels.push([rng.next_u8(), rng.next_u8(), rng.next_u8()]);
+        }
+        // Repeat marker at distance 65_535, then a single separator pixel, then marker at
+        // distance 65_536 (exact max) and 65_537 (just beyond max).
+        let base_at_1 = pixels[1];
+        pixels.push(base_at_1);
+        pixels.extend_from_slice(&marker);
+        pixels.push([0, 255, 128]);
+        pixels.extend_from_slice(&marker);
+        while pixels.len() < total {
+            pixels.push([rng.next_u8(), rng.next_u8(), rng.next_u8()]);
+        }
+        let rgb: Vec<u8> = pixels.into_iter().flatten().collect();
+        assert_vp8l_roundtrip("max_lz77_dist_and_long_run_256x280", w, h, &rgb);
+
+        // 1b. Hash-collision-free buffer guaranteeing a real BackRef at exact dist == 65_536
+        //     (VP8L_MAX_LZ77_DIST) and a flat run > VP8L_MAX_MATCH_LEN (4096).
+        let (ew, eh) = (256u32, 258u32);
+        let etotal = (ew as usize) * (eh as usize);
+        let mut exact_pixels: Vec<[u8; 3]> = Vec::with_capacity(etotal);
+        exact_pixels.extend_from_slice(&marker);
+        // Fill up to pos == VP8L_MAX_LZ77_DIST with a single filler color so `marker[0]` stays
+        // resident in the hash table with zero collisions.
+        let filler = [201u8, 102, 53];
+        exact_pixels.extend(std::iter::repeat_n(
+            filler,
+            VP8L_MAX_LZ77_DIST - exact_pixels.len(),
+        ));
+        assert_eq!(exact_pixels.len(), VP8L_MAX_LZ77_DIST);
+        exact_pixels.extend_from_slice(&marker);
+        exact_pixels.extend(std::iter::repeat_n(
+            [7u8, 8, 9],
+            etotal - exact_pixels.len(),
+        ));
+        let exact_rgb: Vec<u8> = exact_pixels.into_iter().flatten().collect();
+        assert_vp8l_roundtrip("exact_max_lz77_dist_65536_256x258", ew, eh, &exact_rgb);
+
+        // 2. Tiled desktop UI pattern (windows, 1px borders, repeated icons, glyph stripes).
+        let (uw, uh) = (320u32, 180u32);
+        let mut ui = Vec::with_capacity((uw as usize) * (uh as usize) * 3);
+        for y in 0..uh {
+            for x in 0..uw {
+                let px = if y < 22 {
+                    // Dark monochrome top bar with 1px bottom border.
+                    if y == 21 { [46, 46, 52] } else { [18, 18, 22] }
+                } else if x < 56 {
+                    // Left sidebar with repeating 16x16 icon tiles.
+                    if (x % 16) < 2 || (y % 16) < 2 {
+                        [24, 24, 28]
+                    } else {
+                        [52, 54, 60]
+                    }
+                } else if (x == 56) || (x == 188) || (y == 100) {
+                    // 1px pane dividers.
+                    [62, 62, 70]
+                } else if (y % 14) == 6 && ((x / 3) % 5) != 0 {
+                    // Simulated crisp text scanlines.
+                    [236, 236, 240]
+                } else {
+                    // Repeating 32x32 subtle tile background.
+                    let tx = (x % 32) as u8;
+                    let ty = (y % 32) as u8;
+                    [11 + (tx / 8), 11 + (ty / 8), 14]
+                };
+                ui.extend_from_slice(&px);
             }
         }
+        assert_vp8l_roundtrip("tiled_desktop_ui_320x180", uw, uh, &ui);
     }
 }

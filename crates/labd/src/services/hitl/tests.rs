@@ -215,6 +215,7 @@ async fn hitl_lifecycle_token_rejection_and_restart_recovery() {
             token_prefix: "lab_12345678".into(),
             scopes: vec![TokenScope::Guest, TokenScope::Read, TokenScope::Vm],
             machine_prefix: None,
+            allowed_secret_refs: None,
         }),
     );
     assert!(matches!(
@@ -247,8 +248,9 @@ async fn hitl_lifecycle_token_rejection_and_restart_recovery() {
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 
-    // 6. Restart recovery: clear in-memory pause and verify PG restores it.
-    app.state.hitl.sync_pending_approval(mid, None);
+    // 6. Restart recovery: reset in-memory warm cache and verify PG restores pending pause.
+    app.state.hitl.reset_warm_cache();
+    assert!(!app.state.hitl.is_warmed());
     assert_eq!(app.state.hitl.is_paused(mid), None);
     assert_eq!(
         app.state
@@ -258,6 +260,7 @@ async fn hitl_lifecycle_token_rejection_and_restart_recovery() {
             .unwrap(),
         Some(approval_id)
     );
+    assert!(app.state.hitl.is_warmed());
     assert_eq!(app.state.hitl.is_paused(mid), Some(approval_id));
 
     // 7. Human takeover succeeds and keeps machine paused.
@@ -296,4 +299,121 @@ async fn hitl_lifecycle_token_rejection_and_restart_recovery() {
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn hitl_warm_cache_loads_once_and_skips_db_on_unpaused_hot_path() {
+    use axum::http::StatusCode;
+    use serde_json::json;
+
+    let app = test_app().await;
+    let paused_vm = create_ready(&app, ALICE, "warm-paused-vm").await;
+    let paused_id: Uuid = paused_vm["id"].as_str().unwrap().parse().unwrap();
+    let unpaused_vm = create_ready(&app, ALICE, "warm-unpaused-vm").await;
+    let unpaused_id: Uuid = unpaused_vm["id"].as_str().unwrap().parse().unwrap();
+
+    // Open two pending approvals on paused_vm so we verify DISTINCT ON picks the newest one.
+    let (s, first) = post(
+        &app,
+        &format!("/api/machines/{paused_id}/hitl/request"),
+        ALICE,
+        json!({ "reason": "first prompt" }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{first}");
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let (s, second) = post(
+        &app,
+        &format!("/api/machines/{paused_id}/hitl/request"),
+        ALICE,
+        json!({ "reason": "second prompt" }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{second}");
+    let newest_approval_id: Uuid = second["id"].as_str().unwrap().parse().unwrap();
+
+    // Create and immediately resolve an approval on unpaused_vm so resolved rows are ignored.
+    let (s, resolved_req) = post(
+        &app,
+        &format!("/api/machines/{unpaused_id}/hitl/request"),
+        ALICE,
+        json!({ "reason": "already handled" }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{resolved_req}");
+    let resolved_id: Uuid = resolved_req["id"].as_str().unwrap().parse().unwrap();
+    let (s, _) = post(
+        &app,
+        &format!("/api/machines/{unpaused_id}/hitl/{resolved_id}/resume"),
+        ALICE,
+        json!({ "approved": true }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+
+    // (a) Fresh HitlManager (simulating controller restart) warms all pending rows on first check.
+    let fresh = HitlManager::default();
+    assert!(!fresh.is_warmed());
+    assert_eq!(fresh.is_paused(paused_id), None);
+
+    // Querying an unpaused machine first still warms the whole pending table in one shot.
+    assert_eq!(
+        fresh
+            .is_paused_checked(&app.state.db, unpaused_id)
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(fresh.is_warmed());
+    assert_eq!(fresh.is_paused(paused_id), Some(newest_approval_id));
+    assert_eq!(fresh.is_paused(unpaused_id), None);
+
+    // (b) Subsequent is_paused_checked calls perform ZERO DB round-trips:
+    // prove it by passing an explicitly closed PgPool.
+    let closed_db = sqlx::postgres::PgPoolOptions::new()
+        .connect_lazy("postgres://testlab:testlab@127.0.0.1:1/never")
+        .unwrap();
+    closed_db.close().await;
+
+    assert_eq!(
+        fresh
+            .is_paused_checked(&closed_db, unpaused_id)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        fresh
+            .is_paused_checked(&closed_db, Uuid::new_v4())
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        fresh
+            .is_paused_checked(&closed_db, paused_id)
+            .await
+            .unwrap(),
+        Some(newest_approval_id)
+    );
+
+    // (c) Resetting the warm cache forces a DB query (which fails against the closed pool)
+    // and recovers cleanly once given the live pool again.
+    fresh.reset_warm_cache();
+    assert!(!fresh.is_warmed());
+    assert!(
+        fresh
+            .is_paused_checked(&closed_db, paused_id)
+            .await
+            .is_err()
+    );
+    assert!(!fresh.is_warmed());
+    assert_eq!(
+        fresh
+            .is_paused_checked(&app.state.db, paused_id)
+            .await
+            .unwrap(),
+        Some(newest_approval_id)
+    );
+    assert!(fresh.is_warmed());
 }

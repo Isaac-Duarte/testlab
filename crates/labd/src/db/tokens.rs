@@ -47,6 +47,7 @@ struct TokenRow {
     token_hash: String,
     scopes: Json<Vec<TokenScope>>,
     machine_prefix: Option<String>,
+    allowed_secret_refs: Option<Vec<String>>,
     created_at: OffsetDateTime,
     expires_at: Option<OffsetDateTime>,
     last_used_at: Option<OffsetDateTime>,
@@ -62,6 +63,7 @@ impl TokenRow {
             token_prefix: self.token_prefix,
             scopes: self.scopes.0,
             machine_prefix: self.machine_prefix,
+            allowed_secret_refs: self.allowed_secret_refs,
             created_at: self.created_at,
             expires_at: self.expires_at,
             last_used_at: self.last_used_at,
@@ -80,14 +82,29 @@ pub async fn create_token(
     machine_prefix: Option<&str>,
     expires_at: Option<OffsetDateTime>,
 ) -> LabResult<(ApiToken, String)> {
+    create_token_with_secret_allowlist(db, user_id, name, scopes, machine_prefix, None, expires_at)
+        .await
+}
+
+/// Insert a new API token with an optional `allowed_secret_refs` allowlist and return
+/// `(metadata, one_time_plaintext_secret)`.
+pub async fn create_token_with_secret_allowlist(
+    db: &Db,
+    user_id: Uuid,
+    name: &str,
+    scopes: &[TokenScope],
+    machine_prefix: Option<&str>,
+    allowed_secret_refs: Option<&[String]>,
+    expires_at: Option<OffsetDateTime>,
+) -> LabResult<(ApiToken, String)> {
     let id = Uuid::new_v4();
     let created = now();
     let (prefix, secret, hash) = generate_token_secret();
 
     sqlx::query(
         "INSERT INTO api_tokens (id, user_id, name, token_prefix, token_hash, scopes,
-                                 machine_prefix, created_at, expires_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                                 machine_prefix, allowed_secret_refs, created_at, expires_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
     )
     .bind(id)
     .bind(user_id)
@@ -96,6 +113,7 @@ pub async fn create_token(
     .bind(&hash)
     .bind(Json(scopes))
     .bind(machine_prefix)
+    .bind(allowed_secret_refs)
     .bind(created)
     .bind(expires_at)
     .execute(db)
@@ -109,6 +127,7 @@ pub async fn create_token(
         token_prefix: prefix,
         scopes: scopes.to_vec(),
         machine_prefix: machine_prefix.map(str::to_owned),
+        allowed_secret_refs: allowed_secret_refs.map(<[String]>::to_vec),
         created_at: created,
         expires_at,
         last_used_at: None,
@@ -140,6 +159,7 @@ pub async fn list_all_tokens(db: &Db) -> LabResult<Vec<(ApiToken, String)>> {
         token_hash: String,
         scopes: Json<Vec<TokenScope>>,
         machine_prefix: Option<String>,
+        allowed_secret_refs: Option<Vec<String>>,
         created_at: OffsetDateTime,
         expires_at: Option<OffsetDateTime>,
         last_used_at: Option<OffsetDateTime>,
@@ -169,6 +189,7 @@ pub async fn list_all_tokens(db: &Db) -> LabResult<Vec<(ApiToken, String)>> {
                 token_hash: r.token_hash,
                 scopes: r.scopes,
                 machine_prefix: r.machine_prefix,
+                allowed_secret_refs: r.allowed_secret_refs,
                 created_at: r.created_at,
                 expires_at: r.expires_at,
                 last_used_at: r.last_used_at,

@@ -198,6 +198,16 @@ fn validate_param_list(
             )
             .on_field(&format!("{pf}.default")));
         }
+        if param.allow_type_secret && param.kind != ParamKind::Secret {
+            return Err(LabError::invalid(
+                format!(
+                    "parameter '{}' only allows 'allow_type_secret' when kind is 'secret'",
+                    param.key
+                ),
+                Some("Set kind = \"secret\" to opt a parameter into keyboard secret injection."),
+            )
+            .on_field(&format!("{pf}.allow_type_secret")));
+        }
 
         let compiled_pattern = match param.pattern.as_deref() {
             Some(pat) => Some(validate_regex(pat, &format!("{pf}.pattern"))?),

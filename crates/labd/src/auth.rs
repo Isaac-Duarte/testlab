@@ -62,6 +62,7 @@ pub struct TokenClaims {
     pub token_prefix: String,
     pub scopes: Vec<TokenScope>,
     pub machine_prefix: Option<String>,
+    pub allowed_secret_refs: Option<Vec<String>>,
 }
 
 /// How the caller authenticated on this request.
@@ -638,6 +639,7 @@ impl ApiTokenAuth {
                 token_prefix: token.token_prefix,
                 scopes: token.scopes,
                 machine_prefix: token.machine_prefix,
+                allowed_secret_refs: token.allowed_secret_refs,
             }),
         }))
     }
@@ -781,6 +783,39 @@ impl CurrentUser {
             AuthMethod::ApiToken(claims) => claims.machine_prefix.as_deref(),
             _ => None,
         }
+    }
+
+    /// Server-enforced `secret_ref` allowlist for Bearer API tokens, if set.
+    pub fn allowed_secret_refs(&self) -> Option<&[String]> {
+        match &self.1 {
+            AuthMethod::ApiToken(claims) => claims.allowed_secret_refs.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Enforce a Bearer API token's `allowed_secret_refs` allowlist before looking up or
+    /// decrypting any vault secret.
+    ///
+    /// - Human sessions and tokens with `allowed_secret_refs == None` pass this check (still
+    ///   subject to manifest `allow_type_secret == true` and machine/OS scope checks).
+    /// - Tokens with `allowed_secret_refs == Some(refs)` may only inject `secret_ref`s listed in
+    ///   `refs` (`Some([])` denies all `type_secret` calls).
+    pub fn check_secret_ref_allowed(&self, secret_ref: &str) -> LabResult<()> {
+        if let AuthMethod::ApiToken(claims) = &self.1
+            && let Some(allowed) = &claims.allowed_secret_refs
+            && !allowed.iter().any(|r| r == secret_ref)
+        {
+            return Err(LabError::forbidden(
+                format!(
+                    "API token '{}' is not permitted to inject secret '{secret_ref}'",
+                    claims.name
+                ),
+                Some(
+                    "Include this secret_ref in the token's allowed_secret_refs allowlist, or use a token permitted to inject it.",
+                ),
+            ));
+        }
+        Ok(())
     }
 
     /// Enforce API token machine prefix and imported-machine refusal on an existing machine.
@@ -1408,6 +1443,7 @@ mod tests {
             token_prefix: "lab_12345678".into(),
             scopes: TokenScope::ALL.to_vec(),
             machine_prefix: None,
+            allowed_secret_refs: None,
         };
         // Hard-blocked even with all scopes.
         for (m, p) in [

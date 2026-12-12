@@ -12,4 +12,11 @@ token_prefix: string, scopes: Array<TokenScope>,
 /**
  * Optional server-enforced machine-name prefix (e.g. `ai-`).
  */
-machine_prefix?: string, created_at: string, expires_at: string | null, last_used_at: string | null, revoked_at: string | null, };
+machine_prefix?: string, 
+/**
+ * Optional server-enforced allowlist of `secret_ref`s (`pack:<slug>/<key>` or
+ * `runbook:<slug>/<key>`) this token may inject via `POST /api/machines/{id}/type-secret`.
+ * `None` permits any secret whose manifest sets `allow_type_secret = true` within
+ * machine/OS scope; `Some([])` denies all `type-secret` calls for this token.
+ */
+allowed_secret_refs?: Array<string>, created_at: string, expires_at: string | null, last_used_at: string | null, revoked_at: string | null, };

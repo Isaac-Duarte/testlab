@@ -237,6 +237,10 @@ api_type! {
         /// Never allowed for `kind = "secret"`.
         #[serde(default)]
         pub member_visible: bool,
+        /// Whether this `kind = "secret"` parameter may be injected into a running guest via
+        /// `POST /api/machines/{id}/type-secret` (deny-by-default: `false`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub allow_type_secret: bool,
         /// Optional default value (forbidden for `kind = "secret"`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(type = "unknown", optional)]

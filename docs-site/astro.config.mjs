@@ -21,7 +21,7 @@ export default defineConfig({
 				{
 					icon: 'github',
 					label: 'GitHub',
-					href: 'https://github.com/testlab-dev/testlab'
+					href: 'https://github.com/Isaac-Duarte/testlab'
 				}
 			],
 			customCss: [

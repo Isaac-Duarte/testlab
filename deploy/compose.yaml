@@ -69,7 +69,7 @@ services:
         max-file: "3"
 
   labd:
-    image: ${TESTLAB_IMAGE:-ghcr.io/testlab-dev/labd:latest}
+    image: ${TESTLAB_IMAGE:-ghcr.io/isaac-duarte/labd:latest}
     build:
       context: ..
       dockerfile: deploy/Dockerfile

@@ -1,8 +1,20 @@
 # Testlab
 
-Self-hosted, vendor-neutral test-machine portal with a **distributed central control plane (`labd`)** and **outbound multi-node compute workers (`lab-node`)**. Teams create Windows, Linux, and macOS VMs from reusable base images, open browser consoles, snapshot/fork/hibernate machines, shape network conditions, and run portable **Software Packs** and **Runbook Scripts** across a fleet of Linux KVM and Apple Silicon macOS Tart hosts.
+[![CI](https://github.com/Isaac-Duarte/testlab/actions/workflows/ci.yml/badge.svg)](https://github.com/Isaac-Duarte/testlab/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+Self-hosted, vendor-neutral test-machine portal with a **distributed central control plane (`labd`)** and **outbound multi-node compute workers (`lab-node`)**. Teams and AI agents create Windows, Linux, and macOS VMs from reusable base images, open browser consoles, snapshot/fork/hibernate machines, shape network conditions, run portable **Software Packs** and **Runbook Scripts**, and drive GUIs via a native **Computer-Use & MCP control plane** across a fleet of Linux KVM and Apple Silicon macOS Tart hosts.
 
 > Architecture: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · Distributed design: [docs/DISTRIBUTED-DESIGN.md](docs/DISTRIBUTED-DESIGN.md) · Deployment guide: [deploy/README.md](deploy/README.md) · User & admin docs: `/docs/` on any Testlab (`docs-site/`)
+
+![Testlab Web Portal — Machines Fleet](web/e2e/screenshots/screenshots.spec.ts/machines-team-desktop-linux.png)
+
+<table>
+  <tr>
+    <td><img src="web/e2e/screenshots/screenshots.spec.ts/wizard-os-desktop-linux.png" alt="New machine provisioning wizard with live RAM and quota estimates" /></td>
+    <td><img src="web/e2e/screenshots/screenshots.spec.ts/admin-nodes-desktop-linux.png" alt="Compute nodes fleet management with KVM and Tart capabilities" /></td>
+  </tr>
+</table>
 
 ![Testlab Distributed Topology](docs/diagrams/distributed-topology.svg)
 
@@ -13,7 +25,8 @@ Self-hosted, vendor-neutral test-machine portal with a **distributed central con
 - **First-class Cloudflare R2 (or `LocalFS` fallback):** Presigned `GET` (with HTTP `Range` resume) and fixed `64 MiB` uniform-part multipart uploads stream multi-GiB golden images, ISOs, archives, and pack artifacts directly between nodes/browsers/`labctl` and R2 (~1–5 GiB controller local disk, zero WAN hairpin, zero egress fees). Air-gapped and single-host LAN deployments can use `LocalFS` with removable-drive mount guards and same-host `ioctl_ficlone` reflinks.
 - **Self-contained HTTPS & authentication:** Bundled **Caddy** automatic Let's Encrypt TLS on ports 80/443, invite-only **local auth** (one-time admin bootstrap, single-use invite links, Argon2id passwords, optional RFC 6238 TOTP 2FA with recovery codes, DB-revocable sessions), generic **OIDC + PKCE**, and optional **Cloudflare Tunnel / Access** (`--profile cloudflared`).
 - **Generic Software Packs & Runbooks:** Author vendor-neutral packs and standalone runbooks in the Admin UI (including one-click `.pack.toml` / `.runbook.toml` import/export) or via `packs_dir` GitOps. Secrets stay AEAD-sealed in `SecretBox`, parameters are delivered via ephemeral `0700`/`0600` guest directories (never CLI args), health checks support two-tier structured JSON, and a 3-layer hybrid log collector produces UTF-8/UTF-16LE scrubbed zip bundles. See [`docs/examples/endpoint-agent.pack.toml`](docs/examples/endpoint-agent.pack.toml).
-- **Browser consoles & automation:** Central `guacd` sharing `labd`'s container loopback (`network_mode: service:labd`, zero host networking) over zero-SSRF lazy `TcpBridge` relays, with live read-only **Watch** and `.guac` session recordings. Full **`labctl`** CLI and **58 MCP tools** (Streamable HTTP `/mcp` and stdio `labctl mcp`) behind scoped Bearer tokens (`lab:read`, `lab:vm`, `lab:packs`, `lab:guest`) and optional server-enforced `machine_prefix` isolation.
+- **Computer-Use control plane & native MCP:** Pure-Rust RFB/VNC client (`lab-rfb`) with visual-settle framebuffer diffing, accessibility-tree epoch indexing (`target_ref`), human-in-the-loop (HITL) pause/handoff gates, secret typing without log leakage, and background `.guac` trajectory recording ([ADR-0009](docs/adr/0009-computer-use-control-plane.md)). Exposed via **`labctl`** and **58 MCP tools** (Streamable HTTP `/mcp` and stdio `labctl mcp`) behind scoped Bearer tokens (`lab:read`, `lab:vm`, `lab:packs`, `lab:guest`) and optional server-enforced `machine_prefix` isolation.
+- **Zero-SSRF browser consoles:** Central `guacd` sharing `labd`'s container loopback (`network_mode: service:labd`, zero host networking) over lazy `TcpBridge` relays where workers verify `DomainClass::Ours` and resolve local graphics ports directly from the hypervisor, with live read-only **Watch** and `.guac` session recordings.
 
 ![Generic Software Packs & Runbooks Lifecycle](docs/diagrams/software-packs-lifecycle.svg)
 
@@ -22,7 +35,7 @@ Self-hosted, vendor-neutral test-machine portal with a **distributed central con
 ### 1. Start the central control plane
 
 ```sh
-git clone https://github.com/testlab-dev/testlab.git && cd testlab
+git clone https://github.com/Isaac-Duarte/testlab.git && cd testlab
 
 # Configure domain, PostgreSQL password, and optional Cloudflare R2 credentials
 cp deploy/.env.example deploy/.env && chmod 600 deploy/.env

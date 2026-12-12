@@ -20,8 +20,8 @@ set -Eeuo pipefail
 # Pinned official HTTPS release origin and Minisign Ed25519 release signing public key.
 # Must match `OFFICIAL_RELEASE_ORIGIN` and `EMBEDDED_RELEASE_PUBLIC_KEY` in
 # `crates/lab-node-bin/src/upgrade.rs`.
-readonly RELEASE_ORIGIN="https://github.com/testlab-dev/testlab/releases/download"
-readonly LATEST_API_URL="https://api.github.com/repos/testlab-dev/testlab/releases/latest"
+readonly RELEASE_ORIGIN="https://github.com/Isaac-Duarte/testlab/releases/download"
+readonly LATEST_API_URL="https://api.github.com/repos/Isaac-Duarte/testlab/releases/latest"
 readonly RELEASE_PUBLIC_KEY="RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3"
 
 usage() {

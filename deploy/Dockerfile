@@ -64,7 +64,7 @@ FROM debian:bookworm-slim AS runtime
 
 LABEL org.opencontainers.image.title="testlab-labd" \
       org.opencontainers.image.description="Testlab central control plane (pure controller: API, MCP, embedded web UI & docs)" \
-      org.opencontainers.image.source="https://github.com/testlab-dev/testlab"
+      org.opencontainers.image.source="https://github.com/Isaac-Duarte/testlab"
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \

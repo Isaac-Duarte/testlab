@@ -12,7 +12,7 @@ Testlab separates reusable **Software Packs** (blueprints with zero secrets) fro
 
 For read-only discovery from scripts or automation tokens (`lab:read` or `lab:packs`), run `labctl pack list` (returns sanitized metadata without secrets).
 
-See [`docs/examples/endpoint-agent.pack.toml`](https://github.com/testlab-dev/testlab/blob/main/docs/examples/endpoint-agent.pack.toml) for a complete `schema_version = 1` reference pack covering Windows MSI, Linux shell + `pre_image_generalize`, macOS `.pkg`, structured health checks, native log collectors, guided checklists, and Day-2 actions.
+See [`docs/examples/endpoint-agent.pack.toml`](https://github.com/Isaac-Duarte/testlab/blob/main/docs/examples/endpoint-agent.pack.toml) for a complete `schema_version = 1` reference pack covering Windows MSI, Linux shell + `pre_image_generalize`, macOS `.pkg`, structured health checks, native log collectors, guided checklists, and Day-2 actions.
 
 ## Pack Profiles & sealed secrets
 

@@ -29,7 +29,7 @@ use crate::config::write_atomic_file;
 
 /// Pinned official HTTPS release download origin for `lab-node upgrade`.
 pub const OFFICIAL_RELEASE_ORIGIN: &str =
-    "https://github.com/testlab-dev/testlab/releases/download";
+    "https://github.com/Isaac-Duarte/testlab/releases/download";
 
 /// Allowlisted HTTPS hosts that `lab-node upgrade` may follow via `302` redirects when fetching
 /// release binaries and `.minisig` files from GitHub Releases.
@@ -695,7 +695,7 @@ mod tests {
             .collect();
 
         for ok in [
-            "https://github.com/testlab-dev/testlab/releases/download/v1.0.0/bin",
+            "https://github.com/Isaac-Duarte/testlab/releases/download/v1.0.0/bin",
             "https://objects.githubusercontent.com/github-production-release-asset/123",
             "https://release-assets.githubusercontent.com/github-production-release-asset/456",
         ] {

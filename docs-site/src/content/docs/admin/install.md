@@ -13,7 +13,7 @@ Testlab separates the **central control plane (`labd`)** from **compute worker n
 
 | Service | Image | Role |
 | --- | --- | --- |
-| `labd` | `ghcr.io/testlab-dev/labd:latest` | Pure controller (reads `/run/secrets/labd_key`, plus `/run/secrets/labd_artifacts_secret_access_key` via `deploy/compose.r2.yaml` when R2 is enabled, binds `127.0.0.1:7610`) |
+| `labd` | `ghcr.io/isaac-duarte/labd:latest` | Pure controller (reads `/run/secrets/labd_key`, plus `/run/secrets/labd_artifacts_secret_access_key` via `deploy/compose.r2.yaml` when R2 is enabled, binds `127.0.0.1:7610`) |
 | `postgres` | `postgres:17-alpine` | Primary PostgreSQL 17 database (`postgres_data` volume) |
 | `guacd` | `guacamole/guacd:1.6.0` | Browser console proxy using `network_mode: service:labd` (zero host networking) |
 | `caddy` | `caddy:2-alpine` | Automatic Let's Encrypt HTTPS on ports `80`/`443` (`deploy/labd.Caddyfile`) |
@@ -22,7 +22,7 @@ Testlab separates the **central control plane (`labd`)** from **compute worker n
 ### 1. Configure environment and encryption key
 
 ```sh
-git clone https://github.com/testlab-dev/testlab.git && cd testlab
+git clone https://github.com/Isaac-Duarte/testlab.git && cd testlab
 cp deploy/.env.example deploy/.env && chmod 600 deploy/.env
 $EDITOR deploy/.env   # set TESTLAB_DOMAIN, POSTGRES_PASSWORD, and optional R2 settings
 

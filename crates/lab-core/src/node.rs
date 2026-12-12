@@ -186,7 +186,9 @@ api_type! {
         #[ts(as = "Option<Vec<String>>", optional)]
         pub labels: Vec<String>,
     }
+}
 
+api_type_no_debug! {
     /// Response of `POST /api/node/join` with the newly minted persistent node credential.
     #[derive(Eq)]
     pub struct NodeJoinResponse {
@@ -199,7 +201,20 @@ api_type! {
         /// Required node wire protocol version.
         pub protocol_version: u32,
     }
+}
 
+impl fmt::Debug for NodeJoinResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NodeJoinResponse")
+            .field("node_id", &self.node_id)
+            .field("node_token", &"[REDACTED]")
+            .field("ws_url", &self.ws_url)
+            .field("protocol_version", &self.protocol_version)
+            .finish()
+    }
+}
+
+api_type! {
     /// `POST /api/nodes/join-tokens` (admin human session only): mint a single-use node enrollment token.
     #[derive(Default, Eq)]
     #[serde(deny_unknown_fields)]
@@ -250,7 +265,9 @@ api_type! {
         #[ts(optional)]
         pub used_by_node_id: Option<String>,
     }
+}
 
+api_type_no_debug! {
     /// 201 response of `POST /api/nodes/join-tokens`: metadata plus the one-time plaintext secret.
     #[derive(Eq)]
     pub struct CreateJoinTokenResponse {
@@ -258,7 +275,18 @@ api_type! {
         /// Plaintext join token (`labjoin_<8hex>_<secret>`), shown once.
         pub secret: String,
     }
+}
 
+impl fmt::Debug for CreateJoinTokenResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CreateJoinTokenResponse")
+            .field("token", &self.token)
+            .field("secret", &"[REDACTED]")
+            .finish()
+    }
+}
+
+api_type! {
     /// `PATCH /api/nodes/{id}` (admin human session only); omitted fields are unchanged.
     #[derive(Default, Eq)]
     #[serde(deny_unknown_fields)]
@@ -435,7 +463,9 @@ api_type! {
         /// 1-based multipart part numbers (`1..=10000`).
         pub part_numbers: Vec<u32>,
     }
+}
 
+api_type_no_debug! {
     /// One presigned multipart `UploadPart` URL returned by [`SignPartsResponse`].
     #[derive(Eq)]
     pub struct SignedPartUrl {
@@ -446,7 +476,19 @@ api_type! {
         #[serde(with = "time::serde::rfc3339")]
         pub expires_at: OffsetDateTime,
     }
+}
 
+impl fmt::Debug for SignedPartUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SignedPartUrl")
+            .field("part_number", &self.part_number)
+            .field("url", &"[REDACTED]")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+api_type! {
     /// Response of `POST .../uploads/{upload_id}/parts`.
     #[derive(Eq)]
     pub struct SignPartsResponse {

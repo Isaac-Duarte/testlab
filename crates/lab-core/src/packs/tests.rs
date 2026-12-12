@@ -684,3 +684,293 @@ script = "echo ok"
     let err = cyc3.validate().unwrap_err();
     assert!(err.to_string().contains("cyclic"), "unexpected err: {err}");
 }
+
+#[test]
+fn validate_bound_params_rejects_empty_and_null_for_non_string_kinds() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let defs = vec![
+        ParamDef {
+            key: "port".into(),
+            label: "Port".into(),
+            kind: ParamKind::Int,
+            required: false,
+            scrub: false,
+            member_visible: true,
+            allow_type_secret: false,
+            default: Some(serde_json::json!(443)),
+            values: vec![],
+            pattern: None,
+            os_only: vec![],
+            requires_param: None,
+            help_md: None,
+        },
+        ParamDef {
+            key: "enabled".into(),
+            label: "Enabled".into(),
+            kind: ParamKind::Bool,
+            required: false,
+            scrub: false,
+            member_visible: true,
+            allow_type_secret: false,
+            default: Some(serde_json::json!(true)),
+            values: vec![],
+            pattern: None,
+            os_only: vec![],
+            requires_param: None,
+            help_md: None,
+        },
+        ParamDef {
+            key: "mode".into(),
+            label: "Mode".into(),
+            kind: ParamKind::Enum,
+            required: false,
+            scrub: false,
+            member_visible: true,
+            allow_type_secret: false,
+            default: Some(serde_json::json!("fast")),
+            values: vec!["fast".into(), "safe".into()],
+            pattern: None,
+            os_only: vec![],
+            requires_param: None,
+            help_md: None,
+        },
+    ];
+
+    for (key, bad_val) in [
+        ("port", serde_json::json!("")),
+        ("port", serde_json::Value::Null),
+        ("enabled", serde_json::json!("")),
+        ("enabled", serde_json::Value::Null),
+        ("mode", serde_json::json!("")),
+        ("mode", serde_json::Value::Null),
+    ] {
+        let mut params = BTreeMap::new();
+        params.insert(key.to_owned(), bad_val.clone());
+        let err = validate_bound_params(
+            &defs,
+            &params,
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            None,
+            false,
+        )
+        .expect_err(&format!("expected {key}={bad_val} to be rejected"));
+        assert_eq!(err.field(), Some(format!("params.{key}").as_str()));
+    }
+}
+
+#[test]
+fn artifact_urls_reject_http_bare_https_and_control_chars() {
+    let base_toml = r#"
+schema_version = 1
+slug = "url-test"
+name = "URL Test"
+
+[os.linux]
+mode = "automatic"
+shell = "sh"
+
+[os.linux.artifact]
+default_source = "download"
+default_url = "https://downloads.example.com/pkg.tar.gz"
+
+[os.linux.install]
+script = "echo ok"
+"#;
+    let base = PackManifest::from_toml(base_toml).unwrap();
+    base.validate().unwrap();
+
+    for bad_url in [
+        "http://downloads.example.com/pkg.tar.gz",
+        "https://",
+        "https:///pkg.tar.gz",
+        "https://:443/pkg.tar.gz",
+        "https://user@example.com/pkg.tar.gz",
+        "https://example.com/a\r\nb",
+        "https://example.com/a b",
+    ] {
+        let mut m = base.clone();
+        m.os.linux
+            .as_mut()
+            .unwrap()
+            .artifact
+            .as_mut()
+            .unwrap()
+            .default_url = Some(bad_url.to_owned());
+        assert!(
+            m.validate().is_err(),
+            "expected default_url {bad_url:?} to be rejected"
+        );
+
+        let ov = PackOsOverrides {
+            linux: Some(PackOsOverride {
+                download_url: Some(bad_url.to_owned()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(
+            validate_os_overrides(&ov).is_err(),
+            "expected download_url {bad_url:?} to be rejected"
+        );
+    }
+}
+
+#[test]
+fn validate_logs_enforces_upper_bounds_and_macos_last_window() {
+    let base_mac = r#"
+schema_version = 1
+slug = "mac-log-test"
+name = "Mac Log Test"
+
+[os.mac_os]
+mode = "automatic"
+shell = "sh"
+
+[os.mac_os.install]
+script = "echo ok"
+
+[os.mac_os.logs.native.macos_unified_log]
+predicate = 'subsystem == "com.example.app"'
+last = "24h"
+max_bytes = 1048576
+"#;
+    let ok = PackManifest::from_toml(base_mac).unwrap();
+    ok.validate().unwrap();
+
+    for bad_last in ["--style", "24h --debug", "0h", "24w", "h", ""] {
+        let mut m = ok.clone();
+        m.os.mac_os
+            .as_mut()
+            .unwrap()
+            .logs
+            .as_mut()
+            .unwrap()
+            .native
+            .as_mut()
+            .unwrap()
+            .macos_unified_log
+            .as_mut()
+            .unwrap()
+            .last = bad_last.to_owned();
+        assert!(
+            m.validate().is_err(),
+            "expected macos last {bad_last:?} to be rejected"
+        );
+    }
+
+    let mut huge_bytes = ok;
+    huge_bytes
+        .os
+        .mac_os
+        .as_mut()
+        .unwrap()
+        .logs
+        .as_mut()
+        .unwrap()
+        .native
+        .as_mut()
+        .unwrap()
+        .macos_unified_log
+        .as_mut()
+        .unwrap()
+        .max_bytes = u64::MAX;
+    assert!(huge_bytes.validate().is_err());
+
+    let empty_win = r#"
+schema_version = 1
+slug = "win-log-test"
+name = "Win Log Test"
+
+[os.windows]
+mode = "automatic"
+shell = "powershell"
+
+[os.windows.install]
+script = "Write-Host ok"
+
+[os.windows.logs.native.windows_event_log]
+max_events_per_source = 500
+"#;
+    assert!(
+        PackManifest::from_toml(empty_win)
+            .unwrap()
+            .validate()
+            .is_err()
+    );
+}
+
+#[test]
+fn pack_and_runbook_secret_dtos_redact_in_debug() {
+    use std::collections::BTreeMap;
+    use uuid::Uuid;
+
+    let secret = "PACK_SECRET_SENTINEL_12345";
+    let mut secrets = BTreeMap::new();
+    secrets.insert("api_key".into(), secret.into());
+
+    let runbook_manifest = RunbookManifest::from_toml(
+        r#"
+schema_version = 1
+slug = "rb-debug"
+name = "RB Debug"
+
+[os.linux]
+shell = "sh"
+script = "echo ok"
+"#,
+    )
+    .unwrap();
+
+    let samples = [
+        format!(
+            "{:?}",
+            CreatePackProfileRequest {
+                pack_id: Uuid::nil(),
+                name: "prod".into(),
+                params: BTreeMap::new(),
+                secrets: secrets.clone(),
+                help_overrides: BTreeMap::new(),
+                os_overrides: PackOsOverrides::default(),
+            }
+        ),
+        format!(
+            "{:?}",
+            UpdatePackProfileRequest {
+                secrets: Some(secrets.clone()),
+                ..Default::default()
+            }
+        ),
+        format!(
+            "{:?}",
+            RevealPackSecretResponse {
+                param_key: "api_key".into(),
+                value: secret.into(),
+            }
+        ),
+        format!(
+            "{:?}",
+            CreateRunbookRequest {
+                manifest: runbook_manifest.clone(),
+                secrets: secrets.clone(),
+            }
+        ),
+        format!(
+            "{:?}",
+            UpdateRunbookRequest {
+                manifest: Some(runbook_manifest),
+                secrets: Some(secrets),
+                clear_secrets: vec![],
+            }
+        ),
+    ];
+
+    for (idx, dbg) in samples.iter().enumerate() {
+        assert!(!dbg.contains(secret), "sample #{idx} leaked secret: {dbg}");
+        assert!(
+            dbg.contains("[REDACTED]"),
+            "sample #{idx} missing [REDACTED]: {dbg}"
+        );
+    }
+}

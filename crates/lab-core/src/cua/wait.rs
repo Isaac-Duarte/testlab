@@ -1,5 +1,7 @@
 //! Condition-waiting contracts (`POST /api/machines/{id}/wait-for`).
 
+use crate::{LabError, LabResult};
+
 use super::act::{SettleOptions, SettleReport};
 
 api_type! {
@@ -82,9 +84,126 @@ api_type! {
     }
 }
 
+impl GuestWaitCondition {
+    /// Validate wait condition parameters (finite `0.0..=1.0` `ScreenChange.threshold`,
+    /// valid `ScreenSettle` options, non-zero TCP port, and non-empty filters).
+    pub fn validate(&self) -> LabResult<()> {
+        match self {
+            Self::ScreenChange { threshold: Some(t) }
+                if !t.is_finite() || !(0.0..=1.0).contains(t) =>
+            {
+                Err(LabError::invalid(
+                    format!(
+                        "Invalid screen_change threshold {t}: must be a finite number in 0.0..=1.0"
+                    ),
+                    Some("Pass a threshold between 0.0 and 1.0 (e.g. 0.01)."),
+                )
+                .on_field("condition.threshold"))
+            }
+            Self::ScreenSettle { settle: Some(opts) } => opts.validate(),
+            Self::UiElement {
+                name,
+                control_type,
+                window,
+            } => {
+                let has_filter = [name, control_type, window]
+                    .iter()
+                    .any(|v| v.as_deref().is_some_and(|s| !s.trim().is_empty()));
+                if !has_filter {
+                    return Err(LabError::invalid(
+                        "ui_element wait condition requires at least one of name, control_type, or window",
+                        None,
+                    )
+                    .on_field("condition"));
+                }
+                Ok(())
+            }
+            Self::Window { title } if title.trim().is_empty() => {
+                Err(LabError::invalid("window title must not be empty", None)
+                    .on_field("condition.title"))
+            }
+            Self::Port { port: 0, .. } => {
+                Err(LabError::invalid("port must be between 1 and 65535", None)
+                    .on_field("condition.port"))
+            }
+            Self::Process { name } if name.trim().is_empty() => {
+                Err(LabError::invalid("process name must not be empty", None)
+                    .on_field("condition.name"))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+impl GuestWaitForRequest {
+    /// Validate this wait request's condition and polling parameters.
+    pub fn validate(&self) -> LabResult<()> {
+        self.condition.validate()?;
+        if self.poll_ms == Some(0) {
+            return Err(LabError::invalid("poll_ms must be at least 1", None).on_field("poll_ms"));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guest_wait_condition_validates_screen_change_threshold_and_filters() {
+        assert!(
+            GuestWaitCondition::ScreenChange {
+                threshold: Some(0.05)
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            GuestWaitCondition::ScreenChange { threshold: None }
+                .validate()
+                .is_ok()
+        );
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.01, 1.01] {
+            let err = GuestWaitCondition::ScreenChange {
+                threshold: Some(bad),
+            }
+            .validate()
+            .expect_err(&format!("expected threshold {bad} to fail"));
+            assert_eq!(err.field(), Some("condition.threshold"));
+        }
+        assert!(
+            GuestWaitCondition::Port {
+                port: 0,
+                host: None
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            GuestWaitCondition::Window {
+                title: "   ".into()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            GuestWaitCondition::Process {
+                name: String::new()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            GuestWaitCondition::UiElement {
+                name: None,
+                control_type: None,
+                window: None,
+            }
+            .validate()
+            .is_err()
+        );
+    }
 
     #[test]
     fn guest_wait_conditions_serde_round_trip() {

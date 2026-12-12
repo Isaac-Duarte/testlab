@@ -259,14 +259,17 @@ pub async fn wait_for_visual_settle_from(
 
     let mut prev = client.capture_rgb_frame().await?;
     let mut prev_captured_at = Instant::now();
-    let first_post_grace = if baseline.is_none() {
+    let first_post_grace = if baseline.is_none() && !stable_req.is_zero() {
         Some(prev.clone())
     } else {
         None
     };
 
     let mut settled = stable_req.is_zero();
-    let mut stable_since: Option<Instant> = None;
+    // Anchor frame & timestamp at the start of the current stability window so slow-drifting
+    // animations (progress bars, fades) cannot falsely settle when adjacent-frame diffs stay
+    // below `threshold` while cumulative drift exceeds `threshold`.
+    let mut stable_anchor: Option<(RgbFrame, Instant)> = None;
 
     while !settled {
         let elapsed = started.elapsed();
@@ -277,28 +280,52 @@ pub async fn wait_for_visual_settle_from(
         if !sleep_for.is_zero() {
             tokio::time::sleep(sleep_for).await;
         }
+        if started.elapsed() >= timeout {
+            break;
+        }
 
         let curr = client.capture_rgb_frame().await?;
         let now = Instant::now();
         let step_diff = diff_frames(&prev, &curr, DEFAULT_PIXEL_DELTA_THRESHOLD);
 
         if step_diff.changed_ratio <= threshold {
-            let since = *stable_since.get_or_insert(prev_captured_at);
-            if now.saturating_duration_since(since) >= stable_req {
-                prev = curr;
-                settled = true;
-                break;
+            if let Some((anchor, since)) = &stable_anchor {
+                let anchor_diff = diff_frames(anchor, &curr, DEFAULT_PIXEL_DELTA_THRESHOLD);
+                if anchor_diff.changed_ratio <= threshold {
+                    if now.saturating_duration_since(*since) >= stable_req {
+                        prev = curr;
+                        settled = true;
+                        break;
+                    }
+                } else {
+                    // Cumulative drift exceeded threshold: restart stability window from `curr`.
+                    stable_anchor = Some((curr.clone(), now));
+                }
+            } else {
+                if now.saturating_duration_since(prev_captured_at) >= stable_req {
+                    prev = curr;
+                    settled = true;
+                    break;
+                }
+                stable_anchor = Some((prev.clone(), prev_captured_at));
             }
         } else {
-            stable_since = None;
+            stable_anchor = None;
         }
 
         prev = curr;
         prev_captured_at = now;
     }
 
-    let reference = baseline.or(first_post_grace.as_ref()).unwrap_or(&prev);
-    let total_diff = diff_frames(reference, &prev, DEFAULT_PIXEL_DELTA_THRESHOLD);
+    let total_diff = if let Some(reference) = baseline.or(first_post_grace.as_ref()) {
+        diff_frames(reference, &prev, DEFAULT_PIXEL_DELTA_THRESHOLD)
+    } else {
+        FrameDiff {
+            changed_ratio: 0.0,
+            changed_pixels: 0,
+            changed_bbox: None,
+        }
+    };
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     Ok((
@@ -654,5 +681,35 @@ mod tests {
                 "expected static frame to settle when threshold is {bad_threshold}: {report:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn wait_for_visual_settle_rejects_slow_boiling_frog_drift() {
+        // 100x10 = 1000 pixels. Each frame advances a progress bar by 1 pixel (0.001 < 0.0025),
+        // so adjacent frames always look "stable", but cumulative drift across 3+ frames exceeds
+        // threshold (0.003 > 0.0025) and MUST NOT falsely report `settled == true`.
+        let mut seq = Vec::new();
+        let mut frame = solid_frame(100, 10, [0, 0, 0]);
+        for i in 0..40u32 {
+            set_pixel(&mut frame, i % 100, (i / 100) % 10, [255, 255, 255]);
+            seq.push(frame.clone());
+        }
+
+        let (addr, _) = spawn_frame_sequence_rfb(seq).await;
+        let mut client = RfbClient::connect_loopback(addr, None, Duration::from_secs(5))
+            .await
+            .unwrap();
+        let opts = SettleOptions {
+            grace_ms: Some(5),
+            poll_ms: Some(15),
+            stable_ms: Some(60),
+            timeout_ms: Some(150),
+            threshold: Some(0.0025),
+        };
+        let (_frame, report) = wait_for_visual_settle(&mut client, &opts).await.unwrap();
+        assert!(
+            !report.settled,
+            "slow cumulative drift must not falsely settle: {report:?}"
+        );
     }
 }

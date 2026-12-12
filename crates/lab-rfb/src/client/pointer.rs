@@ -8,6 +8,12 @@ use lab_core::{MouseButton, MouseInputEvent, MouseStep};
 use super::{MSG_POINTER_EVENT, RfbClient};
 use crate::{RfbError, RfbMouseAction, RfbPointerState, button_mask};
 
+/// Maximum scroll wheel ticks accepted per axis in a single [`RfbMouseAction::Scroll`].
+pub(super) const MAX_SCROLL_TICKS: u32 = 1_000;
+
+/// Maximum interpolation steps accepted in a single [`RfbMouseAction::Drag`].
+pub(super) const MAX_DRAG_STEPS: u32 = 1_000;
+
 impl RfbClient {
     /// Send a single raw RFB `PointerEvent` (type 5) with `(x, y)` clamped to the framebuffer.
     pub async fn send_pointer_event(
@@ -130,10 +136,17 @@ impl RfbClient {
                 step_delay,
                 release_dwell,
             } => {
+                if steps > MAX_DRAG_STEPS {
+                    return Err(RfbError::InvalidInput(format!(
+                        "drag steps {steps} exceeds maximum {MAX_DRAG_STEPS}"
+                    )));
+                }
                 let (sx, sy) = self.clamp_coords(from_x, from_y);
                 let (ex, ey) = self.clamp_coords(to_x, to_y);
                 let base_mask = self.pointer_state.button_mask;
-                let drag_mask = base_mask | button.mask();
+                let btn_bit = button.mask();
+                let release_mask = base_mask & !btn_bit;
+                let drag_mask = release_mask | btn_bit;
                 let steps = steps.max(1);
 
                 // Move to start, press button, dwell before dragging.
@@ -150,7 +163,7 @@ impl RfbClient {
                     if let Err(err) = self.send_pointer_event(drag_mask, ix, iy).await {
                         let _ = self
                             .send_pointer_event(
-                                base_mask,
+                                release_mask,
                                 self.pointer_state.x,
                                 self.pointer_state.y,
                             )
@@ -165,7 +178,7 @@ impl RfbClient {
                 if !release_dwell.is_zero() {
                     tokio::time::sleep(release_dwell).await;
                 }
-                self.send_pointer_event(base_mask, ex, ey).await
+                self.send_pointer_event(release_mask, ex, ey).await
             }
             RfbMouseAction::Scroll {
                 x,
@@ -174,26 +187,34 @@ impl RfbClient {
                 delta_x,
                 step_delay,
             } => {
+                let y_ticks = delta_y.unsigned_abs();
+                let x_ticks = delta_x.unsigned_abs();
+                if y_ticks > MAX_SCROLL_TICKS || x_ticks > MAX_SCROLL_TICKS {
+                    return Err(RfbError::InvalidInput(format!(
+                        "scroll ticks ({delta_x}, {delta_y}) exceeds maximum ±{MAX_SCROLL_TICKS}"
+                    )));
+                }
                 let (cx, cy) = self.clamp_coords(x, y);
                 let base_mask = self.pointer_state.button_mask;
                 self.send_pointer_event(base_mask, cx, cy).await?;
 
-                if delta_y != 0 {
+                if y_ticks != 0 {
                     let bit = if delta_y > 0 {
                         button_mask::WHEEL_UP
                     } else {
                         button_mask::WHEEL_DOWN
                     };
-                    self.scroll_ticks(cx, cy, base_mask, bit, delta_y.unsigned_abs(), step_delay)
+                    self.scroll_ticks(cx, cy, base_mask, bit, y_ticks, step_delay)
                         .await?;
                 }
-                if delta_x != 0 {
+                if x_ticks != 0 {
                     let bit = if delta_x > 0 {
                         button_mask::WHEEL_RIGHT
                     } else {
                         button_mask::WHEEL_LEFT
                     };
-                    self.scroll_ticks(cx, cy, base_mask, bit, delta_x.unsigned_abs(), step_delay)
+                    let cur_mask = self.pointer_state.button_mask;
+                    self.scroll_ticks(cx, cy, cur_mask, bit, x_ticks, step_delay)
                         .await?;
                 }
                 Ok(())
@@ -210,12 +231,14 @@ impl RfbClient {
     ) -> Result<(), RfbError> {
         let (cx, cy) = self.clamp_coords(x, y);
         let base_mask = self.pointer_state.button_mask;
-        self.send_pointer_event(base_mask, cx, cy).await?;
-        self.send_pointer_event(base_mask | btn_bit, cx, cy).await?;
+        let release_mask = base_mask & !btn_bit;
+        self.send_pointer_event(release_mask, cx, cy).await?;
+        self.send_pointer_event(release_mask | btn_bit, cx, cy)
+            .await?;
         if !hold.is_zero() {
             tokio::time::sleep(hold).await;
         }
-        self.send_pointer_event(base_mask, cx, cy).await
+        self.send_pointer_event(release_mask, cx, cy).await
     }
 
     async fn scroll_ticks(
@@ -227,15 +250,19 @@ impl RfbClient {
         ticks: u32,
         step_delay: Duration,
     ) -> Result<(), RfbError> {
+        let release_mask = base_mask & !wheel_bit;
+        if release_mask != base_mask {
+            self.send_pointer_event(release_mask, cx, cy).await?;
+        }
         for i in 0..ticks {
             let mut batch = [0u8; 12];
-            batch[0..6].copy_from_slice(&encode_pointer_event(base_mask | wheel_bit, cx, cy));
-            batch[6..12].copy_from_slice(&encode_pointer_event(base_mask, cx, cy));
+            batch[0..6].copy_from_slice(&encode_pointer_event(release_mask | wheel_bit, cx, cy));
+            batch[6..12].copy_from_slice(&encode_pointer_event(release_mask, cx, cy));
             self.write_and_flush(&batch).await?;
             self.pointer_state = RfbPointerState {
                 x: cx,
                 y: cy,
-                button_mask: base_mask,
+                button_mask: release_mask,
             };
             if i + 1 < ticks && !step_delay.is_zero() {
                 tokio::time::sleep(step_delay).await;
@@ -244,7 +271,7 @@ impl RfbClient {
         Ok(())
     }
 
-    fn clamp_coords(&self, x: u32, y: u32) -> (u16, u16) {
+    pub(super) fn clamp_coords(&self, x: u32, y: u32) -> (u16, u16) {
         let max_x = u32::from(self.width.saturating_sub(1));
         let max_y = u32::from(self.height.saturating_sub(1));
         (x.min(max_x) as u16, y.min(max_y) as u16)
@@ -299,6 +326,9 @@ pub const fn tablet_to_pixel(coord: u32, fb_dim: u16) -> u16 {
 }
 
 fn interpolate_u16(start: u16, end: u16, step: u32, total_steps: u32) -> u16 {
+    if total_steps == 0 {
+        return end;
+    }
     let s = i64::from(start);
     let e = i64::from(end);
     let val = s + (e - s) * i64::from(step) / i64::from(total_steps);

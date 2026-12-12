@@ -213,19 +213,25 @@ pub fn ascii_char_to_key(ch: char) -> Option<(bool, u32)> {
 /// Uppercase letters and shifted symbols emit `[KEY_LEFTSHIFT, keycode]`. Rejects non-ASCII or
 /// unsupported control characters with [`LabError::Invalid`].
 pub fn text_to_keycodes(text: &str) -> LabResult<Vec<Vec<u32>>> {
-    let mut out = Vec::with_capacity(text.len());
+    // Validate all characters before reserving `Vec::with_capacity(text.len())` so a large
+    // invalid string cannot trigger a multi-megabyte up-front allocation before failing.
     for ch in text.chars() {
-        let Some((shift, kc)) = ascii_char_to_key(ch) else {
+        if ascii_char_to_key(ch).is_none() {
             return Err(LabError::invalid(
                 format!("Unsupported character U+{:04X} in text", ch as u32),
                 Some("Only printable US-ASCII characters, tabs, and newlines are supported."),
             )
             .on_field("text"));
-        };
-        if shift {
-            out.push(vec![code::LEFTSHIFT, kc]);
-        } else {
-            out.push(vec![kc]);
+        }
+    }
+    let mut out = Vec::with_capacity(text.len());
+    for ch in text.chars() {
+        if let Some((shift, kc)) = ascii_char_to_key(ch) {
+            if shift {
+                out.push(vec![code::LEFTSHIFT, kc]);
+            } else {
+                out.push(vec![kc]);
+            }
         }
     }
     Ok(out)

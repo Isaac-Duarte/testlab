@@ -10,12 +10,12 @@
 //!   `max_bytes` or ends abruptly remains syntactically valid.
 //! - Buffered data is flushed both on explicit [`GuacRecorder::finish`] and on [`Drop`].
 //! - Non-display / sensitive instructions (`nop`, `disconnect`, `ready`, `clipboard`, `file`,
-//!   `pipe`, `argv`, their follow-up `blob`/`ack`/`end` stream packets, and internal empty-opcode
-//!   tunnel pings) are excluded.
+//!   `pipe`, `argv`, `body`, `filesystem`, `required`, `log`, their follow-up `blob`/`ack`/`end`
+//!   stream packets, and internal empty-opcode tunnel pings) are excluded.
 
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
-use std::io::{BufWriter, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -67,20 +67,43 @@ pub struct RecordingOutcome {
 ///
 /// Excludes tunnel-internal instructions (`""`), handshake (`ready`), keepalives (`nop`),
 /// `disconnect` (which would stop `Guacamole.SessionRecording`'s internal playback client),
-/// and sensitive/non-visual stream openers (`clipboard`, `file`, `pipe`, `argv`). Follow-up
-/// `blob`/`ack`/`end` packets belonging to those streams are also suppressed by
-/// [`GuacRecorder`].
+/// and sensitive/non-visual instructions (`clipboard`, `file`, `pipe`, `argv`, `body`,
+/// `filesystem`, `required`, `log`). Follow-up `blob`/`ack`/`end` packets belonging to
+/// suppressed streams are also dropped by [`GuacRecorder`].
 pub fn should_record_instruction(opcode: &str) -> bool {
     !matches!(
         opcode,
-        "" | "ready" | "nop" | "disconnect" | "clipboard" | "file" | "pipe" | "argv"
+        "" | "ready"
+            | "nop"
+            | "disconnect"
+            | "clipboard"
+            | "file"
+            | "pipe"
+            | "argv"
+            | "body"
+            | "filesystem"
+            | "required"
+            | "log"
     )
 }
 
-/// Whether `opcode` opens a non-visual/sensitive Guacamole stream whose `args[0]` stream index
-/// should have its follow-up `blob`, `ack`, and `end` instructions suppressed.
-fn is_suppressed_stream_open(opcode: &str) -> bool {
-    matches!(opcode, "clipboard" | "file" | "pipe" | "argv")
+/// If `instr` opens a non-visual/sensitive Guacamole stream, returns the stream index whose
+/// follow-up `blob`, `ack`, and `end` instructions must be suppressed.
+///
+/// Most stream openers carry the stream index in `args[0]`, whereas `body`
+/// (`body,OBJECT,STREAM,MIMETYPE,NAME;`) carries it in `args[1]`.
+fn suppressed_stream_index(instr: &Instruction) -> Option<&str> {
+    match instr.opcode.as_str() {
+        "clipboard" | "file" | "pipe" | "argv" => instr.args.first().map(String::as_str),
+        "body" => instr.args.get(1).map(String::as_str),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Default)]
+struct PauseState {
+    manual: AtomicBool,
+    guards: AtomicUsize,
 }
 
 /// Shared, cheaply cloneable control handle for an active [`GuacRecorder`].
@@ -90,8 +113,7 @@ fn is_suppressed_stream_open(opcode: &str) -> bool {
 /// - query the monotonic elapsed milliseconds since recording start (`guac_offset_ms`).
 #[derive(Debug, Clone)]
 pub struct RecordingControl {
-    paused: Arc<AtomicBool>,
-    guard_count: Arc<AtomicUsize>,
+    state: Arc<PauseState>,
     started_at: Instant,
 }
 
@@ -104,15 +126,8 @@ impl Default for RecordingControl {
 impl RecordingControl {
     /// Create a fresh unpaused recording control handle anchored at `Instant::now()`.
     pub fn new() -> Self {
-        Self::with_pause_flag(Arc::new(AtomicBool::new(false)))
-    }
-
-    /// Create a recording control handle backed by an externally shared `paused` flag
-    /// (for example, a per-machine pause flag shared across multiple active recordings).
-    pub fn with_pause_flag(paused: Arc<AtomicBool>) -> Self {
         Self {
-            paused,
-            guard_count: Arc::new(AtomicUsize::new(0)),
+            state: Arc::new(PauseState::default()),
             started_at: Instant::now(),
         }
     }
@@ -120,28 +135,23 @@ impl RecordingControl {
     /// Pause recording so incoming server canvas/draw instructions are dropped instead of
     /// written to the `.guac` file.
     pub fn pause(&self) {
-        self.paused.store(true, Ordering::SeqCst);
+        self.state.manual.store(true, Ordering::SeqCst);
     }
 
     /// Resume recording after a previous [`Self::pause`].
     pub fn resume(&self) {
-        self.paused.store(false, Ordering::SeqCst);
+        self.state.manual.store(false, Ordering::SeqCst);
     }
 
     /// Set the pause state directly.
     pub fn set_paused(&self, paused: bool) {
-        self.paused.store(paused, Ordering::SeqCst);
+        self.state.manual.store(paused, Ordering::SeqCst);
     }
 
     /// Whether recording is currently paused (manually or via one or more active
     /// [`RecordingPauseGuard`]s).
     pub fn is_paused(&self) -> bool {
-        self.paused.load(Ordering::SeqCst) || self.guard_count.load(Ordering::SeqCst) > 0
-    }
-
-    /// Clone the underlying shared atomic pause flag.
-    pub fn pause_flag(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.paused)
+        self.state.manual.load(Ordering::SeqCst) || self.state.guards.load(Ordering::SeqCst) > 0
     }
 
     /// Pause recording until the returned RAII guard is dropped.
@@ -149,9 +159,9 @@ impl RecordingControl {
     /// Reference-counted via an [`AtomicUsize`] so overlapping guards on the same
     /// [`RecordingControl`] (or clones of it) keep recording paused until the last guard drops.
     pub fn pause_guard(&self) -> RecordingPauseGuard {
-        self.guard_count.fetch_add(1, Ordering::SeqCst);
+        self.state.guards.fetch_add(1, Ordering::SeqCst);
         RecordingPauseGuard {
-            guard_count: Arc::clone(&self.guard_count),
+            state: Arc::clone(&self.state),
         }
     }
 
@@ -173,24 +183,65 @@ impl RecordingControl {
 #[must_use = "dropping the guard immediately releases its pause hold"]
 #[derive(Debug)]
 pub struct RecordingPauseGuard {
-    guard_count: Arc<AtomicUsize>,
+    state: Arc<PauseState>,
 }
 
 impl Drop for RecordingPauseGuard {
     fn drop(&mut self) {
-        self.guard_count.fetch_sub(1, Ordering::SeqCst);
+        self.state.guards.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+enum RecorderSink {
+    File(File),
+    #[cfg(test)]
+    Mock(tests::MockSink),
+}
+
+impl RecorderSink {
+    fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        match self {
+            Self::File(file) => file.write_all(bytes),
+            #[cfg(test)]
+            Self::Mock(mock) => mock.write_all(bytes),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::File(file) => file.flush(),
+            #[cfg(test)]
+            Self::Mock(mock) => mock.flush(),
+        }
+    }
+
+    fn truncate_to(&mut self, len: u64) {
+        match self {
+            Self::File(file) => {
+                let _ = file.set_len(len);
+            }
+            #[cfg(test)]
+            Self::Mock(mock) => mock.truncate_to(len),
+        }
     }
 }
 
 /// Streams complete Guacamole server-to-client instructions into a bounded `.guac` file.
 pub struct GuacRecorder {
-    writer: BufWriter<File>,
+    sink: RecorderSink,
+    /// Instruction-aligned write buffer: never splits a Guacamole instruction across flushes.
+    buf: Vec<u8>,
     max_bytes: u64,
-    bytes_written: u64,
+    /// Bytes successfully written and flushed to `sink`.
+    flushed_bytes: u64,
     frames: u64,
+    pending_frames: u64,
     first_sync_ms: Option<u64>,
     last_sync_ms: Option<u64>,
+    pending_first_sync_ms: Option<u64>,
+    pending_last_sync_ms: Option<u64>,
     capped: bool,
+    finished: bool,
     io_error: Option<String>,
     suppressed_streams: HashSet<String>,
     scratch: String,
@@ -219,29 +270,39 @@ impl GuacRecorder {
             std::fs::create_dir_all(parent)?;
         }
         let file = open_private_file(&path)?;
-        Ok(Self {
-            writer: BufWriter::with_capacity(WRITE_BUF_BYTES, file),
+        Ok(Self::from_sink(
+            RecorderSink::File(file),
+            path,
             max_bytes,
-            bytes_written: 0,
+            control,
+        ))
+    }
+
+    fn from_sink(
+        sink: RecorderSink,
+        path: PathBuf,
+        max_bytes: u64,
+        control: RecordingControl,
+    ) -> Self {
+        Self {
+            sink,
+            buf: Vec::with_capacity(WRITE_BUF_BYTES),
+            max_bytes,
+            flushed_bytes: 0,
             frames: 0,
+            pending_frames: 0,
             first_sync_ms: None,
             last_sync_ms: None,
+            pending_first_sync_ms: None,
+            pending_last_sync_ms: None,
             capped: false,
+            finished: false,
             io_error: None,
             suppressed_streams: HashSet::new(),
             scratch: String::with_capacity(1024),
             path,
             control,
-        })
-    }
-
-    /// Convenience constructor wiring an existing shared `Arc<AtomicBool>` pause flag.
-    pub fn create_with_pause(
-        path: impl AsRef<Path>,
-        max_bytes: u64,
-        paused: Arc<AtomicBool>,
-    ) -> std::io::Result<Self> {
-        Self::create_with_control(path, max_bytes, RecordingControl::with_pause_flag(paused))
+        }
     }
 
     /// Access this recorder's shared [`RecordingControl`].
@@ -269,28 +330,97 @@ impl GuacRecorder {
         self.io_error.as_deref()
     }
 
-    /// Total valid instruction bytes written to the `.guac` file so far.
+    /// Total valid instruction bytes flushed to the `.guac` file so far.
     pub fn bytes_written(&self) -> u64 {
-        self.bytes_written
+        self.flushed_bytes
+    }
+
+    fn queued_bytes(&self) -> u64 {
+        self.flushed_bytes.saturating_add(self.buf.len() as u64)
+    }
+
+    fn commit_pending_syncs(&mut self) {
+        self.frames += self.pending_frames;
+        self.pending_frames = 0;
+        if self.first_sync_ms.is_none() {
+            self.first_sync_ms = self.pending_first_sync_ms;
+        }
+        if let Some(last) = self.pending_last_sync_ms {
+            self.last_sync_ms = Some(last);
+        }
+        self.pending_first_sync_ms = None;
+        self.pending_last_sync_ms = None;
+    }
+
+    fn clear_pending_syncs(&mut self) {
+        self.pending_frames = 0;
+        self.pending_first_sync_ms = None;
+        self.pending_last_sync_ms = None;
+    }
+
+    fn handle_write_failure(&mut self, e: &std::io::Error) {
+        tracing::warn!(
+            path = %self.path.display(),
+            error = %e,
+            flushed_bytes = self.flushed_bytes,
+            "console recording write/flush failed; truncating to last complete instruction"
+        );
+        self.buf.clear();
+        self.clear_pending_syncs();
+        self.sink.truncate_to(self.flushed_bytes);
+        self.suppressed_streams.clear();
+        if self.io_error.is_none() {
+            self.io_error = Some(e.to_string());
+        }
+    }
+
+    fn flush_buf(&mut self) -> bool {
+        if self.buf.is_empty() {
+            return true;
+        }
+        let len = self.buf.len() as u64;
+        if let Err(e) = self
+            .sink
+            .write_all(&self.buf)
+            .and_then(|()| self.sink.flush())
+        {
+            self.handle_write_failure(&e);
+            return false;
+        }
+        self.buf.clear();
+        self.flushed_bytes += len;
+        self.commit_pending_syncs();
+        true
     }
 
     /// Tee one complete server-to-client instruction into the recording.
     pub fn record(&mut self, instr: &Instruction) {
-        if is_suppressed_stream_open(&instr.opcode) {
-            if let Some(stream_idx) = instr.args.first() {
-                self.suppressed_streams.insert(stream_idx.clone());
-            }
+        if self.capped || self.io_error.is_some() {
+            return;
+        }
+        if let Some(stream_idx) = suppressed_stream_index(instr) {
+            self.suppressed_streams.insert(stream_idx.to_owned());
             return;
         }
         let paused = self.control.is_paused();
         if matches!(instr.opcode.as_str(), "blob" | "ack" | "end")
             && let Some(stream_idx) = instr.args.first()
-            && self.suppressed_streams.contains(stream_idx)
         {
-            if instr.opcode == "end" {
-                self.suppressed_streams.remove(stream_idx);
+            if self.suppressed_streams.contains(stream_idx) {
+                if instr.opcode == "end" {
+                    self.suppressed_streams.remove(stream_idx);
+                }
+                return;
             }
-            return;
+            if paused {
+                // A visual stream opened before `pause()` had data arrive during pause:
+                // suppress its remaining chunks so post-resume tail blobs cannot corrupt the
+                // stream or leak partial secret frames.
+                if instr.opcode == "blob" {
+                    self.suppressed_streams.insert(stream_idx.clone());
+                }
+                return;
+            }
         }
         if matches!(instr.opcode.as_str(), "img" | "audio" | "video")
             && let Some(stream_idx) = instr.args.first()
@@ -303,63 +433,80 @@ impl GuacRecorder {
             }
             self.suppressed_streams.remove(stream_idx);
         }
-        if paused
-            || self.capped
-            || self.io_error.is_some()
-            || !should_record_instruction(&instr.opcode)
-        {
+        if paused || !should_record_instruction(&instr.opcode) {
             return;
         }
         self.scratch.clear();
         instr.encode_into(&mut self.scratch, LengthUnit::CodePoints);
         let len = self.scratch.len() as u64;
-        if self.bytes_written.saturating_add(len) > self.max_bytes {
+        if self.queued_bytes().saturating_add(len) > self.max_bytes {
             self.capped = true;
+            self.suppressed_streams.clear();
             tracing::warn!(
                 path = %self.path.display(),
-                bytes_written = self.bytes_written,
+                bytes_written = self.queued_bytes(),
                 max_bytes = self.max_bytes,
                 "console recording reached max size; stopping capture"
             );
-            if let Err(e) = self.writer.flush() {
-                self.io_error = Some(e.to_string());
+            let _ = self.flush_buf();
+            return;
+        }
+        // Flush any buffered complete instructions before appending if this instruction would
+        // exceed the buffer capacity, so every underlying write ends on an instruction boundary.
+        if !self.buf.is_empty()
+            && self.buf.len() + self.scratch.len() > WRITE_BUF_BYTES
+            && !self.flush_buf()
+        {
+            return;
+        }
+        let sync_ts = (instr.opcode == "sync")
+            .then(|| instr.args.first().and_then(|s| s.parse::<u64>().ok()));
+        if self.scratch.len() > WRITE_BUF_BYTES {
+            // Single instruction larger than the buffer: write directly and flush atomically.
+            if let Err(e) = self
+                .sink
+                .write_all(self.scratch.as_bytes())
+                .and_then(|()| self.sink.flush())
+            {
+                self.handle_write_failure(&e);
+                return;
             }
-            return;
-        }
-        if let Err(e) = self.writer.write_all(self.scratch.as_bytes()) {
-            tracing::warn!(
-                path = %self.path.display(),
-                error = %e,
-                "console recording write failed; stopping capture"
-            );
-            self.io_error = Some(e.to_string());
-            return;
-        }
-        self.bytes_written += len;
-        if instr.opcode == "sync" {
-            self.frames += 1;
-            if let Some(ts) = instr.args.first().and_then(|s| s.parse::<u64>().ok()) {
-                if self.first_sync_ms.is_none() {
-                    self.first_sync_ms = Some(ts);
+            self.flushed_bytes += len;
+            if let Some(ts_opt) = sync_ts {
+                self.frames += 1;
+                if let Some(ts) = ts_opt {
+                    if self.first_sync_ms.is_none() {
+                        self.first_sync_ms = Some(ts);
+                    }
+                    self.last_sync_ms = Some(ts);
                 }
-                self.last_sync_ms = Some(ts);
+            }
+        } else {
+            self.buf.extend_from_slice(self.scratch.as_bytes());
+            if let Some(ts_opt) = sync_ts {
+                self.pending_frames += 1;
+                if let Some(ts) = ts_opt {
+                    if self.pending_first_sync_ms.is_none() {
+                        self.pending_first_sync_ms = Some(ts);
+                    }
+                    self.pending_last_sync_ms = Some(ts);
+                }
             }
         }
     }
 
     /// Flush buffered bytes and return the recording summary.
     pub fn finish(mut self) -> RecordingOutcome {
-        if let Err(e) = self.writer.flush()
-            && self.io_error.is_none()
-        {
-            self.io_error = Some(e.to_string());
+        self.finished = true;
+        if self.io_error.is_none() {
+            let _ = self.flush_buf();
         }
         let duration_ms = match (self.first_sync_ms, self.last_sync_ms) {
             (Some(first), Some(last)) => Some(last.saturating_sub(first)),
             _ => None,
         };
         RecordingOutcome {
-            bytes_written: self.bytes_written,
+            bytes_written: self.flushed_bytes,
             frames: self.frames,
             duration_ms,
             capped: self.capped,
@@ -370,19 +517,23 @@ impl GuacRecorder {
 
 impl Drop for GuacRecorder {
     fn drop(&mut self) {
-        let _ = self.writer.flush();
+        if !self.finished && self.io_error.is_none() {
+            let _ = self.flush_buf();
+        }
     }
 }
 
 #[cfg(unix)]
 fn open_private_file(path: &Path) -> std::io::Result<File> {
-    use std::os::unix::fs::OpenOptionsExt as _;
-    OpenOptions::new()
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+    let file = OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(true)
         .mode(0o600)
-        .open(path)
+        .open(path)?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    Ok(file)
 }
 
 #[cfg(not(unix))]
@@ -395,9 +546,71 @@ fn open_private_file(path: &Path) -> std::io::Result<File> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::protocol::parse_all;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Debug, Default)]
+    pub(crate) struct MockSinkState {
+        pub(crate) data: Vec<u8>,
+        pub(crate) writes: Vec<Vec<u8>>,
+        pub(crate) fail_after_bytes: Option<usize>,
+        pub(crate) fail_flush: bool,
+    }
+
+    pub(crate) struct MockSink {
+        pub(crate) state: Arc<Mutex<MockSinkState>>,
+    }
+
+    impl MockSink {
+        pub(crate) fn new(state: Arc<Mutex<MockSinkState>>) -> Self {
+            Self { state }
+        }
+
+        pub(crate) fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+            let mut st = self.state.lock().unwrap();
+            if let Some(limit) = st.fail_after_bytes
+                && st.data.len() + bytes.len() > limit
+            {
+                let partial = limit.saturating_sub(st.data.len());
+                st.data.extend_from_slice(&bytes[..partial]);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::StorageFull,
+                    "simulated ENOSPC",
+                ));
+            }
+            st.writes.push(bytes.to_vec());
+            st.data.extend_from_slice(bytes);
+            Ok(())
+        }
+
+        pub(crate) fn flush(&mut self) -> std::io::Result<()> {
+            let st = self.state.lock().unwrap();
+            if st.fail_flush {
+                return Err(std::io::Error::other("simulated flush error"));
+            }
+            Ok(())
+        }
+
+        pub(crate) fn truncate_to(&mut self, len: u64) {
+            let mut st = self.state.lock().unwrap();
+            st.data.truncate(usize::try_from(len).unwrap_or(usize::MAX));
+        }
+    }
+
+    pub(crate) fn recorder_with_mock_sink(
+        state: Arc<Mutex<MockSinkState>>,
+        max_bytes: u64,
+        control: RecordingControl,
+    ) -> GuacRecorder {
+        GuacRecorder::from_sink(
+            RecorderSink::Mock(MockSink::new(state)),
+            PathBuf::from("mock.guac"),
+            max_bytes,
+            control,
+        )
+    }
 
     #[test]
     fn records_valid_guac_stream_and_filters_non_display() {
@@ -607,17 +820,159 @@ mod tests {
     }
 
     #[test]
-    fn shared_atomic_pause_flag_controls_recorder() {
+    fn suppresses_body_stream_by_second_arg_and_filesystem_and_required() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("atomic.guac");
-        let paused = Arc::new(AtomicBool::new(false));
+        let path = dir.path().join("body.guac");
+        let mut rec = GuacRecorder::create(&path, 1024 * 1024).unwrap();
+
+        rec.record(&Instruction::new("size", ["0", "800", "600"]));
+        // `filesystem`, `required`, and `log` must be dropped.
+        rec.record(&Instruction::new("filesystem", ["1", "Shared Drive"]));
+        rec.record(&Instruction::new("required", ["username", "password"]));
+        rec.record(&Instruction::new("log", ["sensitive debug log"]));
+        // `body` carries the stream index in args[1] (args[0] is the object index).
+        rec.record(&Instruction::new(
+            "body",
+            ["1", "9", "application/octet-stream", "/etc/shadow"],
+        ));
+        rec.record(&Instruction::new("blob", ["9", "c2VjcmV0LWJvZHk="]));
+        rec.record(&Instruction::new("ack", ["9", "OK", "0"]));
+        // Visual stream on index 1 (same as object index above) must NOT be suppressed.
+        rec.record(&Instruction::new(
+            "img",
+            ["1", "14", "0", "image/png", "0", "0"],
+        ));
+        rec.record(&Instruction::new("blob", ["1", "dmlzdWFs"]));
+        rec.record(&Instruction::new("end", ["9"]));
+        rec.record(&Instruction::new("end", ["1"]));
+        rec.record(&Instruction::new("sync", ["1000"]));
+
+        let out = rec.finish();
+        assert_eq!(out.frames, 1);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("c2VjcmV0LWJvZHk="), "body blob leaked");
+        assert!(!text.contains("Shared Drive"), "filesystem leaked");
+        assert!(!text.contains("password"), "required leaked");
+        assert!(!text.contains("sensitive debug"), "log leaked");
+        let parsed = parse_all(&text, LengthUnit::CodePoints).unwrap();
+        let ops: Vec<&str> = parsed.iter().map(|i| i.opcode.as_str()).collect();
+        assert_eq!(ops, ["size", "img", "blob", "end", "sync"]);
+    }
+
+    #[test]
+    fn mid_stream_pause_suppresses_post_resume_tail_blobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mid_pause.guac");
+        let control = RecordingControl::new();
         let mut rec =
-            GuacRecorder::create_with_pause(&path, 1024 * 1024, Arc::clone(&paused)).unwrap();
+            GuacRecorder::create_with_control(&path, 1024 * 1024, control.clone()).unwrap();
+
+        // Stream 4 opens BEFORE pause.
+        rec.record(&Instruction::new(
+            "img",
+            ["4", "14", "0", "image/png", "0", "0"],
+        ));
+        rec.record(&Instruction::new("blob", ["4", "cGFydDE="]));
+
+        // Pause mid-stream: chunk 2 arrives during pause and is dropped.
+        control.pause();
+        rec.record(&Instruction::new("blob", ["4", "c2VjcmV0LWNodW5r"]));
+        control.resume();
+
+        // Post-resume tail chunk and end for stream 4 must also be dropped so we don't emit
+        // corrupt partial media frames.
+        rec.record(&Instruction::new("blob", ["4", "dGFpbC1jaHVuaw=="]));
+        rec.record(&Instruction::new("end", ["4"]));
+
+        // Once stream 4 ends, a fresh img on stream 4 records normally again.
+        rec.record(&Instruction::new(
+            "img",
+            ["4", "14", "0", "image/png", "10", "10"],
+        ));
+        rec.record(&Instruction::new("blob", ["4", "ZnJlc2g="]));
+        rec.record(&Instruction::new("end", ["4"]));
+
+        let _ = rec.finish();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("c2VjcmV0LWNodW5r"));
+        assert!(!text.contains("dGFpbC1jaHVuaw=="));
+        assert!(text.contains("ZnJlc2g="));
+        let parsed = parse_all(&text, LengthUnit::CodePoints).unwrap();
+        let summary: Vec<(&str, Option<&str>)> = parsed
+            .iter()
+            .map(|i| (i.opcode.as_str(), i.args.get(1).map(String::as_str)))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("img", Some("14")),
+                ("blob", Some("cGFydDE=")),
+                ("img", Some("14")),
+                ("blob", Some("ZnJlc2g=")),
+                ("end", None),
+            ]
+        );
+    }
+
+    #[test]
+    fn flushes_only_on_instruction_boundaries_and_truncates_on_enospc() {
+        let state = Arc::new(Mutex::new(MockSinkState::default()));
+        let mut rec =
+            recorder_with_mock_sink(Arc::clone(&state), 1024 * 1024, RecordingControl::new());
+        // Fill past 64 KiB so an instruction straddles the 64 KiB buffer boundary.
+        let chunk = "A".repeat(4000);
+        for _ in 0..17 {
+            rec.record(&Instruction::new("blob", ["1", chunk.as_str()]));
+        }
+        rec.record(&Instruction::new("sync", ["1000"]));
+        let out = rec.finish();
+        assert_eq!(out.io_error, None);
+        assert_eq!(out.frames, 1);
+
+        let st = state.lock().unwrap();
+        assert!(st.writes.len() >= 2, "expected multiple boundary flushes");
+        for (idx, w) in st.writes.iter().enumerate() {
+            let s = std::str::from_utf8(w).unwrap();
+            assert!(
+                parse_all(s, LengthUnit::CodePoints).is_ok(),
+                "write #{idx} split an instruction"
+            );
+        }
+        assert_eq!(st.data.len() as u64, out.bytes_written);
+        drop(st);
+
+        // Now simulate ENOSPC on finish(): bytes_written must be 0 and data truncated cleanly.
+        let fail_state = Arc::new(Mutex::new(MockSinkState {
+            fail_after_bytes: Some(5),
+            ..MockSinkState::default()
+        }));
+        let mut rec2 = recorder_with_mock_sink(
+            Arc::clone(&fail_state),
+            1024 * 1024,
+            RecordingControl::new(),
+        );
+        rec2.record(&Instruction::new("size", ["0", "800", "600"]));
+        rec2.record(&Instruction::new("sync", ["1000"]));
+        let out2 = rec2.finish();
+        assert!(out2.io_error.is_some());
+        assert_eq!(out2.bytes_written, 0);
+        assert_eq!(out2.frames, 0);
+        let st2 = fail_state.lock().unwrap();
+        assert!(st2.data.is_empty(), "truncated partial bytes must be zero");
+    }
+
+    #[test]
+    fn recording_control_manual_pause_controls_recorder() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("control.guac");
+        let control = RecordingControl::new();
+        let mut rec =
+            GuacRecorder::create_with_control(&path, 1024 * 1024, control.clone()).unwrap();
 
         rec.record(&Instruction::new("size", ["0", "640", "480"]));
-        paused.store(true, Ordering::SeqCst);
+        control.pause();
         rec.record(&Instruction::new("rect", ["0", "1", "2", "3", "4"]));
-        paused.store(false, Ordering::SeqCst);
+        control.resume();
         rec.record(&Instruction::new("sync", ["500"]));
 
         let out = rec.finish();

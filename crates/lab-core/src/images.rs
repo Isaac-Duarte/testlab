@@ -247,12 +247,24 @@ api_type! {
         #[serde(default)]
         pub keep_vm_on_failure: bool,
     }
+}
 
+api_type_no_debug! {
     /// `GET /api/machines/{id}/login` (owner and admins): the guest's local account.
     pub struct MachineLogin {
         pub username: String,
         pub password: String,
         /// Guest host name (Windows computer name / Linux hostname).
         pub hostname: String,
+    }
+}
+
+impl std::fmt::Debug for MachineLogin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MachineLogin")
+            .field("username", &self.username)
+            .field("password", &"[REDACTED]")
+            .field("hostname", &self.hostname)
+            .finish()
     }
 }

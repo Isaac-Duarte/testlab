@@ -13,8 +13,9 @@ pub fn esc(s: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
-            // XML 1.0 forbids most control characters even when escaped; drop them.
-            c if (c as u32) < 0x20 && !matches!(c, '\t' | '\n' | '\r') => {}
+            // XML 1.0 forbids most control characters and U+FFFE / U+FFFF even when escaped; drop them.
+            c if ((c as u32) < 0x20 && !matches!(c, '\t' | '\n' | '\r'))
+                || matches!(c, '\u{FFFE}' | '\u{FFFF}') => {}
             c => out.push(c),
         }
     }
@@ -30,5 +31,7 @@ mod tests {
         assert_eq!(esc(r#"a&b<c>d"e'f"#), "a&amp;b&lt;c&gt;d&quot;e&apos;f");
         assert_eq!(esc("tab\tok\u{1}gone"), "tab\tokgone");
         assert_eq!(esc("plain-name_1.2"), "plain-name_1.2");
+        assert_eq!(esc("ok\u{FFFE}mid\u{FFFF}end"), "okmidend");
+        assert_eq!(esc("nl\n\r\t\0\x1f"), "nl\n\r\t");
     }
 }

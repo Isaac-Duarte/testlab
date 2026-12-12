@@ -678,7 +678,7 @@ mod default_cua_tests {
                     delay_ms: None,
                     unicode_mode: None,
                 },
-                GuestActStep::Sleep { ms: 50 },
+                GuestActStep::Sleep { ms: 0 },
             ],
             include_screenshot: true,
             ..Default::default()
@@ -749,5 +749,113 @@ mod default_cua_tests {
         };
         let dbg_none = format!("{no_pw:?}");
         assert!(dbg_none.contains("password: None"), "{dbg_none}");
+    }
+
+    #[test]
+    fn execute_guest_act_default_enforces_sleep_chord_wheel_and_png_guards() {
+        let p = StubProvider {
+            keys: Mutex::new(Vec::new()),
+            mouse: Mutex::new(Vec::new()),
+            png: minimal_png_header(1280, 800),
+        };
+
+        // Non-zero Sleep fails fast instead of silently succeeding with zero delay.
+        let sleep_resp = block_on_ready(p.execute_guest_act(
+            "vm1",
+            &GuestActRequest {
+                steps: vec![GuestActStep::Sleep { ms: 50 }],
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+        assert_eq!(sleep_resp.failed_step, Some(0));
+        assert!(sleep_resp.error.as_deref().unwrap_or("").contains("Sleep"));
+
+        // Wheel button on MouseDown is rejected.
+        let wheel_resp = block_on_ready(p.execute_guest_act(
+            "vm1",
+            &GuestActRequest {
+                steps: vec![GuestActStep::MouseDown {
+                    x: Some(10),
+                    y: Some(10),
+                    target_ref: None,
+                    epoch: None,
+                    button: Some(MouseButton::WheelUp),
+                    modifiers: vec![],
+                }],
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+        assert_eq!(wheel_resp.failed_step, Some(0));
+        assert!(
+            wheel_resp
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("Scroll wheel")
+        );
+
+        // Combined modifiers exceeding MAX_CHORD_KEYS are rejected.
+        let chord_resp = block_on_ready(p.execute_guest_act(
+            "vm1",
+            &GuestActRequest {
+                steps: vec![GuestActStep::Click {
+                    x: Some(10),
+                    y: Some(10),
+                    target_ref: None,
+                    epoch: None,
+                    modifiers: vec![
+                        "Ctrl".into(),
+                        "Alt".into(),
+                        "Shift".into(),
+                        "Win".into(),
+                        "a".into(),
+                        "b".into(),
+                        "c".into(),
+                        "d".into(),
+                        "e".into(),
+                    ],
+                }],
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+        assert_eq!(chord_resp.failed_step, Some(0));
+        assert!(
+            chord_resp
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("maximum")
+        );
+
+        // Partial screen hints fail fast.
+        let hint_err = block_on_ready(p.execute_guest_act(
+            "vm1",
+            &GuestActRequest {
+                screen_width: Some(1920),
+                screen_height: None,
+                ..Default::default()
+            },
+        ))
+        .unwrap_err();
+        assert_eq!(hint_err.code(), "invalid");
+
+        // Corrupt PNG bytes return a backend error instead of fabricating 0x0 metadata.
+        let bad_p = StubProvider {
+            keys: Mutex::new(Vec::new()),
+            mouse: Mutex::new(Vec::new()),
+            png: b"not a valid png".to_vec(),
+        };
+        let png_err = block_on_ready(bad_p.execute_guest_act(
+            "vm1",
+            &GuestActRequest {
+                include_screenshot: true,
+                ..Default::default()
+            },
+        ))
+        .unwrap_err();
+        assert_eq!(png_err.code(), "backend");
     }
 }

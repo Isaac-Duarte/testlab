@@ -16,8 +16,6 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
@@ -25,9 +23,15 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use uuid::Uuid;
 
 use crate::handshake::GuacdSession;
-use crate::protocol::{Instruction, LengthUnit, Parser};
+use crate::protocol::{DEFAULT_MAX_INSTRUCTION, Instruction, LengthUnit, Parser};
 use crate::recording::{GuacRecorder, RecordingControl, RecordingOutcome, RecordingTarget};
 use crate::status::Status;
+
+/// Maximum unparsed bytes allowed in the client-to-guacd parser buffer (4× max instruction).
+const MAX_CLIENT_BUFFERED_BYTES: usize = 4 * DEFAULT_MAX_INSTRUCTION;
+
+/// Maximum length of an echoed internal tunnel `ping` timestamp payload.
+const MAX_PING_PAYLOAD_BYTES: usize = 64;
 
 /// The WebSocket subprotocol guacamole-common-js asks for.
 pub const SUBPROTOCOL: &str = "guacamole";
@@ -107,13 +111,6 @@ impl RelayConfig {
     #[must_use]
     pub fn with_recording_control(mut self, control: RecordingControl) -> Self {
         self.recording_control = Some(control);
-        self
-    }
-
-    /// Attach a shared `Arc<AtomicBool>` pause flag to this relay configuration.
-    #[must_use]
-    pub fn with_recording_pause(mut self, pause: Arc<AtomicBool>) -> Self {
-        self.recording_control = Some(RecordingControl::with_pause_flag(pause));
         self
     }
 }
@@ -277,27 +274,6 @@ where
     }
 }
 
-/// Relay until either side ends, a side goes idle, or `stop` resolves, wiring `pause` into
-/// the `.guac` recorder so callers can blank secret frames without closing the live console.
-pub async fn relay_with_pause<S, Rx, Tx, Stop>(
-    session: GuacdSession<S>,
-    rx: Rx,
-    tx: Tx,
-    cfg: &RelayConfig,
-    stop: Stop,
-    pause: Arc<AtomicBool>,
-) -> RelayStats
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-    Rx: Stream<Item = ClientFrame> + Unpin,
-    Tx: Sink<ServerFrame> + Unpin,
-    Tx::Error: std::fmt::Display,
-    Stop: Future<Output = ()>,
-{
-    let cfg_with_pause = cfg.clone().with_recording_pause(pause);
-    relay(session, rx, tx, &cfg_with_pause, stop).await
-}
-
 /// Relay until either side ends, a side goes idle, or `stop` resolves.
 pub async fn relay<S, Rx, Tx, Stop>(
     session: GuacdSession<S>,
@@ -322,7 +298,9 @@ where
     } = session;
     let mut from_client = Parser::new(cfg.client_lengths);
     let unit = cfg.client_lengths;
+    let frame_bytes = cfg.frame_bytes.max(1);
     let (mut to_client_bytes, mut to_guacd_bytes) = (0u64, 0u64);
+    let mut guacd_write_dirty = false;
 
     let mut recorder_create_err: Option<String> = None;
     let mut recorder = match &cfg.recording {
@@ -365,12 +343,13 @@ where
             Ok(d) => d,
             Err(e) => break 'relay EndReason::GuacdProtocol(e),
         };
-        to_client_bytes += out.len() as u64;
+        let out_len = out.len() as u64;
         if let Err(reason) =
             send_to_client(&mut tx, ServerFrame::Text(out), cfg.client_idle, &mut stop).await
         {
             break 'relay reason;
         }
+        to_client_bytes += out_len;
         if first.disconnect {
             break 'relay EndReason::GuacdClosed;
         }
@@ -391,7 +370,14 @@ where
                 }
                 read = guacd.read(&mut buf) => {
                     let n = match read {
-                        Ok(0) => break 'relay EndReason::GuacdClosed,
+                        Ok(0) => {
+                            if from_guacd.buffered() > 0 {
+                                break 'relay EndReason::GuacdProtocol(
+                                    "guacd closed mid-instruction".into(),
+                                );
+                            }
+                            break 'relay EndReason::GuacdClosed;
+                        }
                         Ok(n) => n,
                         Err(e) => break 'relay EndReason::GuacdIo(e.to_string()),
                     };
@@ -403,14 +389,14 @@ where
                             &mut from_guacd,
                             &mut frame,
                             unit,
-                            cfg.frame_bytes,
+                            frame_bytes,
                             recorder.as_mut(),
                         ) {
                             Ok(d) => d,
                             Err(e) => break 'relay EndReason::GuacdProtocol(e),
                         };
                         if !frame.is_empty() {
-                            to_client_bytes += frame.len() as u64;
+                            let frame_len = frame.len() as u64;
                             if let Err(reason) = send_to_client(
                                 &mut tx,
                                 ServerFrame::Text(frame),
@@ -421,6 +407,7 @@ where
                             {
                                 break 'relay reason;
                             }
+                            to_client_bytes += frame_len;
                         }
                         if d.disconnect {
                             break 'relay EndReason::GuacdClosed;
@@ -440,7 +427,10 @@ where
                         Some(ClientFrame::Other) => continue,
                         Some(ClientFrame::Text(t)) => t,
                     };
-                    from_client.push(text.as_bytes());
+                    if let Err(e) = from_client.try_push(text.as_bytes(), MAX_CLIENT_BUFFERED_BYTES)
+                    {
+                        break 'relay EndReason::ClientProtocol(e.to_string());
+                    }
                     let mut to_guacd = String::new();
                     let mut pongs = String::new();
                     let mut disconnect = false;
@@ -449,9 +439,27 @@ where
                         match from_client.next_instruction() {
                             Ok(None) => break,
                             Ok(Some(i)) if i.is_internal() => {
-                                if i.args.len() >= 2 && i.args[0] == "ping" {
-                                    Instruction::new("", ["ping", i.args[1].as_str()])
+                                if let [op, ts, ..] = i.args.as_slice()
+                                    && op == "ping"
+                                    && ts.len() <= MAX_PING_PAYLOAD_BYTES
+                                {
+                                    Instruction::new("", ["ping", ts.as_str()])
                                         .encode_into(&mut pongs, unit);
+                                    if pongs.len() >= frame_bytes {
+                                        let pongs_len = pongs.len() as u64;
+                                        let batch = std::mem::take(&mut pongs);
+                                        if let Err(reason) = send_to_client(
+                                            &mut tx,
+                                            ServerFrame::Text(batch),
+                                            cfg.client_idle,
+                                            &mut stop,
+                                        )
+                                        .await
+                                        {
+                                            break 'relay reason;
+                                        }
+                                        to_client_bytes += pongs_len;
+                                    }
                                 }
                             }
                             Ok(Some(i)) => {
@@ -476,7 +484,7 @@ where
                         sleep.reset(tokio::time::Instant::now() + timeout);
                     }
                     if !pongs.is_empty() {
-                        to_client_bytes += pongs.len() as u64;
+                        let pongs_len = pongs.len() as u64;
                         if let Err(reason) = send_to_client(
                             &mut tx,
                             ServerFrame::Text(pongs),
@@ -487,9 +495,10 @@ where
                         {
                             break 'relay reason;
                         }
+                        to_client_bytes += pongs_len;
                     }
                     if !to_guacd.is_empty() {
-                        to_guacd_bytes += to_guacd.len() as u64;
+                        let to_guacd_len = to_guacd.len() as u64;
                         if let Err(reason) = write_to_guacd(
                             &mut guacd,
                             to_guacd.as_bytes(),
@@ -498,8 +507,10 @@ where
                         )
                         .await
                         {
+                            guacd_write_dirty = true;
                             break 'relay reason;
                         }
+                        to_guacd_bytes += to_guacd_len;
                     }
                     if disconnect {
                         break 'relay EndReason::ClientDisconnected;
@@ -509,11 +520,15 @@ where
         }
     };
 
-    // Let guacd end the remote session now rather than when it notices the socket is gone.
-    if !matches!(
-        end,
-        EndReason::GuacdClosed | EndReason::GuacdIo(_) | EndReason::ClientDisconnected
-    ) {
+    // Let guacd end the remote session now rather than when it notices the socket is gone,
+    // unless our last write to guacd was interrupted/failed (to avoid injecting `disconnect`
+    // mid-instruction on a stalled or partially written TCP stream).
+    if !guacd_write_dirty
+        && !matches!(
+            end,
+            EndReason::GuacdClosed | EndReason::GuacdIo(_) | EndReason::ClientDisconnected
+        )
+    {
         crate::disconnect_guacd(&mut guacd).await;
     } else {
         let _ = tokio::time::timeout(crate::TEARDOWN_TIMEOUT, guacd.shutdown()).await;
@@ -523,8 +538,10 @@ where
             let msg = idle_timeout_message(cfg.inactivity_timeout.filter(|d| !d.is_zero()));
             let err = Instruction::new("error", [msg, Status::SessionTimeout.code().to_string()]);
             let encoded = err.encode(unit);
-            to_client_bytes += encoded.len() as u64;
-            let _ = tx.send(ServerFrame::Text(encoded)).await;
+            let encoded_len = encoded.len() as u64;
+            if tx.send(ServerFrame::Text(encoded)).await.is_ok() {
+                to_client_bytes += encoded_len;
+            }
         }
         if !matches!(end, EndReason::ClientClosed | EndReason::ClientIo(_)) {
             let _ = tx.send(ServerFrame::close(end.status())).await;
@@ -561,7 +578,8 @@ struct Drained {
 }
 
 /// Move complete instructions from `p` into `out` (re-encoded for the browser) until `out`
-/// reaches `limit` bytes or guacd says `disconnect`. When `recorder` is present, tees each
+/// reaches `limit` bytes or guacd says `disconnect`. Always drains at least one instruction
+/// when available so `limit == 0` cannot livelock. When `recorder` is present, tees each
 /// complete server-to-client instruction into the `.guac` recording.
 fn drain(
     p: &mut Parser,
@@ -570,7 +588,7 @@ fn drain(
     limit: usize,
     mut recorder: Option<&mut GuacRecorder>,
 ) -> Result<Drained, String> {
-    while out.len() < limit {
+    while out.is_empty() || out.len() < limit {
         match p.next_instruction() {
             Ok(Some(i)) => {
                 if let Some(rec) = recorder.as_deref_mut() {
@@ -1090,51 +1108,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn relay_with_pause_suppresses_frames_via_atomic_flag() {
+    async fn relay_with_initially_paused_control_suppresses_initial_frames() {
         let dir = tempfile::tempdir().unwrap();
-        let rec_path = dir.path().join("relay_with_pause.guac");
-        let pause = Arc::new(AtomicBool::new(true));
+        let rec_path = dir.path().join("initially_paused.guac");
+        let control = RecordingControl::new();
+        control.pause();
 
-        let (client, mut server) = duplex(1 << 16);
-        let guacd_task = tokio::spawn(async move {
-            fake_guacd(&mut server, ARGS).await;
-            server
-        });
-        let conn = ConnectionConfig::new("vnc")
-            .set("hostname", "h")
-            .set("port", "1");
-        let sess = handshake(client, &conn, &ClientInfo::default())
-            .await
-            .unwrap();
-        let mut guacd = guacd_task.await.unwrap();
-
-        let (to_relay, rx) = mpsc::unbounded();
-        let (tx, from_relay) = mpsc::unbounded();
-        let cfg = RelayConfig {
-            recording: Some(RecordingTarget::new(&rec_path, 64 * 1024)),
-            ..RelayConfig::default()
-        };
-        let pause_for_relay = Arc::clone(&pause);
-        let relay_handle = tokio::spawn(async move {
-            relay_with_pause(
-                sess,
-                rx,
-                tx,
-                &cfg,
-                std::future::pending::<()>(),
-                pause_for_relay,
-            )
-            .await
-        });
-        let mut h = Harness {
-            to_relay,
-            from_relay,
-            relay: relay_handle,
-        };
+        let (mut h, mut guacd) = start(
+            RelayConfig {
+                recording: Some(RecordingTarget::new(&rec_path, 64 * 1024)),
+                ..RelayConfig::default()
+            }
+            .with_recording_control(control.clone()),
+        )
+        .await;
         opened(&mut h).await;
 
         // Initial size + sync arrived while paused -> suppressed; now unpause and send a frame.
-        pause.store(false, std::sync::atomic::Ordering::SeqCst);
+        control.resume();
         guacd
             .write_all(b"4.rect,1.0,1.0,1.0,2.20,2.20;4.sync,4.5000,1.0;10.disconnect;")
             .await
@@ -1152,6 +1143,63 @@ mod tests {
         .unwrap();
         let ops: Vec<&str> = parsed.iter().map(|i| i.opcode.as_str()).collect();
         assert_eq!(ops, ["rect", "sync"]);
+    }
+
+    #[tokio::test]
+    async fn frame_bytes_zero_does_not_livelock() {
+        let (mut h, mut guacd) = start(RelayConfig {
+            frame_bytes: 0,
+            ..RelayConfig::default()
+        })
+        .await;
+        opened(&mut h).await;
+        guacd
+            .write_all(b"4.rect,1.0,1.0,1.0,2.10,2.10;10.disconnect;")
+            .await
+            .unwrap();
+        let frames = tokio::time::timeout(Duration::from_secs(2), h.from_relay.collect::<Vec<_>>())
+            .await
+            .expect("relay with frame_bytes == 0 must not livelock");
+        let text_joined: String = frames
+            .iter()
+            .filter_map(|f| match f {
+                ServerFrame::Text(t) => Some(t.as_str()),
+                ServerFrame::Close { .. } => None,
+            })
+            .collect();
+        assert!(text_joined.contains("4.rect,"));
+        assert!(text_joined.contains("10.disconnect;"));
+        assert_eq!(h.relay.await.unwrap().end, EndReason::GuacdClosed);
+    }
+
+    #[tokio::test]
+    async fn oversized_client_frame_rejected_before_buffering() {
+        let (mut h, _guacd) = start(RelayConfig::default()).await;
+        opened(&mut h).await;
+        let huge = "3.nop;".repeat((MAX_CLIENT_BUFFERED_BYTES / 6) + 10);
+        h.to_relay.unbounded_send(ClientFrame::Text(huge)).unwrap();
+        let frames = tokio::time::timeout(Duration::from_secs(2), h.from_relay.collect::<Vec<_>>())
+            .await
+            .expect("oversized client frame must close promptly");
+        assert_eq!(
+            frames.last(),
+            Some(&ServerFrame::close(Status::ClientBadRequest))
+        );
+        assert!(matches!(
+            h.relay.await.unwrap().end,
+            EndReason::ClientProtocol(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn reject_times_out_on_stalled_sink() {
+        let (mut tx, _stalled_rx) = mpsc::channel::<ServerFrame>(0);
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            reject(&mut tx, Status::ServerError, "backend unavailable"),
+        )
+        .await
+        .expect("reject must complete within teardown timeout on stalled sink");
     }
 
     #[tokio::test]

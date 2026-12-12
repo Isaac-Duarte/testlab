@@ -23,6 +23,16 @@ macro_rules! api_type {
     )*};
 }
 
+/// Same as `api_type!`, omitting `#[derive(Debug)]` so secret-bearing DTOs provide a manual
+/// redacting [`std::fmt::Debug`] implementation.
+macro_rules! api_type_no_debug {
+    ($($item:item)*) => {$(
+        #[derive(Clone, serde::Serialize, serde::Deserialize, ts_rs::TS, utoipa::ToSchema, PartialEq)]
+        #[ts(export, export_to = "../../../web/src/lib/api/types/")]
+        $item
+    )*};
+}
+
 /// Shared serde default helper returning `true`.
 pub(crate) const fn default_true() -> bool {
     true

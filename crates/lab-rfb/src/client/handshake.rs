@@ -29,12 +29,13 @@ impl RfbClient {
         if !addr.ip().is_loopback() {
             return Err(RfbError::NonLoopback(addr));
         }
-        let stream = tokio::time::timeout(timeout, TcpStream::connect(addr))
+        let deadline = tokio::time::Instant::now() + timeout;
+        let stream = tokio::time::timeout_at(deadline, TcpStream::connect(addr))
             .await
             .map_err(|_| RfbError::Timeout(format!("connecting to loopback RFB {addr}")))??;
         let _ = stream.set_nodelay(true);
 
-        tokio::time::timeout(timeout, Self::handshake(stream, password, timeout))
+        tokio::time::timeout_at(deadline, Self::handshake(stream, password, timeout))
             .await
             .map_err(|_| RfbError::Timeout(format!("RFB handshake with {addr}")))?
     }
@@ -169,6 +170,7 @@ impl RfbClient {
             io_timeout,
             pointer_state: RfbPointerState::default(),
             held_keysyms: Vec::new(),
+            poisoned: false,
         })
     }
 }
@@ -179,6 +181,12 @@ fn parse_rfb_version(banner: &[u8; 12]) -> Result<(u16, u16), RfbError> {
             "invalid RFB server banner {:?}",
             String::from_utf8_lossy(banner)
         )));
+    }
+    if !banner[4..7].iter().all(u8::is_ascii_digit) {
+        return Err(RfbError::Protocol("non-numeric RFB major version".into()));
+    }
+    if !banner[8..11].iter().all(u8::is_ascii_digit) {
+        return Err(RfbError::Protocol("non-numeric RFB minor version".into()));
     }
     let major = std::str::from_utf8(&banner[4..7])
         .ok()

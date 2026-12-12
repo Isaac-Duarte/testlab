@@ -812,3 +812,372 @@ async fn split_key_steps_track_shift_state_and_release_matching_keysyms() {
         ]
     );
 }
+
+#[tokio::test]
+async fn mid_frame_protocol_error_poisons_stream_and_evicts_via_is_transport_error() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut s, _) = listener.accept().await.unwrap();
+        s.write_all(RFB_VERSION_3_8).await.unwrap();
+        let mut cver = [0u8; 12];
+        s.read_exact(&mut cver).await.unwrap();
+        s.write_all(&[1, 1]).await.unwrap();
+        assert_eq!(s.read_u8().await.unwrap(), 1);
+        s.write_all(&0u32.to_be_bytes()).await.unwrap();
+        let _shared = s.read_u8().await.unwrap();
+
+        let mut init = Vec::new();
+        init.extend_from_slice(&4u16.to_be_bytes());
+        init.extend_from_slice(&4u16.to_be_bytes());
+        init.extend_from_slice(&PixelFormat::bgra32_le().to_wire());
+        init.extend_from_slice(&4u32.to_be_bytes());
+        init.extend_from_slice(b"test");
+        s.write_all(&init).await.unwrap();
+
+        while let Ok(msg) = s.read_u8().await {
+            match msg {
+                MSG_SET_PIXEL_FORMAT => {
+                    let mut b = [0u8; 19];
+                    if s.read_exact(&mut b).await.is_err() {
+                        break;
+                    }
+                }
+                MSG_SET_ENCODINGS => {
+                    let _ = s.read_u8().await;
+                    let Ok(n) = s.read_u16().await else {
+                        break;
+                    };
+                    let mut b = vec![0u8; usize::from(n) * 4];
+                    if s.read_exact(&mut b).await.is_err() {
+                        break;
+                    }
+                }
+                MSG_FRAMEBUFFER_UPDATE_REQUEST => {
+                    let mut req = [0u8; 9];
+                    if s.read_exact(&mut req).await.is_err() {
+                        break;
+                    }
+                    // Send an unrequested encoding (Tight = 7) followed by unread trailing garbage.
+                    let mut out = Vec::new();
+                    out.push(SRV_FRAMEBUFFER_UPDATE);
+                    out.push(0);
+                    out.extend_from_slice(&1u16.to_be_bytes());
+                    out.extend_from_slice(&0u16.to_be_bytes());
+                    out.extend_from_slice(&0u16.to_be_bytes());
+                    out.extend_from_slice(&4u16.to_be_bytes());
+                    out.extend_from_slice(&4u16.to_be_bytes());
+                    out.extend_from_slice(&7i32.to_be_bytes());
+                    out.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+                    let _ = s.write_all(&out).await;
+                    // Keep connection open so a non-poisoned client would read garbage next.
+                    let mut wait_eof = [0u8; 16];
+                    let _ = s.read(&mut wait_eof).await;
+                    break;
+                }
+                _ => break,
+            }
+        }
+    });
+
+    let mut client = RfbClient::connect_loopback(addr, None, Duration::from_secs(3))
+        .await
+        .unwrap();
+    let err = client.capture_rgb_frame().await.unwrap_err();
+    assert!(matches!(err, RfbError::Protocol(_)), "{err:?}");
+    assert!(
+        err.is_transport_error(),
+        "Protocol errors must signal session eviction"
+    );
+    assert!(client.is_poisoned());
+
+    // Subsequent calls must fail fast with BrokenPipe instead of reading desynced garbage.
+    let err2 = client.capture_rgb_frame().await.unwrap_err();
+    assert!(
+        matches!(err2, RfbError::Io(ref io) if io.kind() == std::io::ErrorKind::BrokenPipe),
+        "expected BrokenPipe on poisoned client, got {err2:?}"
+    );
+    drop(client);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn row_streaming_raw_capture_preserves_multi_row_gradient_exactly() {
+    let w: u16 = 64;
+    let h: u16 = 32;
+    let mut bgra = Vec::with_capacity(usize::from(w) * usize::from(h) * 4);
+    let mut expected_rgb = Vec::with_capacity(usize::from(w) * usize::from(h) * 3);
+    for y in 0..h {
+        for x in 0..w {
+            let r = (x * 4) as u8;
+            let g = (y * 8) as u8;
+            let b = ((x + y) * 2) as u8;
+            bgra.extend_from_slice(&[b, g, r, 0xff]);
+            expected_rgb.extend_from_slice(&[r, g, b]);
+        }
+    }
+    let (addr, _) = spawn_mock_rfb(MockRfbConfig {
+        require_password: None,
+        width: w,
+        height: h,
+        bgra_pixels: bgra,
+        split_tiles: false,
+        resize_on_first_update: None,
+    })
+    .await;
+
+    let mut client = RfbClient::connect_loopback(addr, None, Duration::from_secs(3))
+        .await
+        .unwrap();
+    let frame = client.capture_rgb_frame().await.unwrap();
+    assert_eq!((frame.width, frame.height), (u32::from(w), u32::from(h)));
+    assert_eq!(frame.rgb, expected_rgb);
+}
+
+#[tokio::test]
+async fn rejects_uncapped_scroll_ticks_and_drag_steps_and_clears_held_button_on_click() {
+    let (addr, _) = spawn_mock_rfb(MockRfbConfig {
+        require_password: None,
+        width: 200,
+        height: 200,
+        bgra_pixels: vec![0u8; 200 * 200 * 4],
+        split_tiles: false,
+        resize_on_first_update: None,
+    })
+    .await;
+
+    let mut client = RfbClient::connect_loopback(addr, None, Duration::from_secs(3))
+        .await
+        .unwrap();
+
+    let scroll_err = client
+        .send_mouse_action(&RfbMouseAction::Scroll {
+            x: 10,
+            y: 10,
+            delta_y: i32::MIN,
+            delta_x: 0,
+            step_delay: Duration::ZERO,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(scroll_err, RfbError::InvalidInput(_)),
+        "{scroll_err:?}"
+    );
+
+    let drag_err = client
+        .send_mouse_action(&RfbMouseAction::Drag {
+            from_x: 0,
+            from_y: 0,
+            to_x: 50,
+            to_y: 50,
+            button: RfbMouseButton::Left,
+            steps: u32::MAX,
+            dwell: Duration::ZERO,
+            step_delay: Duration::ZERO,
+            release_dwell: Duration::ZERO,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(drag_err, RfbError::InvalidInput(_)),
+        "{drag_err:?}"
+    );
+
+    // Holding Left then clicking Left must cleanly release Left (button_mask == 0).
+    client
+        .send_mouse_action(&RfbMouseAction::ButtonDown {
+            x: 50,
+            y: 50,
+            button: RfbMouseButton::Left,
+        })
+        .await
+        .unwrap();
+    assert_eq!(client.pointer_state().button_mask, button_mask::LEFT);
+    client
+        .send_mouse_action(&RfbMouseAction::Click {
+            x: 50,
+            y: 50,
+            button: RfbMouseButton::Left,
+            hold: Duration::ZERO,
+        })
+        .await
+        .unwrap();
+    assert_eq!(client.pointer_state().button_mask, 0);
+}
+
+#[tokio::test]
+async fn desktop_size_shrink_clamps_pointer_and_accepts_same_update_raw_frame() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let fbu_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let fbu_srv = fbu_requests.clone();
+
+    let server = tokio::spawn(async move {
+        let (mut s, _) = listener.accept().await.unwrap();
+        s.write_all(RFB_VERSION_3_8).await.unwrap();
+        let mut cver = [0u8; 12];
+        s.read_exact(&mut cver).await.unwrap();
+        s.write_all(&[1, 1]).await.unwrap();
+        assert_eq!(s.read_u8().await.unwrap(), 1);
+        s.write_all(&0u32.to_be_bytes()).await.unwrap();
+        let _shared = s.read_u8().await.unwrap();
+
+        // Start at 1000x800.
+        let mut init = Vec::new();
+        init.extend_from_slice(&1000u16.to_be_bytes());
+        init.extend_from_slice(&800u16.to_be_bytes());
+        init.extend_from_slice(&PixelFormat::bgra32_le().to_wire());
+        init.extend_from_slice(&6u32.to_be_bytes());
+        init.extend_from_slice(b"shrink");
+        s.write_all(&init).await.unwrap();
+
+        while let Ok(msg) = s.read_u8().await {
+            match msg {
+                MSG_SET_PIXEL_FORMAT => {
+                    let mut b = [0u8; 19];
+                    if s.read_exact(&mut b).await.is_err() {
+                        break;
+                    }
+                }
+                MSG_SET_ENCODINGS => {
+                    let _ = s.read_u8().await;
+                    let Ok(n) = s.read_u16().await else {
+                        break;
+                    };
+                    let mut b = vec![0u8; usize::from(n) * 4];
+                    if s.read_exact(&mut b).await.is_err() {
+                        break;
+                    }
+                }
+                MSG_POINTER_EVENT => {
+                    let mut b = [0u8; 5];
+                    if s.read_exact(&mut b).await.is_err() {
+                        break;
+                    }
+                }
+                MSG_FRAMEBUFFER_UPDATE_REQUEST => {
+                    let mut req = [0u8; 9];
+                    if s.read_exact(&mut req).await.is_err() {
+                        break;
+                    }
+                    fbu_srv.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    // Send DesktopSize(2x2) + full Raw(2x2) in ONE FramebufferUpdate!
+                    let mut out = Vec::new();
+                    out.push(SRV_FRAMEBUFFER_UPDATE);
+                    out.push(0);
+                    out.extend_from_slice(&2u16.to_be_bytes());
+                    // Rect 1: DesktopSize 2x2
+                    out.extend_from_slice(&0u16.to_be_bytes());
+                    out.extend_from_slice(&0u16.to_be_bytes());
+                    out.extend_from_slice(&2u16.to_be_bytes());
+                    out.extend_from_slice(&2u16.to_be_bytes());
+                    out.extend_from_slice(&ENCODING_DESKTOP_SIZE.to_be_bytes());
+                    // Rect 2: Raw 2x2
+                    out.extend_from_slice(&0u16.to_be_bytes());
+                    out.extend_from_slice(&0u16.to_be_bytes());
+                    out.extend_from_slice(&2u16.to_be_bytes());
+                    out.extend_from_slice(&2u16.to_be_bytes());
+                    out.extend_from_slice(&ENCODING_RAW.to_be_bytes());
+                    out.extend_from_slice(&[
+                        1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255,
+                    ]);
+                    if s.write_all(&out).await.is_err() {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+    });
+
+    let mut client = RfbClient::connect_loopback(addr, None, Duration::from_secs(3))
+        .await
+        .unwrap();
+    // Move pointer to (900, 700) on the 1000x800 display.
+    client.send_pointer_event(0, 900, 700).await.unwrap();
+    assert_eq!(
+        (client.pointer_state().x, client.pointer_state().y),
+        (900, 700)
+    );
+
+    let frame = client.capture_rgb_frame().await.unwrap();
+    assert_eq!((frame.width, frame.height), (2, 2));
+    assert_eq!(frame.rgb, vec![3, 2, 1, 6, 5, 4, 9, 8, 7, 12, 11, 10]);
+    // Pointer must be clamped to the shrunk 2x2 display (0..=1, 0..=1).
+    assert_eq!((client.pointer_state().x, client.pointer_state().y), (1, 1));
+    // Must complete in exactly 1 FramebufferUpdateRequest roundtrip (no redundant re-request).
+    assert_eq!(fbu_requests.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+    drop(client);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn prevalidates_chord_steps_and_preserves_already_held_modifiers() {
+    let (addr, recorded) = spawn_mock_rfb(MockRfbConfig {
+        require_password: None,
+        width: 100,
+        height: 100,
+        bgra_pixels: vec![0u8; 100 * 100 * 4],
+        split_tiles: false,
+        resize_on_first_update: None,
+    })
+    .await;
+
+    let mut client = RfbClient::connect_loopback(addr, None, Duration::from_secs(3))
+        .await
+        .unwrap();
+
+    // Invalid keycode in step 2 must reject before step 1 sends any key down.
+    let err = client
+        .send_key_chord_steps(
+            &[
+                KeyChordStep {
+                    keycodes: vec![code::LEFTCTRL],
+                    action: KeyAction::Down,
+                    delay_ms: None,
+                },
+                KeyChordStep::press(vec![99_999]),
+            ],
+            Duration::ZERO,
+            Duration::ZERO,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, RfbError::InvalidInput(_)), "{err:?}");
+    assert!(client.held_keysyms().is_empty());
+
+    // Down(Shift) followed by Press(Shift+A) must preserve Shift in held_keysyms.
+    client
+        .send_key_chord_steps(
+            &[
+                KeyChordStep {
+                    keycodes: vec![code::LEFTSHIFT],
+                    action: KeyAction::Down,
+                    delay_ms: None,
+                },
+                KeyChordStep::press(vec![code::LEFTSHIFT, code::A]),
+            ],
+            Duration::ZERO,
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+    assert_eq!(client.held_keysyms(), &[x11::SHIFT_L]);
+
+    // Batched release_all_inputs clears both held keys and held mouse button.
+    client
+        .send_pointer_event(button_mask::LEFT, 10, 10)
+        .await
+        .unwrap();
+    client.release_all_inputs().await.unwrap();
+    assert!(client.held_keysyms().is_empty());
+    assert_eq!(client.pointer_state().button_mask, 0);
+
+    drop(client);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let rec = recorded.lock().unwrap();
+    assert!(!rec.key_events.iter().any(|&(_, ks)| ks == x11::CONTROL_L));
+}

@@ -68,7 +68,7 @@ impl DisplayGeometry {
     /// Construct a display geometry from physical dimensions and an explicit scale factor.
     #[must_use]
     pub fn from_physical_with_scale(width: u32, height: u32, scale_factor: f32) -> Self {
-        let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        let scale = if scale_factor.is_finite() && (0.1..=16.0).contains(&scale_factor) {
             scale_factor
         } else {
             1.0
@@ -76,17 +76,27 @@ impl DisplayGeometry {
         #[expect(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
-            clippy::cast_precision_loss,
-            reason = "display pixel dimensions fit well within f32 mantissa and positive u32 range"
+            reason = "scale is bounded in 0.1..=16.0 and output is clamped to u32::MAX"
         )]
-        let logical_width = ((width as f32) / scale).round().max(1.0) as u32;
+        let logical_width = if width == 0 {
+            0
+        } else {
+            (f64::from(width) / f64::from(scale))
+                .round()
+                .clamp(1.0, f64::from(u32::MAX)) as u32
+        };
         #[expect(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
-            clippy::cast_precision_loss,
-            reason = "display pixel dimensions fit well within f32 mantissa and positive u32 range"
+            reason = "scale is bounded in 0.1..=16.0 and output is clamped to u32::MAX"
         )]
-        let logical_height = ((height as f32) / scale).round().max(1.0) as u32;
+        let logical_height = if height == 0 {
+            0
+        } else {
+            (f64::from(height) / f64::from(scale))
+                .round()
+                .clamp(1.0, f64::from(u32::MAX)) as u32
+        };
         Self {
             width,
             height,
@@ -184,9 +194,16 @@ mod tests {
         assert_eq!(retina.logical_height, 900);
         assert!((retina.scale_factor - 2.0).abs() < f32::EPSILON);
 
-        // Non-positive or non-finite scale safely falls back to 1.0.
-        let bad = DisplayGeometry::from_physical_with_scale(1920, 1080, 0.0);
-        assert_eq!(bad.logical_width, 1920);
-        assert!((bad.scale_factor - 1.0).abs() < f32::EPSILON);
+        // Non-positive, non-finite, or subnormal scale safely falls back to 1.0 without overflow.
+        for bad_scale in [0.0, -2.0, f32::NAN, f32::INFINITY, 1e-38, 100.0] {
+            let bad = DisplayGeometry::from_physical_with_scale(1920, 1080, bad_scale);
+            assert_eq!(bad.logical_width, 1920, "scale={bad_scale}");
+            assert_eq!(bad.logical_height, 1080, "scale={bad_scale}");
+            assert!((bad.scale_factor - 1.0).abs() < f32::EPSILON);
+        }
+
+        // 0x0 displays keep logical dimensions at 0x0 (matching from_physical).
+        let zero = DisplayGeometry::from_physical_with_scale(0, 0, 2.0);
+        assert_eq!((zero.logical_width, zero.logical_height), (0, 0));
     }
 }

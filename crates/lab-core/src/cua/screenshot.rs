@@ -134,7 +134,32 @@ impl std::str::FromStr for ScreenshotFormat {
 }
 
 impl CropRegion {
-    /// Parse a comma-separated `"x,y,w,h"` crop string into a [`CropRegion`].
+    /// Validate that this crop region has non-zero dimensions and does not overflow `u32`.
+    pub fn validate(&self) -> LabResult<()> {
+        if self.w == 0 || self.h == 0 {
+            return Err(LabError::invalid(
+                format!(
+                    "Invalid crop region ({},{},{}x{}): width and height must be positive",
+                    self.x, self.y, self.w, self.h
+                ),
+                Some("Pass positive width and height values for crop regions."),
+            )
+            .on_field("region"));
+        }
+        if self.x.checked_add(self.w).is_none() || self.y.checked_add(self.h).is_none() {
+            return Err(LabError::invalid(
+                format!(
+                    "Invalid crop region ({},{},{}x{}): coordinates overflow u32",
+                    self.x, self.y, self.w, self.h
+                ),
+                Some("Ensure x + w and y + h fit within 32-bit unsigned integer bounds."),
+            )
+            .on_field("region"));
+        }
+        Ok(())
+    }
+
+    /// Parse a comma-separated `"x,y,w,h"` crop string into a validated [`CropRegion`].
     pub fn parse_csv(spec: &str) -> LabResult<Self> {
         let parts: Vec<&str> = spec.split(',').map(str::trim).collect();
         if parts.len() != 4 {
@@ -153,12 +178,14 @@ impl CropRegion {
                 .on_field("region")
             })
         };
-        Ok(Self {
+        let region = Self {
             x: parse_u32(parts[0])?,
             y: parse_u32(parts[1])?,
             w: parse_u32(parts[2])?,
             h: parse_u32(parts[3])?,
-        })
+        };
+        region.validate()?;
+        Ok(region)
     }
 }
 
@@ -179,7 +206,11 @@ impl ScreenshotQuery {
         }
         match (self.x, self.y, self.w, self.h) {
             (None, None, None, None) => Ok(None),
-            (Some(x), Some(y), Some(w), Some(h)) => Ok(Some(CropRegion { x, y, w, h })),
+            (Some(x), Some(y), Some(w), Some(h)) => {
+                let region = CropRegion { x, y, w, h };
+                region.validate()?;
+                Ok(Some(region))
+            }
             _ => Err(LabError::invalid(
                 "Crop requires all four query parameters: x, y, w, and h",
                 Some(
@@ -227,5 +258,31 @@ mod tests {
             ..Default::default()
         };
         assert!(conflicting.resolve_crop().is_err());
+
+        // Zero-area and u32-overflowing crop regions must be rejected.
+        for bad in [
+            "0,0,0,10",
+            "0,0,10,0",
+            "4294967295,0,1,10",
+            "0,4294967295,10,1",
+        ] {
+            assert!(CropRegion::parse_csv(bad).is_err(), "{bad} should fail");
+        }
+        let legacy_overflow = ScreenshotQuery {
+            x: Some(u32::MAX),
+            y: Some(0),
+            w: Some(10),
+            h: Some(10),
+            ..Default::default()
+        };
+        assert!(legacy_overflow.resolve_crop().is_err());
+        let legacy_zero = ScreenshotQuery {
+            x: Some(0),
+            y: Some(0),
+            w: Some(0),
+            h: Some(10),
+            ..Default::default()
+        };
+        assert!(legacy_zero.resolve_crop().is_err());
     }
 }

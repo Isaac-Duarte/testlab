@@ -213,7 +213,9 @@ api_type! {
         #[ts(as = "Option<bool>", optional)]
         pub record: bool,
     }
+}
 
+api_type_no_debug! {
     /// Response of `POST /api/machines/{id}/console`.
     ///
     /// With guacamole-common-js: `new Guacamole.Client(new Guacamole.WebSocketTunnel(ws_url))`
@@ -240,7 +242,24 @@ api_type! {
         #[serde(default)]
         pub joined: bool,
     }
+}
 
+impl std::fmt::Debug for OpenConsoleResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenConsoleResponse")
+            .field("token", &"[REDACTED]")
+            .field("protocol", &self.protocol)
+            .field("ws_url", &self.ws_url)
+            .field("expires_in_secs", &self.expires_in_secs)
+            .field("read_only", &self.read_only)
+            .field("recording", &self.recording)
+            .field("recording_id", &self.recording_id)
+            .field("joined", &self.joined)
+            .finish()
+    }
+}
+
+api_type! {
     /// `PATCH /api/users/{id}` (admins); omitted fields are unchanged.
     #[derive(Default)]
     pub struct UpdateUserRequest {
@@ -886,12 +905,23 @@ api_type! {
         #[ts(optional)]
         pub expires_in_days: Option<u32>,
     }
+}
 
+api_type_no_debug! {
     /// 201 response of `POST /api/tokens`: metadata plus the one-time plaintext token secret.
     pub struct CreateTokenResponse {
         pub token: ApiToken,
         /// Plaintext secret (`lab_<8hex>_<base64url>`). Shown once; never stored in plaintext.
         pub secret: String,
+    }
+}
+
+impl std::fmt::Debug for CreateTokenResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreateTokenResponse")
+            .field("token", &self.token)
+            .field("secret", &"[REDACTED]")
+            .finish()
     }
 }
 

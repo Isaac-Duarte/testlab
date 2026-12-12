@@ -8,8 +8,6 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -66,13 +64,6 @@ impl HeadlessRecordingConfig {
     #[must_use]
     pub fn with_control(mut self, control: RecordingControl) -> Self {
         self.control = control;
-        self
-    }
-
-    /// Wire an existing shared `Arc<AtomicBool>` pause flag into this recording.
-    #[must_use]
-    pub fn with_pause(mut self, paused: Arc<AtomicBool>) -> Self {
-        self.control = RecordingControl::with_pause_flag(paused);
         self
     }
 
@@ -195,12 +186,12 @@ where
     let started = Instant::now();
     let GuacdSession {
         stream: mut guacd,
-        parser: mut from_guacd,
+        parser: from_guacd,
         connection_id,
         ..
     } = session;
 
-    let mut recorder = match GuacRecorder::create_with_control(
+    let recorder = match GuacRecorder::create_with_control(
         &cfg.target.path,
         cfg.target.max_bytes,
         cfg.control.clone(),
@@ -212,18 +203,45 @@ where
         }
     };
 
+    Ok(record_headless_with_recorder(
+        guacd,
+        from_guacd,
+        connection_id,
+        recorder,
+        cfg,
+        stop,
+        started,
+    )
+    .await)
+}
+
+async fn record_headless_with_recorder<S, Stop>(
+    mut guacd: S,
+    mut from_guacd: Parser,
+    connection_id: String,
+    mut recorder: GuacRecorder,
+    cfg: &HeadlessRecordingConfig,
+    stop: Stop,
+    started: Instant,
+) -> HeadlessRecordingStats
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    Stop: Future<Output = ()>,
+{
     let mut syncs_acked = 0u64;
     let mut reply_buf = String::with_capacity(64);
     let keepalive_interval = cfg.keepalive_interval.filter(|d| !d.is_zero());
+    let mut guacd_write_dirty = false;
 
     tokio::pin!(stop);
-    let end = 'record: {
+    let mut end = 'record: {
         // Drain any instructions guacd already sent immediately after `ready`.
+        let mut pending_syncs = 0u64;
         match drain_headless(
             &mut from_guacd,
             &mut recorder,
             &mut reply_buf,
-            &mut syncs_acked,
+            &mut pending_syncs,
         ) {
             DrainOutcome::Continue => {}
             DrainOutcome::Stop(reason) => break 'record reason,
@@ -233,8 +251,10 @@ where
                 write_guacd_bounded(&mut guacd, reply_buf.as_bytes(), cfg.guacd_idle, &mut stop)
                     .await
             {
+                guacd_write_dirty = true;
                 break 'record reason;
             }
+            syncs_acked += pending_syncs;
             reply_buf.clear();
         }
 
@@ -258,6 +278,7 @@ where
                     )
                     .await
                     {
+                        guacd_write_dirty = true;
                         break 'record reason;
                     }
                     if let (Some(interval), Some(sleep)) = (
@@ -269,7 +290,14 @@ where
                 }
                 read = guacd.read(&mut buf) => {
                     let n = match read {
-                        Ok(0) => break 'record HeadlessEndReason::GuacdClosed,
+                        Ok(0) => {
+                            if from_guacd.buffered() > 0 {
+                                break 'record HeadlessEndReason::GuacdProtocol(
+                                    "guacd closed mid-instruction".into(),
+                                );
+                            }
+                            break 'record HeadlessEndReason::GuacdClosed;
+                        }
                         Ok(n) => n,
                         Err(e) => break 'record HeadlessEndReason::GuacdIo(e.to_string()),
                     };
@@ -278,11 +306,12 @@ where
                         .reset(tokio::time::Instant::now() + cfg.guacd_idle);
                     from_guacd.push(&buf[..n]);
 
+                    let mut batch_syncs = 0u64;
                     match drain_headless(
                         &mut from_guacd,
                         &mut recorder,
                         &mut reply_buf,
-                        &mut syncs_acked,
+                        &mut batch_syncs,
                     ) {
                         DrainOutcome::Continue => {}
                         DrainOutcome::Stop(reason) => break 'record reason,
@@ -296,8 +325,10 @@ where
                         )
                         .await
                         {
+                            guacd_write_dirty = true;
                             break 'record reason;
                         }
+                        syncs_acked += batch_syncs;
                         reply_buf.clear();
                         if let (Some(interval), Some(sleep)) = (
                             keepalive_interval,
@@ -311,23 +342,43 @@ where
         }
     };
 
-    if !matches!(
-        end,
-        HeadlessEndReason::GuacdClosed | HeadlessEndReason::GuacdIo(_)
-    ) {
+    if !guacd_write_dirty
+        && !matches!(
+            end,
+            HeadlessEndReason::GuacdClosed | HeadlessEndReason::GuacdIo(_)
+        )
+    {
         crate::disconnect_guacd(&mut guacd).await;
     } else {
         let _ = tokio::time::timeout(crate::TEARDOWN_TIMEOUT, guacd.shutdown()).await;
     }
 
     let recording = recorder.finish();
-    Ok(HeadlessRecordingStats {
+    if !matches!(end, HeadlessEndReason::RecordingIo(_))
+        && let Some(err) = &recording.io_error
+    {
+        if matches!(
+            end,
+            HeadlessEndReason::Stopped
+                | HeadlessEndReason::GuacdClosed
+                | HeadlessEndReason::RecordingCapped
+        ) {
+            end = HeadlessEndReason::RecordingIo(err.clone());
+        } else {
+            tracing::warn!(
+                error = %err,
+                end = end.as_str(),
+                "headless recording final flush failed"
+            );
+        }
+    }
+    HeadlessRecordingStats {
         connection_id,
         end,
         duration: started.elapsed(),
         syncs_acked,
         recording,
-    })
+    }
 }
 
 enum DrainOutcome {
@@ -676,5 +727,46 @@ mod tests {
         server.await.unwrap();
 
         assert_eq!(stats.end, HeadlessEndReason::GuacdIdle);
+    }
+
+    #[tokio::test]
+    async fn headless_surfaces_finish_flush_error_as_recording_io() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::duplex;
+
+        let state = Arc::new(Mutex::new(crate::recording::tests::MockSinkState {
+            fail_flush: true,
+            ..Default::default()
+        }));
+        let recorder = crate::recording::tests::recorder_with_mock_sink(
+            state,
+            64 * 1024,
+            RecordingControl::new(),
+        );
+        let (client, mut server) = duplex(4096);
+        server
+            .write_all(b"4.size,1.0,3.640,3.480;4.sync,3.500;10.disconnect;")
+            .await
+            .unwrap();
+        drop(server);
+
+        let cfg = HeadlessRecordingConfig::new(RecordingTarget::new("mock.guac", 64 * 1024));
+        let stats = record_headless_with_recorder(
+            client,
+            Parser::new(LengthUnit::CodePoints),
+            "$flush-err".into(),
+            recorder,
+            &cfg,
+            std::future::pending::<()>(),
+            Instant::now(),
+        )
+        .await;
+        assert!(
+            matches!(stats.end, HeadlessEndReason::RecordingIo(ref msg) if msg.contains("simulated flush error")),
+            "expected RecordingIo, got {:?}",
+            stats.end
+        );
+        assert_eq!(stats.recording.bytes_written, 0);
+        assert!(stats.recording.io_error.is_some());
     }
 }

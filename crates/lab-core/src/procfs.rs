@@ -89,11 +89,19 @@ pub fn parse_mountinfo(text: &str) -> Vec<MountEntry> {
         .filter_map(|line| {
             let (left, right) = line.split_once(" - ")?;
             let left_fields: Vec<&str> = left.split(' ').collect();
+            if left_fields.len() < 6 {
+                return None;
+            }
             let right_fields: Vec<&str> = right.split(' ').collect();
+            let raw_mount_point = *left_fields.get(4)?;
+            let fstype = *right_fields.first()?;
+            if raw_mount_point.is_empty() || fstype.is_empty() {
+                return None;
+            }
             Some(MountEntry {
                 majmin: (*left_fields.get(2)?).to_owned(),
-                mount_point: PathBuf::from(unescape_octal(left_fields.get(4)?)),
-                fstype: (*right_fields.first()?).to_owned(),
+                mount_point: PathBuf::from(unescape_octal(raw_mount_point)),
+                fstype: fstype.to_owned(),
                 source: unescape_octal(right_fields.get(1).copied().unwrap_or("")),
             })
         })
@@ -129,17 +137,19 @@ pub fn parse_mounts(text: &str) -> Vec<MountEntry> {
 /// `/srv/testlab`. When multiple mounts share the same mount point (stacked mounts), the
 /// last entry in `mounts` wins because the kernel lists stacked mounts in mount order.
 pub fn mount_for<'a>(mounts: &'a [MountEntry], path: &Path) -> Option<&'a MountEntry> {
-    let mut best: Option<&'a MountEntry> = None;
+    let mut best: Option<(&'a MountEntry, usize)> = None;
     for entry in mounts {
-        if path.starts_with(&entry.mount_point)
-            && best.is_none_or(|b| {
-                entry.mount_point.components().count() >= b.mount_point.components().count()
-            })
-        {
-            best = Some(entry);
+        if entry.mount_point.as_os_str().is_empty() {
+            continue;
+        }
+        if path.starts_with(&entry.mount_point) {
+            let depth = entry.mount_point.components().count();
+            if best.is_none_or(|(_, best_depth)| depth >= best_depth) {
+                best = Some((entry, depth));
+            }
         }
     }
-    best
+    best.map(|(entry, _)| entry)
 }
 
 #[cfg(test)]
@@ -254,5 +264,19 @@ proc /proc proc rw,nosuid 0 0
         // Out-of-range octal (> 0o377) and truncated escapes stay literal without panicking.
         assert_eq!(unescape_octal(r"/bad\777/tail\04"), r"/bad\777/tail\04");
         assert_eq!(unescape_octal(r"/notoct\089"), r"/notoct\089");
+    }
+
+    #[test]
+    fn mountinfo_rejects_empty_fields_and_mount_for_ignores_empty_mount_point() {
+        let bad = "1 2 3:4 / /mnt - \n1 2 3:4 /  rw - ext4 /dev/x\n1 2 3:4 / /mnt - ext4 /dev/x\n";
+        assert!(parse_mountinfo(bad).is_empty());
+
+        let entries = vec![MountEntry {
+            mount_point: PathBuf::new(),
+            majmin: String::new(),
+            fstype: "ext4".into(),
+            source: "/dev/sda1".into(),
+        }];
+        assert_eq!(mount_for(&entries, Path::new("/any/path")), None);
     }
 }

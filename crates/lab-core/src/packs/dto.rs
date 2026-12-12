@@ -203,7 +203,9 @@ api_type! {
         #[serde(with = "time::serde::rfc3339")]
         pub updated_at: OffsetDateTime,
     }
+}
 
+api_type_no_debug! {
     /// `POST /api/pack-profiles` (admin human session only).
     #[serde(deny_unknown_fields)]
     pub struct CreatePackProfileRequest {
@@ -258,7 +260,56 @@ api_type! {
         pub param_key: String,
         pub value: String,
     }
+}
 
+struct RedactedSecretMap<'a>(&'a BTreeMap<String, String>);
+
+impl std::fmt::Debug for RedactedSecretMap<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut map = f.debug_map();
+        for key in self.0.keys() {
+            map.entry(key, &"[REDACTED]");
+        }
+        map.finish()
+    }
+}
+
+impl std::fmt::Debug for CreatePackProfileRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreatePackProfileRequest")
+            .field("pack_id", &self.pack_id)
+            .field("name", &self.name)
+            .field("params", &self.params)
+            .field("secrets", &RedactedSecretMap(&self.secrets))
+            .field("help_overrides", &self.help_overrides)
+            .field("os_overrides", &self.os_overrides)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for UpdatePackProfileRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpdatePackProfileRequest")
+            .field("name", &self.name)
+            .field("params", &self.params)
+            .field("secrets", &self.secrets.as_ref().map(RedactedSecretMap))
+            .field("clear_secrets", &self.clear_secrets)
+            .field("help_overrides", &self.help_overrides)
+            .field("os_overrides", &self.os_overrides)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for RevealPackSecretResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RevealPackSecretResponse")
+            .field("param_key", &self.param_key)
+            .field("value", &"[REDACTED]")
+            .finish()
+    }
+}
+
+api_type! {
     /// Most recent collected diagnostic log zip for a machine pack.
     #[derive(Eq)]
     pub struct PackLogsInfo {
@@ -482,7 +533,9 @@ api_type! {
         #[serde(with = "time::serde::rfc3339")]
         pub updated_at: OffsetDateTime,
     }
+}
 
+api_type_no_debug! {
     /// `POST /api/runbooks` (admin human session only).
     #[serde(deny_unknown_fields)]
     pub struct CreateRunbookRequest {
@@ -508,7 +561,28 @@ api_type! {
         #[ts(as = "Option<Vec<String>>", optional)]
         pub clear_secrets: Vec<String>,
     }
+}
 
+impl std::fmt::Debug for CreateRunbookRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreateRunbookRequest")
+            .field("manifest", &self.manifest)
+            .field("secrets", &RedactedSecretMap(&self.secrets))
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for UpdateRunbookRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpdateRunbookRequest")
+            .field("manifest", &self.manifest)
+            .field("secrets", &self.secrets.as_ref().map(RedactedSecretMap))
+            .field("clear_secrets", &self.clear_secrets)
+            .finish()
+    }
+}
+
+api_type! {
     /// `POST /api/machines/{id}/runbooks/{slug}/run`.
     #[derive(Default)]
     #[serde(deny_unknown_fields)]

@@ -11,6 +11,9 @@ use std::fmt;
 /// instruction; browsers send clipboard and file data in chunks well below this.
 pub const DEFAULT_MAX_INSTRUCTION: usize = 64 * 1024;
 
+/// Maximum number of elements (opcode + arguments) permitted in a single instruction.
+pub const DEFAULT_MAX_ELEMENTS: usize = 1024;
+
 /// What an element's `LENGTH` counts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LengthUnit {
@@ -78,7 +81,13 @@ impl Instruction {
 /// Encoded with code-point lengths, as guacd expects.
 impl fmt::Display for Instruction {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.encode(LengthUnit::CodePoints))
+        for (i, e) in std::iter::once(&self.opcode).chain(&self.args).enumerate() {
+            if i > 0 {
+                f.write_str(",")?;
+            }
+            write!(f, "{}.{e}", LengthUnit::CodePoints.len(e))?;
+        }
+        f.write_str(";")
     }
 }
 
@@ -97,6 +106,8 @@ pub enum ParseError {
 #[derive(Debug)]
 pub struct Parser {
     buf: Vec<u8>,
+    /// Read cursor into `buf`; avoids O(N²) `Vec::drain` on every parsed instruction.
+    head: usize,
     unit: LengthUnit,
     max: usize,
 }
@@ -109,25 +120,44 @@ impl Parser {
     pub fn with_limit(unit: LengthUnit, max_instruction_bytes: usize) -> Self {
         Self {
             buf: Vec::new(),
+            head: 0,
             unit,
             max: max_instruction_bytes,
         }
     }
 
     pub fn push(&mut self, bytes: &[u8]) {
+        if self.head == self.buf.len() && self.head > 0 {
+            self.buf.clear();
+            self.head = 0;
+        }
         self.buf.extend_from_slice(bytes);
+    }
+
+    /// Push `bytes` only if the total unparsed buffered bytes would stay `<= max_buffered`.
+    pub fn try_push(&mut self, bytes: &[u8], max_buffered: usize) -> Result<(), ParseError> {
+        if self
+            .buffered()
+            .checked_add(bytes.len())
+            .is_none_or(|total| total > max_buffered)
+        {
+            return Err(ParseError::TooLong(max_buffered));
+        }
+        self.push(bytes);
+        Ok(())
     }
 
     /// Bytes received but not yet part of a complete instruction.
     pub fn buffered(&self) -> usize {
-        self.buf.len()
+        self.buf.len() - self.head
     }
 
     /// The next complete instruction, `Ok(None)` if more bytes are needed.
     pub fn next_instruction(&mut self) -> Result<Option<Instruction>, ParseError> {
-        match scan(&self.buf, self.unit, self.max)? {
+        let pending = &self.buf[self.head..];
+        match scan(pending, self.unit, self.max)? {
             Scan::Incomplete => {
-                if self.buf.len() > self.max {
+                if pending.len() > self.max {
                     return Err(ParseError::TooLong(self.max));
                 }
                 Ok(None)
@@ -138,11 +168,17 @@ impl Parser {
                 }
                 let mut elems = Vec::with_capacity(spans.len());
                 for (a, b) in spans {
-                    let s =
-                        std::str::from_utf8(&self.buf[a..b]).map_err(|_| ParseError::BadUtf8)?;
+                    let s = std::str::from_utf8(&pending[a..b]).map_err(|_| ParseError::BadUtf8)?;
                     elems.push(s.to_owned());
                 }
-                self.buf.drain(..end);
+                self.head += end;
+                if self.head == self.buf.len() {
+                    self.buf.clear();
+                    self.head = 0;
+                } else if self.head >= 4096 && self.head * 2 >= self.buf.len() {
+                    self.buf.drain(..self.head);
+                    self.head = 0;
+                }
                 let mut it = elems.into_iter();
                 let opcode = it.next().unwrap_or_default();
                 Ok(Some(Instruction {
@@ -226,23 +262,30 @@ fn scan(buf: &[u8], unit: LengthUnit, max: usize) -> Result<Scan, ParseError> {
             {
                 return Err(ParseError::TooLong(max));
             }
-            let avail_end = buf.len().min(pos + width);
-            for &cont in &buf[pos + 1..avail_end] {
-                if !(0x80..=0xbf).contains(&cont) {
+            if width > 1 {
+                if buf.len() < pos + width {
+                    // Validate partial multi-byte prefix via std UTF-8 rules so RFC 3629
+                    // overlongs, UTF-16 surrogates, >U+10FFFF, and bad continuations fail
+                    // immediately without waiting for the rest of the sequence or `;`.
+                    if let Err(e) = std::str::from_utf8(&buf[pos..])
+                        && e.error_len().is_some()
+                    {
+                        return Err(ParseError::BadUtf8);
+                    }
+                    return Ok(Scan::Incomplete);
+                }
+                if std::str::from_utf8(&buf[pos..pos + width]).is_err() {
                     return Err(ParseError::BadUtf8);
                 }
-            }
-            if buf.len() < pos + width {
-                return Ok(Scan::Incomplete);
-            }
-            if width > 1 && std::str::from_utf8(&buf[pos..pos + width]).is_err() {
-                return Err(ParseError::BadUtf8);
             }
             pos += width;
             units += u;
         }
         if units != len {
             return Err(ParseError::Malformed("length splits a character"));
+        }
+        if spans.len() >= DEFAULT_MAX_ELEMENTS {
+            return Err(ParseError::Malformed("too many elements"));
         }
         spans.push((value_start, pos));
         // Terminator
@@ -407,8 +450,19 @@ mod tests {
             &[b'1', b'.', 0xc2, b';'][..],
             // Partial 3-byte sequence whose second byte is not a continuation byte
             &[b'1', b'.', 0xe2, b';'][..],
-            // UTF-16 surrogate half (U+D800)
+            // UTF-16 surrogate half (U+D800) with and without trailing bytes
             &[b'1', b'.', 0xed, 0xa0, 0x80, b';'][..],
+            &[b'2', b'.', 0xed, 0xa0][..],
+            &[b'2', b'.', 0xed, 0xa0, 0x80][..],
+            // 3-byte overlong (0xe0 0x80..=0x9f) prefix and full
+            &[b'2', b'.', 0xe0, 0x80][..],
+            &[b'2', b'.', 0xe0, 0x80, 0xaf][..],
+            // 4-byte overlong (0xf0 0x80..=0x8f) prefix and full
+            &[b'2', b'.', 0xf0, 0x80][..],
+            &[b'2', b'.', 0xf0, 0x80, 0x80, 0xaf][..],
+            // > U+10FFFF (0xf4 0x90..=0xbf) prefix and full
+            &[b'2', b'.', 0xf4, 0x90][..],
+            &[b'2', b'.', 0xf4, 0x90, 0x80, 0x80][..],
         ] {
             let mut p = Parser::new(LengthUnit::CodePoints);
             p.push(bad);
@@ -418,5 +472,46 @@ mod tests {
                 "expected BadUtf8 for {bad:x?}"
             );
         }
+    }
+
+    #[test]
+    fn parses_large_nop_burst_in_linear_time() {
+        let count = 50_000usize;
+        let payload = "3.nop;".repeat(count);
+        let start = std::time::Instant::now();
+        let mut p = Parser::new(LengthUnit::CodePoints);
+        p.push(payload.as_bytes());
+        let mut parsed = 0usize;
+        while let Some(instr) = p.next_instruction().unwrap() {
+            assert_eq!(instr.opcode, "nop");
+            parsed += 1;
+        }
+        assert_eq!(parsed, count);
+        assert_eq!(p.buffered(), 0);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "expected O(N) parsing, took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn try_push_enforces_buffer_cap_and_element_limit() {
+        let mut p = Parser::new(LengthUnit::CodePoints);
+        assert_eq!(p.try_push(&[b'a'; 17], 16), Err(ParseError::TooLong(16)));
+        assert_eq!(p.buffered(), 0);
+        p.try_push(b"3.nop;", 16).unwrap();
+        assert_eq!(
+            p.next_instruction().unwrap(),
+            Some(Instruction::new("nop", Vec::<String>::new()))
+        );
+
+        let too_many = format!("{};", vec!["0."; DEFAULT_MAX_ELEMENTS + 1].join(","));
+        let mut p2 = Parser::with_limit(LengthUnit::CodePoints, usize::MAX);
+        p2.push(too_many.as_bytes());
+        assert_eq!(
+            p2.next_instruction(),
+            Err(ParseError::Malformed("too many elements"))
+        );
     }
 }

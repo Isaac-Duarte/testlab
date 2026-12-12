@@ -68,28 +68,22 @@ pub fn select_security_type(offered: &[u8], has_password: bool) -> Option<Securi
 /// order reversed per the VNC specification, and the two 8-byte halves of `challenge` are
 /// encrypted independently with FIPS 46-3 single-DES ECB.
 pub fn vnc_des_encrypt_challenge(password: &[u8], challenge: &[u8; 16]) -> [u8; 16] {
-    let mut key = build_vnc_des_key(password);
-    let mut subkeys = des_key_schedule(key);
-    let mut out = [0u8; 16];
-    let left: [u8; 8] = challenge[0..8].try_into().unwrap_or([0u8; 8]);
-    let right: [u8; 8] = challenge[8..16].try_into().unwrap_or([0u8; 8]);
-    out[0..8].copy_from_slice(&des_crypt_block(left, &subkeys, false));
-    out[8..16].copy_from_slice(&des_crypt_block(right, &subkeys, false));
-    clear_u8(&mut key);
-    clear_u64(&mut subkeys);
-    out
+    vnc_des_crypt_challenge(password, challenge, false)
 }
 
 /// Decrypt a 16-byte RFB VNC Authentication response with `password` (inverse of
 /// [`vnc_des_encrypt_challenge`], useful for mock servers and self-tests).
 pub fn vnc_des_decrypt_challenge(password: &[u8], response: &[u8; 16]) -> [u8; 16] {
+    vnc_des_crypt_challenge(password, response, true)
+}
+
+fn vnc_des_crypt_challenge(password: &[u8], data: &[u8; 16], decrypt: bool) -> [u8; 16] {
     let mut key = build_vnc_des_key(password);
     let mut subkeys = des_key_schedule(key);
     let mut out = [0u8; 16];
-    let left: [u8; 8] = response[0..8].try_into().unwrap_or([0u8; 8]);
-    let right: [u8; 8] = response[8..16].try_into().unwrap_or([0u8; 8]);
-    out[0..8].copy_from_slice(&des_crypt_block(left, &subkeys, true));
-    out[8..16].copy_from_slice(&des_crypt_block(right, &subkeys, true));
+    let (chunks, _) = data.as_chunks::<8>();
+    out[0..8].copy_from_slice(&des_crypt_block(chunks[0], &subkeys, decrypt));
+    out[8..16].copy_from_slice(&des_crypt_block(chunks[1], &subkeys, decrypt));
     clear_u8(&mut key);
     clear_u64(&mut subkeys);
     out
@@ -103,16 +97,19 @@ fn build_vnc_des_key(password: &[u8]) -> [u8; 8] {
     key
 }
 
+/// Best-effort safe-Rust scrubbing of key material (`#![forbid(unsafe_code)]`).
+///
+/// Passing the zeroed slice through [`std::hint::black_box`] creates an opaque optimization
+/// barrier so LLVM dead-store elimination does not elide the zeroing stores before return.
 fn clear_u8(buf: &mut [u8]) {
-    for b in buf {
-        *b = 0;
-    }
+    buf.fill(0);
+    std::hint::black_box(buf);
 }
 
+/// Best-effort safe-Rust scrubbing of DES round subkeys (see [`clear_u8`]).
 fn clear_u64(buf: &mut [u64]) {
-    for w in buf {
-        *w = 0;
-    }
+    buf.fill(0);
+    std::hint::black_box(buf);
 }
 
 // ---- FIPS 46-3 single-DES implementation (pure safe Rust) ----

@@ -216,10 +216,10 @@ impl From<std::io::Error> for RfbError {
 }
 
 impl RfbError {
-    /// Whether this error indicates a broken/closed transport where reconnecting a cached RFB
-    /// session may succeed.
+    /// Whether this error indicates a broken, timed-out, or desynchronized transport where
+    /// evicting and reconnecting a cached RFB session may succeed.
     pub const fn is_transport_error(&self) -> bool {
-        matches!(self, Self::Io(_) | Self::Timeout(_))
+        matches!(self, Self::Io(_) | Self::Timeout(_) | Self::Protocol(_))
     }
 
     /// Map into a [`LabError`] preserving invalid-input vs timeout vs backend semantics.

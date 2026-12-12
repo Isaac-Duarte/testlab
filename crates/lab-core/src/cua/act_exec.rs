@@ -1,10 +1,10 @@
 //! Default sequential execution engine for [`super::act::GuestActRequest`].
 
-use crate::keymap::{parse_key_chord, text_to_keycodes};
+use crate::keymap::{MAX_CHORD_KEYS, parse_key_chord, text_to_keycodes};
 use crate::mouse::{png_dimensions, scale_to_tablet};
 use crate::{
     DisplayGeometry, KeyAction, KeyChordStep, LabError, LabResult, MouseButton, MouseInputEvent,
-    MouseStep, Provider,
+    MouseStep, Provider, UnicodeMode,
 };
 
 use super::act::{GuestActRequest, GuestActResponse, GuestActStep};
@@ -20,8 +20,14 @@ pub async fn execute_guest_act_default<P: Provider + ?Sized>(
     req: &GuestActRequest,
 ) -> LabResult<GuestActResponse> {
     let mut cached_geom: Option<DisplayGeometry> = match (req.screen_width, req.screen_height) {
+        (None, None) => None,
         (Some(w), Some(h)) if w > 0 && h > 0 => Some(DisplayGeometry::from_physical(w, h)),
-        _ => None,
+        _ => {
+            return Err(LabError::invalid(
+                "screen_width and screen_height must either both be omitted or both be positive",
+                None,
+            ));
+        }
     };
 
     let mut steps_executed = 0u32;
@@ -35,6 +41,7 @@ pub async fn execute_guest_act_default<P: Provider + ?Sized>(
                 steps_executed = steps_executed.saturating_add(1);
             }
             Err(err) => {
+                // Best-effort cleanup so failed steps do not leave stuck modifiers/buttons.
                 let _ = provider.release_all_inputs(backend_ref).await;
                 failed_step = Some(u32::try_from(idx).unwrap_or(u32::MAX));
                 failure_error = Some(err.to_string());
@@ -45,22 +52,30 @@ pub async fn execute_guest_act_default<P: Provider + ?Sized>(
 
     let (screenshot_base64, screenshot_meta) = if req.include_screenshot {
         match provider.screenshot(backend_ref).await {
-            Ok(png) => {
-                let (w, h) = png_dimensions(&png).unwrap_or((0, 0));
-                let meta = ScreenshotMeta {
-                    width: w,
-                    height: h,
-                    full_width: w,
-                    full_height: h,
-                    logical_width: w,
-                    logical_height: h,
-                    scale_factor: 1.0,
-                    crop_x: 0,
-                    crop_y: 0,
-                    format: ScreenshotFormat::Png,
-                };
-                (Some(encode_base64(&png)), Some(meta))
-            }
+            Ok(png) => match png_dimensions(&png) {
+                Some((w, h)) => {
+                    let meta = ScreenshotMeta {
+                        width: w,
+                        height: h,
+                        full_width: w,
+                        full_height: h,
+                        logical_width: w,
+                        logical_height: h,
+                        scale_factor: 1.0,
+                        crop_x: 0,
+                        crop_y: 0,
+                        format: ScreenshotFormat::Png,
+                    };
+                    (Some(encode_base64(&png)), Some(meta))
+                }
+                None if failed_step.is_none() => {
+                    return Err(LabError::backend(
+                        "Provider returned invalid PNG screenshot data",
+                        None,
+                    ));
+                }
+                None => (None, None),
+            },
             Err(err) if failed_step.is_none() => return Err(err),
             Err(_) => (None, None),
         }
@@ -129,6 +144,13 @@ where
         for code in parse_key_chord(m)? {
             if !mod_codes.contains(&code) {
                 mod_codes.push(code);
+                if mod_codes.len() > MAX_CHORD_KEYS {
+                    return Err(LabError::invalid(
+                        format!("Combined modifiers exceed maximum of {MAX_CHORD_KEYS} keys"),
+                        None,
+                    )
+                    .on_field("modifiers"));
+                }
             }
         }
     }
@@ -209,6 +231,19 @@ impl<P: Provider + ?Sized> StepCtx<'_, P> {
         let tx = scale_to_tablet(px, geom.width)?;
         let ty = scale_to_tablet(py, geom.height)?;
         let btn = button.unwrap_or(MouseButton::Left);
+        if matches!(
+            btn,
+            MouseButton::WheelUp
+                | MouseButton::WheelDown
+                | MouseButton::WheelLeft
+                | MouseButton::WheelRight
+        ) {
+            return Err(LabError::invalid(
+                "Scroll wheel buttons cannot be used with mouse_down or mouse_up",
+                Some("Use the scroll action for wheel events, or left/middle/right for mouse_down/mouse_up."),
+            )
+            .on_field("button"));
+        }
         let steps = vec![
             MouseStep::new(vec![MouseInputEvent::AbsMove { x: tx, y: ty }], Some(20)),
             MouseStep::new(vec![MouseInputEvent::Button { button: btn, down }], None),
@@ -357,7 +392,17 @@ async fn execute_single_step<P: Provider + ?Sized>(
             })
             .await
         }
-        GuestActStep::Type { text, delay_ms, .. } => {
+        GuestActStep::Type {
+            text,
+            delay_ms,
+            unicode_mode,
+        } => {
+            if *unicode_mode == Some(UnicodeMode::Clipboard) {
+                return Err(LabError::unsupported_with_hint(
+                    "Clipboard unicode_mode",
+                    "Override Provider::execute_guest_act with clipboard support, or use ASCII mode.",
+                ));
+            }
             let chords = text_to_keycodes(text)?;
             let steps: Vec<KeyChordStep> = chords.into_iter().map(KeyChordStep::press).collect();
             ctx.provider
@@ -386,11 +431,11 @@ async fn execute_single_step<P: Provider + ?Sized>(
                 .send_key_sequence(ctx.backend_ref, &steps, 0)
                 .await
         }
-        GuestActStep::Sleep { .. } => {
-            // Leaf `lab-core` carries no async timer runtime; worker backends override
-            // `Provider::execute_guest_act` to honor `Sleep` with `tokio::time::sleep`.
-            Ok(())
-        }
+        GuestActStep::Sleep { ms: 0 } => Ok(()),
+        GuestActStep::Sleep { ms } => Err(LabError::unsupported_with_hint(
+            format!("Sleep step ({ms} ms)"),
+            "Override Provider::execute_guest_act with an async timer to support non-zero Sleep steps.",
+        )),
     }
 }
 
@@ -517,10 +562,13 @@ fn build_scroll_steps(
 }
 
 fn interpolate_u32(start: u32, end: u32, step: u32, total: u32) -> u32 {
-    let s = i64::from(start);
-    let e = i64::from(end);
-    let val = s + ((e - s) * i64::from(step)) / i64::from(total);
-    u32::try_from(val.max(0)).unwrap_or(0)
+    if total == 0 {
+        return end;
+    }
+    let s = i128::from(start);
+    let e = i128::from(end);
+    let val = s + ((e - s) * i128::from(step)) / i128::from(total);
+    u32::try_from(val.clamp(0, i128::from(u32::MAX))).unwrap_or(0)
 }
 
 /// Minimal dependency-free standard RFC 4648 base64 encoder for leaf `lab-core`.
@@ -566,5 +614,12 @@ mod tests {
         assert_eq!(encode_base64(b"fo"), "Zm8=");
         assert_eq!(encode_base64(b"foo"), "Zm9v");
         assert_eq!(encode_base64(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn interpolate_u32_handles_zero_total_and_large_values() {
+        assert_eq!(interpolate_u32(10, 200, 1, 0), 200);
+        assert_eq!(interpolate_u32(0, u32::MAX, 1, 2), u32::MAX / 2);
+        assert_eq!(interpolate_u32(100, 0, 1, 2), 50);
     }
 }

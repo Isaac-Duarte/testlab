@@ -1,6 +1,6 @@
 //! Batched sequential macro actions (`guest_act`) and visual-settle reporting contracts.
 
-use crate::{MouseButton, UnicodeMode};
+use crate::{LabError, LabResult, MouseButton, UnicodeMode};
 
 pub use super::act_exec::execute_guest_act_default;
 use super::screenshot::{CropRegion, ScreenshotFormat, ScreenshotMeta};
@@ -376,6 +376,28 @@ impl SettleOptions {
             Some(v) if v.is_finite() => v.clamp(0.0, 1.0),
             _ => DEFAULT_SETTLE_THRESHOLD,
         }
+    }
+
+    /// Validate that explicit settle options are within sane bounds (finite `threshold` in
+    /// `0.0..=1.0` and non-zero `poll_ms`).
+    pub fn validate(&self) -> LabResult<()> {
+        if let Some(t) = self.threshold
+            && (!t.is_finite() || !(0.0..=1.0).contains(&t))
+        {
+            return Err(LabError::invalid(
+                format!("Invalid settle threshold {t}: must be a finite number in 0.0..=1.0"),
+                Some("Pass a threshold between 0.0 and 1.0 (e.g. 0.002)."),
+            )
+            .on_field("settle.threshold"));
+        }
+        if self.poll_ms == Some(0) {
+            return Err(LabError::invalid(
+                "settle.poll_ms must be at least 1",
+                Some("Pass a positive polling interval in milliseconds (e.g. 75)."),
+            )
+            .on_field("settle.poll_ms"));
+        }
+        Ok(())
     }
 }
 

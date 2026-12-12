@@ -13,7 +13,9 @@ use crate::{RfbError, RfbKeyEvent};
 
 impl Drop for RfbClient {
     fn drop(&mut self) {
-        if self.held_keysyms.is_empty() && self.pointer_state.button_mask == 0 {
+        if self.poisoned || (self.held_keysyms.is_empty() && self.pointer_state.button_mask == 0) {
+            self.held_keysyms.clear();
+            self.pointer_state.button_mask = 0;
             return;
         }
         let mut buf = Vec::with_capacity(self.held_keysyms.len() * 8 + 6);
@@ -21,11 +23,11 @@ impl Drop for RfbClient {
             buf.extend_from_slice(&encode_key_event(ks, false));
         }
         if self.pointer_state.button_mask != 0 {
-            buf.extend_from_slice(&encode_pointer_event(
-                0,
-                self.pointer_state.x,
-                self.pointer_state.y,
-            ));
+            let (cx, cy) = self.clamp_coords(
+                u32::from(self.pointer_state.x),
+                u32::from(self.pointer_state.y),
+            );
+            buf.extend_from_slice(&encode_pointer_event(0, cx, cy));
         }
         // Non-blocking best-effort flush directly to the OS loopback socket buffer so a dropped
         // or cancelled session never leaves stuck modifiers or pressed mouse buttons.
@@ -77,11 +79,14 @@ impl RfbClient {
         let mut pressed_here = Vec::with_capacity(keysyms.len());
 
         for &ks in &keysyms {
+            let already_held = self.held_keysyms.contains(&ks);
             if let Err(err) = self.send_key_event(ks, true).await {
                 let _ = self.release_keysyms_reverse(&pressed_here).await;
                 return Err(err);
             }
-            pressed_here.push(ks);
+            if !already_held {
+                pressed_here.push(ks);
+            }
         }
 
         if !hold.is_zero() {
@@ -115,6 +120,17 @@ impl RfbClient {
         default_hold: Duration,
         default_delay: Duration,
     ) -> Result<(), RfbError> {
+        // Pre-validate every step's evdev keycodes before writing anything on the wire so a
+        // later invalid step cannot leave earlier `Down` steps stuck held.
+        for step in steps {
+            for &kc in &step.keycodes {
+                if evdev_to_keysym(kc, false).is_none() {
+                    return Err(RfbError::InvalidInput(format!(
+                        "unsupported Linux evdev keycode {kc} for RFB key injection"
+                    )));
+                }
+            }
+        }
         for (idx, step) in steps.iter().enumerate() {
             if !step.keycodes.is_empty() {
                 match step.action {
@@ -160,27 +176,48 @@ impl RfbClient {
 
     /// Release all currently held keysyms in reverse order.
     pub async fn release_all_keys(&mut self) -> Result<(), RfbError> {
-        let held = std::mem::take(&mut self.held_keysyms);
-        if held.is_empty() {
+        if self.held_keysyms.is_empty() {
             return Ok(());
         }
-        let mut buf = Vec::with_capacity(held.len() * 8);
-        for &ks in held.iter().rev() {
+        let mut buf = Vec::with_capacity(self.held_keysyms.len() * 8);
+        for &ks in self.held_keysyms.iter().rev() {
             buf.extend_from_slice(&encode_key_event(ks, false));
         }
-        self.write_and_flush(&buf).await
+        self.write_and_flush(&buf).await?;
+        self.held_keysyms.clear();
+        Ok(())
     }
 
-    /// Release all held keysyms and any held mouse buttons at the current pointer coordinates.
+    /// Release all held keysyms and any held mouse buttons at the current pointer coordinates
+    /// in a single batched write/flush.
     pub async fn release_all_inputs(&mut self) -> Result<(), RfbError> {
-        let key_res = self.release_all_keys().await;
-        let ptr_res = if self.pointer_state.button_mask != 0 {
-            self.send_pointer_event(0, self.pointer_state.x, self.pointer_state.y)
-                .await
+        let release_ptr = self.pointer_state.button_mask != 0;
+        if self.held_keysyms.is_empty() && !release_ptr {
+            return Ok(());
+        }
+        let mut buf =
+            Vec::with_capacity(self.held_keysyms.len() * 8 + if release_ptr { 6 } else { 0 });
+        for &ks in self.held_keysyms.iter().rev() {
+            buf.extend_from_slice(&encode_key_event(ks, false));
+        }
+        let clamped_ptr = if release_ptr {
+            let (cx, cy) = self.clamp_coords(
+                u32::from(self.pointer_state.x),
+                u32::from(self.pointer_state.y),
+            );
+            buf.extend_from_slice(&encode_pointer_event(0, cx, cy));
+            Some((cx, cy))
         } else {
-            Ok(())
+            None
         };
-        key_res.and(ptr_res)
+        self.write_and_flush(&buf).await?;
+        self.held_keysyms.clear();
+        if let Some((cx, cy)) = clamped_ptr {
+            self.pointer_state.x = cx;
+            self.pointer_state.y = cy;
+            self.pointer_state.button_mask = 0;
+        }
+        Ok(())
     }
 
     async fn release_keysyms_reverse(&mut self, keysyms: &[u32]) -> Result<(), RfbError> {
@@ -191,11 +228,11 @@ impl RfbClient {
         for &ks in keysyms.iter().rev() {
             buf.extend_from_slice(&encode_key_event(ks, false));
         }
-        let res = self.write_and_flush(&buf).await;
+        self.write_and_flush(&buf).await?;
         for &ks in keysyms.iter().rev() {
             self.record_key_state(ks, false);
         }
-        res
+        Ok(())
     }
 
     fn is_shift_held(&self) -> bool {

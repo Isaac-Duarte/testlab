@@ -39,6 +39,12 @@ pub(super) const ENCODING_DESKTOP_SIZE: i32 = -223;
 /// Default per-operation RFB I/O timeout.
 pub const DEFAULT_RFB_IO_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Maximum `DesktopSize` resizes accepted within a single [`RfbClient::capture_rgb_frame`] call.
+const MAX_RESIZES_PER_CAPTURE: u32 = 4;
+
+/// Maximum consecutive non-progressing `FramebufferUpdate` messages before aborting capture.
+const MAX_EMPTY_UPDATES_PER_CAPTURE: u32 = 64;
+
 /// Pure-Rust loopback RFB 3.8 client with held-modifier & mouse button RAII cleanup.
 pub struct RfbClient {
     pub(super) reader: BufReader<TcpStream>,
@@ -49,6 +55,10 @@ pub struct RfbClient {
     pub(super) io_timeout: Duration,
     pub(super) pointer_state: RfbPointerState,
     pub(super) held_keysyms: Vec<u32>,
+    /// Set whenever a wire read/write starts and cleared only once the exchange completes cleanly.
+    /// Prevents reusing a desynchronized TCP stream after mid-frame errors, timeouts, or cancelled
+    /// futures.
+    pub(super) poisoned: bool,
 }
 
 impl std::fmt::Debug for RfbClient {
@@ -59,6 +69,7 @@ impl std::fmt::Debug for RfbClient {
             .field("desktop_name", &self.desktop_name)
             .field("pointer_state", &self.pointer_state)
             .field("held_keys_count", &self.held_keysyms.len())
+            .field("poisoned", &self.poisoned)
             .finish_non_exhaustive()
     }
 }
@@ -94,17 +105,37 @@ impl RfbClient {
         self.io_timeout = timeout;
     }
 
+    /// Whether this client's TCP stream has been poisoned by a mid-frame error, timeout, or
+    /// cancelled I/O future and must be reconnected rather than reused.
+    pub const fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+
+    pub(super) fn ensure_not_poisoned(&self) -> Result<(), RfbError> {
+        if self.poisoned {
+            return Err(RfbError::Io(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "RFB stream desynchronized; reconnect required",
+            )));
+        }
+        Ok(())
+    }
+
     /// Capture one complete framebuffer via non-incremental `FramebufferUpdateRequest` (Raw
     /// encoding) and return tightly packed 8-bit RGB raster data.
     pub async fn capture_rgb_frame(&mut self) -> Result<RgbFrame, RfbError> {
+        self.ensure_not_poisoned()?;
+        self.poisoned = true;
         let timeout = self.io_timeout;
-        tokio::time::timeout(timeout, self.capture_rgb_frame_inner())
+        let frame = tokio::time::timeout(timeout, self.capture_rgb_frame_inner())
             .await
-            .map_err(|_| RfbError::Timeout("waiting for RFB FramebufferUpdate".into()))?
+            .map_err(|_| RfbError::Timeout("waiting for RFB FramebufferUpdate".into()))??;
+        self.poisoned = false;
+        Ok(frame)
     }
 
     async fn capture_rgb_frame_inner(&mut self) -> Result<RgbFrame, RfbError> {
-        self.send_framebuffer_update_request(false).await?;
+        self.send_framebuffer_update_request_raw(false).await?;
 
         let mut fb_w = self.width;
         let mut fb_h = self.height;
@@ -113,6 +144,11 @@ impl RfbClient {
         let Some(bpp) = self.pixel_format.bytes_per_pixel() else {
             return Err(RfbError::Protocol("invalid client pixel format".into()));
         };
+        // Stream Raw rectangles row-by-row into a reusable <=32 KiB buffer instead of allocating
+        // a full-rect raw buffer (saves up to 256 MiB peak RAM at 8192x8192).
+        let mut row_buf = vec![0u8; usize::from(fb_w) * bpp];
+        let mut resizes = 0u32;
+        let mut non_progressing_updates = 0u32;
 
         loop {
             let msg_type = self.reader.read_u8().await?;
@@ -121,6 +157,7 @@ impl RfbClient {
                     let _pad = self.reader.read_u8().await?;
                     let rect_count = self.reader.read_u16().await?;
                     let mut resized = false;
+                    let covered_before = coverage.covered_pixels;
 
                     for _ in 0..rect_count {
                         let x = self.reader.read_u16().await?;
@@ -138,30 +175,59 @@ impl RfbClient {
                                         "RFB rectangle ({x},{y} {w}x{h}) exceeds framebuffer {fb_w}x{fb_h}"
                                     )));
                                 }
-                                let byte_len = usize::from(w)
-                                    .checked_mul(usize::from(h))
-                                    .and_then(|n| n.checked_mul(bpp))
-                                    .ok_or_else(|| {
-                                        RfbError::Protocol("RFB raw rect size overflow".into())
+                                let row_bytes =
+                                    usize::from(w).checked_mul(bpp).ok_or_else(|| {
+                                        RfbError::Protocol("RFB raw row size overflow".into())
                                     })?;
-                                let mut raw = vec![0u8; byte_len];
-                                self.reader.read_exact(&mut raw).await?;
-                                let rect = Rect {
-                                    x,
-                                    y,
-                                    width: w,
-                                    height: h,
-                                };
-                                blit_raw_rect(&mut rgb, fb_w, fb_h, rect, self.pixel_format, &raw)?;
-                                coverage.mark_rect(rect);
+                                if w > 0 && h > 0 {
+                                    if row_buf.len() < row_bytes {
+                                        row_buf.resize(row_bytes, 0);
+                                    }
+                                    for row_idx in 0..h {
+                                        self.reader.read_exact(&mut row_buf[..row_bytes]).await?;
+                                        let row_rect = Rect {
+                                            x,
+                                            y: y + row_idx,
+                                            width: w,
+                                            height: 1,
+                                        };
+                                        blit_raw_rect(
+                                            &mut rgb,
+                                            fb_w,
+                                            fb_h,
+                                            row_rect,
+                                            self.pixel_format,
+                                            &row_buf[..row_bytes],
+                                        )?;
+                                    }
+                                    coverage.mark_rect(Rect {
+                                        x,
+                                        y,
+                                        width: w,
+                                        height: h,
+                                    });
+                                }
                             }
                             ENCODING_DESKTOP_SIZE => {
+                                resizes += 1;
+                                if resizes > MAX_RESIZES_PER_CAPTURE {
+                                    return Err(RfbError::Protocol(format!(
+                                        "RFB server exceeded {MAX_RESIZES_PER_CAPTURE} DesktopSize resizes in one capture"
+                                    )));
+                                }
                                 validate_dimensions(w, h)?;
                                 self.width = w;
                                 self.height = h;
+                                let (cx, cy) = self.clamp_coords(
+                                    u32::from(self.pointer_state.x),
+                                    u32::from(self.pointer_state.y),
+                                );
+                                self.pointer_state.x = cx;
+                                self.pointer_state.y = cy;
                                 fb_w = w;
                                 fb_h = h;
                                 rgb = alloc_rgb_buffer(fb_w, fb_h)?;
+                                row_buf.resize(usize::from(fb_w) * bpp, 0);
                                 coverage = PixelCoverage::new(fb_w, fb_h);
                                 resized = true;
                             }
@@ -173,16 +239,30 @@ impl RfbClient {
                         }
                     }
 
-                    if resized {
-                        self.send_framebuffer_update_request(false).await?;
-                        continue;
-                    }
+                    // Check completion before `resized`: servers often send `DesktopSize` followed
+                    // by the full resized `Raw` frame in the same `FramebufferUpdate` (and a
+                    // trailing `DesktopSize` resets `coverage` so `is_complete()` is false).
                     if coverage.is_complete() {
                         return Ok(RgbFrame {
                             width: u32::from(fb_w),
                             height: u32::from(fb_h),
                             rgb,
                         });
+                    }
+                    if resized {
+                        self.send_framebuffer_update_request_raw(false).await?;
+                        non_progressing_updates = 0;
+                        continue;
+                    }
+                    if coverage.covered_pixels == covered_before {
+                        non_progressing_updates += 1;
+                        if non_progressing_updates > MAX_EMPTY_UPDATES_PER_CAPTURE {
+                            return Err(RfbError::Protocol(format!(
+                                "RFB server sent {non_progressing_updates} non-progressing FramebufferUpdate messages"
+                            )));
+                        }
+                    } else {
+                        non_progressing_updates = 0;
                     }
                 }
                 SRV_SET_COLOUR_MAP_ENTRIES => {
@@ -218,7 +298,11 @@ impl RfbClient {
         frame.to_png()
     }
 
-    async fn send_framebuffer_update_request(&mut self, incremental: bool) -> Result<(), RfbError> {
+    /// Write a `FramebufferUpdateRequest` directly while already inside a poisoned/timed scope.
+    async fn send_framebuffer_update_request_raw(
+        &mut self,
+        incremental: bool,
+    ) -> Result<(), RfbError> {
         let mut req = [0u8; 10];
         req[0] = MSG_FRAMEBUFFER_UPDATE_REQUEST;
         req[1] = u8::from(incremental);
@@ -226,10 +310,15 @@ impl RfbClient {
         req[4..6].copy_from_slice(&0u16.to_be_bytes());
         req[6..8].copy_from_slice(&self.width.to_be_bytes());
         req[8..10].copy_from_slice(&self.height.to_be_bytes());
-        self.write_and_flush(&req).await
+        let stream = self.reader.get_mut();
+        stream.write_all(&req).await?;
+        stream.flush().await?;
+        Ok(())
     }
 
     pub(super) async fn write_and_flush(&mut self, data: &[u8]) -> Result<(), RfbError> {
+        self.ensure_not_poisoned()?;
+        self.poisoned = true;
         let timeout = self.io_timeout;
         let stream = self.reader.get_mut();
         tokio::time::timeout(timeout, async {
@@ -238,6 +327,7 @@ impl RfbClient {
         })
         .await
         .map_err(|_| RfbError::Timeout("writing RFB message".into()))??;
+        self.poisoned = false;
         Ok(())
     }
 }
@@ -300,6 +390,11 @@ impl PixelCoverage {
         let ry = usize::from(rect.y);
         let rw = usize::from(rect.width);
         let rh = usize::from(rect.height);
+        if rx.checked_add(rw).is_none_or(|end| end > self.width)
+            || ry.checked_add(rh).is_none_or(|end| end > self.height)
+        {
+            return;
+        }
         if rx == 0 && ry == 0 && rw == self.width && rh == self.height {
             self.full = true;
             self.covered_pixels = self.total_pixels;

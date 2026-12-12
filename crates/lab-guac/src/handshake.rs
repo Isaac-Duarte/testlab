@@ -85,10 +85,44 @@ impl Default for ClientInfo {
 }
 
 /// Which guacd protocol plugin to use, and its parameters (`hostname`, `port`, ...).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ConnectionConfig {
     pub protocol: String,
     pub params: BTreeMap<String, String>,
+}
+
+fn is_sensitive_param_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    lower.contains("password")
+        || lower.contains("passphrase")
+        || lower.contains("secret")
+        || lower.contains("private-key")
+        || lower.contains("token")
+}
+
+impl fmt::Debug for ConnectionConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        struct RedactedParams<'a>(&'a BTreeMap<String, String>);
+
+        impl fmt::Debug for RedactedParams<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                let mut map = f.debug_map();
+                for (k, v) in self.0 {
+                    if is_sensitive_param_key(k) {
+                        map.entry(k, &"[REDACTED]");
+                    } else {
+                        map.entry(k, v);
+                    }
+                }
+                map.finish()
+            }
+        }
+
+        f.debug_struct("ConnectionConfig")
+            .field("protocol", &self.protocol)
+            .field("params", &RedactedParams(&self.params))
+            .finish()
+    }
 }
 
 impl ConnectionConfig {
@@ -187,6 +221,11 @@ pub async fn handshake<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    if config.protocol.is_empty() {
+        return Err(GuacError::Protocol(
+            "empty protocol or connection id".into(),
+        ));
+    }
     let mut parser = Parser::new(LengthUnit::CodePoints);
     send(
         &mut stream,
@@ -194,7 +233,7 @@ where
     )
     .await?;
 
-    let args = match read_instruction(&mut stream, &mut parser).await? {
+    let args = match read_non_nop(&mut stream, &mut parser).await? {
         Some(i) if i.opcode == "args" => i.args,
         Some(i) if i.opcode == "error" => return Err(upstream_error(&i)),
         Some(i) => {
@@ -238,9 +277,9 @@ where
         Instruction::new(
             "size",
             [
-                info.width.to_string(),
-                info.height.to_string(),
-                info.dpi.to_string(),
+                info.width.max(1).to_string(),
+                info.height.max(1).to_string(),
+                info.dpi.max(1).to_string(),
             ],
         ),
         Instruction::new("audio", info.audio.iter().cloned()),
@@ -260,8 +299,16 @@ where
     out.push(Instruction::new("connect", values));
     send(&mut stream, &out).await?;
 
-    let connection_id = match read_instruction(&mut stream, &mut parser).await? {
-        Some(i) if i.opcode == "ready" => i.args.into_iter().next().unwrap_or_default(),
+    let connection_id = match read_non_nop(&mut stream, &mut parser).await? {
+        Some(i) if i.opcode == "ready" => {
+            let id = i.args.into_iter().next().unwrap_or_default();
+            if id.is_empty() {
+                return Err(GuacError::Protocol(
+                    "ready instruction missing connection id".into(),
+                ));
+            }
+            id
+        }
         Some(i) if i.opcode == "error" => return Err(upstream_error(&i)),
         Some(i) => {
             return Err(GuacError::Protocol(format!(
@@ -299,12 +346,30 @@ async fn send<S: AsyncWrite + Unpin>(
     Ok(())
 }
 
+/// Maximum number of `nop` keepalives skipped while awaiting a handshake reply.
+const MAX_HANDSHAKE_NOPS: usize = 16;
+
+async fn read_non_nop<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    parser: &mut Parser,
+) -> GuacResult<Option<Instruction>> {
+    for _ in 0..=MAX_HANDSHAKE_NOPS {
+        match read_instruction(stream, parser).await? {
+            Some(i) if i.opcode == "nop" => {}
+            other => return Ok(other),
+        }
+    }
+    Err(GuacError::Protocol(
+        "too many nop instructions during handshake".into(),
+    ))
+}
+
 /// Next instruction from `stream`, or `None` on a clean EOF between instructions.
 pub(crate) async fn read_instruction<S: AsyncRead + Unpin>(
     stream: &mut S,
     parser: &mut Parser,
 ) -> GuacResult<Option<Instruction>> {
-    let mut buf = [0u8; 8192];
+    let mut buf = vec![0u8; 8192];
     loop {
         if let Some(i) = parser.next_instruction()? {
             return Ok(Some(i));
@@ -606,5 +671,88 @@ pub(crate) mod tests {
         .await
         .unwrap_err();
         assert!(matches!(err, GuacError::Closed(_)), "{err:?}");
+    }
+
+    #[test]
+    fn connection_config_debug_redacts_secrets() {
+        let cfg = ConnectionConfig::new("ssh")
+            .set("hostname", "127.0.0.1")
+            .set("port", "22")
+            .set("password", "hunter2-pw")
+            .set("private-key", "-----BEGIN PRIVATE KEY-----secret")
+            .set("passphrase", "my-passphrase")
+            .set("gateway-password", "gw-secret")
+            .set("auth-token", "tok-123");
+        let debug = format!("{cfg:?}");
+        assert!(debug.contains("127.0.0.1"), "{debug}");
+        assert!(debug.contains("[REDACTED]"), "{debug}");
+        for secret in [
+            "hunter2-pw",
+            "BEGIN PRIVATE KEY",
+            "my-passphrase",
+            "gw-secret",
+            "tok-123",
+        ] {
+            assert!(!debug.contains(secret), "secret {secret:?} leaked: {debug}");
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_empty_protocol_and_empty_ready_connection_id() {
+        let (client, _server) = duplex(4096);
+        let err = handshake(client, &ConnectionConfig::new(""), &ClientInfo::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, GuacError::Protocol(_)), "{err:?}");
+
+        for ready_frame in [&b"5.ready;"[..], &b"5.ready,0.;"[..]] {
+            let (client, mut server) = duplex(4096);
+            tokio::spawn(async move {
+                let mut parser = Parser::new(LengthUnit::CodePoints);
+                let _ = expect_n(&mut server, &mut parser, 1).await;
+                server
+                    .write_all(b"4.args,13.VERSION_1_5_0,8.hostname;")
+                    .await
+                    .unwrap();
+                loop {
+                    let instr = expect_n(&mut server, &mut parser, 1).await.remove(0);
+                    if instr.opcode == "connect" {
+                        break;
+                    }
+                }
+                server.write_all(ready_frame).await.unwrap();
+            });
+            let err = handshake(client, &vnc_config(), &ClientInfo::default())
+                .await
+                .unwrap_err();
+            assert!(matches!(err, GuacError::Protocol(_)), "{err:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn skips_nop_keepalive_before_ready() {
+        let (client, mut server) = duplex(4096);
+        tokio::spawn(async move {
+            let mut parser = Parser::new(LengthUnit::CodePoints);
+            let _ = expect_n(&mut server, &mut parser, 1).await;
+            server
+                .write_all(b"3.nop;4.args,13.VERSION_1_5_0,8.hostname;")
+                .await
+                .unwrap();
+            loop {
+                let instr = expect_n(&mut server, &mut parser, 1).await.remove(0);
+                if instr.opcode == "connect" {
+                    break;
+                }
+            }
+            server
+                .write_all(b"3.nop;5.ready,12.$after-a-nop;")
+                .await
+                .unwrap();
+        });
+        let sess = handshake(client, &vnc_config(), &ClientInfo::default())
+            .await
+            .unwrap();
+        assert_eq!(sess.connection_id, "$after-a-nop");
     }
 }

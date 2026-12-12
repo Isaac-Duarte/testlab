@@ -173,6 +173,9 @@ pub fn blit_raw_rect(
             dst_rgb.len()
         )));
     }
+    if rw == 0 || rh == 0 {
+        return Ok(());
+    }
 
     // Fast path: 32bpp 8-bit channels on byte boundaries (covers BGRA, RGBA, ARGB, ABGR).
     if bpp == 4

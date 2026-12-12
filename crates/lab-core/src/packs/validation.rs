@@ -561,6 +561,73 @@ fn validate_guided(
     Ok(())
 }
 
+const MAX_LOG_PATH_DEPTH: u32 = 64;
+const MAX_WIN_EVENTS_PER_SOURCE: u32 = 100_000;
+const MAX_JOURNALD_LINES_PER_UNIT: u32 = 500_000;
+const MAX_MACOS_UNIFIED_LOG_BYTES: u64 = 256 * 1024 * 1024;
+
+fn validate_artifact_url(url: &str, field: &str) -> LabResult<()> {
+    if url.chars().any(char::is_control) {
+        return Err(
+            LabError::invalid("artifact URL must not contain control characters", None)
+                .on_field(field),
+        );
+    }
+    let trimmed = url.trim();
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err(
+            LabError::invalid("artifact URL must not contain whitespace", None).on_field(field),
+        );
+    }
+    let Some(rest) = trimmed.strip_prefix("https://") else {
+        return Err(LabError::invalid(
+            "artifact URL must use 'https://'",
+            Some("Plaintext 'http://' URLs are not permitted for executable pack artifacts."),
+        )
+        .on_field(field));
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.starts_with(':') || authority.contains('@') {
+        return Err(
+            LabError::invalid("artifact URL must include a valid hostname", None).on_field(field),
+        );
+    }
+    let host = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6, _)) = after_open.split_once(']') else {
+            return Err(
+                LabError::invalid("artifact URL has malformed IPv6 host", None).on_field(field),
+            );
+        };
+        ipv6
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    if host.is_empty() {
+        return Err(
+            LabError::invalid("artifact URL must include a valid hostname", None).on_field(field),
+        );
+    }
+    Ok(())
+}
+
+fn is_valid_macos_log_window(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() < 2 {
+        return false;
+    }
+    let (&unit, digits) = bytes.split_last().unwrap_or((&0, &[]));
+    if !matches!(unit, b's' | b'm' | b'h' | b'd') {
+        return false;
+    }
+    let Some(&first) = digits.first() else {
+        return false;
+    };
+    if !matches!(first, b'1'..=b'9') {
+        return false;
+    }
+    digits.iter().all(u8::is_ascii_digit)
+}
+
 fn validate_artifact(artifact: &PackArtifactSpec, field_prefix: &str) -> LabResult<()> {
     if artifact.max_bytes == 0 || artifact.max_bytes > MAX_PACK_ARTIFACT_BYTES {
         return Err(LabError::invalid(
@@ -570,14 +637,7 @@ fn validate_artifact(artifact: &PackArtifactSpec, field_prefix: &str) -> LabResu
         .on_field(&format!("{field_prefix}.max_bytes")));
     }
     if let Some(url) = artifact.default_url.as_deref() {
-        let trimmed = url.trim();
-        if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
-            return Err(LabError::invalid(
-                "artifact default_url must start with 'https://' or 'http://'",
-                None,
-            )
-            .on_field(&format!("{field_prefix}.default_url")));
-        }
+        validate_artifact_url(url, &format!("{field_prefix}.default_url"))?;
     }
     if let Some(name) = artifact.fallback_filename.as_deref() {
         validate_safe_filename(name, &format!("{field_prefix}.fallback_filename"))?;
@@ -596,19 +656,32 @@ fn validate_logs(
 ) -> LabResult<()> {
     for (idx, rule) in logs.paths.iter().enumerate() {
         let pf = format!("{field_prefix}.paths[{idx}]");
-        if rule.root.trim().is_empty() {
-            return Err(
-                LabError::invalid("log path rule root cannot be empty", None)
-                    .on_field(&format!("{pf}.root")),
-            );
+        if rule.root.trim().is_empty() || rule.root.chars().any(char::is_control) {
+            return Err(LabError::invalid(
+                "log path rule root must be non-empty and contain no control characters",
+                None,
+            )
+            .on_field(&format!("{pf}.root")));
         }
         if let Some(depth) = rule.max_depth
-            && depth == 0
+            && (depth == 0 || depth > MAX_LOG_PATH_DEPTH)
         {
-            return Err(
-                LabError::invalid("log path rule max_depth must be at least 1", None)
-                    .on_field(&format!("{pf}.max_depth")),
-            );
+            return Err(LabError::invalid(
+                format!("log path rule max_depth must be between 1 and {MAX_LOG_PATH_DEPTH}"),
+                None,
+            )
+            .on_field(&format!("{pf}.max_depth")));
+        }
+        if rule
+            .extensions
+            .iter()
+            .any(|ext| ext.trim().is_empty() || ext.chars().any(char::is_control))
+        {
+            return Err(LabError::invalid(
+                "log path rule extensions must be non-empty and contain no control characters",
+                None,
+            )
+            .on_field(&format!("{pf}.extensions")));
         }
         if let Some(pat) = rule.path_regex.as_deref() {
             validate_regex(pat, &format!("{pf}.path_regex"))?;
@@ -628,14 +701,51 @@ fn validate_logs(
             if let Some(out) = win.output_file.as_deref() {
                 validate_relative_zip_path(out, &format!("{pf}.output_file"))?;
             }
+            if win
+                .providers
+                .iter()
+                .any(|p| p.trim().is_empty() || p.chars().any(char::is_control))
+            {
+                return Err(LabError::invalid(
+                    "windows_event_log providers must not contain empty or control-char entries",
+                    None,
+                )
+                .on_field(&format!("{pf}.providers")));
+            }
+            if win
+                .log_name_globs
+                .iter()
+                .any(|g| g.trim().is_empty() || g.chars().any(char::is_control))
+            {
+                return Err(LabError::invalid(
+                    "windows_event_log log_name_globs must not contain empty or control-char entries",
+                    None,
+                )
+                .on_field(&format!("{pf}.log_name_globs")));
+            }
+            if win.providers.is_empty()
+                && win.log_name_globs.is_empty()
+                && win.msi_match_regex.is_none()
+            {
+                return Err(LabError::invalid(
+                    "windows_event_log must specify at least one of providers, log_name_globs, or msi_match_regex",
+                    None,
+                )
+                .on_field(&pf));
+            }
             if let Some(pat) = win.msi_match_regex.as_deref() {
                 validate_regex(pat, &format!("{pf}.msi_match_regex"))?;
             }
-            if win.max_events_per_source == 0 {
-                return Err(
-                    LabError::invalid("max_events_per_source must be at least 1", None)
-                        .on_field(&format!("{pf}.max_events_per_source")),
-                );
+            if win.max_events_per_source == 0
+                || win.max_events_per_source > MAX_WIN_EVENTS_PER_SOURCE
+            {
+                return Err(LabError::invalid(
+                    format!(
+                        "max_events_per_source must be between 1 and {MAX_WIN_EVENTS_PER_SOURCE}"
+                    ),
+                    None,
+                )
+                .on_field(&format!("{pf}.max_events_per_source")));
             }
         }
         if let Some(jd) = &native.journald {
@@ -647,18 +757,26 @@ fn validate_logs(
                 )
                 .on_field(&pf));
             }
-            if jd.unit_patterns.is_empty() || jd.unit_patterns.iter().any(|u| u.trim().is_empty()) {
+            if jd.unit_patterns.is_empty()
+                || jd
+                    .unit_patterns
+                    .iter()
+                    .any(|u| u.trim().is_empty() || u.chars().any(char::is_control))
+            {
                 return Err(LabError::invalid(
-                    "journald unit_patterns must contain at least one non-empty pattern",
+                    "journald unit_patterns must contain at least one non-empty pattern without control characters",
                     None,
                 )
                 .on_field(&format!("{pf}.unit_patterns")));
             }
-            if jd.max_lines_per_unit == 0 {
-                return Err(
-                    LabError::invalid("max_lines_per_unit must be at least 1", None)
-                        .on_field(&format!("{pf}.max_lines_per_unit")),
-                );
+            if jd.max_lines_per_unit == 0 || jd.max_lines_per_unit > MAX_JOURNALD_LINES_PER_UNIT {
+                return Err(LabError::invalid(
+                    format!(
+                        "max_lines_per_unit must be between 1 and {MAX_JOURNALD_LINES_PER_UNIT}"
+                    ),
+                    None,
+                )
+                .on_field(&format!("{pf}.max_lines_per_unit")));
             }
         }
         if let Some(mac) = &native.macos_unified_log {
@@ -673,22 +791,25 @@ fn validate_logs(
             if let Some(out) = mac.output_file.as_deref() {
                 validate_relative_zip_path(out, &format!("{pf}.output_file"))?;
             }
-            if mac.predicate.trim().is_empty() {
-                return Err(
-                    LabError::invalid("macos_unified_log predicate cannot be empty", None)
-                        .on_field(&format!("{pf}.predicate")),
-                );
-            }
-            if mac.last.trim().is_empty() {
+            if mac.predicate.trim().is_empty() || mac.predicate.chars().any(char::is_control) {
                 return Err(LabError::invalid(
-                    "macos_unified_log last window cannot be empty",
+                    "macos_unified_log predicate must be non-empty and contain no control characters",
+                    None,
+                )
+                .on_field(&format!("{pf}.predicate")));
+            }
+            if !is_valid_macos_log_window(&mac.last) {
+                return Err(LabError::invalid(
+                    "macos_unified_log last window must match <positive-integer>[s|m|h|d] (e.g. '24h')",
                     None,
                 )
                 .on_field(&format!("{pf}.last")));
             }
-            if mac.max_bytes == 0 {
+            if mac.max_bytes == 0 || mac.max_bytes > MAX_MACOS_UNIFIED_LOG_BYTES {
                 return Err(LabError::invalid(
-                    "macos_unified_log max_bytes must be at least 1",
+                    format!(
+                        "macos_unified_log max_bytes must be between 1 and {MAX_MACOS_UNIFIED_LOG_BYTES}"
+                    ),
                     None,
                 )
                 .on_field(&format!("{pf}.max_bytes")));
@@ -1026,7 +1147,10 @@ pub fn validate_bound_params(
             continue;
         }
         if let Some(val) = params.get(&def.key) {
-            if !is_empty_json_value(val) {
+            // Only treat empty string / null as unset for String params; Int/Bool/Enum must
+            // validate strictly so `""` or `null` cannot bypass type/enum checks or silently
+            // shadow `def.default`.
+            if def.kind != ParamKind::String || !is_empty_json_value(val) {
                 let re = def
                     .pattern
                     .as_deref()
@@ -1075,6 +1199,11 @@ pub fn validate_bound_params(
             && let Some(req) = def.requires_param.as_deref()
             && !active_keys.contains(req)
         {
+            let field = if def.kind == ParamKind::Secret {
+                format!("secrets.{}", def.key)
+            } else {
+                format!("params.{}", def.key)
+            };
             return Err(LabError::invalid(
                 format!(
                     "parameter '{}' requires parameter '{req}' to also be set",
@@ -1082,7 +1211,7 @@ pub fn validate_bound_params(
                 ),
                 None,
             )
-            .on_field(&format!("params.{}", def.key)));
+            .on_field(&field));
         }
     }
     Ok(())
@@ -1154,14 +1283,7 @@ pub fn validate_os_overrides(overrides: &PackOsOverrides) -> LabResult<()> {
     ] {
         let Some(ov) = ov else { continue };
         if let Some(url) = ov.download_url.as_deref() {
-            let trimmed = url.trim();
-            if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
-                return Err(LabError::invalid(
-                    "download_url must start with 'https://' or 'http://'",
-                    None,
-                )
-                .on_field(&format!("{prefix}.download_url")));
-            }
+            validate_artifact_url(url, &format!("{prefix}.download_url"))?;
         }
         if let Some(steps) = &ov.guided_steps {
             let spec = GuidedSpec {

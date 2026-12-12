@@ -38,7 +38,6 @@ pub use recording::{
 };
 pub use relay::{
     ClientFrame, EndReason, RelayConfig, RelayStats, SUBPROTOCOL, ServerFrame, reject, relay,
-    relay_with_pause,
 };
 pub use status::Status;
 

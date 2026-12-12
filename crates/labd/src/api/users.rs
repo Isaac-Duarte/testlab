@@ -2,7 +2,7 @@
 
 use axum::extract::State;
 use lab_core::{
-    AuditEntry, AuditPage, AuditQuery, LabError, PageQuery, Role, UpdateUserRequest, User,
+    AuditEntry, AuditPage, AuditQuery, LabError, PageQuery, Quota, Role, UpdateUserRequest, User,
 };
 use uuid::Uuid;
 
@@ -27,8 +27,20 @@ pub async fn list_users(
     user: CurrentUser,
 ) -> AppResult<ApiJson<Vec<User>>> {
     user.require_human_session()?;
-    user.require_admin()?;
-    Ok(ApiJson(db::list_users(&st.db).await?))
+    let mut users = db::list_users(&st.db).await?;
+    if !user.is_admin() {
+        for peer in &mut users {
+            if peer.id != user.0.id {
+                peer.quota = Quota {
+                    max_vcpus: 0,
+                    max_memory_mib: 0,
+                    max_disk_gib: 0,
+                    max_running: 0,
+                };
+            }
+        }
+    }
+    Ok(ApiJson(users))
 }
 
 /// Admins: change someone's role or quota.
@@ -143,7 +155,7 @@ mod tests {
     use crate::test_support::{HeaderIdentity, roomy_host};
 
     #[tokio::test]
-    async fn list_users_requires_admin_and_human_session() {
+    async fn list_users_requires_human_session_and_redacts_peer_quotas_for_members() {
         let tdb = TestDb::create().await.unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let st = AppState::try_new(Deps {
@@ -167,12 +179,24 @@ mod tests {
             .await
             .unwrap();
 
-        // Non-admin member is rejected with 403.
-        let member = CurrentUser::new(member_user, AuthMethod::Dev);
-        let Err(err) = list_users(State(st.clone()), member).await else {
-            panic!("expected member list_users to fail with 403");
-        };
-        assert_eq!(err.into_response().status(), StatusCode::FORBIDDEN);
+        // Non-admin member human session gets directory names/roles (for Shell & /help),
+        // sees their own quota, and has peer quotas redacted to zero.
+        let member = CurrentUser::new(member_user.clone(), AuthMethod::Dev);
+        let ApiJson(member_view) = list_users(State(st.clone()), member).await.unwrap();
+        assert_eq!(member_view.len(), 2);
+        let peer_admin = member_view
+            .iter()
+            .find(|u| u.id == admin_user.id)
+            .expect("admin present in directory");
+        assert_eq!(peer_admin.display_name, "Admin");
+        assert_eq!(peer_admin.role, Role::Admin);
+        assert_eq!(peer_admin.quota.max_vcpus, 0);
+        assert_eq!(peer_admin.quota.max_memory_mib, 0);
+        let self_row = member_view
+            .iter()
+            .find(|u| u.id == member_user.id)
+            .expect("self present in directory");
+        assert_eq!(self_row.quota.max_vcpus, member_user.quota.max_vcpus);
 
         // Admin API token is rejected with 403 (handler-level human session guard).
         let admin_tok = CurrentUser::new(
@@ -191,9 +215,14 @@ mod tests {
         };
         assert_eq!(err.into_response().status(), StatusCode::FORBIDDEN);
 
-        // Admin human session succeeds and returns both users.
+        // Admin human session succeeds and sees unredacted quotas for all users.
         let admin = CurrentUser::new(admin_user, AuthMethod::Dev);
         let ApiJson(users) = list_users(State(st), admin).await.unwrap();
         assert_eq!(users.len(), 2);
+        let member_row = users
+            .iter()
+            .find(|u| u.id == member_user.id)
+            .expect("member present for admin");
+        assert_eq!(member_row.quota.max_vcpus, member_user.quota.max_vcpus);
     }
 }

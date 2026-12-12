@@ -7,13 +7,15 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
 use lab_core::xml::esc as xml_esc;
+use lab_node::process::{BoundedCommandError, run_bounded_command};
 
 use crate::config::{WorkerConfig, write_atomic_file};
+
+const SERVICE_CMD_MAX_BYTES: usize = 64 * 1024;
 
 /// Default systemd service unit path on Linux.
 pub const SYSTEMD_UNIT_PATH: &str = "/etc/systemd/system/lab-node.service";
@@ -66,15 +68,7 @@ pub struct LaunchAgentOptions {
 
 /// Render a hardened systemd service unit for `lab-node` on Linux KVM hosts.
 pub fn render_systemd_unit(opts: &SystemdUnitOptions) -> String {
-    let mut rw_paths = vec![opts.data_dir.display().to_string()];
-    if let Some(cfg_dir) = opts.config_path.parent()
-        && !cfg_dir.as_os_str().is_empty()
-    {
-        let _ = cfg_dir; // config is read-only at runtime; data_dir is the sole ReadWritePaths
-    }
-    rw_paths.sort();
-    rw_paths.dedup();
-    let read_write_paths = rw_paths.join(" ");
+    let read_write_paths = opts.data_dir.display().to_string();
 
     let read_only_line = opts
         .local_artifact_dir
@@ -382,7 +376,7 @@ pub async fn uninstall_service(dry_run: bool, out: &mut dyn Write) -> anyhow::Re
         let domain = format!("gui/{uid}");
         let plist_str = plist_path.to_string_lossy().into_owned();
         let _ = run_service_cmd("launchctl", &["bootout", &domain, &plist_str]).await;
-        if plist_path.exists() {
+        if std::fs::symlink_metadata(&plist_path).is_ok() {
             std::fs::remove_file(&plist_path)
                 .with_context(|| format!("failed to remove {}", plist_path.display()))?;
         }
@@ -401,12 +395,12 @@ pub async fn uninstall_service(dry_run: bool, out: &mut dyn Write) -> anyhow::Re
         }
         let _ = run_service_cmd("systemctl", &["disable", "--now", "lab-node.service"]).await;
         let unit = Path::new(SYSTEMD_UNIT_PATH);
-        if unit.exists() {
+        if std::fs::symlink_metadata(unit).is_ok() {
             std::fs::remove_file(unit)
                 .with_context(|| format!("failed to remove {}", unit.display()))?;
         }
         let docker_unit = Path::new(DOCKER_USER_UNIT_PATH);
-        if docker_unit.exists() {
+        if std::fs::symlink_metadata(docker_unit).is_ok() {
             let _ = run_service_cmd("systemctl", &["disable", "testlab-docker-user.service"]).await;
             std::fs::remove_file(docker_unit)
                 .with_context(|| format!("failed to remove {}", docker_unit.display()))?;
@@ -522,48 +516,65 @@ pub async fn query_service_state() -> String {
     {
         let uid = rustix::process::getuid().as_raw();
         let target = format!("gui/{uid}/{LAUNCHD_LABEL}");
-        let mut cmd = tokio::process::Command::new("launchctl");
-        cmd.args(["print", &target])
-            .stdin(Stdio::null())
-            .kill_on_drop(true);
-        match tokio::time::timeout(SERVICE_QUERY_TIMEOUT, cmd.output()).await {
-            Ok(Ok(out)) if out.status.success() => "loaded (launchd)".into(),
-            Ok(Ok(_)) => "not loaded".into(),
-            Ok(Err(_)) => "unknown (launchctl unavailable)".into(),
-            Err(_) => "unknown (launchctl timed out)".into(),
+        match run_bounded_command(
+            "launchctl",
+            &["print", &target],
+            None,
+            SERVICE_CMD_MAX_BYTES,
+            SERVICE_CMD_MAX_BYTES,
+            SERVICE_QUERY_TIMEOUT,
+        )
+        .await
+        {
+            Ok(out) if out.status.success() => "loaded (launchd)".into(),
+            Ok(_) => "not loaded".into(),
+            Err(BoundedCommandError::Timeout(_)) => "unknown (launchctl timed out)".into(),
+            Err(_) => "unknown (launchctl unavailable)".into(),
         }
     }
 
     #[cfg(not(target_os = "macos"))]
     {
-        let mut cmd = tokio::process::Command::new("systemctl");
-        cmd.args(["--no-ask-password", "is-active", "lab-node.service"])
-            .stdin(Stdio::null())
-            .kill_on_drop(true);
-        match tokio::time::timeout(SERVICE_QUERY_TIMEOUT, cmd.output()).await {
-            Ok(Ok(out)) => {
+        match run_bounded_command(
+            "systemctl",
+            &["--no-ask-password", "is-active", "lab-node.service"],
+            None,
+            SERVICE_CMD_MAX_BYTES,
+            SERVICE_CMD_MAX_BYTES,
+            SERVICE_QUERY_TIMEOUT,
+        )
+        .await
+        {
+            Ok(out) => {
                 let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
                 if s.is_empty() { "inactive".into() } else { s }
             }
-            Ok(Err(_)) => "unknown (systemctl unavailable)".into(),
-            Err(_) => "unknown (systemctl timed out)".into(),
+            Err(BoundedCommandError::Timeout(_)) => "unknown (systemctl timed out)".into(),
+            Err(_) => "unknown (systemctl unavailable)".into(),
         }
     }
 }
 
 async fn run_service_cmd(program: &str, args: &[&str]) -> anyhow::Result<()> {
-    let mut cmd = tokio::process::Command::new(program);
-    cmd.args(args).stdin(Stdio::null()).kill_on_drop(true);
-    let out = tokio::time::timeout(SERVICE_CMD_TIMEOUT, cmd.output())
-        .await
-        .with_context(|| {
-            format!(
-                "`{program} {}` timed out after {}s",
-                args.join(" "),
-                SERVICE_CMD_TIMEOUT.as_secs()
-            )
-        })?
-        .with_context(|| format!("failed to run `{program} {}`", args.join(" ")))?;
+    let out = run_bounded_command(
+        program,
+        args,
+        None,
+        SERVICE_CMD_MAX_BYTES,
+        SERVICE_CMD_MAX_BYTES,
+        SERVICE_CMD_TIMEOUT,
+    )
+    .await
+    .map_err(|e| match e {
+        BoundedCommandError::Timeout(d) => anyhow::anyhow!(
+            "`{program} {}` timed out after {}s",
+            args.join(" "),
+            d.as_secs()
+        ),
+        BoundedCommandError::Spawn(err) | BoundedCommandError::Io(err) => {
+            anyhow::anyhow!("failed to run `{program} {}`: {err}", args.join(" "))
+        }
+    })?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         bail!(

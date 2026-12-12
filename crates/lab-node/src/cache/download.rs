@@ -1,7 +1,6 @@
 //! Resumable dual-client HTTP artifact downloads with `.part` Range resume, jittered retries,
 //! full-object SHA-256 verification, and atomic promotion into the cache.
 
-use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use futures_util::StreamExt as _;
@@ -12,8 +11,9 @@ use tokio::io::AsyncWriteExt as _;
 use tokio_util::sync::CancellationToken;
 
 use super::http::ArtifactHttpClients;
-use super::local::{normalize_sha256, part_path_for, set_unix_mode, sha256_file_blocking};
+use super::local::{normalize_sha256, sha256_file_blocking};
 use super::{NodeArtifactCache, TransferObserver};
+use crate::fsutil::part_path_for;
 
 /// Hard safety cap on bytes written to disk when `expected_size == 0` (unknown size).
 const MAX_UNKNOWN_SIZE_DOWNLOAD_BYTES: u64 = 128 * 1024 * 1024 * 1024;
@@ -123,33 +123,13 @@ impl NodeArtifactCache {
             ));
         }
 
-        if chmod_readonly {
-            set_unix_mode(&part_path, 0o444)?;
-        }
-
         let sync_part = part_path.clone();
         let rename_dest = dest_path.to_path_buf();
         tokio::task::spawn_blocking(move || -> LabResult<()> {
-            let f = File::open(&sync_part).map_err(|e| {
-                LabError::backend(
-                    format!("Couldn't open {} to fsync: {e}", sync_part.display()),
-                    None,
-                )
-            })?;
-            f.sync_all().map_err(|e| {
-                LabError::backend(format!("Couldn't fsync {}: {e}", sync_part.display()), None)
-            })?;
-            drop(f);
-            std::fs::rename(&sync_part, &rename_dest).map_err(|e| {
-                LabError::backend(
-                    format!(
-                        "Couldn't promote {} to {}: {e}",
-                        sync_part.display(),
-                        rename_dest.display()
-                    ),
-                    None,
-                )
-            })
+            if chmod_readonly {
+                crate::fsutil::set_unix_mode(&sync_part, 0o444)?;
+            }
+            crate::fsutil::sync_and_rename(&sync_part, &rename_dest)
         })
         .await
         .map_err(|e| LabError::backend(format!("cache finalize task panicked: {e}"), None))??;

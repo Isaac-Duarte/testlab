@@ -146,11 +146,12 @@ impl Drop for StagingCleanup {
 
 fn validate_backend_dir_name(name: &str) -> Result<(), RpcError> {
     if name.is_empty()
-        || name.starts_with('.')
-        || name.contains('/')
-        || name.contains('\\')
+        || name.len() > 128
+        || name.starts_with(['.', '-'])
         || name.contains("..")
-        || name.contains('\0')
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
     {
         return Err(RpcError::invalid(
             format!("Unsafe backend_name {name:?}"),
@@ -1625,6 +1626,27 @@ mod tests {
             _cx: &mut std::task::Context<'_>,
         ) -> std::task::Poll<Result<(), Self::Error>> {
             std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[test]
+    fn validate_backend_dir_name_rejects_unsafe_characters_and_oversized_names() {
+        assert!(validate_backend_dir_name("tl-win11_dev.01").is_ok());
+        for bad in [
+            "",
+            ".hidden",
+            "-leading-dash",
+            "a..b",
+            "a/b",
+            "a\\b",
+            "with space",
+            "with\"quote",
+            &"a".repeat(129),
+        ] {
+            assert!(
+                validate_backend_dir_name(bad).is_err(),
+                "expected {bad:?} to be rejected"
+            );
         }
     }
 }

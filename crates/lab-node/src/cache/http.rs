@@ -10,11 +10,12 @@ use std::time::Duration;
 
 use backon::{BackoffBuilder as _, ExponentialBuilder};
 use lab_core::{LabError, LabResult};
-use reqwest::header::AUTHORIZATION;
+use reqwest::header::{AUTHORIZATION, HeaderValue};
 use zeroize::Zeroizing;
 
 use crate::client::WelcomeInfo;
 use crate::protocol::DEFAULT_ARTIFACT_CHUNK_BYTES;
+use crate::session::{read_unpoison, write_unpoison};
 use crate::ssrf::{SafeDnsResolver, validate_storage_origin, validate_url_syntax};
 
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -97,16 +98,18 @@ impl ArtifactHttpClients {
     /// Construct and validate the dual `control_client` + `object_client` pair.
     pub fn new(cfg: ArtifactClientConfig) -> LabResult<Self> {
         let server_base = validate_control_base_url(&cfg.server_url, cfg.insecure_http)?;
-        if let Some(origin) = &cfg.allow_storage_origin {
-            validate_origin_url(origin)?;
-        }
+        let allow_storage_origin = cfg
+            .allow_storage_origin
+            .as_deref()
+            .map(validate_origin_url)
+            .transpose()?;
 
-        let control_client = build_client(cfg.ca_cert.as_deref(), false)?;
+        let control_client = build_client(cfg.ca_cert.as_deref(), false, None)?;
         // SafeDnsResolver is ALWAYS wired on `object_client`. Only URLs explicitly matching
         // `--allow-storage-origin` are routed to `local_object_client`.
-        let object_client = build_client(cfg.ca_cert.as_deref(), true)?;
-        let local_object_client = if cfg.allow_storage_origin.is_some() {
-            Some(build_client(cfg.ca_cert.as_deref(), false)?)
+        let object_client = build_client(cfg.ca_cert.as_deref(), true, None)?;
+        let local_object_client = if allow_storage_origin.is_some() {
+            Some(build_client(cfg.ca_cert.as_deref(), false, None)?)
         } else {
             None
         };
@@ -115,7 +118,7 @@ impl ArtifactHttpClients {
             server_base,
             token: cfg.token,
             cf_service_token: cfg.cf_service_token,
-            allow_storage_origin: cfg.allow_storage_origin,
+            allow_storage_origin,
             welcome_storage_origin: RwLock::new(cfg.welcome_storage_origin),
             artifact_chunk_bytes: AtomicU64::new(DEFAULT_ARTIFACT_CHUNK_BYTES),
             control_client,
@@ -130,10 +133,7 @@ impl ArtifactHttpClients {
     /// Apply controller settings delivered in [`WelcomeInfo`] (`artifact_storage_origin` and
     /// `artifact_chunk_bytes`).
     pub fn apply_welcome(&self, welcome: &WelcomeInfo) {
-        let mut guard = self
-            .welcome_storage_origin
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = write_unpoison(&self.welcome_storage_origin);
         (*guard).clone_from(&welcome.artifact_storage_origin);
         if welcome.artifact_chunk_bytes > 0 {
             self.artifact_chunk_bytes
@@ -143,10 +143,7 @@ impl ArtifactHttpClients {
 
     /// Current pinned `Welcome.artifact_storage_origin`, if advertised by `labd`.
     pub fn welcome_storage_origin(&self) -> Option<String> {
-        self.welcome_storage_origin
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        read_unpoison(&self.welcome_storage_origin).clone()
     }
 
     /// Effective chunk/part size in bytes (defaults to 64 MiB).
@@ -160,17 +157,25 @@ impl ArtifactHttpClients {
     }
 
     /// Build a controller request on `control_client` with `Authorization: Bearer ...` and
-    /// optional Cloudflare Service Token headers.
+    /// optional Cloudflare Service Token headers (marked sensitive so they are never logged).
     pub fn control_request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
         let url = format!("{}/{}", self.server_base, path.trim_start_matches('/'));
-        let mut req = self
-            .control_client
-            .request(method, url)
-            .header(AUTHORIZATION, format!("Bearer {}", self.token.as_str()));
+        let bearer = Zeroizing::new(format!("Bearer {}", self.token.as_str()));
+        let mut req = self.control_client.request(method, url);
+        if let Ok(mut val) = HeaderValue::from_str(&bearer) {
+            val.set_sensitive(true);
+            req = req.header(AUTHORIZATION, val);
+        } else {
+            req = req.header(AUTHORIZATION, bearer.as_str());
+        }
         if let Some((cid, csec)) = &self.cf_service_token {
-            req = req
-                .header("CF-Access-Client-Id", cid.as_str())
-                .header("CF-Access-Client-Secret", csec.as_str());
+            req = req.header("CF-Access-Client-Id", cid.as_str());
+            if let Ok(mut val) = HeaderValue::from_str(csec.as_str()) {
+                val.set_sensitive(true);
+                req = req.header("CF-Access-Client-Secret", val);
+            } else {
+                req = req.header("CF-Access-Client-Secret", csec.as_str());
+            }
         }
         req
     }
@@ -241,15 +246,33 @@ impl ArtifactHttpClients {
     }
 }
 
-fn build_client(ca_cert: Option<&Path>, use_safe_dns: bool) -> LabResult<reqwest::Client> {
+/// Build a controller HTTP client (`redirect::Policy::none()`, explicit connect/read/request
+/// timeouts, optional `--ca-cert` PEM bundle) so `Authorization: Bearer ...` and Cloudflare Access
+/// Service Token headers never leak on `302` redirects.
+pub fn build_control_client(
+    ca_cert: Option<&Path>,
+    request_timeout: Option<Duration>,
+) -> LabResult<reqwest::Client> {
+    build_client(ca_cert, false, request_timeout)
+}
+
+fn build_client(
+    ca_cert: Option<&Path>,
+    use_safe_dns: bool,
+    request_timeout: Option<Duration>,
+) -> LabResult<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(HTTP_CONNECT_TIMEOUT)
         .read_timeout(HTTP_READ_TIMEOUT)
         .user_agent(HTTP_USER_AGENT);
 
+    if let Some(timeout) = request_timeout {
+        builder = builder.timeout(timeout);
+    }
+
     if use_safe_dns {
-        builder = builder.dns_resolver(Arc::new(SafeDnsResolver));
+        builder = builder.dns_resolver(Arc::new(SafeDnsResolver)).no_proxy();
     }
 
     if let Some(path) = ca_cert {
@@ -323,7 +346,9 @@ fn validate_control_base_url(raw: &str, insecure_http: bool) -> LabResult<String
         .to_owned())
 }
 
-fn validate_origin_url(origin: &str) -> LabResult<()> {
+/// Validate and normalize an explicit storage origin (`https://host[:port]` or
+/// `http://host[:port]` with no embedded credentials, path, query, or fragment).
+pub fn validate_origin_url(origin: &str) -> LabResult<String> {
     let parsed = reqwest::Url::parse(origin.trim())
         .map_err(|_| LabError::invalid(format!("Invalid storage origin {origin:?}"), None))?;
     if !matches!(parsed.scheme(), "https" | "http") {
@@ -335,19 +360,79 @@ fn validate_origin_url(origin: &str) -> LabResult<()> {
             None,
         ));
     }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
+    if parsed.host_str().is_none() {
         return Err(LabError::invalid(
-            "Storage origin must not contain embedded credentials",
+            format!("Storage origin {origin:?} is missing a host"),
             None,
         ));
     }
-    Ok(())
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || (parsed.path() != "/" && !parsed.path().is_empty())
+    {
+        return Err(LabError::invalid(
+            "Storage origin must be a bare scheme://host[:port] without credentials, path, or query",
+            None,
+        ));
+    }
+    Ok(parsed.as_str().trim_end_matches('/').to_owned())
 }
 
-fn is_loopback_host(host: &str) -> bool {
+/// Returns `true` when `host` is a loopback address (`127.0.0.1`, `::1`, `[::1]`, or `localhost`).
+pub fn is_loopback_host(host: &str) -> bool {
     let bare = host.trim_start_matches('[').trim_end_matches(']');
     if bare.eq_ignore_ascii_case("localhost") {
         return true;
     }
     bare.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loopback_and_origin_validation_normalize_and_reject_unsafe_inputs() {
+        assert!(is_loopback_host("127.0.0.1"));
+        assert!(is_loopback_host("::1"));
+        assert!(is_loopback_host("[::1]"));
+        assert!(is_loopback_host("LOCALHOST"));
+        assert!(!is_loopback_host("10.0.0.1"));
+        assert!(!is_loopback_host("example.com"));
+
+        assert_eq!(
+            validate_origin_url("HTTPS://Storage.Example:8443/").unwrap(),
+            "https://storage.example:8443"
+        );
+        assert!(validate_origin_url("https://storage.example/bucket").is_err());
+        assert!(validate_origin_url("https://storage.example?foo=bar").is_err());
+        assert!(validate_origin_url("https://user:pass@storage.example").is_err());
+        assert!(validate_origin_url("ftp://storage.example").is_err());
+    }
+
+    #[test]
+    fn control_request_marks_auth_and_cf_secret_headers_sensitive() {
+        let mut cfg = ArtifactClientConfig::new("http://127.0.0.1:7610", "labnode_secret_token");
+        cfg.cf_service_token = Some((
+            "cf-id".to_owned(),
+            Zeroizing::new("cf-secret-value".to_owned()),
+        ));
+        let clients = ArtifactHttpClients::new(cfg).unwrap();
+        let req = clients
+            .control_request(reqwest::Method::GET, "/api/health")
+            .build()
+            .unwrap();
+        assert!(
+            req.headers()
+                .get(AUTHORIZATION)
+                .is_some_and(HeaderValue::is_sensitive)
+        );
+        assert!(
+            req.headers()
+                .get("CF-Access-Client-Secret")
+                .is_some_and(HeaderValue::is_sensitive)
+        );
+    }
 }

@@ -21,7 +21,10 @@ use tokio_util::sync::CancellationToken;
 use crate::client::RpcContext;
 
 pub use evict::EvictionReport;
-pub use http::{ArtifactClientConfig, ArtifactHttpClients};
+pub use http::{
+    ArtifactClientConfig, ArtifactHttpClients, build_control_client, is_loopback_host,
+    validate_origin_url,
+};
 pub use local::{
     LocalCloneMethod, clone_local_artifact, copy_sparse, normalize_sha256, sha256_file,
     sha256_file_blocking,
@@ -108,10 +111,7 @@ impl SingleFlightLocks {
     }
 
     fn get_or_insert(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
-        let mut map = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut map = crate::session::lock_unpoison(&self.inner);
         if let Some(existing) = map.get(key).and_then(Weak::upgrade) {
             return existing;
         }

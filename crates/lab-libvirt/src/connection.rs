@@ -246,3 +246,47 @@ pub(crate) fn guest_ip(dom: &Domain) -> Option<String> {
     }
     None
 }
+
+/// Format the current UTC timestamp as RFC 3339 for domain metadata.
+pub(crate) fn now_rfc3339() -> String {
+    time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default()
+}
+
+/// Generate a fresh 8-character alphanumeric VNC/SPICE console password (~47.6 bits of entropy;
+/// RFB/VNC caps passwords at 8 bytes).
+pub(crate) fn random_password() -> String {
+    const ALPHABET: &[u8; 62] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let mut out = String::with_capacity(8);
+    // Rejection-sample over 62 symbols using bytes from random UUIDs so every character is uniform.
+    while out.len() < 8 {
+        for &byte in uuid::Uuid::new_v4().as_bytes() {
+            if byte < 248 {
+                out.push(ALPHABET[usize::from(byte % 62)] as char);
+                if out.len() == 8 {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Verify that libvirt network `network` exists and is currently active.
+pub(crate) fn ensure_network_active(conn: &Connect, network: &str) -> LabResult<()> {
+    match conn.lookup_network_by_name(network) {
+        Ok(n) if n.is_active().unwrap_or(false) => Ok(()),
+        Ok(_) => Err(LabError::invalid(
+            format!("the libvirt network '{network}' is not running"),
+            Some(&format!(
+                "Start it on the host: `virsh -c qemu:///system net-start {network}` \
+                 (and `net-autostart {network}` so it survives reboots)."
+            )),
+        )),
+        Err(_) => Err(LabError::invalid(
+            format!("there is no libvirt network called '{network}'"),
+            Some("Pick an existing network (`virsh -c qemu:///system net-list --all`)."),
+        )),
+    }
+}

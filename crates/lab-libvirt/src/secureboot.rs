@@ -342,10 +342,8 @@ pub fn enroll_microsoft_keys(template: &[u8]) -> Result<Vec<u8>, String> {
 
 /// File name of the generated template for a template with this SHA-256 (hex).
 pub fn generated_name(template_sha256_hex: &str) -> String {
-    format!(
-        "OVMF_VARS.testlab-ms-v{ENROLL_VERSION}.{}.fd",
-        &template_sha256_hex[..12.min(template_sha256_hex.len())]
-    )
+    let prefix: String = template_sha256_hex.chars().take(12).collect();
+    format!("OVMF_VARS.testlab-ms-v{ENROLL_VERSION}.{prefix}.fd")
 }
 
 #[cfg(test)]
@@ -564,6 +562,12 @@ mod tests {
         assert_eq!(
             generated_name("0123456789abcdef"),
             "OVMF_VARS.testlab-ms-v1.0123456789ab.fd"
+        );
+        // Non-ASCII input must never panic on UTF-8 byte boundary slicing.
+        let unicode = generated_name("éééééééééééééé");
+        assert_eq!(
+            unicode,
+            format!("OVMF_VARS.testlab-ms-v1.{}.fd", "é".repeat(12))
         );
     }
 }

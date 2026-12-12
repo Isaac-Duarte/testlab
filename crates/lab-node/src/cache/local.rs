@@ -1,10 +1,10 @@
 //! Co-located `local_artifact_dir` cloning (reflink / safe hardlink / sparse copy),
 //! streaming SHA-256 hashing, and cache filesystem helpers.
 
+use crate::fsutil::{part_path_for, set_unix_mode, sync_and_rename};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 
 use lab_core::{LabError, LabResult};
 use sha2::{Digest as _, Sha256};
@@ -526,57 +526,12 @@ pub fn sha256_file_blocking(path: &Path, cancel: &CancellationToken) -> LabResul
     Ok((hex::encode(hasher.finalize()), total))
 }
 
-fn sync_and_rename(part: &Path, dest: &Path) -> LabResult<()> {
-    let f = File::open(part).map_err(|e| {
-        LabError::backend(
-            format!("Couldn't open {} to fsync: {e}", part.display()),
-            None,
-        )
-    })?;
-    f.sync_all()
-        .map_err(|e| LabError::backend(format!("Couldn't fsync {}: {e}", part.display()), None))?;
-    drop(f);
-    std::fs::rename(part, dest).map_err(|e| {
-        let _ = std::fs::remove_file(part);
-        LabError::backend(
-            format!(
-                "Couldn't promote {} to {}: {e}",
-                part.display(),
-                dest.display()
-            ),
-            None,
-        )
-    })
-}
-
-pub(super) fn part_path_for(dest: &Path) -> PathBuf {
-    let mut s = dest.as_os_str().to_os_string();
-    s.push(".part");
-    PathBuf::from(s)
-}
-
 pub(super) fn is_valid_cached_file(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
 }
 
 pub(super) fn touch_file_mtime(path: &Path) {
-    let _ = File::open(path).and_then(|f| f.set_modified(SystemTime::now()));
-}
-
-#[cfg(unix)]
-pub(super) fn set_unix_mode(path: &Path, mode: u32) -> LabResult<()> {
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).map_err(|e| {
-        LabError::backend(
-            format!("Couldn't set mode {mode:04o} on {}: {e}", path.display()),
-            None,
-        )
-    })
-}
-
-#[cfg(not(unix))]
-pub(super) fn set_unix_mode(_path: &Path, _mode: u32) -> LabResult<()> {
-    Ok(())
+    let _ = File::open(path).and_then(|f| f.set_modified(std::time::SystemTime::now()));
 }
 
 /// Validate and normalize a 64-character lowercase hex SHA-256 digest.

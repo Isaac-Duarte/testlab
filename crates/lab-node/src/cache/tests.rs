@@ -12,7 +12,7 @@ use zeroize::Zeroizing;
 use crate::client::WelcomeInfo;
 use crate::protocol::DEFAULT_ARTIFACT_CHUNK_BYTES;
 
-use super::local::part_path_for;
+use crate::fsutil::part_path_for;
 use std::sync::atomic::AtomicUsize;
 
 use axum::Router;

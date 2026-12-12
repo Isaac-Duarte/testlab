@@ -199,7 +199,7 @@ impl Provider for LocalTartProvider {
         self.ensure_access(backend_ref, Access::Use).await?;
         self.invalidate_rfb_session(backend_ref).await;
         self.runner
-            .reboot(backend_ref)
+            .reboot(backend_ref, self.effective_max_vms())
             .await
             .map_err(RpcError::into_lab_error)
     }

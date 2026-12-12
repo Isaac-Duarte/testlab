@@ -31,7 +31,10 @@ use virt::error::ErrorNumber;
 use virt::sys;
 
 use crate::clone_xml::{self, CloneXmlParams};
-use crate::connection::{Inner, has_managed_save, is_active, lookup_for};
+use crate::connection::{
+    Inner, ensure_network_active, has_managed_save, is_active, lookup_for, now_rfc3339,
+    random_password,
+};
 use crate::disk::{self, DetailedImageInfo};
 use crate::error::from_virt;
 use crate::guard::{self, Access};
@@ -107,17 +110,6 @@ fn ensure_owner_writable(path: &Path) -> LabResult<()> {
         let _ = path;
     }
     Ok(())
-}
-
-fn now_rfc3339() -> String {
-    time::OffsetDateTime::now_utc()
-        .format(&time::format_description::well_known::Rfc3339)
-        .unwrap_or_default()
-}
-
-fn random_password() -> String {
-    // VNC passwords are limited to 8 characters.
-    uuid::Uuid::new_v4().simple().to_string()[..8].to_owned()
 }
 
 /// Resolve a qcow2 `backing-filename` relative to the image's own parent directory (matching
@@ -464,23 +456,7 @@ pub(crate) fn clone_blocking(
         .map(str::trim)
         .filter(|n| !n.is_empty())
     {
-        match conn.lookup_network_by_name(net) {
-            Ok(n) if n.is_active().unwrap_or(false) => {}
-            Ok(_) => {
-                return Err(LabError::invalid(
-                    format!("the libvirt network '{net}' is not running"),
-                    Some(&format!(
-                        "Start it on the host: `virsh -c qemu:///system net-start {net}`."
-                    )),
-                ));
-            }
-            Err(_) => {
-                return Err(LabError::invalid(
-                    format!("there is no libvirt network called '{net}'"),
-                    Some("Pick an existing network (`virsh -c qemu:///system net-list --all`)."),
-                ));
-            }
-        }
+        ensure_network_active(conn, net)?;
     }
 
     let src_xml = dom
@@ -490,13 +466,7 @@ pub(crate) fn clone_blocking(
 
     // Validate snapshot / running-clone prerequisites before creating any target files.
     if let Some(snap_name) = &spec.snapshot {
-        let snap_obj = Domain::lookup_snapshot_by_name(&dom, snap_name, 0).map_err(|e| {
-            if e.code() == Enum::Known(ErrorNumber::NoDomainSnapshot) {
-                LabError::not_found(format!("snapshot '{snap_name}' of '{src_name}'"))
-            } else {
-                from_virt(&e, &format!("find snapshot '{snap_name}' of '{src_name}'"))
-            }
-        })?;
+        let snap_obj = crate::snapshots::find_snapshot(&dom, src_name, snap_name)?;
         let snap_xml = snap_obj
             .xml_desc(0)
             .map_err(|e| from_virt(&e, &format!("read snapshot '{snap_name}' of '{src_name}'")))?;

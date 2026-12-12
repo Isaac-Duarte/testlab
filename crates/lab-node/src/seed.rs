@@ -57,6 +57,9 @@ pub trait IsoBuilder: Send + Sync {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct XorrisoIsoBuilder;
 
+const XORRISO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+const XORRISO_MAX_CAPTURE_BYTES: usize = 64 * 1024;
+
 #[async_trait]
 impl IsoBuilder for XorrisoIsoBuilder {
     async fn build_iso(
@@ -65,32 +68,52 @@ impl IsoBuilder for XorrisoIsoBuilder {
         volume_label: &str,
         out_iso: &Path,
     ) -> LabResult<()> {
-        let out = tokio::process::Command::new("xorriso")
-            .args([
-                "-as",
-                "mkisofs",
-                "-quiet",
-                "-J",
-                "-joliet-long",
-                "-r",
-                "-V",
-                volume_label,
-                "-o",
-            ])
-            .arg(out_iso)
-            .arg(stage_dir)
-            .output()
-            .await
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    LabError::backend(
-                        "xorriso is not installed on the worker node",
-                        Some(XORRISO_HINT),
-                    )
-                } else {
-                    LabError::backend(format!("could not run xorriso: {e}"), Some(XORRISO_HINT))
-                }
-            })?;
+        let args: [&std::ffi::OsStr; 11] = [
+            "-as".as_ref(),
+            "mkisofs".as_ref(),
+            "-quiet".as_ref(),
+            "-J".as_ref(),
+            "-joliet-long".as_ref(),
+            "-r".as_ref(),
+            "-V".as_ref(),
+            volume_label.as_ref(),
+            "-o".as_ref(),
+            out_iso.as_os_str(),
+            stage_dir.as_os_str(),
+        ];
+        let out = crate::process::run_bounded_command(
+            "xorriso",
+            &args,
+            None,
+            XORRISO_MAX_CAPTURE_BYTES,
+            XORRISO_MAX_CAPTURE_BYTES,
+            XORRISO_TIMEOUT,
+        )
+        .await
+        .map_err(|e| match e {
+            crate::process::BoundedCommandError::Spawn(io_err)
+                if io_err.kind() == std::io::ErrorKind::NotFound =>
+            {
+                LabError::backend(
+                    "xorriso is not installed on the worker node",
+                    Some(XORRISO_HINT),
+                )
+            }
+            crate::process::BoundedCommandError::Spawn(io_err) => LabError::backend(
+                format!("could not run xorriso: {io_err}"),
+                Some(XORRISO_HINT),
+            ),
+            crate::process::BoundedCommandError::Timeout(d) => LabError::backend(
+                format!(
+                    "xorriso timed out after {}s while building seed disc",
+                    d.as_secs()
+                ),
+                Some("Check free disk space and I/O health in the worker node's data directory."),
+            ),
+            crate::process::BoundedCommandError::Io(io_err) => {
+                LabError::backend(format!("xorriso I/O error: {io_err}"), Some(XORRISO_HINT))
+            }
+        })?;
         if !out.status.success() {
             let _ = tokio::fs::remove_file(out_iso).await;
             return Err(LabError::backend(
@@ -255,12 +278,15 @@ pub fn validate_seed_filename(name: &str) -> LabResult<()> {
 struct CleanupGuard {
     stage_dir: PathBuf,
     tmp_iso: PathBuf,
+    armed_stage_dir: bool,
     armed_tmp_iso: bool,
 }
 
 impl Drop for CleanupGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.stage_dir);
+        if self.armed_stage_dir {
+            let _ = std::fs::remove_dir_all(&self.stage_dir);
+        }
         if self.armed_tmp_iso {
             let _ = std::fs::remove_file(&self.tmp_iso);
         }
@@ -304,6 +330,7 @@ pub async fn build_seed_iso_with(
     let mut guard = CleanupGuard {
         stage_dir: stage_dir.clone(),
         tmp_iso: tmp_iso.clone(),
+        armed_stage_dir: true,
         armed_tmp_iso: true,
     };
 
@@ -315,14 +342,14 @@ pub async fn build_seed_iso_with(
             Some("Check permissions and free disk space in the machines directory."),
         )
     })?;
-    set_unix_mode(&stage_dir, 0o700)?;
+    crate::fsutil::set_unix_mode_async(&stage_dir, 0o700).await?;
     tokio::fs::create_dir(&content_dir).await.map_err(|e| {
         LabError::backend(
             format!("Couldn't create seed content dir: {e}"),
             Some("Check permissions and free disk space in the machines directory."),
         )
     })?;
-    set_unix_mode(&content_dir, 0o700)?;
+    crate::fsutil::set_unix_mode_async(&content_dir, 0o700).await?;
 
     for (name, contents) in &spec.files {
         let mut file_path = content_dir.clone();
@@ -331,7 +358,7 @@ pub async fn build_seed_iso_with(
             file_path.push(part);
             if parts.peek().is_some() {
                 match tokio::fs::create_dir(&file_path).await {
-                    Ok(()) => set_unix_mode(&file_path, 0o700)?,
+                    Ok(()) => crate::fsutil::set_unix_mode_async(&file_path, 0o700).await?,
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                     Err(e) => {
                         return Err(LabError::backend(
@@ -347,7 +374,7 @@ pub async fn build_seed_iso_with(
         tokio::fs::write(&file_path, contents).await.map_err(|e| {
             LabError::backend(format!("Couldn't stage seed file '{name}': {e}"), None)
         })?;
-        set_unix_mode(&file_path, 0o600)?;
+        crate::fsutil::set_unix_mode_async(&file_path, 0o600).await?;
     }
 
     tracing::debug!(
@@ -361,9 +388,12 @@ pub async fn build_seed_iso_with(
         .build_iso(&content_dir, &spec.volume_label, &tmp_iso)
         .await?;
 
-    // Set restrictive 0640 permissions BEFORE renaming out of the 0700 staging directory so
-    // the ISO is never world-readable on disk at any point.
-    set_unix_mode(&tmp_iso, 0o640)?;
+    // Set restrictive 0640 permissions and fsync BEFORE renaming out of the 0700 staging
+    // directory so the ISO is durable and never world-readable on disk at any point.
+    crate::fsutil::set_unix_mode_async(&tmp_iso, 0o640).await?;
+    if let Ok(f) = tokio::fs::File::open(&tmp_iso).await {
+        let _ = f.sync_all().await;
+    }
 
     tokio::fs::rename(&tmp_iso, dest_iso).await.map_err(|e| {
         LabError::backend(
@@ -374,23 +404,9 @@ pub async fn build_seed_iso_with(
     guard.armed_tmp_iso = false;
 
     // Best-effort async removal before guard drop so we don't block the async thread on Drop.
-    let _ = tokio::fs::remove_dir_all(&stage_dir).await;
-    Ok(())
-}
-
-#[cfg(unix)]
-fn set_unix_mode(path: &Path, mode: u32) -> LabResult<()> {
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).map_err(|e| {
-        LabError::backend(
-            format!("Couldn't set mode {mode:04o} on {}: {e}", path.display()),
-            None,
-        )
-    })
-}
-
-#[cfg(not(unix))]
-fn set_unix_mode(_path: &Path, _mode: u32) -> LabResult<()> {
+    if tokio::fs::remove_dir_all(&stage_dir).await.is_ok() {
+        guard.armed_stage_dir = false;
+    }
     Ok(())
 }
 

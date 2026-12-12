@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use lab_core::NodeCapacity;
-use tokio::process::Command;
 
 /// Abstraction over reading the Mac node's live CPU, RAM, and disk metrics.
 #[async_trait]
@@ -103,46 +102,23 @@ impl HostMetrics for MacOsMetrics {
 ///
 /// Walks up to the nearest existing ancestor directory when `path` does not exist yet.
 pub fn probe_disk_gib(path: &Path) -> Option<(u64, u64)> {
-    let target = nearest_existing_dir(path);
-    let st = rustix::fs::statvfs(target).ok()?;
-    let block_size = if st.f_frsize > 0 {
-        u128::from(st.f_frsize)
-    } else {
-        u128::from(st.f_bsize)
-    };
-    let gib: u128 = 1024 * 1024 * 1024;
-    let total_gib =
-        u64::try_from(u128::from(st.f_blocks).saturating_mul(block_size) / gib).unwrap_or(u64::MAX);
-    let free_gib =
-        u64::try_from(u128::from(st.f_bavail).saturating_mul(block_size) / gib).unwrap_or(u64::MAX);
-    Some((total_gib, free_gib))
-}
-
-fn nearest_existing_dir(path: &Path) -> &Path {
-    let mut cur = path;
-    while !cur.exists() {
-        let Some(parent) = cur.parent() else {
-            return Path::new("/");
-        };
-        if parent.as_os_str().is_empty() {
-            return Path::new("/");
-        }
-        cur = parent;
-    }
-    cur
+    lab_node::fsutil::probe_disk_gib(path)
 }
 
 const METRICS_CMD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const METRICS_CMD_MAX_BYTES: usize = 64 * 1024;
 
 async fn run_stdout(program: &str, args: &[&str]) -> Option<String> {
-    let mut cmd = Command::new(program);
-    cmd.args(args)
-        .stdin(std::process::Stdio::null())
-        .kill_on_drop(true);
-    let out = tokio::time::timeout(METRICS_CMD_TIMEOUT, cmd.output())
-        .await
-        .ok()?
-        .ok()?;
+    let out = lab_node::process::run_bounded_command(
+        program,
+        args,
+        None,
+        METRICS_CMD_MAX_BYTES,
+        METRICS_CMD_MAX_BYTES,
+        METRICS_CMD_TIMEOUT,
+    )
+    .await
+    .ok()?;
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())

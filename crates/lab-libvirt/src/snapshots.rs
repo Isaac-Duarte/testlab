@@ -187,7 +187,7 @@ pub(crate) fn delete_blocking(
         .map_err(|e| from_virt(&e, &format!("delete snapshot '{snap}' of '{dname}'")))
 }
 
-fn find_snapshot(dom: &Domain, dname: &str, snap: &str) -> LabResult<DomainSnapshot> {
+pub(crate) fn find_snapshot(dom: &Domain, dname: &str, snap: &str) -> LabResult<DomainSnapshot> {
     Domain::lookup_snapshot_by_name(dom, snap, 0).map_err(|e| {
         if e.code() == Enum::Known(ErrorNumber::NoDomainSnapshot) {
             LabError::not_found(format!("snapshot '{snap}' of '{dname}'"))

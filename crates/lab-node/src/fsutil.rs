@@ -1,0 +1,373 @@
+//! Shared worker filesystem utilities for `lab-node`, `lab-node-bin`, `lab-libvirt`, and
+//! `lab-tart`.
+//!
+//! Centralizes ancestor-walking `rustix::fs::statvfs` disk-space probes, private `0700`/`0600`
+//! directory and file creation with symlink/UID verification, Unix permission helpers, safe
+//! `.part` sibling path generation, and `fsync` + atomic rename promotion.
+
+use std::fs::File;
+use std::path::{Path, PathBuf};
+
+use lab_core::{LabError, LabResult};
+
+const GIB_BYTES: u128 = 1024 * 1024 * 1024;
+
+/// Filesystem capacity snapshot returned by [`probe_disk_space`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiskSpace {
+    /// Total filesystem capacity in bytes.
+    pub total_bytes: u64,
+    /// Available space for unprivileged processes in bytes (`f_bavail * block_size`).
+    pub available_bytes: u64,
+    /// Existing path (either the requested path or its nearest existing ancestor) that was probed.
+    pub probed_path: PathBuf,
+}
+
+impl DiskSpace {
+    /// Total filesystem capacity rounded down to whole GiB.
+    pub const fn total_gib(&self) -> u64 {
+        self.total_bytes / (1024 * 1024 * 1024)
+    }
+
+    /// Available filesystem space rounded down to whole GiB.
+    pub const fn available_gib(&self) -> u64 {
+        self.available_bytes / (1024 * 1024 * 1024)
+    }
+}
+
+/// Probe `(total_bytes, available_bytes, probed_path)` on the filesystem backing `path` via
+/// `rustix::fs::statvfs`.
+///
+/// Walks up ancestor directories only on `ENOENT` so nonexistent target paths probe the volume
+/// they will be created on without silently masking `EACCES` or other errors on mounted volumes.
+/// Relative nonexistent paths (e.g. `Path::new("nonexistent")`) fall back to `"."` rather than
+/// failing on an empty parent path or probing `"/"`.
+pub fn probe_disk_space(path: &Path) -> std::io::Result<DiskSpace> {
+    let mut cur: Option<&Path> = Some(path);
+    while let Some(p) = cur {
+        match rustix::fs::statvfs(p) {
+            Ok(st) => {
+                let block_size = if st.f_frsize > 0 {
+                    u128::from(st.f_frsize)
+                } else {
+                    u128::from(st.f_bsize)
+                };
+                let total = u128::from(st.f_blocks).saturating_mul(block_size);
+                let available = u128::from(st.f_bavail).saturating_mul(block_size);
+                return Ok(DiskSpace {
+                    total_bytes: u64::try_from(total).unwrap_or(u64::MAX),
+                    available_bytes: u64::try_from(available).unwrap_or(u64::MAX),
+                    probed_path: p.to_path_buf(),
+                });
+            }
+            Err(rustix::io::Errno::NOENT) => {
+                cur = next_statvfs_ancestor(p);
+            }
+            Err(errno) => return Err(std::io::Error::from(errno)),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        format!("couldn't stat {}", path.display()),
+    ))
+}
+
+fn next_statvfs_ancestor(p: &Path) -> Option<&Path> {
+    let parent = p.parent()?;
+    if parent.as_os_str().is_empty() {
+        if p.is_relative() && p != Path::new(".") {
+            return Some(Path::new("."));
+        }
+        return None;
+    }
+    Some(parent)
+}
+
+/// Probe `(total_gib, free_gib)` on the filesystem backing `path` via `rustix::fs::statvfs`.
+///
+/// Uses `u128` byte math before dividing by `1 GiB` so filesystems larger than `u64::MAX` bytes
+/// still report accurate GiB values.
+pub fn probe_disk_gib(path: &Path) -> Option<(u64, u64)> {
+    let mut cur: Option<&Path> = Some(path);
+    while let Some(p) = cur {
+        match rustix::fs::statvfs(p) {
+            Ok(st) => {
+                let block_size = if st.f_frsize > 0 {
+                    u128::from(st.f_frsize)
+                } else {
+                    u128::from(st.f_bsize)
+                };
+                let total_gib =
+                    u64::try_from(u128::from(st.f_blocks).saturating_mul(block_size) / GIB_BYTES)
+                        .unwrap_or(u64::MAX);
+                let free_gib =
+                    u64::try_from(u128::from(st.f_bavail).saturating_mul(block_size) / GIB_BYTES)
+                        .unwrap_or(u64::MAX);
+                return Some((total_gib, free_gib));
+            }
+            Err(rustix::io::Errno::NOENT) => {
+                cur = next_statvfs_ancestor(p);
+            }
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+/// Ensure `path` exists as a real directory (never a symlink) owned by the current user and
+/// restricted to mode `0700` on Unix.
+pub async fn ensure_private_dir(path: &Path) -> LabResult<()> {
+    tokio::fs::create_dir_all(path).await.map_err(|e| {
+        LabError::backend(
+            format!("Couldn't create private directory {}: {e}", path.display()),
+            None,
+        )
+    })?;
+    let meta = tokio::fs::symlink_metadata(path).await.map_err(|e| {
+        LabError::backend(
+            format!("Couldn't stat private directory {}: {e}", path.display()),
+            None,
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(LabError::invalid(
+            format!(
+                "Refusing non-directory or symlink private dir {}",
+                path.display()
+            ),
+            None,
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let my_uid = rustix::process::geteuid().as_raw();
+        if meta.uid() != my_uid {
+            return Err(LabError::forbidden(
+                format!(
+                    "Private directory {} is not owned by current user (uid {my_uid})",
+                    path.display()
+                ),
+                None,
+            ));
+        }
+        tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            .await
+            .map_err(|e| {
+                LabError::backend(
+                    format!(
+                        "Couldn't set 0700 permissions on private directory {}: {e}",
+                        path.display()
+                    ),
+                    None,
+                )
+            })?;
+    }
+    Ok(())
+}
+
+/// Atomically create a brand-new file at `path` (`O_CREAT | O_EXCL`) with mode `0600` on Unix.
+pub async fn create_private_file(path: &Path) -> LabResult<tokio::fs::File> {
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    opts.open(path).await.map_err(|e| {
+        LabError::backend(
+            format!("Couldn't create private file {}: {e}", path.display()),
+            None,
+        )
+    })
+}
+
+/// Set POSIX permissions `mode` on `path` synchronously (intended for blocking threads).
+#[cfg(unix)]
+pub fn set_unix_mode(path: &Path, mode: u32) -> LabResult<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).map_err(|e| {
+        LabError::backend(
+            format!("Couldn't set mode {mode:04o} on {}: {e}", path.display()),
+            None,
+        )
+    })
+}
+
+/// Set POSIX permissions `mode` on `path` synchronously (no-op on non-Unix targets).
+#[cfg(not(unix))]
+pub fn set_unix_mode(_path: &Path, _mode: u32) -> LabResult<()> {
+    Ok(())
+}
+
+/// Set POSIX permissions `mode` on `path` asynchronously without blocking Tokio worker threads.
+#[cfg(unix)]
+pub async fn set_unix_mode_async(path: &Path, mode: u32) -> LabResult<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+        .await
+        .map_err(|e| {
+            LabError::backend(
+                format!("Couldn't set mode {mode:04o} on {}: {e}", path.display()),
+                None,
+            )
+        })
+}
+
+/// Set POSIX permissions `mode` on `path` asynchronously (no-op on non-Unix targets).
+#[cfg(not(unix))]
+pub async fn set_unix_mode_async(_path: &Path, _mode: u32) -> LabResult<()> {
+    Ok(())
+}
+
+/// Build the sibling `.part` staging path for `dest` by appending `".part"` to its full OS string.
+///
+/// Unlike [`Path::with_extension`], this never collides with files that lack an extension or
+/// already end in `.part`.
+pub fn part_path_for(dest: &Path) -> PathBuf {
+    let mut s = dest.as_os_str().to_os_string();
+    s.push(".part");
+    PathBuf::from(s)
+}
+
+/// Flush `part` to durable storage via `sync_all()` and atomically rename it into `dest`.
+///
+/// On rename failure, best-effort removes `part` so failed promotions do not leak orphan partial
+/// files. On Unix, also best-effort `fsync`s the destination parent directory so the renamed
+/// directory entry survives power loss.
+pub fn sync_and_rename(part: &Path, dest: &Path) -> LabResult<()> {
+    let f = File::open(part).map_err(|e| {
+        LabError::backend(
+            format!("Couldn't open {} to fsync: {e}", part.display()),
+            None,
+        )
+    })?;
+    f.sync_all()
+        .map_err(|e| LabError::backend(format!("Couldn't fsync {}: {e}", part.display()), None))?;
+    drop(f);
+    std::fs::rename(part, dest).map_err(|e| {
+        let _ = std::fs::remove_file(part);
+        LabError::backend(
+            format!(
+                "Couldn't promote {} to {}: {e}",
+                part.display(),
+                dest.display()
+            ),
+            None,
+        )
+    })?;
+    sync_parent_dir(dest);
+    Ok(())
+}
+
+/// Best-effort `fsync` of `path`'s parent directory on Unix so atomic renames survive power loss.
+pub fn sync_parent_dir(path: &Path) {
+    #[cfg(unix)]
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+        && let Ok(dir) = File::open(parent)
+    {
+        let _ = dir.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_disk_space_walks_missing_ancestors_and_handles_relative_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let nested = tmp.path().join("does").join("not").join("exist");
+        let space = probe_disk_space(&nested).unwrap();
+        assert!(space.total_bytes > 0);
+        assert_eq!(space.probed_path, tmp.path());
+
+        let (total_gib, free_gib) = probe_disk_gib(&nested).unwrap();
+        assert_eq!(total_gib, space.total_gib());
+        assert_eq!(free_gib, space.available_gib());
+
+        // Relative nonexistent single-component path must fall back to "." rather than failing.
+        let rel = Path::new("definitely-nonexistent-testlab-statvfs-probe-path");
+        let rel_space = probe_disk_space(rel).unwrap();
+        assert_eq!(rel_space.probed_path, Path::new("."));
+        assert!(rel_space.total_bytes > 0);
+        assert!(probe_disk_gib(rel).is_some());
+
+        // Empty path fails with NotFound.
+        assert!(probe_disk_space(Path::new("")).is_err());
+    }
+
+    #[test]
+    fn part_path_for_appends_suffix_without_colliding() {
+        assert_eq!(
+            part_path_for(Path::new("/tmp/archive.tar")),
+            PathBuf::from("/tmp/archive.tar.part")
+        );
+        assert_eq!(
+            part_path_for(Path::new("/tmp/noext")),
+            PathBuf::from("/tmp/noext.part")
+        );
+        assert_eq!(
+            part_path_for(Path::new("/tmp/archive.tar.part")),
+            PathBuf::from("/tmp/archive.tar.part.part")
+        );
+    }
+
+    #[test]
+    fn sync_and_rename_promotes_and_cleans_up_on_rename_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let part = tmp.path().join("item.bin.part");
+        let dest = tmp.path().join("item.bin");
+        std::fs::write(&part, b"hello").unwrap();
+
+        sync_and_rename(&part, &dest).unwrap();
+        assert!(!part.exists());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"hello");
+
+        // Renaming onto an existing directory fails and must clean up `part`.
+        let dir_dest = tmp.path().join("existing-dir");
+        std::fs::create_dir(&dir_dest).unwrap();
+        std::fs::write(&part, b"stale").unwrap();
+        assert!(sync_and_rename(&part, &dir_dest).is_err());
+        assert!(!part.exists(), "failed rename must unlink part file");
+    }
+
+    #[tokio::test]
+    async fn ensure_private_dir_and_create_private_file_enforce_permissions_and_reject_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let priv_dir = tmp.path().join("private");
+        ensure_private_dir(&priv_dir).await.unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::symlink_metadata(&priv_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+
+        let priv_file = priv_dir.join("secret.tmp");
+        let _f = create_private_file(&priv_file).await.unwrap();
+        // O_EXCL: creating again must fail.
+        assert!(create_private_file(&priv_file).await.is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::symlink_metadata(&priv_file)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+
+            let link = tmp.path().join("symlink-dir");
+            std::os::unix::fs::symlink(&priv_dir, &link).unwrap();
+            let err = ensure_private_dir(&link).await.unwrap_err();
+            assert_eq!(err.code(), "invalid");
+        }
+    }
+}

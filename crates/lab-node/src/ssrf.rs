@@ -296,7 +296,7 @@ pub fn build_download_client_with_user_agent(
         .read_timeout(read_timeout)
         .redirect(policy);
     if !allow_private {
-        builder = builder.dns_resolver(Arc::new(SafeDnsResolver));
+        builder = builder.dns_resolver(Arc::new(SafeDnsResolver)).no_proxy();
     }
     builder
         .build()

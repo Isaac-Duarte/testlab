@@ -732,55 +732,15 @@ async fn handle_screenshot_stream(
 }
 
 async fn ensure_private_dir(path: &Path) -> Result<(), RpcError> {
-    tokio::fs::create_dir_all(path)
+    crate::fsutil::ensure_private_dir(path)
         .await
-        .map_err(|e| RpcError::backend(format!("Couldn't create staging dir: {e}"), None))?;
-    let meta = tokio::fs::symlink_metadata(path)
-        .await
-        .map_err(|e| RpcError::backend(format!("Couldn't stat staging dir: {e}"), None))?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-        return Err(RpcError::invalid(
-            format!(
-                "Refusing non-directory or symlink staging dir {}",
-                path.display()
-            ),
-            None,
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-        let my_uid = rustix::process::geteuid().as_raw();
-        if meta.uid() != my_uid {
-            return Err(RpcError::forbidden(
-                format!(
-                    "Staging dir {} is not owned by current user (uid {})",
-                    path.display(),
-                    my_uid
-                ),
-                None,
-            ));
-        }
-        tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
-            .await
-            .map_err(|e| {
-                RpcError::backend(
-                    format!("Couldn't set 0700 permissions on staging dir: {e}"),
-                    None,
-                )
-            })?;
-    }
-    Ok(())
+        .map_err(|e| RpcError::from(&e))
 }
 
 async fn create_private_file(path: &Path) -> Result<tokio::fs::File, RpcError> {
-    let mut opts = tokio::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    opts.mode(0o600);
-    opts.open(path)
+    crate::fsutil::create_private_file(path)
         .await
-        .map_err(|e| RpcError::backend(format!("Couldn't create staging file: {e}"), None))
+        .map_err(|e| RpcError::from(&e))
 }
 
 async fn send_stream_close(

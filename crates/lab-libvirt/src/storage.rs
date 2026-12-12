@@ -424,10 +424,9 @@ pub fn scan_active_backing_refs(machines_dir: &Path) -> (HashSet<PathBuf>, HashS
     let mut shas = HashSet::new();
     for p in &paths {
         if let Some(stem) = p.file_stem().and_then(|s| s.to_str())
-            && stem.len() == 64
-            && stem.bytes().all(|b| b.is_ascii_hexdigit())
+            && let Ok(hex) = lab_node::normalize_sha256(stem)
         {
-            shas.insert(stem.to_ascii_lowercase());
+            shas.insert(hex);
         }
     }
     (paths, shas)
@@ -500,29 +499,10 @@ pub fn parse_progress(text: &str) -> Option<f32> {
 
 // ------------------------------------------------------------ qemu-img ---
 
-fn qemu_img(args: &[&std::ffi::OsStr]) -> LabResult<String> {
-    let out = Command::new("qemu-img").args(args).output().map_err(|e| {
-        LabError::backend(format!("could not run qemu-img: {e}"), Some(QEMU_IMG_HINT))
-    })?;
-    if !out.status.success() {
-        return Err(LabError::backend(
-            format!(
-                "qemu-img {} failed: {}",
-                args.first()
-                    .map(|a| a.to_string_lossy())
-                    .unwrap_or_default(),
-                String::from_utf8_lossy(&out.stderr).trim()
-            ),
-            Some("Check free disk space and that the files are readable."),
-        ));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
 /// Bytes a flattened (no backing file), uncompressed qcow2 copy of `path` needs:
 /// `qemu-img measure` "required".
 pub fn measure_required(path: &Path) -> LabResult<u64> {
-    let out = qemu_img(&[
+    let out = crate::disk::run(&[
         "measure".as_ref(),
         "-U".as_ref(),
         "--output=json".as_ref(),
@@ -541,29 +521,16 @@ pub fn measure_required(path: &Path) -> LabResult<u64> {
 
 /// `(backing file, its format)` of a qcow2 image, if it has one.
 pub fn backing_of(path: &Path) -> LabResult<Option<(String, String)>> {
-    let out = qemu_img(&[
-        "info".as_ref(),
-        "-U".as_ref(),
-        "--output=json".as_ref(),
-        path.as_os_str(),
-    ])?;
-    let v: serde_json::Value = serde_json::from_str(&out)
-        .map_err(|e| LabError::backend(format!("unexpected qemu-img output: {e}"), None))?;
-    Ok(v.get("backing-filename").and_then(|b| b.as_str()).map(|b| {
-        (
-            b.to_owned(),
-            v.get("backing-filename-format")
-                .and_then(|f| f.as_str())
-                .unwrap_or("qcow2")
-                .to_owned(),
-        )
-    }))
+    let info = crate::disk::detailed_info(path)?;
+    Ok(info
+        .backing_filename
+        .map(|b| (b, info.backing_format.unwrap_or_else(|| "qcow2".to_owned()))))
 }
 
 /// Point `path`'s backing-file reference at `backing` without touching data
 /// (`qemu-img rebase -u`): for after the base image moved, same content.
 pub fn rebase_unsafe(path: &Path, backing: &Path, format: &str) -> LabResult<()> {
-    qemu_img(&[
+    crate::disk::run(&[
         "rebase".as_ref(),
         "-u".as_ref(),
         "-F".as_ref(),
@@ -577,7 +544,7 @@ pub fn rebase_unsafe(path: &Path, backing: &Path, format: &str) -> LabResult<()>
 
 /// `qemu-img check`: the image's metadata is consistent.
 pub fn check(path: &Path) -> LabResult<()> {
-    qemu_img(&["check".as_ref(), "-q".as_ref(), path.as_os_str()]).map(|_| ())
+    crate::disk::run(&["check".as_ref(), "-q".as_ref(), path.as_os_str()]).map(|_| ())
 }
 
 /// Options for [`convert`].
@@ -1131,8 +1098,10 @@ pub(crate) fn export_blocking(
         ));
     }
     let mdir = inner.machine_dir(name);
-    let def = read_definition(conn, name)?;
-    let (files, base) = export_plan(&def.xml, &mdir)?;
+    let xml = dom
+        .xml_desc(sys::VIR_DOMAIN_XML_INACTIVE | sys::VIR_DOMAIN_XML_SECURE)
+        .map_err(|e| from_virt(&e, &format!("read XML of '{name}'")))?;
+    let (files, base) = export_plan(&xml, &mdir)?;
     std::fs::create_dir_all(dest)
         .map_err(|e| LabError::backend(format!("can't create {}: {e}", dest.display()), None))?;
     // Weigh progress by size: the main disk is nearly all of it.
@@ -1166,8 +1135,8 @@ pub(crate) fn export_blocking(
         done += size;
     }
     // Best-effort bundle of swtpm state for cross-node archive restores (§6.5).
-    if def.xml.contains("<tpm")
-        && let Some(uuid) = domain_uuid(&def.xml)
+    if xml.contains("<tpm")
+        && let Some(uuid) = domain_uuid(&xml)
         && let Some(tpm_files) = stage_swtpm_state(Path::new(DEFAULT_SWTPM_DIR), &uuid, dest)
     {
         tracing::info!(%name, files = tpm_files.len(), "staged swtpm state into archive export");
@@ -1176,7 +1145,7 @@ pub(crate) fn export_blocking(
     let size_bytes = written.iter().map(|f| allocated_bytes(&dest.join(f))).sum();
     Ok(MachineExport {
         backend_ref: name.to_owned(),
-        definition: rewrite_paths(&def.xml, &map),
+        definition: rewrite_paths(&xml, &map),
         files: written,
         size_bytes,
         base_image: base,
@@ -1221,8 +1190,10 @@ pub(crate) fn flatten_disk_blocking(
             "Resume and stop it, or use Force stop to discard its saved state before making a base image.",
         ));
     }
-    let def = read_definition(conn, name)?;
-    let src = system_disk(&def.xml, &inner.machine_dir(name))?;
+    let xml = dom
+        .xml_desc(sys::VIR_DOMAIN_XML_INACTIVE)
+        .map_err(|e| from_virt(&e, &format!("read XML of '{name}'")))?;
+    let src = system_disk(&xml, &inner.machine_dir(name))?;
     if let Some(d) = dest.parent() {
         std::fs::create_dir_all(d)
             .map_err(|e| LabError::backend(format!("can't create {}: {e}", d.display()), None))?;
@@ -1232,10 +1203,12 @@ pub(crate) fn flatten_disk_blocking(
 }
 
 pub(crate) fn export_size_blocking(inner: &Inner, conn: &Connect, name: &str) -> LabResult<u64> {
-    let _dom = lookup_for(inner, conn, name, crate::guard::Access::Use)?;
+    let dom = lookup_for(inner, conn, name, crate::guard::Access::Use)?;
     let mdir = inner.machine_dir(name);
-    let def = read_definition(conn, name)?;
-    let (files, _) = export_plan(&def.xml, &mdir)?;
+    let xml = dom
+        .xml_desc(sys::VIR_DOMAIN_XML_INACTIVE)
+        .map_err(|e| from_virt(&e, &format!("read XML of '{name}'")))?;
+    let (files, _) = export_plan(&xml, &mdir)?;
     let mut total = 0;
     for (src, _) in files {
         total += measure_required(&src).unwrap_or_else(|_| allocated_bytes(&src));

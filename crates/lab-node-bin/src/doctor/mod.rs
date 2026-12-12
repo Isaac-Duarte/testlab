@@ -9,10 +9,12 @@ pub mod macos;
 
 use std::io::Write;
 use std::path::Path;
-use std::process::Stdio;
 use std::time::Duration;
 
 use lab_core::doctor::{CheckResult, Status, report};
+use lab_node::process::{BoundedCommandError, run_bounded_command};
+
+const DOCTOR_CMD_MAX_BYTES: usize = 256 * 1024;
 
 /// Command probe outcome shared by Linux and macOS fact collectors.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,29 +87,30 @@ impl Cmd {
     }
 }
 
-/// Run an external command with a hard timeout (5 seconds) without inheriting stdin.
+/// Run an external command with a hard timeout (5 seconds), bounded capture, and null stdin.
 pub async fn run_cmd(program: &str, args: &[&str]) -> Cmd {
-    let mut cmd = tokio::process::Command::new(program);
-    cmd.args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-
-    let child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Cmd::NotFound,
-        Err(e) => return Cmd::SpawnError(e.to_string()),
-    };
-
-    match tokio::time::timeout(Duration::from_secs(5), child.wait_with_output()).await {
-        Ok(Ok(out)) => Cmd::Exited {
+    match run_bounded_command(
+        program,
+        args,
+        None,
+        DOCTOR_CMD_MAX_BYTES,
+        DOCTOR_CMD_MAX_BYTES,
+        Duration::from_secs(5),
+    )
+    .await
+    {
+        Ok(out) => Cmd::Exited {
             code: out.status.code(),
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
         },
-        Ok(Err(e)) => Cmd::SpawnError(e.to_string()),
-        Err(_) => Cmd::TimedOut,
+        Err(BoundedCommandError::Spawn(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            Cmd::NotFound
+        }
+        Err(BoundedCommandError::Spawn(e) | BoundedCommandError::Io(e)) => {
+            Cmd::SpawnError(e.to_string())
+        }
+        Err(BoundedCommandError::Timeout(_)) => Cmd::TimedOut,
     }
 }
 
@@ -164,30 +167,9 @@ pub(crate) fn fmt_bytes(bytes: u64) -> String {
 
 /// Probe disk `(total_bytes, free_bytes, existing_path)` for `path` via `rustix::fs::statvfs`.
 pub(crate) fn probe_statvfs_bytes(path: &Path) -> Result<(u64, u64, std::path::PathBuf), String> {
-    let mut cur = Some(path);
-    while let Some(p) = cur {
-        match rustix::fs::statvfs(p) {
-            Ok(st) => {
-                let block_size = if st.f_frsize > 0 {
-                    u128::from(st.f_frsize)
-                } else {
-                    u128::from(st.f_bsize)
-                };
-                let total = u128::from(st.f_blocks).saturating_mul(block_size);
-                let free = u128::from(st.f_bavail).saturating_mul(block_size);
-                return Ok((
-                    u64::try_from(total).unwrap_or(u64::MAX),
-                    u64::try_from(free).unwrap_or(u64::MAX),
-                    p.to_path_buf(),
-                ));
-            }
-            Err(rustix::io::Errno::NOENT) => {
-                cur = p.parent();
-            }
-            Err(e) => return Err(e.to_string()),
-        }
-    }
-    Err(format!("couldn't stat {}", path.display()))
+    lab_node::fsutil::probe_disk_space(path)
+        .map(|d| (d.total_bytes, d.available_bytes, d.probed_path))
+        .map_err(|e| e.to_string())
 }
 
 /// Collect platform-appropriate worker node doctor checks.

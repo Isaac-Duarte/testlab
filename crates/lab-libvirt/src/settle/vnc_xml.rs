@@ -7,7 +7,7 @@
 //! - VNC passwords are read from `VIR_DOMAIN_XML_SECURE` and redacted from `Debug` output.
 
 use std::fmt;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 
 use lab_core::{ConsoleProtocol, LabError, LabResult};
 use virt::connect::Connect;
@@ -15,7 +15,8 @@ use virt::sys;
 
 use crate::connection::{Inner, is_active, lookup_for_with_facts, not_running};
 use crate::guard::{Access, DomainClass};
-use crate::inspect::{self, DomainFacts};
+use crate::inspect::DomainFacts;
+use crate::node_probe::extract_loopback_graphics_endpoint;
 
 /// Authoritatively resolved loopback VNC target for a running, Testlab-owned KVM domain.
 #[derive(Clone, PartialEq, Eq)]
@@ -42,34 +43,9 @@ pub fn extract_loopback_vnc_target(
     backend_ref: &str,
     domain_facts: &DomainFacts,
 ) -> LabResult<LoopbackVncTarget> {
-    let ep = inspect::graphics_endpoints(domain_facts)
-        .into_iter()
-        .find(|e| e.protocol == ConsoleProtocol::Vnc)
-        .ok_or_else(|| {
-            LabError::conflict(
-                format!("'{backend_ref}' has no active VNC graphics listener"),
-                Some("Ensure the machine is running with a local VNC graphics device."),
-            )
-        })?;
-    let ip: IpAddr = ep.host.parse().map_err(|_| {
-        LabError::invalid(
-            format!("libvirt reported non-IP VNC host {:?}", ep.host),
-            None,
-        )
-    })?;
-    if !ip.is_loopback() {
-        return Err(LabError::invalid(
-            format!(
-                "refusing non-loopback VNC graphics address {} for '{backend_ref}'",
-                ep.host
-            ),
-            Some("Configure the VM graphics device to listen on 127.0.0.1 or ::1."),
-        ));
-    }
-    Ok(LoopbackVncTarget {
-        addr: SocketAddr::new(ip, ep.port),
-        password: ep.password,
-    })
+    let (addr, password) =
+        extract_loopback_graphics_endpoint(backend_ref, domain_facts, ConsoleProtocol::Vnc)?;
+    Ok(LoopbackVncTarget { addr, password })
 }
 
 /// Verify `DomainClass::Ours` + active state and resolve the domain's loopback VNC target (if

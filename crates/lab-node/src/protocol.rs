@@ -255,6 +255,15 @@ impl fmt::Debug for SeedSpec {
     }
 }
 
+impl Drop for SeedSpec {
+    fn drop(&mut self) {
+        use zeroize::Zeroize as _;
+        for (_, contents) in &mut self.files {
+            contents.zeroize();
+        }
+    }
+}
+
 /// Distributed machine creation specification replacing raw controller host paths with logical
 /// [`ImageRef`]s and an optional node-local [`SeedSpec`].
 #[derive(Debug, Clone, Serialize, Deserialize)]

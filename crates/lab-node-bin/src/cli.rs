@@ -73,7 +73,7 @@ pub struct JoinArgs {
     pub server_url: String,
 
     /// One-time join token (`labjoin_...`). Prefer `--token-stdin` or `LAB_JOIN_TOKEN` env.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "token_stdin")]
     pub token: Option<String>,
 
     /// Read the one-time join token from standard input.
@@ -257,7 +257,9 @@ pub async fn dispatch(
                     }
                 }
             };
-            let color = std::io::stdout().is_terminal() && !args.json;
+            let color = std::io::stdout().is_terminal()
+                && std::env::var_os("NO_COLOR").is_none()
+                && !args.json;
             doctor::run_doctor(&data_dir, args.json, color, out).await
         }
         Command::Status => {

@@ -144,20 +144,6 @@ pub fn encode_qmp_key_event(keycode: u32, down: bool) -> LabResult<Value> {
     }))
 }
 
-/// Encode a batch of explicit `(evdev_keycode, down)` transitions into one atomic QMP
-/// `input-send-event` JSON command string.
-pub fn qmp_key_events_raw(events: &[(u32, bool)]) -> LabResult<String> {
-    let mut qmp_events = Vec::with_capacity(events.len());
-    for &(keycode, down) in events {
-        qmp_events.push(encode_qmp_key_event(keycode, down)?);
-    }
-    Ok(json!({
-        "execute": "input-send-event",
-        "arguments": { "events": qmp_events }
-    })
-    .to_string())
-}
-
 /// Encode a key chord transition into one atomic QMP `input-send-event` command.
 ///
 /// Presses (`down = true`) emit keys in forward order (modifiers first, primary key last);

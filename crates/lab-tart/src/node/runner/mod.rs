@@ -300,9 +300,16 @@ impl RealTartRunner {
         Ok(())
     }
 
-    /// Gracefully reboot a running Tart VM, falling back to stop + start if guest `shutdown -r` fails.
-    pub async fn reboot(&self, backend_ref: &str) -> Result<(), RpcError> {
+    /// Gracefully reboot a running Tart VM, falling back to stop + start (honoring `max_vms`) if
+    /// guest `shutdown -r` fails.
+    pub async fn reboot(&self, backend_ref: &str, max_vms: u32) -> Result<(), RpcError> {
         validate_vm_ident(backend_ref, "VM name")?;
+        if self.state(backend_ref).await? != MachineState::Running {
+            return Err(RpcError::conflict(
+                format!("'{backend_ref}' is not running"),
+                Some("Start the machine before rebooting it."),
+            ));
+        }
         let out = self
             .exec(
                 backend_ref,
@@ -317,7 +324,7 @@ impl RealTartRunner {
             return Ok(());
         }
         self.stop(backend_ref, false, 30).await?;
-        self.start(backend_ref, MAX_MACOS_CONCURRENT_VMS).await
+        self.start(backend_ref, max_vms).await
     }
 
     /// Delete a Testlab-managed Tart VM, preserving ownership metadata and snapshots if
@@ -490,6 +497,21 @@ impl RealTartRunner {
                 Some("Stop it first."),
             ));
         }
+        if resources.vcpus == 0 || resources.memory_mib == 0 {
+            return Err(RpcError::invalid(
+                "vcpus and memory_mib must both be greater than zero",
+                None,
+            ));
+        }
+        if resources.disk_gib > 0 && resources.disk_gib < info.disk_gb {
+            return Err(RpcError::invalid(
+                format!(
+                    "Cannot shrink disk of '{backend_ref}' from {} GiB to {} GiB",
+                    info.disk_gb, resources.disk_gib
+                ),
+                Some("Tart virtual disks can only be grown, not shrunk."),
+            ));
+        }
         let mut args = vec![
             "set".to_owned(),
             backend_ref.to_owned(),
@@ -514,15 +536,28 @@ impl RealTartRunner {
 
     /// Pre-pull an OCI base image into Tart's local cache.
     pub async fn pre_pull(&self, oci_image: &str) -> Result<(), RpcError> {
+        let trimmed = oci_image.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 512
+            || trimmed.starts_with('-')
+            || trimmed
+                .bytes()
+                .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        {
+            return Err(RpcError::invalid(
+                format!("Invalid OCI image reference {oci_image:?}"),
+                None,
+            ));
+        }
         let out = self
             .run_tart(
-                &["pull".into(), oci_image.to_owned()],
+                &["pull".into(), trimmed.to_owned()],
                 Duration::from_mins(30),
             )
             .await?;
         if out.exit_code != 0 {
             return Err(RpcError::backend(
-                format!("`tart pull {oci_image}` failed: {}", out.stderr.trim()),
+                format!("`tart pull {trimmed}` failed: {}", out.stderr.trim()),
                 None,
             ));
         }
@@ -552,6 +587,64 @@ impl RealTartRunner {
             None => {
                 map.remove(backend_ref);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reboot_rejects_stopped_vm_and_resize_rejects_shrink_or_zero_and_pre_pull_rejects_flags()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let runner = process::tests::runner_for_script(
+            tmp.path(),
+            "fake-tart-validate.sh",
+            "#!/bin/sh\n\
+             case \"$1\" in\n\
+               get)\n\
+                 echo '{\"CPU\":4,\"Memory\":8192,\"Disk\":50,\"State\":\"stopped\",\"Running\":false,\"OS\":\"darwin\"}'\n\
+                 exit 0\n\
+                 ;;\n\
+               *) exit 0 ;;\n\
+             esac\n",
+        );
+
+        let reboot_err = runner.reboot("tl-stopped", 1).await.unwrap_err();
+        assert_eq!(reboot_err.code, crate::RpcErrorCode::Conflict);
+
+        let shrink_err = runner
+            .resize(
+                "tl-stopped",
+                &Resources {
+                    vcpus: 4,
+                    memory_mib: 8192,
+                    disk_gib: 30,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(shrink_err.code, crate::RpcErrorCode::Invalid);
+
+        let zero_err = runner
+            .resize(
+                "tl-stopped",
+                &Resources {
+                    vcpus: 0,
+                    memory_mib: 8192,
+                    disk_gib: 50,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(zero_err.code, crate::RpcErrorCode::Invalid);
+
+        for bad_oci in ["", "--insecure", "ghcr.io/foo bar:latest"] {
+            let err = runner.pre_pull(bad_oci).await.unwrap_err();
+            assert_eq!(err.code, crate::RpcErrorCode::Invalid);
         }
     }
 }

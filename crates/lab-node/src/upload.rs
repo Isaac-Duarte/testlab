@@ -582,23 +582,21 @@ async fn upload_chunked(
                     observer.log(format!(
                         "Chunk upload interrupted ({status}); querying resume offset..."
                     ));
-                    tokio::select! {
-                        () = tokio::time::sleep(delay) => {}
-                        () = cancel.cancelled() => return Err(LabError::backend("Artifact upload cancelled", None)),
-                    }
-                    if let Ok(server_offset) =
-                        query_chunked_resume_offset(clients, upload_id, cancel).await
+                    match sleep_and_sync_chunk_offset(
+                        clients, upload_id, size_bytes, offset, delay, cancel,
+                    )
+                    .await?
                     {
-                        let next_offset = server_offset.min(size_bytes);
-                        if next_offset > offset {
-                            offset = next_offset;
+                        ChunkSync::Advanced(next) => {
+                            offset = next;
                             backoff = clients.retry_backoff();
                             break;
                         }
-                        if next_offset != offset {
-                            offset = next_offset;
+                        ChunkSync::Changed(next) => {
+                            offset = next;
                             break;
                         }
+                        ChunkSync::Unchanged => {}
                     }
                 }
                 Ok(resp) => {
@@ -624,23 +622,21 @@ async fn upload_chunked(
                     observer.log(format!(
                         "Chunk upload disconnected ({e}); querying resume offset..."
                     ));
-                    tokio::select! {
-                        () = tokio::time::sleep(delay) => {}
-                        () = cancel.cancelled() => return Err(LabError::backend("Artifact upload cancelled", None)),
-                    }
-                    if let Ok(server_offset) =
-                        query_chunked_resume_offset(clients, upload_id, cancel).await
+                    match sleep_and_sync_chunk_offset(
+                        clients, upload_id, size_bytes, offset, delay, cancel,
+                    )
+                    .await?
                     {
-                        let next_offset = server_offset.min(size_bytes);
-                        if next_offset > offset {
-                            offset = next_offset;
+                        ChunkSync::Advanced(next) => {
+                            offset = next;
                             backoff = clients.retry_backoff();
                             break;
                         }
-                        if next_offset != offset {
-                            offset = next_offset;
+                        ChunkSync::Changed(next) => {
+                            offset = next;
                             break;
                         }
+                        ChunkSync::Unchanged => {}
                     }
                 }
             }
@@ -648,6 +644,38 @@ async fn upload_chunked(
     }
 
     Ok(())
+}
+
+enum ChunkSync {
+    Advanced(u64),
+    Changed(u64),
+    Unchanged,
+}
+
+/// Sleep `delay` (cancellable) and query `HEAD` to synchronize the chunked upload offset with the
+/// controller's committed byte count.
+async fn sleep_and_sync_chunk_offset(
+    clients: &ArtifactHttpClients,
+    upload_id: Uuid,
+    size_bytes: u64,
+    current_offset: u64,
+    delay: std::time::Duration,
+    cancel: &CancellationToken,
+) -> LabResult<ChunkSync> {
+    tokio::select! {
+        () = tokio::time::sleep(delay) => {}
+        () = cancel.cancelled() => return Err(LabError::backend("Artifact upload cancelled", None)),
+    }
+    if let Ok(server_offset) = query_chunked_resume_offset(clients, upload_id, cancel).await {
+        let next_offset = server_offset.min(size_bytes);
+        if next_offset > current_offset {
+            return Ok(ChunkSync::Advanced(next_offset));
+        }
+        if next_offset != current_offset {
+            return Ok(ChunkSync::Changed(next_offset));
+        }
+    }
+    Ok(ChunkSync::Unchanged)
 }
 
 /// Query `HEAD /api/node/artifacts/uploads/{upload_id}` for the server's committed byte offset

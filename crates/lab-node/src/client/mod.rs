@@ -560,12 +560,11 @@ fn build_ws_request(
         )
     })?;
     let headers = req.headers_mut();
-    headers.insert(
-        "Authorization",
-        HeaderValue::from_str(&format!("Bearer {token}")).map_err(|e| {
-            LabError::invalid(format!("Invalid node token header value: {e}"), None)
-        })?,
-    );
+    let bearer = Zeroizing::new(format!("Bearer {token}"));
+    let mut auth_val = HeaderValue::from_str(&bearer)
+        .map_err(|e| LabError::invalid(format!("Invalid node token header value: {e}"), None))?;
+    auth_val.set_sensitive(true);
+    headers.insert("Authorization", auth_val);
     headers.insert(
         "User-Agent",
         HeaderValue::from_static(concat!("lab-node/", env!("CARGO_PKG_VERSION"))),
@@ -577,12 +576,11 @@ fn build_ws_request(
                 LabError::invalid(format!("Invalid CF-Access-Client-Id header: {e}"), None)
             })?,
         );
-        headers.insert(
-            "CF-Access-Client-Secret",
-            HeaderValue::from_str(csec).map_err(|e| {
-                LabError::invalid(format!("Invalid CF-Access-Client-Secret header: {e}"), None)
-            })?,
-        );
+        let mut cf_secret = HeaderValue::from_str(csec).map_err(|e| {
+            LabError::invalid(format!("Invalid CF-Access-Client-Secret header: {e}"), None)
+        })?;
+        cf_secret.set_sensitive(true);
+        headers.insert("CF-Access-Client-Secret", cf_secret);
     }
     Ok(req)
 }
@@ -789,5 +787,30 @@ mod tests {
         }
         // Later delays should reach at least MAX_BACKOFF (base delay cap).
         assert!(delays[9] >= MAX_BACKOFF);
+    }
+
+    #[test]
+    fn build_ws_request_marks_auth_headers_sensitive() {
+        let cf = (
+            "client-id-123".to_owned(),
+            Zeroizing::new("super-secret-cf".to_owned()),
+        );
+        let req =
+            build_ws_request("wss://testlab.example/api/node/ws", "tok-abc", Some(&cf)).unwrap();
+        assert!(
+            req.headers()
+                .get("Authorization")
+                .is_some_and(HeaderValue::is_sensitive)
+        );
+        assert!(
+            req.headers()
+                .get("CF-Access-Client-Secret")
+                .is_some_and(HeaderValue::is_sensitive)
+        );
+        assert!(
+            !req.headers()
+                .get("CF-Access-Client-Id")
+                .is_some_and(HeaderValue::is_sensitive)
+        );
     }
 }

@@ -105,7 +105,7 @@ fn unit_to_mib(value: u64, unit: &str) -> u64 {
         // "k", "KiB", and libvirt's default unit are all KiB.
         _ => u128::from(value) * 1024,
     };
-    (bytes / (1024 * 1024)) as u64
+    u64::try_from(bytes / (1024 * 1024)).unwrap_or(u64::MAX)
 }
 
 pub fn parse_domain(xml: &str) -> LabResult<DomainFacts> {

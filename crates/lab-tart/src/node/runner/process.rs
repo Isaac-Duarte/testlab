@@ -11,9 +11,7 @@ use async_trait::async_trait;
 use lab_core::ExecOutput;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
-use tokio::io::{
-    AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWriteExt as _, BufReader,
-};
+use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{oneshot, watch};
 
@@ -93,81 +91,43 @@ impl TartCli for ProcessTartCli {
         max_stdout_bytes: usize,
         timeout: Duration,
     ) -> Result<(ExecOutput, bool), RpcError> {
-        let mut cmd = Command::new(&self.tart_bin);
-        cmd.args(args)
-            .stdin(if stdin_bytes.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        let mut child = cmd.spawn().map_err(|e| {
-            RpcError::backend(
-                format!("Couldn't run `{}`: {e}", self.tart_bin),
+        let out = lab_node::process::run_bounded_command(
+            &self.tart_bin,
+            args,
+            stdin_bytes,
+            max_stdout_bytes,
+            MAX_EXEC_CAPTURE_BYTES,
+            timeout,
+        )
+        .await
+        .map_err(|e| match e {
+            lab_node::process::BoundedCommandError::Spawn(err) => RpcError::backend(
+                format!("Couldn't run `{}`: {err}", self.tart_bin),
                 Some("Ensure Cirrus Labs Tart is installed (`brew install cirruslabs/cli/tart`)."),
-            )
+            ),
+            lab_node::process::BoundedCommandError::Timeout(d) => RpcError::timeout(
+                format!(
+                    "`tart {}` timed out after {}s",
+                    args.first().map_or("", String::as_str),
+                    d.as_secs()
+                ),
+                None,
+            ),
+            lab_node::process::BoundedCommandError::Io(err) => {
+                RpcError::backend(format!("Failed waiting for tart: {err}"), None)
+            }
         })?;
-        let stdin_pipe = child.stdin.take();
-        let stdout_pipe = child.stdout.take();
-        let stderr_pipe = child.stderr.take();
 
-        let (status, (stdout_bytes, stdout_truncated), (stderr_bytes, _)) =
-            tokio::time::timeout(timeout, async {
-                let stdin_fut = async move {
-                    if let (Some(mut pipe), Some(bytes)) = (stdin_pipe, stdin_bytes) {
-                        if let Err(e) = pipe.write_all(bytes).await
-                            && e.kind() != std::io::ErrorKind::BrokenPipe
-                        {
-                            return Err(e);
-                        }
-                        let _ = pipe.shutdown().await;
-                        drop(pipe);
-                    }
-                    Ok::<(), std::io::Error>(())
-                };
-                let stdout_fut = async move {
-                    match stdout_pipe {
-                        Some(pipe) => read_bounded(pipe, max_stdout_bytes).await,
-                        None => Ok((Vec::new(), false)),
-                    }
-                };
-                let stderr_fut = async move {
-                    match stderr_pipe {
-                        Some(pipe) => read_bounded(pipe, MAX_EXEC_CAPTURE_BYTES).await,
-                        None => Ok((Vec::new(), false)),
-                    }
-                };
-
-                let (stdin_res, stdout_res, stderr_res, status_res) =
-                    tokio::join!(stdin_fut, stdout_fut, stderr_fut, child.wait());
-                stdin_res?;
-                Ok::<_, std::io::Error>((status_res?, stdout_res?, stderr_res?))
-            })
-            .await
-            .map_err(|_| {
-                RpcError::timeout(
-                    format!(
-                        "`tart {}` timed out after {}s",
-                        args.first().map_or("", String::as_str),
-                        timeout.as_secs()
-                    ),
-                    None,
-                )
-            })?
-            .map_err(|e| RpcError::backend(format!("Failed waiting for tart: {e}"), None))?;
-
-        let exit_code = status.code().unwrap_or(-1);
-        let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
-        let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
+        let exit_code = out.status.code().unwrap_or(-1);
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
         Ok((
             ExecOutput {
                 exit_code,
                 stdout,
                 stderr,
             },
-            stdout_truncated,
+            out.stdout_truncated,
         ))
     }
 
@@ -334,36 +294,20 @@ fn reap_child_in_background(
     });
 }
 
-/// Create `dir` (and parents) and restrict `dir` itself to `0700` on Unix so staged guest
-/// files (such as pack registration configs) are never readable by other local users.
+/// Create `dir` (and parents), verify it is a real directory owned by the current user, and
+/// restrict `dir` itself to `0700` on Unix so staged guest files (such as pack registration
+/// configs) are never readable by other local users.
 pub(crate) async fn ensure_private_dir(dir: &Path) -> Result<(), RpcError> {
-    tokio::fs::create_dir_all(dir)
+    lab_node::fsutil::ensure_private_dir(dir)
         .await
-        .map_err(|e| RpcError::backend(format!("Couldn't create transfer dir: {e}"), None))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        tokio::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-            .await
-            .map_err(|e| {
-                RpcError::backend(
-                    format!("Couldn't set 0700 permissions on transfer dir: {e}"),
-                    None,
-                )
-            })?;
-    }
-    Ok(())
+        .map_err(|e| RpcError::from(&e))
 }
 
 /// Create a brand-new staged file with mode `0600` on Unix.
 pub(crate) async fn create_private_file(path: &Path) -> Result<tokio::fs::File, RpcError> {
-    let mut opts = tokio::fs::OpenOptions::new();
-    opts.create_new(true).write(true);
-    #[cfg(unix)]
-    opts.mode(0o600);
-    opts.open(path)
+    lab_node::fsutil::create_private_file(path)
         .await
-        .map_err(|e| RpcError::backend(format!("Couldn't create staged file: {e}"), None))
+        .map_err(|e| RpcError::from(&e))
 }
 
 /// Atomically serialize `value` as pretty JSON into a `0600` temp file inside a `0700` parent
@@ -395,13 +339,14 @@ pub(super) async fn write_json_atomic<T: Serialize>(
             None,
         ));
     }
-    tokio::fs::rename(&tmp, path).await.map_err(|e| {
-        let tmp_cleanup = tmp.clone();
-        tokio::spawn(async move {
-            let _ = tokio::fs::remove_file(tmp_cleanup).await;
-        });
-        RpcError::backend(format!("Couldn't commit {label}: {e}"), None)
-    })
+    if let Err(e) = tokio::fs::rename(&tmp, path).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(RpcError::backend(
+            format!("Couldn't commit {label}: {e}"),
+            None,
+        ));
+    }
+    Ok(())
 }
 
 /// Open an existing regular file without following symlinks (`O_NOFOLLOW` on Unix) and verify
@@ -701,36 +646,6 @@ impl RealTartRunner {
             exit_rx: run.exit_rx,
         })
     }
-}
-
-/// Read up to `limit` bytes into memory while continuing to drain the pipe to EOF so the child
-/// process can never deadlock on a full pipe and memory stays bounded.
-///
-/// Returns `(captured_bytes, truncated)` so callers that cannot tolerate silent truncation (such
-/// as base64 file pulls) can fail loudly.
-async fn read_bounded<R: AsyncRead + Unpin>(
-    mut reader: R,
-    limit: usize,
-) -> std::io::Result<(Vec<u8>, bool)> {
-    let mut captured = Vec::new();
-    let mut truncated = false;
-    let mut chunk = vec![0u8; 8192];
-    loop {
-        let n = reader.read(&mut chunk).await?;
-        if n == 0 {
-            break;
-        }
-        if captured.len() < limit {
-            let take = (limit - captured.len()).min(n);
-            captured.extend_from_slice(&chunk[..take]);
-            if take < n {
-                truncated = true;
-            }
-        } else {
-            truncated = true;
-        }
-    }
-    Ok((captured, truncated))
 }
 
 #[cfg(test)]

@@ -13,7 +13,8 @@ use virt::connect::Connect;
 use virt::sys;
 
 use crate::connection::{
-    Inner, facts, has_managed_save, hibernated_conflict, is_active, lookup_for,
+    Inner, ensure_network_active, facts, has_managed_save, hibernated_conflict, is_active,
+    lookup_for, now_rfc3339, random_password,
 };
 use crate::disk;
 use crate::error::from_virt;
@@ -21,17 +22,6 @@ use crate::guard::{self, Access};
 use crate::inspect;
 use crate::plan;
 use crate::xml;
-
-fn now_rfc3339() -> String {
-    time::OffsetDateTime::now_utc()
-        .format(&time::format_description::well_known::Rfc3339)
-        .unwrap_or_default()
-}
-
-fn random_password() -> String {
-    // VNC passwords are limited to 8 characters.
-    uuid::Uuid::new_v4().simple().to_string()[..8].to_owned()
-}
 
 /// Returns `true` if `dir` is an existing directory containing solely a regular (non-symlink)
 /// `seed.iso` file pre-staged by `lab-node` right before domain creation (§6.3).
@@ -80,24 +70,7 @@ pub(crate) fn create_blocking(
     } else {
         spec.network.clone()
     };
-    match conn.lookup_network_by_name(&network) {
-        Ok(n) if n.is_active().unwrap_or(false) => {}
-        Ok(_) => {
-            return Err(LabError::invalid(
-                format!("the libvirt network '{network}' is not running"),
-                Some(&format!(
-                    "Start it on the host: `virsh -c qemu:///system net-start {network}` \
-                     (and `net-autostart {network}` so it survives reboots)."
-                )),
-            ));
-        }
-        Err(_) => {
-            return Err(LabError::invalid(
-                format!("there is no libvirt network called '{network}'"),
-                Some("Pick an existing network (`virsh -c qemu:///system net-list --all`)."),
-            ));
-        }
-    }
+    ensure_network_active(conn, &network)?;
 
     let existing_file = |p: &str, what: &str| -> LabResult<PathBuf> {
         let path = Path::new(p);
@@ -384,6 +357,7 @@ mod tests {
     fn passwords_are_vnc_sized() {
         let p = random_password();
         assert_eq!(p.len(), 8);
+        assert!(p.bytes().all(|b| b.is_ascii_alphanumeric()));
         assert_ne!(p, random_password());
     }
 

@@ -1,7 +1,7 @@
 //! Unified `lab-node` configuration, URL/TLS policy enforcement, and `0600` secret file helpers.
 
 use std::fmt;
-use std::net::IpAddr;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
@@ -390,7 +390,7 @@ pub fn validate_server_url(raw: &str, insecure_http: bool) -> anyhow::Result<Str
         }
         other => bail!("unsupported controller URL scheme {other:?}; expected https:// or wss://"),
     }
-    Ok(trimmed.trim_end_matches('/').to_owned())
+    Ok(parsed.as_str().trim_end_matches('/').to_owned())
 }
 
 /// Convert a validated controller URL (`https://`, `http://`, `wss://`, or `ws://`) into an
@@ -426,33 +426,13 @@ pub fn server_url_to_ws_url(raw: &str, insecure_http: bool) -> anyhow::Result<St
 
 /// Returns `true` when `host` is a loopback address (`127.0.0.1`, `::1`, `[::1]`, or `localhost`).
 pub fn is_loopback_host(host: &str) -> bool {
-    let bare = host.trim_start_matches('[').trim_end_matches(']');
-    if bare.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    bare.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    lab_node::is_loopback_host(host)
 }
 
 /// Validate an explicit storage origin (`https://host[:port]` or `http://host[:port]` with no
 /// path/query/userinfo).
 pub fn validate_origin_syntax(origin: &str) -> anyhow::Result<String> {
-    let parsed = reqwest::Url::parse(origin.trim())
-        .with_context(|| format!("invalid storage origin {origin:?}"))?;
-    if !matches!(parsed.scheme(), "https" | "http") {
-        bail!(
-            "storage origin must use https:// or http://, got {:?}",
-            parsed.scheme()
-        );
-    }
-    if !parsed.username().is_empty()
-        || parsed.password().is_some()
-        || parsed.query().is_some()
-        || parsed.fragment().is_some()
-        || (parsed.path() != "/" && !parsed.path().is_empty())
-    {
-        bail!("storage origin must be a bare scheme://host[:port] without path or query");
-    }
-    Ok(origin.trim().trim_end_matches('/').to_owned())
+    lab_node::validate_origin_url(origin).map_err(|e| anyhow::anyhow!("{e}"))
 }
 
 /// Write a secret file atomically with strict `0600` Unix permissions.
@@ -466,13 +446,34 @@ pub fn write_secret_file_0600(path: &Path, secret: &str) -> anyhow::Result<()> {
     write_atomic_file(path, &bytes, 0o600)
 }
 
-/// Read a trimmed secret from `path`, warning if Unix file permissions allow group/world access.
+/// Maximum secret file size read into memory (64 KiB).
+const MAX_SECRET_FILE_BYTES: u64 = 64 * 1024;
+
+/// Read a trimmed secret from a regular (non-symlink) file at `path`, warning if Unix file
+/// permissions allow group/world access.
 pub fn read_secret_file(path: &Path) -> anyhow::Result<Zeroizing<String>> {
+    let link_meta = std::fs::symlink_metadata(path)
+        .with_context(|| format!("failed to stat secret file {}", path.display()))?;
+    if link_meta.file_type().is_symlink() || !link_meta.file_type().is_file() {
+        bail!(
+            "refusing to read secret from symlink or non-regular file {}",
+            path.display()
+        );
+    }
+    let file = std::fs::File::open(path)
+        .with_context(|| format!("failed to open secret file {}", path.display()))?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("failed to stat open secret file {}", path.display()))?;
+    if !meta.file_type().is_file() {
+        bail!(
+            "refusing to read secret from non-regular file {}",
+            path.display()
+        );
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        let meta = std::fs::metadata(path)
-            .with_context(|| format!("failed to stat secret file {}", path.display()))?;
         let mode = meta.permissions().mode() & 0o777;
         if mode & 0o077 != 0 {
             tracing::warn!(
@@ -482,10 +483,16 @@ pub fn read_secret_file(path: &Path) -> anyhow::Result<Zeroizing<String>> {
             );
         }
     }
-    let raw = Zeroizing::new(
-        std::fs::read_to_string(path)
-            .with_context(|| format!("failed to read secret file {}", path.display()))?,
-    );
+    let mut raw = Zeroizing::new(String::new());
+    file.take(MAX_SECRET_FILE_BYTES + 1)
+        .read_to_string(&mut raw)
+        .with_context(|| format!("failed to read secret file {}", path.display()))?;
+    if raw.len() as u64 > MAX_SECRET_FILE_BYTES {
+        bail!(
+            "secret file {} exceeds {MAX_SECRET_FILE_BYTES} byte limit",
+            path.display()
+        );
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         bail!("secret file {} is empty", path.display());
@@ -493,7 +500,8 @@ pub fn read_secret_file(path: &Path) -> anyhow::Result<Zeroizing<String>> {
     Ok(Zeroizing::new(trimmed.to_owned()))
 }
 
-/// Write `contents` to a sibling temp file, set `mode`, `sync_all()`, and atomically rename over `path`.
+/// Write `contents` to a sibling temp file, set `mode` via `fchmod`, `sync_all()`, atomically
+/// rename over `path`, and best-effort `fsync` the parent directory on Unix.
 pub fn write_atomic_file(path: &Path, contents: &[u8], mode: u32) -> anyhow::Result<()> {
     let parent = path
         .parent()
@@ -510,7 +518,8 @@ pub fn write_atomic_file(path: &Path, contents: &[u8], mode: u32) -> anyhow::Res
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(mode))
+        tmp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(mode))
             .with_context(|| format!("failed to set mode {mode:04o} on temp file"))?;
     }
 
@@ -518,6 +527,7 @@ pub fn write_atomic_file(path: &Path, contents: &[u8], mode: u32) -> anyhow::Res
     tmp.as_file().sync_all()?;
     tmp.persist(path)
         .map_err(|e| anyhow::anyhow!("failed to persist {}: {}", path.display(), e.error))?;
+    lab_node::fsutil::sync_parent_dir(path);
     Ok(())
 }
 
@@ -556,6 +566,28 @@ mod tests {
         // Query strings (e.g. token in URL) and embedded credentials are always rejected.
         assert!(validate_server_url("https://example.com?token=secret", false).is_err());
         assert!(validate_server_url("https://user:pass@example.com", false).is_err());
+
+        // Uppercase schemes normalize cleanly so http/ws conversions never fail.
+        assert_eq!(
+            server_url_to_ws_url("HTTPS://Example.COM/", false).unwrap(),
+            "wss://example.com/api/node/ws"
+        );
+        assert_eq!(
+            server_url_to_http_base("WSS://Example.COM/api/node/ws", false).unwrap(),
+            "https://example.com"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_secret_file_rejects_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real.token");
+        let link = tmp.path().join("link.token");
+        write_secret_file_0600(&real, "secret-value").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let err = read_secret_file(&link).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
     }
 
     #[test]

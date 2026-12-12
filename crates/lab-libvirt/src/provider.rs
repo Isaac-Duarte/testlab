@@ -49,37 +49,22 @@ const LIBVIRT_SAVE_DIR: &str = "/var/lib/libvirt/qemu/save";
 /// (matches Testlab's standard 2 GiB storage safety margin).
 const SAVE_SPACE_MARGIN_BYTES: u64 = 2 << 30;
 
-/// Multiply two filesystem counter integers into `u64` portably across Linux (`u64`) and
-/// macOS (`u32` `fsblkcnt_t`).
-fn mul_u64(a: impl Into<u64>, b: impl Into<u64>) -> u64 {
-    a.into().saturating_mul(b.into())
-}
-
 /// Probe available bytes on `dir`, walking up ancestors only on `ENOENT`.
 ///
 /// Any permission or other error returns `None` so callers fall through to libvirt rather
 /// than misreporting free space from a parent filesystem (e.g. when `save` is bind-mounted).
 fn probe_avail_bytes(dir: &Path) -> Option<(PathBuf, u64)> {
-    let mut cur = Some(dir);
-    while let Some(p) = cur {
-        match rustix::fs::statvfs(p) {
-            Ok(st) => {
-                return Some((p.to_path_buf(), mul_u64(st.f_bavail, st.f_frsize)));
-            }
-            Err(rustix::io::Errno::NOENT) => {
-                cur = p.parent();
-            }
-            Err(e) => {
-                tracing::debug!(
-                    path = %p.display(),
-                    error = %e,
-                    "skipping hibernate save-dir free-space preflight"
-                );
-                return None;
-            }
+    match lab_node::fsutil::probe_disk_space(dir) {
+        Ok(space) => Some((space.probed_path, space.available_bytes)),
+        Err(e) => {
+            tracing::debug!(
+                path = %dir.display(),
+                error = %e,
+                "skipping hibernate save-dir free-space preflight"
+            );
+            None
         }
     }
-    None
 }
 
 /// Best-effort free-space preflight before `virDomainManagedSave`.

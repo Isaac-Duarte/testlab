@@ -61,27 +61,7 @@ pub fn has_cap_net_admin() -> bool {
 ///
 /// Walks up ancestors when `path` does not yet exist (`ENOENT`).
 pub fn probe_disk_gib(path: &Path) -> Option<(u64, u64)> {
-    let mut cur = Some(path);
-    while let Some(p) = cur {
-        match rustix::fs::statvfs(p) {
-            Ok(st) => {
-                let block_size = if st.f_frsize > 0 {
-                    u128::from(st.f_frsize)
-                } else {
-                    u128::from(st.f_bsize)
-                };
-                let gib: u128 = 1024 * 1024 * 1024;
-                let total_gib = (u128::from(st.f_blocks).saturating_mul(block_size) / gib) as u64;
-                let free_gib = (u128::from(st.f_bavail).saturating_mul(block_size) / gib) as u64;
-                return Some((total_gib, free_gib));
-            }
-            Err(rustix::io::Errno::NOENT) => {
-                cur = p.parent();
-            }
-            Err(_) => return None,
-        }
-    }
-    None
+    lab_node::fsutil::probe_disk_gib(path)
 }
 
 /// Scan `<data_dir>/cache/sha256/` for complete cached image artifacts and return sorted unique
@@ -112,15 +92,11 @@ pub fn scan_cached_sha256s(data_dir: &Path) -> Vec<String> {
         let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        if is_valid_sha256_hex(stem) {
-            digests.insert(stem.to_ascii_lowercase());
+        if let Ok(hex) = lab_node::normalize_sha256(stem) {
+            digests.insert(hex);
         }
     }
     digests.into_iter().collect()
-}
-
-fn is_valid_sha256_hex(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// Read the Linux host's hostname from `/proc/sys/kernel/hostname` (falling back to
@@ -135,6 +111,42 @@ pub fn read_hostname() -> String {
         }
     }
     "kvm-node".to_owned()
+}
+
+/// Extract an authoritative loopback graphics listener (`127.0.0.1` / `::1`) and optional
+/// password for `protocol` (`Vnc` or `Spice`) from parsed libvirt domain facts.
+///
+/// Refuses any non-loopback listen address to preserve the zero-SSRF invariant.
+pub(crate) fn extract_loopback_graphics_endpoint(
+    backend_ref: &str,
+    facts: &DomainFacts,
+    protocol: ConsoleProtocol,
+) -> LabResult<(SocketAddr, Option<String>)> {
+    let ep = inspect::graphics_endpoints(facts)
+        .into_iter()
+        .find(|e| e.protocol == protocol)
+        .ok_or_else(|| {
+            LabError::conflict(
+                format!("'{backend_ref}' has no active {protocol:?} graphics listener"),
+                Some("Ensure the machine is running with a local graphics device."),
+            )
+        })?;
+    let ip: IpAddr = ep.host.parse().map_err(|_| {
+        LabError::invalid(
+            format!("libvirt reported non-IP {protocol:?} host {:?}", ep.host),
+            None,
+        )
+    })?;
+    if !ip.is_loopback() {
+        return Err(LabError::invalid(
+            format!(
+                "refusing non-loopback {protocol:?} graphics address {} for '{backend_ref}'",
+                ep.host
+            ),
+            Some("Configure the VM graphics device to listen on 127.0.0.1 or ::1."),
+        ));
+    }
+    Ok((SocketAddr::new(ip, ep.port), ep.password))
 }
 
 /// Resolve the authoritative console TCP socket address from parsed libvirt domain facts and
@@ -152,37 +164,14 @@ pub fn resolve_console_target(
 ) -> LabResult<SocketAddr> {
     match protocol {
         ConsoleProtocol::Vnc | ConsoleProtocol::Spice => {
-            let ep = inspect::graphics_endpoints(facts)
-                .into_iter()
-                .find(|e| e.protocol == protocol)
-                .ok_or_else(|| {
-                    LabError::conflict(
-                        format!("'{backend_ref}' has no active {protocol:?} graphics listener"),
-                        Some("Ensure the machine is running with a local graphics device."),
-                    )
-                })?;
-            let ip: IpAddr = ep.host.parse().map_err(|_| {
-                LabError::invalid(
-                    format!("libvirt reported non-IP graphics host {:?}", ep.host),
-                    None,
-                )
-            })?;
-            if !ip.is_loopback() {
-                return Err(LabError::invalid(
-                    format!(
-                        "refusing non-loopback {protocol:?} graphics address {} for '{backend_ref}'",
-                        ep.host
-                    ),
-                    Some("Configure the VM graphics device to listen on 127.0.0.1 or ::1."),
-                ));
-            }
-            Ok(SocketAddr::new(ip, ep.port))
+            let (addr, _) = extract_loopback_graphics_endpoint(backend_ref, facts, protocol)?;
+            Ok(addr)
         }
         ConsoleProtocol::Rdp | ConsoleProtocol::Ssh => {
-            let port = match protocol {
-                ConsoleProtocol::Rdp => 3389,
-                ConsoleProtocol::Ssh => 22,
-                _ => unreachable!(),
+            let port = if protocol == ConsoleProtocol::Rdp {
+                3389
+            } else {
+                22
             };
             let raw_ip = guest_ip.ok_or_else(|| {
                 LabError::conflict(
@@ -220,6 +209,7 @@ pub struct GatedLibvirtProvider {
     uri: String,
     base_config: LibvirtConfig,
     inner: RwLock<Option<Arc<LibvirtProvider>>>,
+    bind_lock: tokio::sync::Mutex<()>,
 }
 
 impl GatedLibvirtProvider {
@@ -231,6 +221,7 @@ impl GatedLibvirtProvider {
             uri: uri.into(),
             base_config,
             inner: RwLock::new(None),
+            bind_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -244,6 +235,7 @@ impl GatedLibvirtProvider {
                 Some("Controller must supply a non-empty ADR-0003 instance id."),
             ));
         }
+        let _bind_guard = self.bind_lock.lock().await;
         {
             let guard = self
                 .inner

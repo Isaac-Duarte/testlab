@@ -26,14 +26,17 @@ pub(crate) struct DetailedImageInfo {
     pub snapshots: Vec<String>,
 }
 
-fn run(args: &[&std::ffi::OsStr]) -> LabResult<String> {
+pub(crate) fn run(args: &[&std::ffi::OsStr]) -> LabResult<String> {
     let out = Command::new("qemu-img").args(args).output().map_err(|e| {
         LabError::backend(format!("could not run qemu-img: {e}"), Some(QEMU_IMG_HINT))
     })?;
     if !out.status.success() {
         return Err(LabError::backend(
             format!(
-                "qemu-img failed: {}",
+                "qemu-img {} failed: {}",
+                args.first()
+                    .map(|a| a.to_string_lossy())
+                    .unwrap_or_default(),
                 String::from_utf8_lossy(&out.stderr).trim()
             ),
             Some("Check the disk image paths and free space under the machines directory."),
@@ -83,16 +86,18 @@ pub(crate) fn parse_detailed_info(json: &str) -> LabResult<DetailedImageInfo> {
                 .collect()
         })
         .unwrap_or_default();
+    let format = v
+        .get("format")
+        .and_then(|f| f.as_str())
+        .ok_or_else(|| LabError::backend("qemu-img info output is missing 'format'", None))?
+        .to_owned();
+    let virtual_size = v
+        .get("virtual-size")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| LabError::backend("qemu-img info output is missing 'virtual-size'", None))?;
     Ok(DetailedImageInfo {
-        format: v
-            .get("format")
-            .and_then(|f| f.as_str())
-            .unwrap_or("raw")
-            .to_owned(),
-        virtual_size: v
-            .get("virtual-size")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0),
+        format,
+        virtual_size,
         backing_filename: v
             .get("backing-filename")
             .and_then(|b| b.as_str())
@@ -182,5 +187,8 @@ mod tests {
             }
         );
         assert!(parse_info("nope").is_err());
+        assert!(parse_info("{}").is_err());
+        assert!(parse_info(r#"{"format":"qcow2"}"#).is_err());
+        assert!(parse_info(r#"{"virtual-size":1024}"#).is_err());
     }
 }

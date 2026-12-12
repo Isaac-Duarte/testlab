@@ -27,11 +27,16 @@
 //! - [`seed`]: Node-local [`SeedSpec`] ISO generator (`0700` staging, `0640` ISO, secret-safe).
 //! - [`archive`]: Cross-node uncompressed `.tar` (`tar >= 0.4.45`) archive pack/unpack with
 //!   path-traversal, symlink/device rejection, and free-space preflight.
+//! - [`fsutil`]: Shared worker filesystem helpers (`statvfs` disk probes, private `0700`/`0600`
+//!   dir/file creation, Unix permissions, `.part` paths, `sync_and_rename`).
+//! - [`process`]: Bounded, timeout-enforced async subprocess runner with `.kill_on_drop(true)`.
 
 pub mod archive;
 pub mod bridge;
 pub mod cache;
 pub mod client;
+pub mod fsutil;
+pub mod process;
 pub mod protocol;
 pub mod provider;
 pub mod seed;
@@ -46,8 +51,9 @@ pub use archive::{
 pub use bridge::TcpBridge;
 pub use cache::{
     ArtifactCacheConfig, ArtifactClientConfig, ArtifactHttpClients, EvictionReport,
-    LocalCloneMethod, NodeArtifactCache, SingleFlightLocks, TransferObserver, clone_local_artifact,
-    copy_sparse, normalize_sha256, sha256_file, sha256_file_blocking,
+    LocalCloneMethod, NodeArtifactCache, SingleFlightLocks, TransferObserver, build_control_client,
+    clone_local_artifact, copy_sparse, is_loopback_host, normalize_sha256, sha256_file,
+    sha256_file_blocking, validate_origin_url,
 };
 pub use client::{
     ConsoleDialer, DefaultNodeHooks, NodeClient, NodeClientConfig, NodeHooks, NodeMetricsProbe,

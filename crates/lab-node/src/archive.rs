@@ -122,7 +122,7 @@ fn pack_archive_blocking(
         )
     })?;
 
-    let part_path = dest_tar.with_extension("tar.part");
+    let part_path = crate::fsutil::part_path_for(dest_tar);
     let _ = std::fs::remove_file(&part_path);
 
     let result = (|| -> LabResult<(String, u64)> {
@@ -387,25 +387,9 @@ pub async fn unpack_archive_tar_with_free_space_override(
 
 /// Available bytes on the filesystem containing `path` (walking up missing ancestors).
 pub fn available_disk_bytes(path: &Path) -> Option<u64> {
-    let mut cur = Some(path);
-    while let Some(p) = cur {
-        match rustix::fs::statvfs(p) {
-            Ok(st) => {
-                let block_size = if st.f_frsize > 0 {
-                    u128::from(st.f_frsize)
-                } else {
-                    u128::from(st.f_bsize)
-                };
-                let avail = u128::from(st.f_bavail).saturating_mul(block_size);
-                return Some(avail.min(u128::from(u64::MAX)) as u64);
-            }
-            Err(rustix::io::Errno::NOENT) => {
-                cur = p.parent();
-            }
-            Err(_) => return None,
-        }
-    }
-    None
+    crate::fsutil::probe_disk_space(path)
+        .ok()
+        .map(|d| d.available_bytes)
 }
 
 /// Validate a tar entry path strictly: relative only, no `..`, no root/prefix, no NUL bytes.
@@ -539,6 +523,7 @@ fn unpack_archive_blocking(
             .entries()
             .map_err(|e| LabError::invalid(format!("Invalid tar archive: {e}"), None))?;
 
+        let mut copy_buf = vec![0u8; 256 * 1024];
         for entry_res in entries {
             if cancel.is_cancelled() {
                 return Err(LabError::backend("Archive extraction cancelled", None));
@@ -633,18 +618,17 @@ fn unpack_archive_blocking(
             })?;
             extracted_files.push(clean_rel);
 
-            let mut buf = vec![0u8; 256 * 1024];
             loop {
                 if cancel.is_cancelled() {
                     return Err(LabError::backend("Archive extraction cancelled", None));
                 }
-                let n = entry.read(&mut buf).map_err(|e| {
+                let n = entry.read(&mut copy_buf).map_err(|e| {
                     LabError::invalid(format!("Failed reading tar entry payload: {e}"), None)
                 })?;
                 if n == 0 {
                     break;
                 }
-                out_file.write_all(&buf[..n]).map_err(|e| {
+                out_file.write_all(&copy_buf[..n]).map_err(|e| {
                     LabError::backend(
                         format!("Failed writing unpacked file {}: {e}", target.display()),
                         None,

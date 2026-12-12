@@ -375,21 +375,54 @@ fn check_swtpm(f: &LinuxFacts) -> CheckResult {
             pkgs,
         );
     };
-    if let Cmd::Exited { stdout, stderr, .. } = &f.swtpm_ldd {
-        let mut missing = parse::ldd_missing(stdout);
-        missing.extend(parse::ldd_missing(stderr));
-        if !missing.is_empty() {
-            return fail(
+    match &f.swtpm_ldd {
+        Cmd::Exited {
+            code,
+            stdout,
+            stderr,
+        } => {
+            let mut missing = parse::ldd_missing(stdout);
+            missing.extend(parse::ldd_missing(stderr));
+            if !missing.is_empty() {
+                return fail(
+                    ID,
+                    T,
+                    format!(
+                        "swtpm ({}) is missing shared libraries: {}.",
+                        path.display(),
+                        missing.join(", ")
+                    ),
+                    format!("Reinstall swtpm: {pkgs}"),
+                );
+            }
+            if *code != Some(0) {
+                return warn(
+                    ID,
+                    T,
+                    format!(
+                        "swtpm found at {}, but `ldd` exited with {:?}.",
+                        path.display(),
+                        code
+                    ),
+                    format!("Verify `ldd {}` succeeds on the host.", path.display()),
+                );
+            }
+        }
+        Cmd::TimedOut | Cmd::SpawnError(_) => {
+            return warn(
                 ID,
                 T,
                 format!(
-                    "swtpm ({}) is missing shared libraries: {}.",
-                    path.display(),
-                    missing.join(", ")
+                    "swtpm found at {}, but `ldd` could not verify its shared libraries.",
+                    path.display()
                 ),
-                format!("Reinstall swtpm: {pkgs}"),
+                format!(
+                    "Run `ldd {}` manually to verify dependencies.",
+                    path.display()
+                ),
             );
         }
+        Cmd::NotFound => {}
     }
     pass(ID, T, format!("swtpm ready at {}.", path.display()))
 }
@@ -623,8 +656,8 @@ fn check_memory(f: &LinuxFacts) -> CheckResult {
     };
     let detail = format!(
         "{} total, {} available.",
-        fmt_bytes(m.total_kib * 1024),
-        fmt_bytes(m.available_kib * 1024)
+        fmt_bytes(m.total_kib.saturating_mul(1024)),
+        fmt_bytes(m.available_kib.saturating_mul(1024))
     );
     if m.total_kib < RAM_WARN_TOTAL_KIB || m.available_kib < RAM_WARN_AVAIL_KIB {
         warn(
@@ -763,6 +796,26 @@ mod tests {
                 .unwrap()
                 .status,
             Status::Warn
+        );
+    }
+
+    #[test]
+    fn swtpm_ldd_failure_warns_and_huge_meminfo_does_not_overflow() {
+        let mut f = healthy_facts();
+        f.swtpm_ldd = Cmd::TimedOut;
+        f.meminfo = Some(format!(
+            "MemTotal: {} kB\nMemAvailable: {} kB\n",
+            u64::MAX / 2,
+            u64::MAX / 4
+        ));
+        let results = evaluate(&f);
+        assert_eq!(
+            results.iter().find(|r| r.id == "swtpm").unwrap().status,
+            Status::Warn
+        );
+        assert_eq!(
+            results.iter().find(|r| r.id == "memory").unwrap().status,
+            Status::Pass
         );
     }
 }

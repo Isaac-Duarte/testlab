@@ -188,7 +188,7 @@ pub async fn revert_snapshot(
         machines::check_can_run(&st, &user, &m).await?;
     }
     let provider = node_for_machine(&st, &m).await?.provider();
-    let (st2, snap, backend_ref) = (st.clone(), name.clone(), m.backend_ref.clone());
+    let (st2, snap, backend_ref, m2) = (st.clone(), name.clone(), m.backend_ref.clone(), m.clone());
     let job = machines::audited_job(
         &st,
         &user,
@@ -215,6 +215,42 @@ pub async fn revert_snapshot(
                 is_running = state == MachineState::Running;
                 let ip = provider.ip_address(&backend_ref).await.ok().flatten();
                 db::set_machine_state(&st2.db, id, &state, ip.as_deref()).await?;
+            }
+            if is_running {
+                // Live RAM+disk snapshot revert restores the guest clock from the snapshot's
+                // timestamp; briefly wait for QGA and sync the clock (best-effort, never fails revert).
+                let wait_limit =
+                    std::time::Duration::from_secs(st2.config.ready_timeout_secs.min(15));
+                if !wait_limit.is_zero() && crate::guest::expects_agent(&st2, &m2).await {
+                    match crate::guest::wait_up(&ctx, &provider, &m2, wait_limit, None, 0.75).await
+                    {
+                        Ok(_) => {
+                            machines::sync_guest_clock(&ctx, &provider, &m2, "revert").await;
+                        }
+                        Err(_) if ctx.cancellation().is_cancelled() => {
+                            let _ = ctx
+                                .log("Cancelled while waiting for guest agent after revert; skipping clock sync")
+                                .await;
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                machine = %m2.name,
+                                backend_ref = %m2.backend_ref,
+                                error = %e,
+                                "guest agent did not respond after revert; attempting clock sync anyway"
+                            );
+                            let _ = ctx
+                                .log(format!(
+                                    "Guest agent didn't answer within {} s after revert; attempting clock sync anyway",
+                                    wait_limit.as_secs()
+                                ))
+                                .await;
+                            machines::sync_guest_clock(&ctx, &provider, &m2, "revert").await;
+                        }
+                    }
+                } else {
+                    machines::sync_guest_clock(&ctx, &provider, &m2, "revert").await;
+                }
             }
             // Restore software pack states from snapshot_meta.packs_snapshot_json and recheck on_revert packs.
             crate::packs::health::after_revert(&st2, &provider, id, &snap, is_running).await?;

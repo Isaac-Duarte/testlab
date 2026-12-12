@@ -671,6 +671,7 @@ mod tests {
         assert!(lin.contains("STATE_SENSITIVE"));
         assert!(lin.contains("WINDOW_COORDS"));
         assert!(lin.contains("_GTK_FRAME_EXTENTS"));
+        assert!(lin.contains("xwininfo"));
         assert!(lin.contains("hyprctl"));
         assert!(lin.contains("MAX_RAW_DEPTH = 32"));
         assert!(lin.contains("emitted_depth"));
@@ -792,18 +793,44 @@ mod tests {
         std::fs::create_dir_all(&bin_dir).unwrap();
         std::fs::create_dir_all(&py_dir).unwrap();
 
-        // Mock wmctrl returning two windows:
-        // - GTK4 Text Editor at (522, 118 822x642) with CSD shadow (26, 26, 23, 29) -> content (548, 141 770x590)
-        // - GTK3 Terminal at (100, 80 600x400) whose AT-SPI DESKTOP_COORDS are already accurate
+        // Mock wmctrl exhibiting Mutter's doubled-(x, y) bug for the unreparented GTK4 CSD window:
+        // - wmctrl reports (522, 118 822x642) (= 2x261, 2x59), while xwininfo reports the true
+        //   absolute root rect (261, 59 822x642) with CSD shadow (61, 61, 55, 67) -> content origin
+        //   (261+61=322, 59+55=114), content size 700x520.
+        // - GTK3 Terminal at (100, 80 600x400) whose AT-SPI DESKTOP_COORDS are already accurate.
         let wmctrl = bin_dir.join("wmctrl");
         std::fs::write(
             &wmctrl,
             "#!/bin/sh\n\
-             printf '0x01a00003  0 4242 522  118  822  642  host Untitled Document 1\\n'\n\
+             printf '0x01a00003  0 4242 522  118  822  642  host Untitled Document 1 Width: 999\\n'\n\
              printf '0x01b00004  0 5353 100  80   600  400  host Terminal\\n'\n",
         )
         .unwrap();
         std::fs::set_permissions(&wmctrl, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let xwininfo = bin_dir.join("xwininfo");
+        std::fs::write(
+            &xwininfo,
+            "#!/bin/sh\n\
+             if [ \"$2\" = \"0x01a00003\" ]; then\n\
+               printf 'xwininfo: Window id: 0x1a00003 \"Untitled Document 1 Width: 999\"\\n\\n'\n\
+               printf '  Absolute upper-left X:  261\\n'\n\
+               printf '  Absolute upper-left Y:  59\\n'\n\
+               printf '  Relative upper-left X:  261\\n'\n\
+               printf '  Relative upper-left Y:  59\\n'\n\
+               printf '  Width: 822\\n'\n\
+               printf '  Height: 642\\n'\n\
+               printf '  Border width: 0\\n'\n\
+             elif [ \"$2\" = \"0x01b00004\" ]; then\n\
+               printf 'xwininfo: Window id: 0x1b00004 \"Terminal\"\\n\\n'\n\
+               printf '  Absolute upper-left X:  100\\n'\n\
+               printf '  Absolute upper-left Y:  80\\n'\n\
+               printf '  Width: 600\\n'\n\
+               printf '  Height: 400\\n'\n\
+             fi\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&xwininfo, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let xprop = bin_dir.join("xprop");
         std::fs::write(
@@ -812,7 +839,7 @@ mod tests {
              if [ \"$1\" = \"-root\" ]; then\n\
                printf '_NET_ACTIVE_WINDOW(WINDOW): window id # 0x1a00003\\n'\n\
              elif [ \"$2\" = \"0x01a00003\" ] && [ \"$3\" = \"_GTK_FRAME_EXTENTS\" ]; then\n\
-               printf '_GTK_FRAME_EXTENTS(CARDINAL) = 26, 26, 23, 29\\n'\n\
+               printf '_GTK_FRAME_EXTENTS(CARDINAL) = 61, 61, 55, 67\\n'\n\
              fi\n",
         )
         .unwrap();
@@ -820,8 +847,8 @@ mod tests {
 
         // Mock pyatspi module exercising:
         // 1. GTK4 window: DESKTOP_COORDS=(0,0) on window & children, STATE_SENSITIVE without STATE_ENABLED
-        //    - Button "Open" has WINDOW_COORDS=(12, 6, 40, 34) -> screen (560, 147, 40, 34), enabled=true
-        //    - Button "Save" has WINDOW_COORDS=(0, 0, 44, 34) and PARENT_COORDS inside headerbar -> screen (660, 151, 44, 34), enabled=false (neither ENABLED nor SENSITIVE)
+        //    - Button "New tab" has WINDOW_COORDS=(93, 11, 40, 34) -> screen (322+93=415, 114+11=125, 40x34), enabled=true
+        //    - Button "Close" has WINDOW_COORDS=(0, 0, 34, 34) and PARENT_COORDS inside headerbar -> screen (322+665=987, 114+11=125, 34x34), enabled=false
         // 2. GTK3 window: accurate DESKTOP_COORDS=(130, 120, 80, 28), STATE_ENABLED=true -> not double-offset!
         std::fs::write(
             py_dir.join("pyatspi.py"),
@@ -876,22 +903,22 @@ class Node:
     def __iter__(self):
         return iter(self._children)
 
-gtk4_open = Node(
-    "Open", "push button", [STATE_SENSITIVE],
-    {DESKTOP_COORDS: (0, 0, 40, 34), WINDOW_COORDS: (12, 6, 40, 34), PARENT_COORDS: (12, 6, 40, 34)},
+gtk4_new_tab = Node(
+    "New tab", "push button", [STATE_SENSITIVE],
+    {DESKTOP_COORDS: (0, 0, 40, 34), WINDOW_COORDS: (93, 11, 40, 34), PARENT_COORDS: (73, 7, 40, 34)},
 )
-gtk4_save = Node(
-    "Save", "push button", [],
-    {DESKTOP_COORDS: (0, 0, 44, 34), WINDOW_COORDS: (0, 0, 44, 34), PARENT_COORDS: (92, 6, 44, 34)},
+gtk4_close = Node(
+    "Close", "push button", [],
+    {DESKTOP_COORDS: (0, 0, 34, 34), WINDOW_COORDS: (0, 0, 34, 34), PARENT_COORDS: (645, 7, 34, 34)},
 )
 gtk4_header = Node(
     "", "panel", [STATE_SENSITIVE],
-    {DESKTOP_COORDS: (0, 0, 770, 46), WINDOW_COORDS: (20, 4, 770, 46), PARENT_COORDS: (20, 4, 770, 46)},
-    children=[gtk4_open, gtk4_save],
+    {DESKTOP_COORDS: (0, 0, 700, 46), WINDOW_COORDS: (20, 4, 700, 46), PARENT_COORDS: (20, 4, 700, 46)},
+    children=[gtk4_new_tab, gtk4_close],
 )
 gtk4_win = Node(
-    "Untitled Document 1", "frame", [STATE_ACTIVE, STATE_SENSITIVE],
-    {DESKTOP_COORDS: (0, 0, 770, 590), WINDOW_COORDS: (0, 0, 770, 590)},
+    "Untitled Document 1 Width: 999", "frame", [STATE_ACTIVE, STATE_SENSITIVE],
+    {DESKTOP_COORDS: (0, 0, 700, 520), WINDOW_COORDS: (0, 0, 700, 520)},
     children=[gtk4_header],
 )
 gtk4_app = Node("gnome-text-editor", "application", [], {}, children=[gtk4_win], pid=4242)
@@ -939,45 +966,56 @@ Registry = _Registry
 
         let resp = parse_ui_tree_output(&stdout, &stderr, 0).expect("parse ui tree");
         assert_eq!(resp.windows.len(), 2);
+        // Top-level window uses true xwininfo origin (261, 59 822x642), NOT wmctrl's doubled (522, 118).
+        let editor_win = &resp.windows[0];
+        assert_eq!(
+            (
+                editor_win.x,
+                editor_win.y,
+                editor_win.width,
+                editor_win.height
+            ),
+            (261, 59, 822, 642)
+        );
         assert_eq!(resp.elements.len(), 3);
 
         // Active GTK4 window comes first:
-        // Open: content origin (522+26=548, 118+23=141) + WINDOW_COORDS (12, 6) = (560, 147, 40x34), enabled=true
-        let open = &resp.elements[0];
-        assert_eq!(open.name, "Open");
+        // New tab: content origin (261+61=322, 59+55=114) + WINDOW_COORDS (93, 11) = (415, 125, 40x34), enabled=true
+        let new_tab_gtk4 = &resp.elements[0];
+        assert_eq!(new_tab_gtk4.name, "New tab");
         assert_eq!(
             (
-                open.x,
-                open.y,
-                open.width,
-                open.height,
-                open.center_x,
-                open.center_y
+                new_tab_gtk4.x,
+                new_tab_gtk4.y,
+                new_tab_gtk4.width,
+                new_tab_gtk4.height,
+                new_tab_gtk4.center_x,
+                new_tab_gtk4.center_y
             ),
-            (560, 147, 40, 34, 580, 164)
+            (415, 125, 40, 34, 435, 142)
         );
         assert!(
-            open.enabled,
+            new_tab_gtk4.enabled,
             "GTK4 STATE_SENSITIVE-only control must be enabled"
         );
 
-        // Save: WINDOW_COORDS=(0,0), falls back to accumulated PARENT_COORDS (20+92=112, 4+6=10)
-        // + content origin (548, 141) = (660, 151, 44x34), enabled=false (neither ENABLED nor SENSITIVE)
-        let save = &resp.elements[1];
-        assert_eq!(save.name, "Save");
+        // Close: WINDOW_COORDS=(0,0), falls back to accumulated PARENT_COORDS (20+645=665, 4+7=11)
+        // + content origin (322, 114) = (987, 125, 34x34), enabled=false (neither ENABLED nor SENSITIVE)
+        let close_btn = &resp.elements[1];
+        assert_eq!(close_btn.name, "Close");
         assert_eq!(
             (
-                save.x,
-                save.y,
-                save.width,
-                save.height,
-                save.center_x,
-                save.center_y
+                close_btn.x,
+                close_btn.y,
+                close_btn.width,
+                close_btn.height,
+                close_btn.center_x,
+                close_btn.center_y
             ),
-            (660, 151, 44, 34, 682, 168)
+            (987, 125, 34, 34, 1004, 142)
         );
         assert!(
-            !save.enabled,
+            !close_btn.enabled,
             "control lacking both ENABLED and SENSITIVE must be disabled"
         );
 

@@ -23,7 +23,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use lab_core::{CloneSpec, LabError, LabResult};
+use lab_core::{CloneSpec, LabError, LabResult, OsFamily};
 use virt::connect::Connect;
 use virt::domain::Domain;
 use virt::enumutil::Enum;
@@ -362,16 +362,17 @@ struct TempSnapshotGuard<'a> {
 }
 
 impl<'a> TempSnapshotGuard<'a> {
-    fn create(dom: &'a Domain, domain_name: &'a str) -> LabResult<Self> {
+    fn create(dom: &'a Domain, domain_name: &'a str, os: OsFamily) -> LabResult<Self> {
         let snap_name = format!(
             "_tl-fork-{}",
             &uuid::Uuid::new_v4().simple().to_string()[..8]
         );
         let snap_xml = xml::render_internal_snapshot(&snap_name, "Temporary snapshot for CoW fork");
         // Temporary fork snapshots are only extracted disk-only and deleted immediately
-        // (never reverted), so holding fsfreeze across create_snapshot_xml produces a
+        // (never reverted), so holding Linux fsfreeze across create_snapshot_xml produces a
         // crash-consistent disk image and the guard unconditionally thaws on return.
-        let _freeze = crate::snapshots::FsFreezeGuard::try_freeze(dom, domain_name);
+        // Non-Linux guests (Windows VSS) are skipped by FsFreezeGuard.
+        let _freeze = crate::snapshots::FsFreezeGuard::try_freeze(dom, domain_name, os);
         dom.create_snapshot_xml(&snap_xml, 0).map_err(|e| {
             from_virt(
                 &e,
@@ -559,7 +560,11 @@ pub(crate) fn clone_blocking(
     let result = (|| -> LabResult<()> {
         let mut temp_guard = if source_state.needs_temp_snapshot(spec.snapshot.as_deref()) {
             progress(0.05);
-            Some(TempSnapshotGuard::create(&dom, src_name)?)
+            Some(TempSnapshotGuard::create(
+                &dom,
+                src_name,
+                src_facts.os_hint(),
+            )?)
         } else {
             None
         };

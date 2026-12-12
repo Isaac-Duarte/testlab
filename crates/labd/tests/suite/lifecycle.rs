@@ -1561,3 +1561,147 @@ async fn resume_from_hibernation_syncs_guest_clock_and_cold_start_does_not() {
         fast_app.provider.calls()
     );
 }
+
+#[tokio::test]
+async fn revert_live_snapshot_syncs_guest_clock_and_offline_snapshot_does_not() {
+    // 1. Standard path (ready_timeout_secs > 0, waits briefly for guest agent).
+    let app = test_app().await;
+    get(&app, "/api/me", ALICE).await;
+    let created = create_ready(&app, ALICE, "revert-clock").await;
+    let m = id_of(&created);
+    let backend_ref = created["backend_ref"].as_str().unwrap().to_owned();
+
+    // Take a live snapshot while Running.
+    let live_snap = act(
+        &app,
+        &format!("/api/machines/{m}/snapshots"),
+        ALICE,
+        json!({ "name": "live-snap", "description": "taken while running" }),
+    )
+    .await;
+    assert_eq!(live_snap.state, JobState::Succeeded, "{live_snap:?}");
+
+    // Stop the VM and take an offline snapshot while Stopped.
+    let stop = act(
+        &app,
+        &format!("/api/machines/{m}/stop"),
+        ALICE,
+        json!({ "force": true }),
+    )
+    .await;
+    assert_eq!(stop.state, JobState::Succeeded, "{stop:?}");
+    let cold_snap = act(
+        &app,
+        &format!("/api/machines/{m}/snapshots"),
+        ALICE,
+        json!({ "name": "cold-snap", "description": "taken while stopped" }),
+    )
+    .await;
+    assert_eq!(cold_snap.state, JobState::Succeeded, "{cold_snap:?}");
+
+    // Reverting the offline snapshot leaves the VM Stopped and must NOT call sync_time.
+    app.provider.clear_calls();
+    let job = act(
+        &app,
+        &format!("/api/machines/{m}/snapshots/cold-snap/revert"),
+        ALICE,
+        json!({}),
+    )
+    .await;
+    assert_eq!(job.state, JobState::Succeeded, "{job:?}");
+    assert_eq!(machine(&app, m).await.unwrap().state, MachineState::Stopped);
+    assert!(
+        !app.provider
+            .calls()
+            .iter()
+            .any(|c| c.starts_with("sync_time:")),
+        "reverting a Stopped snapshot must not call sync_time: {:?}",
+        app.provider.calls()
+    );
+
+    // Reverting the live snapshot brings the VM Running and MUST call sync_time.
+    app.provider.clear_calls();
+    let job = act(
+        &app,
+        &format!("/api/machines/{m}/snapshots/live-snap/revert"),
+        ALICE,
+        json!({}),
+    )
+    .await;
+    assert_eq!(job.state, JobState::Succeeded, "{job:?}");
+    assert_eq!(machine(&app, m).await.unwrap().state, MachineState::Running);
+    assert!(
+        app.provider
+            .calls()
+            .iter()
+            .any(|c| c == &format!("sync_time:{backend_ref}")),
+        "reverting a Running snapshot must call sync_time: {:?}",
+        app.provider.calls()
+    );
+    let (_, log) = get(&app, &format!("/api/jobs/{}/log", job.id), ALICE).await;
+    assert!(log.to_string().contains("Synced guest clock"), "{log}");
+
+    // If sync_time fails on live revert, the revert job still succeeds (non-fatal) and logs it.
+    app.provider.clear_calls();
+    *app.provider.fail_method.lock().unwrap() = Some((
+        "sync_time".into(),
+        "guest agent did not respond in time".into(),
+    ));
+    let job = act(
+        &app,
+        &format!("/api/machines/{m}/snapshots/live-snap/revert"),
+        ALICE,
+        json!({}),
+    )
+    .await;
+    assert_eq!(job.state, JobState::Succeeded, "{job:?}");
+    assert_eq!(machine(&app, m).await.unwrap().state, MachineState::Running);
+    assert!(
+        app.provider
+            .calls()
+            .iter()
+            .any(|c| c == &format!("sync_time:{backend_ref}")),
+        "live revert must attempt sync_time: {:?}",
+        app.provider.calls()
+    );
+    let (_, log) = get(&app, &format!("/api/jobs/{}/log", job.id), ALICE).await;
+    assert!(
+        log.to_string()
+            .contains("Couldn't sync guest clock after revert"),
+        "{log}"
+    );
+    *app.provider.fail_method.lock().unwrap() = None;
+
+    // 2. Best-effort path when ready_timeout_secs == 0.
+    let fast_app = test_app_custom(Arc::new(FakeImages), |c| c.ready_timeout_secs = 0).await;
+    get(&fast_app, "/api/me", ALICE).await;
+    let fast = create_ready(&fast_app, ALICE, "fast-revert-clock").await;
+    let fm = id_of(&fast);
+    let fast_ref = fast["backend_ref"].as_str().unwrap().to_owned();
+    let snap = act(
+        &fast_app,
+        &format!("/api/machines/{fm}/snapshots"),
+        ALICE,
+        json!({ "name": "fast-live", "description": "taken while running" }),
+    )
+    .await;
+    assert_eq!(snap.state, JobState::Succeeded, "{snap:?}");
+    fast_app.provider.clear_calls();
+    let job = act(
+        &fast_app,
+        &format!("/api/machines/{fm}/snapshots/fast-live/revert"),
+        ALICE,
+        json!({}),
+    )
+    .await;
+    assert_eq!(job.state, JobState::Succeeded, "{job:?}");
+    assert!(
+        fast_app
+            .provider
+            .calls()
+            .iter()
+            .any(|c| c == &format!("sync_time:{fast_ref}")),
+        "best-effort live revert with ready_timeout_secs=0 must call sync_time: {:?}",
+        fast_app.provider.calls()
+    );
+}

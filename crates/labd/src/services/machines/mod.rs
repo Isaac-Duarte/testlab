@@ -23,6 +23,7 @@ pub use jobs::{
     CLEAN_DESCRIPTION, CLEAN_DESCRIPTION_WITH_BAKED_PACKS, CLEAN_SNAPSHOT, create_steps,
 };
 pub(crate) use jobs::{run_delete, run_hibernate, run_stop};
+pub(crate) use lifecycle::sync_guest_clock;
 pub use lifecycle::{
     BATCH_MAX, BATCH_MIN, create_machine, create_machines, delete_machine, get_machine,
     hibernate_machine, list_machines, reboot_machine, start_machine, stop_machine, update_machine,

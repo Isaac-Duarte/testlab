@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
-use lab_core::{ExecOutput, LabError, LabResult};
+use lab_core::{ExecOutput, LabError, LabResult, OsFamily};
 use serde_json::{Value, json};
 
 /// Bytes requested per `guest-file-read` call.
@@ -23,6 +23,12 @@ pub use lab_core::agent::AGENT_HINT;
 /// Sends one QGA command and returns its `return` member.
 pub trait AgentTransport {
     fn call(&self, execute: &str, arguments: Option<Value>) -> LabResult<Value>;
+}
+
+impl<T: AgentTransport + ?Sized> AgentTransport for &T {
+    fn call(&self, execute: &str, arguments: Option<Value>) -> LabResult<Value> {
+        (**self).call(execute, arguments)
+    }
 }
 
 /// Build the JSON text libvirt's `virDomainQemuAgentCommand` expects.
@@ -72,6 +78,17 @@ pub fn ping(t: &impl AgentTransport) -> bool {
     t.call("guest-ping", None).is_ok()
 }
 
+/// Query QGA `guest-fsfreeze-status` (`"thawed"` or `"frozen"`).
+pub fn fsfreeze_status(t: &impl AgentTransport) -> LabResult<String> {
+    let r = t.call("guest-fsfreeze-status", None)?;
+    r.as_str().map(str::to_owned).ok_or_else(|| {
+        LabError::backend(
+            "guest agent returned an unexpected reply to guest-fsfreeze-status",
+            None,
+        )
+    })
+}
+
 /// Freeze mounted guest filesystems via QGA `guest-fsfreeze-freeze` so dirty page cache is
 /// flushed to disk. Returns the number of frozen filesystems.
 pub fn fsfreeze_freeze(t: &impl AgentTransport) -> LabResult<u64> {
@@ -94,6 +111,174 @@ pub fn fsfreeze_thaw(t: &impl AgentTransport) -> LabResult<u64> {
             None,
         )
     })
+}
+
+/// Retry `guest-fsfreeze-thaw` up to 3 times (confirming `guest-fsfreeze-status == "thawed"`
+/// on error) so a transient timeout or channel resync never leaves a guest frozen.
+pub fn ensure_fsfreeze_thawed(t: &impl AgentTransport, retry_delay: Duration) -> LabResult<u64> {
+    const MAX_ATTEMPTS: usize = 3;
+    let mut last_err = None;
+    for attempt in 0..MAX_ATTEMPTS {
+        match fsfreeze_thaw(t) {
+            Ok(n) => return Ok(n),
+            Err(e) => {
+                if fsfreeze_status(t).is_ok_and(|s| s == "thawed") {
+                    return Ok(0);
+                }
+                last_err = Some(e);
+                if attempt + 1 < MAX_ATTEMPTS && !retry_delay.is_zero() {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "runs on a spawn_blocking worker thread retrying synchronous libvirt QGA thaw"
+                    )]
+                    std::thread::sleep(retry_delay);
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| LabError::backend("guest-fsfreeze-thaw failed", None)))
+}
+
+/// Best-effort RAII guard around Linux QGA `guest-fsfreeze-freeze` / `guest-fsfreeze-thaw`.
+///
+/// Non-Linux guests are skipped completely: on Windows, QEMU-GA invokes VSS (which enforces
+/// a 10s freeze limit and persists `C:\ProgramData\qemu-ga\qga.state.isfrozen` on disk, so a
+/// timeout or forked disk leaves QEMU-GA permanently frozen). On Linux, `guest-fsfreeze-freeze`
+/// uses kernel `FIFREEZE`; if the freeze RPC errors or times out after preflight succeeded,
+/// this guard immediately runs [`ensure_fsfreeze_thawed`] so a timed-out freeze can never
+/// leave the guest frozen.
+pub struct TransportFsFreezeGuard<T: AgentTransport> {
+    transport: T,
+    domain_name: String,
+    retry_delay: Duration,
+    frozen: bool,
+}
+
+impl<T: AgentTransport> TransportFsFreezeGuard<T> {
+    /// Attempt to freeze guest filesystems on `OsFamily::Linux`; no-op on non-Linux guests.
+    pub fn try_freeze(
+        transport: T,
+        domain_name: &str,
+        os: OsFamily,
+        retry_delay: Duration,
+    ) -> Self {
+        if os != OsFamily::Linux {
+            return Self {
+                transport,
+                domain_name: domain_name.to_owned(),
+                retry_delay,
+                frozen: false,
+            };
+        }
+        match fsfreeze_status(&transport) {
+            Ok(status) if status == "thawed" => {}
+            Ok(status) => {
+                tracing::warn!(
+                    domain = %domain_name,
+                    %status,
+                    "guest filesystems not thawed before snapshot; skipping fsfreeze"
+                );
+                return Self {
+                    transport,
+                    domain_name: domain_name.to_owned(),
+                    retry_delay,
+                    frozen: false,
+                };
+            }
+            Err(e) => {
+                tracing::debug!(
+                    domain = %domain_name,
+                    error = %e,
+                    "guest fsfreeze unavailable; continuing without quiescing"
+                );
+                return Self {
+                    transport,
+                    domain_name: domain_name.to_owned(),
+                    retry_delay,
+                    frozen: false,
+                };
+            }
+        }
+        match fsfreeze_freeze(&transport) {
+            Ok(filesystems) => {
+                tracing::debug!(
+                    domain = %domain_name,
+                    filesystems,
+                    "froze Linux guest filesystems via QGA"
+                );
+                Self {
+                    transport,
+                    domain_name: domain_name.to_owned(),
+                    retry_delay,
+                    frozen: true,
+                }
+            }
+            Err(e) => {
+                // `guest-fsfreeze-status` just succeeded, so an error/timeout here may still
+                // have transitioned the guest into the frozen state. Always recover with thaw.
+                tracing::warn!(
+                    domain = %domain_name,
+                    error = %e,
+                    "guest-fsfreeze-freeze failed; attempting recovery thaw"
+                );
+                if let Err(thaw_err) = ensure_fsfreeze_thawed(&transport, retry_delay) {
+                    tracing::warn!(
+                        domain = %domain_name,
+                        error = %thaw_err,
+                        "recovery guest-fsfreeze-thaw failed"
+                    );
+                }
+                Self {
+                    transport,
+                    domain_name: domain_name.to_owned(),
+                    retry_delay,
+                    frozen: false,
+                }
+            }
+        }
+    }
+
+    /// Whether the guard currently holds an active filesystem freeze that will thaw on drop.
+    #[cfg(test)]
+    pub fn is_frozen(&self) -> bool {
+        self.frozen
+    }
+}
+
+impl<T: AgentTransport> Drop for TransportFsFreezeGuard<T> {
+    fn drop(&mut self) {
+        if !self.frozen {
+            return;
+        }
+        match ensure_fsfreeze_thawed(&self.transport, self.retry_delay) {
+            Ok(filesystems) => {
+                tracing::debug!(
+                    domain = %self.domain_name,
+                    filesystems,
+                    "thawed Linux guest filesystems via QGA"
+                );
+            }
+            Err(e) => {
+                tracing::warn!(
+                    domain = %self.domain_name,
+                    error = %e,
+                    "failed to thaw Linux guest filesystems after snapshot"
+                );
+            }
+        }
+    }
+}
+
+/// Best-effort flush barrier before a live snapshot (`savevm`): on Linux guests, freezes
+/// and immediately thaws filesystems so dirty page cache is flushed to disk without capturing
+/// a frozen filesystem inside the saved RAM image. No-op on non-Linux guests.
+pub fn flush_filesystems<T: AgentTransport>(
+    transport: T,
+    domain_name: &str,
+    os: OsFamily,
+    retry_delay: Duration,
+) {
+    let _guard = TransportFsFreezeGuard::try_freeze(transport, domain_name, os, retry_delay);
 }
 
 /// Fallback clock sync for Linux guests when QGA `guest-set-time` fails (e.g. minimal
@@ -356,6 +541,10 @@ mod tests {
         exec_calls: RefCell<Vec<(String, Vec<String>)>>,
         exec_exit_code: RefCell<Option<i64>>,
         polls_until_exit: RefCell<u32>,
+        fsfreeze_frozen: RefCell<bool>,
+        fail_fsfreeze_status: RefCell<bool>,
+        fail_fsfreeze_freeze_after_freezing: RefCell<bool>,
+        fail_fsfreeze_thaw_times: RefCell<u32>,
     }
 
     impl AgentTransport for FakeAgent {
@@ -432,7 +621,33 @@ mod tests {
                         "out-data": B64.encode("hello\n"), "err-data": B64.encode("oops")
                     }))
                 }
-                "guest-fsfreeze-freeze" | "guest-fsfreeze-thaw" => Ok(json!(2)),
+                "guest-fsfreeze-status" => {
+                    if *self.fail_fsfreeze_status.borrow() {
+                        return Err(LabError::backend("guest agent is not connected", None));
+                    }
+                    let state = if *self.fsfreeze_frozen.borrow() {
+                        "frozen"
+                    } else {
+                        "thawed"
+                    };
+                    Ok(json!(state))
+                }
+                "guest-fsfreeze-freeze" => {
+                    *self.fsfreeze_frozen.borrow_mut() = true;
+                    if *self.fail_fsfreeze_freeze_after_freezing.borrow() {
+                        return Err(LabError::backend("guest-fsfreeze-freeze timed out", None));
+                    }
+                    Ok(json!(2))
+                }
+                "guest-fsfreeze-thaw" => {
+                    let mut left = self.fail_fsfreeze_thaw_times.borrow_mut();
+                    if *left > 0 {
+                        *left -= 1;
+                        return Err(LabError::backend("transient thaw timeout", None));
+                    }
+                    *self.fsfreeze_frozen.borrow_mut() = false;
+                    Ok(json!(2))
+                }
                 other => panic!("unexpected {other}"),
             }
         }
@@ -566,11 +781,125 @@ mod tests {
     #[test]
     fn fsfreeze_roundtrip() {
         let a = FakeAgent::default();
+        assert_eq!(fsfreeze_status(&a).unwrap(), "thawed");
         assert_eq!(fsfreeze_freeze(&a).unwrap(), 2);
+        assert_eq!(fsfreeze_status(&a).unwrap(), "frozen");
         assert_eq!(fsfreeze_thaw(&a).unwrap(), 2);
+        assert_eq!(fsfreeze_status(&a).unwrap(), "thawed");
         assert_eq!(
             *a.log.borrow(),
-            vec!["guest-fsfreeze-freeze", "guest-fsfreeze-thaw"]
+            vec![
+                "guest-fsfreeze-status",
+                "guest-fsfreeze-freeze",
+                "guest-fsfreeze-status",
+                "guest-fsfreeze-thaw",
+                "guest-fsfreeze-status",
+            ]
+        );
+    }
+
+    #[test]
+    fn fsfreeze_guard_skips_windows_and_macos() {
+        let a = FakeAgent::default();
+        for os in [OsFamily::Windows, OsFamily::MacOs] {
+            let guard = TransportFsFreezeGuard::try_freeze(&a, "win11", os, Duration::ZERO);
+            assert!(!guard.is_frozen());
+            drop(guard);
+            flush_filesystems(&a, "win11", os, Duration::ZERO);
+        }
+        assert!(
+            a.log.borrow().is_empty(),
+            "non-Linux guests must never receive QGA fsfreeze RPCs: {:?}",
+            *a.log.borrow()
+        );
+        assert!(!*a.fsfreeze_frozen.borrow());
+    }
+
+    #[test]
+    fn fsfreeze_guard_freezes_and_thaws_linux() {
+        let a = FakeAgent::default();
+        {
+            let guard =
+                TransportFsFreezeGuard::try_freeze(&a, "ubuntu", OsFamily::Linux, Duration::ZERO);
+            assert!(guard.is_frozen());
+            assert!(*a.fsfreeze_frozen.borrow());
+        }
+        assert!(!*a.fsfreeze_frozen.borrow());
+        assert_eq!(
+            *a.log.borrow(),
+            vec![
+                "guest-fsfreeze-status",
+                "guest-fsfreeze-freeze",
+                "guest-fsfreeze-thaw",
+            ]
+        );
+    }
+
+    #[test]
+    fn fsfreeze_guard_recovers_with_retried_thaw_when_freeze_times_out() {
+        let a = FakeAgent::default();
+        *a.fail_fsfreeze_freeze_after_freezing.borrow_mut() = true;
+        *a.fail_fsfreeze_thaw_times.borrow_mut() = 1;
+
+        let guard =
+            TransportFsFreezeGuard::try_freeze(&a, "ubuntu", OsFamily::Linux, Duration::ZERO);
+        assert!(!guard.is_frozen());
+        assert!(
+            !*a.fsfreeze_frozen.borrow(),
+            "guest must be thawed even when guest-fsfreeze-freeze timed out"
+        );
+        drop(guard);
+        assert_eq!(
+            *a.log.borrow(),
+            vec![
+                "guest-fsfreeze-status",
+                "guest-fsfreeze-freeze",
+                "guest-fsfreeze-thaw",
+                "guest-fsfreeze-status",
+                "guest-fsfreeze-thaw",
+            ]
+        );
+    }
+
+    #[test]
+    fn fsfreeze_guard_skips_when_agent_unavailable_or_already_frozen() {
+        let disconnected = FakeAgent::default();
+        *disconnected.fail_fsfreeze_status.borrow_mut() = true;
+        let g1 = TransportFsFreezeGuard::try_freeze(
+            &disconnected,
+            "ubuntu",
+            OsFamily::Linux,
+            Duration::ZERO,
+        );
+        assert!(!g1.is_frozen());
+        drop(g1);
+        assert_eq!(*disconnected.log.borrow(), vec!["guest-fsfreeze-status"]);
+
+        let already_frozen = FakeAgent::default();
+        *already_frozen.fsfreeze_frozen.borrow_mut() = true;
+        let g2 = TransportFsFreezeGuard::try_freeze(
+            &already_frozen,
+            "ubuntu",
+            OsFamily::Linux,
+            Duration::ZERO,
+        );
+        assert!(!g2.is_frozen());
+        drop(g2);
+        assert_eq!(*already_frozen.log.borrow(), vec!["guest-fsfreeze-status"]);
+    }
+
+    #[test]
+    fn flush_filesystems_barrier_flushes_linux_and_leaves_thawed() {
+        let a = FakeAgent::default();
+        flush_filesystems(&a, "ubuntu", OsFamily::Linux, Duration::ZERO);
+        assert!(!*a.fsfreeze_frozen.borrow());
+        assert_eq!(
+            *a.log.borrow(),
+            vec![
+                "guest-fsfreeze-status",
+                "guest-fsfreeze-freeze",
+                "guest-fsfreeze-thaw",
+            ]
         );
     }
 

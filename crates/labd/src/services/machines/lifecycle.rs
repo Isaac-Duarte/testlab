@@ -255,7 +255,7 @@ pub async fn start_machine(st: &AppState, user: &CurrentUser, id: Uuid) -> LabRe
                 ))
                 .await?;
                 if resuming {
-                    sync_guest_clock(&ctx, &provider, &m2).await;
+                    sync_guest_clock(&ctx, &provider, &m2, "resume").await;
                 }
                 if db::get_disk_expand_pending(&st2.db, m2.id).await? {
                     ctx.update("Expanding disk", Some(0.85)).await?;
@@ -265,7 +265,7 @@ pub async fn start_machine(st: &AppState, user: &CurrentUser, id: Uuid) -> LabRe
                 }
                 crate::packs::health::after_boot(&st2, &provider, m2.id).await;
             } else if resuming {
-                sync_guest_clock(&ctx, &provider, &m2).await;
+                sync_guest_clock(&ctx, &provider, &m2, "resume").await;
             }
             ctx.update(format!("{} is running", m2.name), Some(1.0))
                 .await
@@ -281,10 +281,13 @@ pub async fn start_machine(st: &AppState, user: &CurrentUser, id: Uuid) -> LabRe
     }
 }
 
-async fn sync_guest_clock(
+/// Best-effort guest clock sync after resuming from hibernation or reverting a live snapshot.
+/// Never fails the enclosing job if the guest agent is unavailable or returns an error.
+pub(crate) async fn sync_guest_clock(
     ctx: &crate::jobs::JobCtx,
     provider: &Arc<dyn lab_core::Provider>,
     m: &Machine,
+    reason: &str,
 ) {
     let Some(guest) = provider.as_guest() else {
         return;
@@ -297,12 +300,13 @@ async fn sync_guest_clock(
             tracing::warn!(
                 machine = %m.name,
                 backend_ref = %m.backend_ref,
+                reason,
                 error = %e,
-                "failed to sync guest clock after resuming from hibernation"
+                "failed to sync guest clock"
             );
             let _ = ctx
                 .log(format!(
-                    "Couldn't sync guest clock after resume ({e}); continuing"
+                    "Couldn't sync guest clock after {reason} ({e}); continuing"
                 ))
                 .await;
         }

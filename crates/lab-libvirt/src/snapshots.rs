@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use lab_core::{LabError, LabResult, Snapshot};
+use lab_core::{LabError, LabResult, OsFamily, Snapshot};
 use virt::connect::Connect;
 use virt::domain::Domain;
 use virt::domain_snapshot::DomainSnapshot;
@@ -29,89 +29,47 @@ use crate::inspect;
 use crate::qga::DomainAgent;
 use crate::xml;
 
-/// Short timeout for best-effort QGA filesystem freeze/thaw calls so an unresponsive
-/// or absent guest agent never stalls snapshot creation.
-const FSFREEZE_TIMEOUT_SECS: i32 = 10;
+/// Timeout for best-effort Linux QGA filesystem freeze/thaw calls.
+const FSFREEZE_TIMEOUT_SECS: i32 = 15;
+/// Pause between recovery `guest-fsfreeze-thaw` retries on a blocking worker thread.
+const FSFREEZE_THAW_RETRY_DELAY: Duration = Duration::from_millis(250);
 
-/// Best-effort RAII guard around QGA `guest-fsfreeze-freeze` / `guest-fsfreeze-thaw`.
+/// Best-effort RAII guard around Linux QGA `guest-fsfreeze-freeze` / `guest-fsfreeze-thaw`.
 ///
-/// Always thaws on drop if freezing succeeded. Use directly ONLY across disk-only
-/// temporary snapshots (never across a live `savevm`, which would save the frozen state
-/// inside guest RAM!). For live snapshots, call [`flush_guest_filesystems`] beforehand.
+/// No-op on non-Linux guests (Windows VSS persists `C:\ProgramData\qemu-ga\qga.state.isfrozen`
+/// on disk and enforces a 10s freeze limit). Use directly ONLY across disk-only temporary
+/// snapshots (never across a live `savevm`, which would save the frozen state inside guest
+/// RAM!). For live snapshots, call [`flush_guest_filesystems`] beforehand.
 pub(crate) struct FsFreezeGuard<'a> {
-    dom: &'a Domain,
-    domain_name: &'a str,
-    frozen: bool,
+    _inner: agent::TransportFsFreezeGuard<DomainAgent<'a>>,
 }
 
 impl<'a> FsFreezeGuard<'a> {
-    pub(crate) fn try_freeze(dom: &'a Domain, domain_name: &'a str) -> Self {
-        let t = DomainAgent {
+    pub(crate) fn try_freeze(dom: &'a Domain, domain_name: &'a str, os: OsFamily) -> Self {
+        let transport = DomainAgent {
             dom,
             timeout_secs: FSFREEZE_TIMEOUT_SECS,
         };
-        match agent::fsfreeze_freeze(&t) {
-            Ok(filesystems) => {
-                tracing::debug!(
-                    domain = %domain_name,
-                    filesystems,
-                    "froze guest filesystems via QGA"
-                );
-                Self {
-                    dom,
-                    domain_name,
-                    frozen: true,
-                }
-            }
-            Err(e) => {
-                tracing::debug!(
-                    domain = %domain_name,
-                    error = %e,
-                    "guest fsfreeze unavailable; continuing without quiescing"
-                );
-                Self {
-                    dom,
-                    domain_name,
-                    frozen: false,
-                }
-            }
+        Self {
+            _inner: agent::TransportFsFreezeGuard::try_freeze(
+                transport,
+                domain_name,
+                os,
+                FSFREEZE_THAW_RETRY_DELAY,
+            ),
         }
     }
 }
 
-impl Drop for FsFreezeGuard<'_> {
-    fn drop(&mut self) {
-        if !self.frozen {
-            return;
-        }
-        let t = DomainAgent {
-            dom: self.dom,
-            timeout_secs: FSFREEZE_TIMEOUT_SECS,
-        };
-        match agent::fsfreeze_thaw(&t) {
-            Ok(filesystems) => {
-                tracing::debug!(
-                    domain = %self.domain_name,
-                    filesystems,
-                    "thawed guest filesystems via QGA"
-                );
-            }
-            Err(e) => {
-                tracing::warn!(
-                    domain = %self.domain_name,
-                    error = %e,
-                    "failed to thaw guest filesystems after snapshot"
-                );
-            }
-        }
-    }
-}
-
-/// Best-effort flush barrier before a live snapshot (`savevm`): freezes and immediately
-/// thaws guest filesystems so dirty guest page cache is flushed to disk without capturing
-/// a frozen filesystem inside the saved RAM image.
-pub(crate) fn flush_guest_filesystems(dom: &Domain, domain_name: &str) {
-    let _guard = FsFreezeGuard::try_freeze(dom, domain_name);
+/// Best-effort flush barrier before a live snapshot (`savevm`): on Linux guests, freezes
+/// and immediately thaws filesystems so dirty guest page cache is flushed to disk without
+/// capturing a frozen filesystem inside the saved RAM image. No-op on non-Linux guests.
+pub(crate) fn flush_guest_filesystems(dom: &Domain, domain_name: &str, os: OsFamily) {
+    let transport = DomainAgent {
+        dom,
+        timeout_secs: FSFREEZE_TIMEOUT_SECS,
+    };
+    agent::flush_filesystems(transport, domain_name, os, FSFREEZE_THAW_RETRY_DELAY);
 }
 
 /// Best-effort sum of `vm-state-size` per internal snapshot name across the domain's
@@ -233,9 +191,10 @@ pub(crate) fn create_blocking(
         ));
     }
     let what = format!("snapshot '{name}'");
+    let os = f.os_hint();
     if f.supports_internal_snapshots() {
         if active {
-            flush_guest_filesystems(&dom, name);
+            flush_guest_filesystems(&dom, name, os);
         }
         let xml = xml::render_internal_snapshot(snap, description);
         dom.create_snapshot_xml(&xml, 0)
@@ -267,7 +226,7 @@ pub(crate) fn create_blocking(
     let xml = xml::render_external_snapshot(snap, description, active.then_some(&*mem), &disks);
     let mut flags = sys::VIR_DOMAIN_SNAPSHOT_CREATE_ATOMIC;
     if active {
-        flush_guest_filesystems(&dom, name);
+        flush_guest_filesystems(&dom, name, os);
     } else {
         flags |= sys::VIR_DOMAIN_SNAPSHOT_CREATE_DISK_ONLY;
     }

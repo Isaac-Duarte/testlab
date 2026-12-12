@@ -53,6 +53,30 @@ if shutil.which("xprop") and os.environ.get("DISPLAY"):
         except ValueError:
             pass
 
+def x11_window_rect(wid_s):
+    # `wmctrl -lGp` passes XGetGeometry's (x, y) into XTranslateCoordinates, doubling (x, y)
+    # for unreparented CSD windows on GNOME/Mutter X11; prefer `xwininfo` / `xdotool` which
+    # translate (0, 0) to root coordinates accurately.
+    if shutil.which("xwininfo"):
+        info = run(["xwininfo", "-id", str(wid_s)])
+        mx = re.search(r"(?m)^\s*Absolute upper-left X:\s*(-?\d+)", info)
+        my = re.search(r"(?m)^\s*Absolute upper-left Y:\s*(-?\d+)", info)
+        mw = re.search(r"(?m)^\s*Width:\s*(\d+)", info)
+        mh = re.search(r"(?m)^\s*Height:\s*(\d+)", info)
+        if mx and my and mw and mh:
+            try:
+                return int(mx.group(1)), int(my.group(1)), int(mw.group(1)), int(mh.group(1))
+            except ValueError:
+                pass
+    if shutil.which("xdotool"):
+        geom = run(["xdotool", "getwindowgeometry", "--shell", str(wid_s)])
+        vals = dict(line.split("=", 1) for line in geom.splitlines() if "=" in line)
+        try:
+            return int(vals["X"]), int(vals["Y"]), int(vals["WIDTH"]), int(vals["HEIGHT"])
+        except Exception:
+            pass
+    return None
+
 windows = []
 win_meta = []
 if shutil.which("wmctrl") and os.environ.get("DISPLAY"):
@@ -61,14 +85,17 @@ if shutil.which("wmctrl") and os.environ.get("DISPLAY"):
         if len(parts) < 9:
             continue
         wid_s, _desk, pid_s, xs, ys, ws, hs, _host, title = parts
+        if flt and flt not in title.lower():
+            continue
         try:
             wid = int(wid_s, 16)
             x, y, w, h = int(xs), int(ys), int(ws), int(hs)
         except ValueError:
             continue
+        exact = x11_window_rect(wid_s)
+        if exact is not None and valid_rect(*exact):
+            x, y, w, h = exact
         if not valid_rect(x, y, w, h):
-            continue
-        if flt and flt not in title.lower():
             continue
         pid = None
         proc = None

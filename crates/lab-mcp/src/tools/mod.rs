@@ -95,6 +95,7 @@ pub(crate) async fn dispatch<T: ApiTransport + ?Sized>(
         "delete_machine" => lifecycle::delete_machine(client, config, args, progress).await,
         "set_expiry" => lifecycle::set_expiry(client, config, args).await,
         "keep_running" => lifecycle::keep_running(client, config, args).await,
+        "rename_machine" => lifecycle::rename_machine(client, config, args).await,
         // Snapshots & Base Images
         "list_snapshots" => snapshots::list_snapshots(client, config, args).await,
         "create_snapshot" => snapshots::create_snapshot(client, config, args, progress).await,

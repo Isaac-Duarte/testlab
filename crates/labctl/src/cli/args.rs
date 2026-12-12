@@ -312,6 +312,14 @@ pub enum Command {
         #[arg(value_parser = ["on", "off"])]
         state: String,
     },
+    /// Rename a machine's display name in Testlab (owner or admin). Does not change the
+    /// hypervisor backend handle or guest OS hostname. Example: `labctl rename win11-test win11-clean`.
+    Rename {
+        /// Machine name, id, or id prefix.
+        machine: String,
+        /// New machine name (1-48 chars, [A-Za-z0-9._-], starting with a letter or digit).
+        name: String,
+    },
     /// List recorded console sessions for a machine (newest first).
     Recordings {
         /// Machine name, id, or id prefix.

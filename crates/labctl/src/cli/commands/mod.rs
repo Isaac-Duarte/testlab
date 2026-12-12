@@ -254,6 +254,9 @@ pub(crate) async fn dispatch_api(
         Command::KeepRunning { machine, state } => {
             machines::keep_running(ctx, &machine, &state).await?;
         }
+        Command::Rename { machine, name } => {
+            machines::rename(ctx, &machine, &name).await?;
+        }
         Command::Exec {
             machine,
             shell,

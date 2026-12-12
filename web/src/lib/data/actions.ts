@@ -344,6 +344,15 @@ export async function deleteRecording(machineId: string, recordingId: string): P
 	return !!ok;
 }
 
+/** Rename a machine (owner or admin). Throws on API error so the dialog can show it inline. */
+export async function renameMachine(m: M, name: string): Promise<Machine> {
+	const r = await api.updateMachine(m.id, { name });
+	queryClient.setQueryData(keys.machine(m.id), r);
+	queryClient.setQueryData<Machine[]>(keys.machines, (list) => upsertById(list, r));
+	toasts.success(`Renamed to ${r.name}`);
+	return r;
+}
+
 /** Share with the whole team, or stop sharing (owner or admin). */
 export async function setShared(m: M, shared: boolean): Promise<boolean> {
 	const r = await attempt(

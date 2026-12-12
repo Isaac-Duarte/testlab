@@ -635,6 +635,28 @@ pub(crate) async fn keep_running(
     Ok(())
 }
 
+pub(crate) async fn rename(
+    ctx: &mut Context<'_>,
+    machine: &str,
+    name: &str,
+) -> Result<(), ClientError> {
+    let m = ctx.client.api().resolve(machine).await?;
+    let old_name = m.name;
+    let updated = ctx
+        .client
+        .api()
+        .update_machine(
+            m.id,
+            &lab_core::UpdateMachineRequest {
+                name: Some(name.to_owned()),
+                ..Default::default()
+            },
+        )
+        .await?;
+    ctx.emit(&updated, render::renamed(&old_name, &updated));
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use lab_core::{

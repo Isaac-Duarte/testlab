@@ -104,6 +104,7 @@ pub fn required_scope(tool_name: &str) -> Option<TokenScope> {
         | "delete_machine"
         | "set_expiry"
         | "keep_running"
+        | "rename_machine"
         | "cancel_job"
         | "create_snapshot"
         | "revert_snapshot"
@@ -198,7 +199,7 @@ pub fn tool_definitions_for_profile(
 
 /// Return every tool advertised by the Testlab MCP server under [`McpProfile::Full`].
 pub fn tool_definitions() -> Vec<ToolDefinition> {
-    let mut defs = Vec::with_capacity(58);
+    let mut defs = Vec::with_capacity(59);
     defs.extend(discovery::defs());
     defs.extend(lifecycle::defs());
     defs.extend(snapshots_and_net::defs());
@@ -220,7 +221,7 @@ mod tests {
     #[test]
     fn every_defined_tool_has_scope_unique_name_and_truthful_annotations() {
         let defs = tool_definitions();
-        assert_eq!(defs.len(), 58);
+        assert_eq!(defs.len(), 59);
 
         let mut seen = HashSet::new();
         for d in &defs {
@@ -395,7 +396,7 @@ mod tests {
             );
         }
 
-        assert_eq!(full.len(), 58);
+        assert_eq!(full.len(), 59);
         assert_eq!(cua.len(), CUA_PROFILE_TOOLS.len());
         assert!((16..=20).contains(&cua.len()), "cua len = {}", cua.len());
         assert_eq!(infra.len(), INFRA_PROFILE_TOOLS.len());

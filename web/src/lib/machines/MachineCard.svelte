@@ -32,6 +32,7 @@
 	import MachineCardActions from './MachineCardActions.svelte';
 	import MachinePreview from './MachinePreview.svelte';
 	import NetBadge from './NetBadge.svelte';
+	import RenameDialog from './RenameDialog.svelte';
 	import RestoreDialog from './RestoreDialog.svelte';
 	import RevertDialog from './RevertDialog.svelte';
 
@@ -68,6 +69,7 @@
 	const archived = $derived(m.state === 'archived');
 
 	let archiveOpen = $state(false);
+	let renameOpen = $state(false);
 	let restoreOpen = $state(false);
 	let deleteOpen = $state(false);
 	let discardStateOpen = $state(false);
@@ -115,6 +117,7 @@
 				run: () => (discardStateOpen = true)
 			});
 		}
+		if (canManage) items.push({ label: 'Rename…', run: () => (renameOpen = true) });
 		if (canManage)
 			items.push({
 				label: 'Reset to clean…',
@@ -253,6 +256,7 @@
 		ondelete={() => (deleteOpen = true)}
 	/>
 
+	{#if canManage && renameOpen}<RenameDialog bind:open={renameOpen} {m} />{/if}
 	{#if cleanSnap}<RevertDialog bind:open={resetOpen} {m} snapshot={cleanSnap} />{/if}
 	{#if canManage && archived}
 		<RestoreDialog bind:open={restoreOpen} {m} />

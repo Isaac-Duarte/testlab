@@ -15,13 +15,13 @@ export function slugify(s: string, max = MACHINE_NAME_MAX): string {
 		.replace(/[-._]+$/g, '');
 }
 
-/** `base`, or `base-2`, `base-3`… whichever isn't taken. */
+/** `base`, or `base-2`, `base-3`… whichever isn't taken (case-insensitive). */
 export function firstFree(base: string, taken: Iterable<string>): string {
-	const set = new Set(taken);
-	if (!set.has(base)) return base;
+	const set = new Set(Array.from(taken, (t) => t.toLowerCase()));
+	if (!set.has(base.toLowerCase())) return base;
 	for (let i = 2; ; i++) {
 		const candidate = `${base.slice(0, MACHINE_NAME_MAX - String(i).length - 1)}-${i}`;
-		if (!set.has(candidate)) return candidate;
+		if (!set.has(candidate.toLowerCase())) return candidate;
 	}
 }
 
@@ -57,9 +57,9 @@ export function checkMachineName(raw: string, taken: Iterable<string>): NameChec
 			suggestion: s
 		};
 	}
-	const set = new Set(taken);
-	if (set.has(name)) {
-		const s = firstFree(name, set);
+	const lower = new Set(Array.from(taken, (t) => t.toLowerCase()));
+	if (lower.has(name.toLowerCase())) {
+		const s = firstFree(name, lower);
 		return {
 			ok: false,
 			message: `You already have a machine named “${name}”. Try “${s}”.`,
@@ -88,11 +88,11 @@ export function checkBatchNames(raw: string, count: number, taken: Iterable<stri
 	}
 	const one = checkMachineName(base, []);
 	if (!one.ok) return one;
-	const set = new Set(taken);
-	const clash = batchNames(base, count).filter((n) => set.has(n));
+	const lower = new Set(Array.from(taken, (t) => t.toLowerCase()));
+	const clash = batchNames(base, count).filter((n) => lower.has(n.toLowerCase()));
 	if (clash.length) {
 		let i = 2;
-		while (batchNames(`${base}${i}`, count).some((n) => set.has(n))) i++;
+		while (batchNames(`${base}${i}`, count).some((n) => lower.has(n.toLowerCase()))) i++;
 		const s = `${base}${i}`;
 		return {
 			ok: false,

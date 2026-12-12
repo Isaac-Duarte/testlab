@@ -293,6 +293,23 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
             annotations: ToolAnnotations::idempotent_write("Set Keep Running"),
         },
         ToolDefinition {
+            name: "rename_machine",
+            description: "Rename a machine's display name in Testlab (owner or admin). Does not change the hypervisor backend handle or guest OS hostname, and works while running, stopped, hibernated, or archived.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["machine", "name"],
+                "properties": {
+                    "machine": machine_prop(),
+                    "name": {
+                        "type": "string",
+                        "description": "New machine name (1-48 chars, [A-Za-z0-9._-], starting with a letter or digit; must match any token --prefix)."
+                    }
+                },
+                "additionalProperties": false
+            }),
+            annotations: ToolAnnotations::write("Rename Machine"),
+        },
+        ToolDefinition {
             name: "start_machine",
             description: "Start a stopped machine or resume a hibernated machine, optionally waiting until the QEMU guest agent responds.",
             input_schema: json!({

@@ -134,9 +134,14 @@ export function describeMachineAudit({
 			};
 		case 'machine.update': {
 			const parts: string[] = [];
-			if (d.name !== undefined && d.name !== name) parts.push(`renamed to ${str(d.name)}`);
-			if (d.notes !== undefined) parts.push('notes changed');
-			if (d.shared !== undefined) parts.push(d.shared ? 'shared' : 'no longer shared');
+			const prev = str(d.previous_name);
+			const next = str(d.name) || name;
+			if (prev && next && prev !== next) parts.push(`renamed from ${prev} to ${next}`);
+			else if (d.name !== undefined && d.name !== null && str(d.name) !== name)
+				parts.push(`renamed to ${str(d.name)}`);
+			if (d.notes !== undefined && d.notes !== null) parts.push('notes changed');
+			if (d.shared !== undefined && d.shared !== null)
+				parts.push(d.shared ? 'shared' : 'no longer shared');
 			return {
 				what: 'Changed machine details',
 				on: name,

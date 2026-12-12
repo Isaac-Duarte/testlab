@@ -188,3 +188,52 @@ test('a member who can’t go back isn’t told what going back does', async ({ 
 		page.getByRole('tabpanel').getByRole('heading', { name: 'What “go back” does' })
 	).toBeVisible();
 });
+
+test('rename a machine validates, checks duplicates, and updates detail and list', async ({
+	page,
+	seeded
+}) => {
+	await loginAs(page, 'member');
+	await open(page, seeded, 'max-stopped');
+
+	await page.getByRole('button', { name: 'More actions' }).click();
+	await page.getByRole('menuitem', { name: 'Rename…' }).click();
+
+	const dialog = page.getByRole('dialog', { name: 'Rename max-stopped' });
+	await expect(dialog).toBeVisible();
+	const field = dialog.getByLabel('Machine name');
+	const save = dialog.getByRole('button', { name: 'Rename', exact: true });
+	await expect(field).toHaveValue('max-stopped');
+	await expect(save).toBeDisabled();
+
+	// Invalid characters show inline guidance and suggestion.
+	await field.fill('bad name!');
+	await expect(dialog.getByText(/Use letters, numbers, dots, dashes or underscores/)).toBeVisible();
+	await expect(save).toBeDisabled();
+
+	// Case-insensitive duplicate against another machine owned by the same user is rejected.
+	await field.fill('MAX-SERVER');
+	await expect(dialog.getByText(/You already have a machine named “MAX-SERVER”/)).toBeVisible();
+	await expect(save).toBeDisabled();
+
+	// Valid new name submits and updates heading, breadcrumb, toast, and list.
+	await field.fill('max-renamed');
+	await expect(save).toBeEnabled();
+	await save.click();
+
+	await expect(dialog).toBeHidden();
+	await expect(toast(page, 'Renamed to max-renamed')).toBeVisible();
+	await expect(page.getByRole('heading', { level: 1, name: 'max-renamed' })).toBeVisible();
+	await expect(
+		page.getByRole('navigation', { name: 'Breadcrumb' }).getByText('max-renamed', { exact: true })
+	).toBeVisible();
+
+	await page.goto('/');
+	await expect(page.getByRole('main').getByRole('link', { name: 'max-renamed' })).toBeVisible();
+	await expect(page.getByRole('main').getByRole('link', { name: 'max-stopped' })).toHaveCount(0);
+
+	// Non-owner cannot rename a shared machine.
+	await open(page, seeded, 'olga-shared');
+	await page.getByRole('button', { name: 'More actions' }).click();
+	await expect(page.getByRole('menuitem', { name: 'Rename…' })).toHaveCount(0);
+});

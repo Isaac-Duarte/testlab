@@ -18,8 +18,8 @@ use lab_core::{
     NetworkCondition, NetworkOptions, NodeInfo, PackProfile, ResizeMachineRequest,
     RunPackActionRequest, RunRunbookRequest, RunbookRunResult, RunbookScript, ScreenshotFormat,
     SendKeysRequest, SendKeysResponse, SetExpiryRequest, Snapshot, SoftwarePack,
-    SoftwarePackSummary, TrajectoryEvent, UiTreeRequest, UiTreeResponse, UnlockGuestResponse, User,
-    WaitGuestRequest, WaitGuestResponse,
+    SoftwarePackSummary, TrajectoryEvent, UiTreeRequest, UiTreeResponse, UnlockGuestResponse,
+    UpdateMachineRequest, User, WaitGuestRequest, WaitGuestResponse,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -286,6 +286,15 @@ impl<'a, T: ApiTransport + ?Sized> ApiClient<'a, T> {
             None,
         )
         .await
+    }
+
+    pub async fn update_machine(
+        &self,
+        id: Uuid,
+        req: &UpdateMachineRequest,
+    ) -> ClientResult<Machine> {
+        self.send_json(HttpMethod::Patch, &format!("/api/machines/{id}"), req, None)
+            .await
     }
 
     pub async fn start(&self, id: Uuid) -> ClientResult<Job> {

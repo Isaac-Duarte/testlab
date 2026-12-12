@@ -204,6 +204,11 @@ pub fn keep_running(m: &Machine) -> String {
     }
 }
 
+/// After `labctl rename`.
+pub fn renamed(old_name: &str, m: &Machine) -> String {
+    format!("Renamed {old_name} to {}.\n", m.name)
+}
+
 pub fn machine(m: &Machine, snaps: &[Snapshot]) -> String {
     let mut out = kv(&[
         ("Name", m.name.clone()),

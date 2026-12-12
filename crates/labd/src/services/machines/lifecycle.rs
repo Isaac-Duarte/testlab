@@ -152,14 +152,13 @@ pub async fn update_machine(
     let shared = req.shared.unwrap_or(m.shared);
     db::update_machine_meta(&st.db, id, &name, &notes, shared).await?;
     let updated = emit_machine(st, id).await?;
-    audit(
-        st,
-        user,
-        "machine.update",
-        &updated,
-        serde_json::to_value(req).unwrap_or_default(),
-    )
-    .await?;
+    let mut detail = serde_json::to_value(req).unwrap_or_default();
+    if name != m.name
+        && let Some(obj) = detail.as_object_mut()
+    {
+        obj.insert("previous_name".into(), m.name.clone().into());
+    }
+    audit(st, user, "machine.update", &updated, detail).await?;
     Ok(updated)
 }
 

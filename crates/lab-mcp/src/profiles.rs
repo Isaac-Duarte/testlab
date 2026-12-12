@@ -52,6 +52,7 @@ pub const INFRA_PROFILE_TOOLS: &[&str] = &[
     "cancel_job",
     "set_expiry",
     "keep_running",
+    "rename_machine",
     "start_machine",
     "stop_machine",
     "hibernate_machine",

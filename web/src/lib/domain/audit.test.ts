@@ -78,6 +78,50 @@ describe('describeAudit', () => {
 		).toContain('(automatic, at creation)');
 	});
 
+	it('describes machine renames and ignores null notes/shared on machine.update', () => {
+		expect(
+			describeAudit(
+				entry('machine.update', {
+					name: 'win11-renamed',
+					previous_name: 'win11-old'
+				})
+			)
+		).toMatchObject({
+			what: 'Changed machine details',
+			on: 'win11-renamed',
+			details: 'renamed from win11-old to win11-renamed',
+			group: 'machines',
+			tone: 'neutral'
+		});
+		expect(
+			describeAudit(
+				entry('machine.update', {
+					name: 'win11-renamed',
+					previous_name: 'win11-old',
+					notes: null,
+					shared: null
+				})
+			).details
+		).toBe('renamed from win11-old to win11-renamed');
+		expect(
+			describeAudit(
+				entry('machine.update', {
+					name: 'win11-box',
+					notes: 'Updated notes',
+					shared: true
+				})
+			).details
+		).toBe('notes changed, shared');
+		expect(
+			describeAudit(
+				entry('machine.update', {
+					name: 'win11-box',
+					shared: false
+				})
+			).details
+		).toBe('no longer shared');
+	});
+
 	it('describes machine cloning and snapshot forking', () => {
 		expect(
 			describeAudit(

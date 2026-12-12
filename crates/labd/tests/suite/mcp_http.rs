@@ -142,7 +142,7 @@ async fn mcp_http_rpc_scopes_prefix_and_sse_streaming() {
     assert_eq!(s, StatusCode::ACCEPTED);
     assert!(body.is_empty());
 
-    // 3. tools/list only advertises lab:read + lab:vm tools (34 of 58, including get_trajectory; no guest/packs tools)
+    // 3. tools/list only advertises lab:read + lab:vm tools (35 of 59, including get_trajectory and rename_machine; no guest/packs tools)
     let (s, _, body) = mcp_post(
         &router,
         &secret,
@@ -153,8 +153,9 @@ async fn mcp_http_rpc_scopes_prefix_and_sse_streaming() {
     assert_eq!(s, StatusCode::OK);
     let v: Value = serde_json::from_str(&body).unwrap();
     let tools = v["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 34);
+    assert_eq!(tools.len(), 35);
     assert!(tools.iter().any(|t| t["name"] == "get_trajectory"));
+    assert!(tools.iter().any(|t| t["name"] == "rename_machine"));
     assert!(tools.iter().any(|t| t["name"] == "list_nodes"));
     assert!(tools.iter().any(|t| t["name"] == "hibernate_machine"));
     assert!(tools.iter().any(|t| t["name"] == "list_recordings"));

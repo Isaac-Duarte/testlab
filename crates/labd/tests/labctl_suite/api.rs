@@ -263,6 +263,47 @@ async fn extend_and_keep_running() {
 }
 
 #[tokio::test]
+async fn rename_machine_via_cli() {
+    let (_app, url) = labd_as_alice().await;
+    create(&url, "web-old").await;
+    create(&url, "web-taken").await;
+
+    let before = labctl(&url, &["--json", "machine", "web-old"]).await;
+    assert_eq!(before.code, 0, "{}", before.stderr);
+    let before_json: Value = serde_json::from_str(&before.stdout).unwrap();
+    let backend_ref = before_json["backend_ref"].as_str().unwrap().to_owned();
+
+    let o = labctl(&url, &["rename", "web-old", "web-new"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(o.stdout, "Renamed web-old to web-new.\n");
+
+    let after = labctl(&url, &["--json", "machine", "web-new"]).await;
+    assert_eq!(after.code, 0, "{}", after.stderr);
+    let after_json: Value = serde_json::from_str(&after.stdout).unwrap();
+    assert_eq!(after_json["name"], "web-new");
+    assert_eq!(after_json["backend_ref"], backend_ref);
+
+    // JSON output mode returns the updated Machine object.
+    let o = labctl(&url, &["--json", "rename", "web-new", "Web-New"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let v: Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(v["name"], "Web-New");
+
+    // Duplicate (case-insensitive) and invalid names fail cleanly with exit 1.
+    let o = labctl(&url, &["rename", "Web-New", "WEB-TAKEN"]).await;
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("already exists"), "{}", o.stderr);
+
+    let o = labctl(&url, &["rename", "Web-New", "bad name!"]).await;
+    assert_eq!(o.code, 1);
+    assert!(
+        o.stderr.contains("isn't a valid machine name"),
+        "{}",
+        o.stderr
+    );
+}
+
+#[tokio::test]
 async fn api_errors_show_message_and_hint() {
     let (_app, url) = labd_as_alice().await;
     create(&url, "web-1").await;

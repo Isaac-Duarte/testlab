@@ -83,7 +83,7 @@ labctl clipboard win11-1 set "hello" --paste
 
 ## Remote Streamable HTTP MCP (`/mcp`)
 
-`labd` exposes a native **Streamable HTTP** MCP server at `POST https://testlab.example.com/mcp` with **58 tools** covering fleet discovery (`list_nodes`, `host_capacity`), catalog/images, single & batch VM lifecycle, snapshots, clones, hibernation, `make_base_image`, network shaping, Software Packs & Runbooks (`list_packs`, `list_pack_profiles`, `list_runbooks`, `install_pack`, `uninstall_pack`, `check_pack_health`, `collect_pack_logs`, `run_pack_action`, `run_runbook`), and full guest automation (`guest_exec`, `guest_screenshot`, `guest_ui_tree`, `guest_clipboard`, `guest_unlock`, `guest_send_keys`, `guest_mouse`, `guest_act`, `guest_wait_for`, `guest_push_file`, `guest_pull_file`, `guest_wait`, HITL handoff, and trajectory recording).
+`labd` exposes a native **Streamable HTTP** MCP server at `POST https://testlab.example.com/mcp` with **59 tools** covering fleet discovery (`list_nodes`, `host_capacity`), catalog/images, single & batch VM lifecycle, snapshots, clones, hibernation, `make_base_image`, network shaping, Software Packs & Runbooks (`list_packs`, `list_pack_profiles`, `list_runbooks`, `install_pack`, `uninstall_pack`, `check_pack_health`, `collect_pack_logs`, `run_pack_action`, `run_runbook`), and full guest automation (`guest_exec`, `guest_screenshot`, `guest_ui_tree`, `guest_clipboard`, `guest_unlock`, `guest_send_keys`, `guest_mouse`, `guest_act`, `guest_wait_for`, `guest_push_file`, `guest_pull_file`, `guest_wait`, HITL handoff, and trajectory recording).
 
 - **Authentication:** `Authorization: Bearer lab_...` only (cookies and query parameters return `401`). Scopes (`lab:read`, `lab:vm`, `lab:packs`, `lab:guest`) and optional server-enforced `machine_prefix` apply identically to the REST API.
 - **SSE progress streaming:** When the client sends `Accept: text/event-stream` on long-running tools (or passes `_meta.progressToken`), `labd` streams MCP `notifications/progress` frames alongside 15-second keepalive comments before the final JSON-RPC response. JSON-only callers cap sync waits at 60 seconds.
@@ -123,7 +123,7 @@ chmod 700 ~/.config/testlab/mcp-headers.sh
 
 ## Local stdio MCP (`labctl mcp`)
 
-For stdio-only MCP clients, `labctl mcp` runs the same 58 tools locally and forwards requests to `labd`:
+For stdio-only MCP clients, `labctl mcp` runs the same 59 tools locally and forwards requests to `labd`:
 
 ```json
 {

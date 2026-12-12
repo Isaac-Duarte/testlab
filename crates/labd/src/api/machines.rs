@@ -92,7 +92,13 @@ pub async fn create_machines(
 #[utoipa::path(patch, path = "/api/machines/{id}", tag = "machines",
     params(("id" = Uuid, Path, description = "Machine id")),
     request_body = UpdateMachineRequest,
-    responses((status = 200, body = Machine), (status = 403, body = lab_core::ApiError)))]
+    responses(
+        (status = 200, body = Machine),
+        (status = 400, body = lab_core::ApiError, description = "Invalid name, duplicate name, or notes too long"),
+        (status = 403, body = lab_core::ApiError, description = "Not owner/admin or token prefix mismatch"),
+        (status = 404, body = lab_core::ApiError, description = "Machine not found"),
+        (status = 409, body = lab_core::ApiError, description = "Machine is being created or deleted"),
+    ))]
 pub async fn update_machine(
     State(st): State<AppState>,
     user: CurrentUser,

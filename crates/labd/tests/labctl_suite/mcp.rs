@@ -326,8 +326,9 @@ async fn handshake_protocol_negotiation_and_tool_schemas() {
     // and explicit MCP 2025-06-18 annotations.
     let list = mcp.request("tools/list", json!({})).await;
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 58);
+    assert_eq!(tools.len(), 59);
     assert!(tools.iter().any(|t| t["name"] == "list_nodes"));
+    assert!(tools.iter().any(|t| t["name"] == "rename_machine"));
     assert!(tools.iter().any(|t| t["name"] == "guest_act"));
     assert!(tools.iter().any(|t| t["name"] == "get_trajectory"));
 

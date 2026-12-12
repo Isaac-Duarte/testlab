@@ -1,6 +1,9 @@
 //! VM lifecycle MCP tool handlers (power, expiry, resize, clone, delete).
 
-use lab_core::{CloneMachineRequest, JobState, KeepRunningRequest, SetExpiryRequest, SizePreset};
+use lab_core::{
+    CloneMachineRequest, JobState, KeepRunningRequest, SetExpiryRequest, SizePreset,
+    UpdateMachineRequest,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -90,6 +93,43 @@ pub(super) async fn keep_running<T: ApiTransport + ?Sized>(
         keep_running: args.keep_running,
     };
     match client.set_keep_running(m.id, &req).await {
+        Ok(machine) => CallToolResult::json(&machine),
+        Err(e) => CallToolResult::from_client_error(&e),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RenameMachineArgs {
+    machine: String,
+    name: String,
+}
+
+pub(super) async fn rename_machine<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    config: &McpConfig,
+    args: Value,
+) -> CallToolResult {
+    let args: RenameMachineArgs = match parse_args(args) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let trimmed = args.name.trim();
+    if trimmed.is_empty() {
+        return CallToolResult::error("New machine name must not be empty.");
+    }
+    if let Err(r) = check_create_prefix(config, trimmed) {
+        return r;
+    }
+    let m = match resolve_target_machine(client, config, &args.machine).await {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let req = UpdateMachineRequest {
+        name: Some(trimmed.to_owned()),
+        ..Default::default()
+    };
+    match client.update_machine(m.id, &req).await {
         Ok(machine) => CallToolResult::json(&machine),
         Err(e) => CallToolResult::from_client_error(&e),
     }

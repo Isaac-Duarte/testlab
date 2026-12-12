@@ -694,7 +694,7 @@ async fn every_api_backed_labctl_command_works_with_scoped_bearer_tokens() {
     }
     *provider.exec_handler.lock().unwrap() = None;
 
-    // --- Remaining `lab:vm` lifecycle commands: stop, resize, delete ---
+    // --- Remaining `lab:vm` lifecycle commands: stop, resize, rename, delete ---
     let o = run_labctl(&url, &vm_token, &["stop", "parity-vm", "--force"]).await;
     assert_ok("stop", &o, &mut exercised);
 
@@ -706,7 +706,20 @@ async fn every_api_backed_labctl_command_works_with_scoped_bearer_tokens() {
     .await;
     assert_ok("resize", &o, &mut exercised);
 
-    let o = run_labctl(&url, &vm_token, &["delete", "parity-vm", "--yes", "--wait"]).await;
+    let o = run_labctl(
+        &url,
+        &vm_token,
+        &["rename", "parity-vm", "parity-vm-renamed"],
+    )
+    .await;
+    assert_ok("rename", &o, &mut exercised);
+
+    let o = run_labctl(
+        &url,
+        &vm_token,
+        &["delete", "parity-vm-renamed", "--yes", "--wait"],
+    )
+    .await;
     assert_ok("delete", &o, &mut exercised);
 
     // Exhaustiveness guard: EVERY non-local leaf command in `Cli::command()` must have been

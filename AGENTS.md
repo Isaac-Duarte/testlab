@@ -14,7 +14,7 @@ Testlab is a self-hosted multi-node VM test portal: a pure-controller Rust daemo
   - `lab-libvirt` / `lab-tart` — hypervisor providers (depend on `lab-node-proto`, never `lab-node` or `reqwest`); never linked into `labd`.
   - `lab-rfb` — pure-Rust RFB/VNC client, input injector, batched `execute_guest_act` runner, and visual-settle framebuffer differ (ADR-0009) used by `lab-libvirt` and `lab-tart`; never linked into `labd`.
   - `lab-guac` — Guacamole protocol relay & `.guac` session recorder.
-  - `lab-mcp` — transport-agnostic MCP JSON-RPC 2.0 server (58 tools) shared by `labd` (`/mcp`) and `labctl mcp`.
+  - `lab-mcp` — transport-agnostic MCP JSON-RPC 2.0 server (59 tools) shared by `labd` (`/mcp`) and `labctl mcp`.
   - `labd` — pure controller daemon (Axum, PostgreSQL 17 via `sqlx 0.9`, `object_store` R2 + `LocalFS`, embedded SPA/docs via `rust-embed`).
   - `labd-e2e` — separate E2E fake-mode daemon crate (`crates/labd-e2e`) for Playwright browser tests and demos; never linked into `labd`.
   - `labctl` — HTTP CLI + local stdio MCP (HTTP + presigned HTTPS only).

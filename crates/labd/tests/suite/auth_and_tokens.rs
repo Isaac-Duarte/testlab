@@ -978,3 +978,114 @@ async fn bearer_jobs_list_paginates_prefix_scoped_and_excludes_imported_in_sql()
     assert_eq!(s, StatusCode::OK, "{page3}");
     assert_eq!(page3.as_array().unwrap().len(), 0);
 }
+
+#[tokio::test]
+async fn bearer_token_rename_enforces_scope_and_machine_prefix() {
+    let env = composite_app(|_| {}).await;
+    let router = &env.app.router;
+    let state = &env.app.state;
+    let (alice, _) = db::upsert_user(&state.db, ALICE, "Alice").await.unwrap();
+
+    let (_, admin_vm_secret) = db::create_token(
+        &state.db,
+        alice.id,
+        "all-vm",
+        &[TokenScope::Read, TokenScope::Vm],
+        None,
+        Some(db::now() + time::Duration::days(1)),
+    )
+    .await
+    .unwrap();
+    let (_, prefixed_vm_secret) = db::create_token(
+        &state.db,
+        alice.id,
+        "ai-vm",
+        &[TokenScope::Read, TokenScope::Vm],
+        Some("ai-"),
+        Some(db::now() + time::Duration::days(1)),
+    )
+    .await
+    .unwrap();
+    let (_, read_only_secret) = db::create_token(
+        &state.db,
+        alice.id,
+        "ai-read",
+        &[TokenScope::Read],
+        Some("ai-"),
+        Some(db::now() + time::Duration::days(1)),
+    )
+    .await
+    .unwrap();
+
+    // Create one in-prefix and one out-of-prefix machine and wait for both to finish setup.
+    let (s, ai_created) = bearer_call(
+        router,
+        "POST",
+        "/api/machines",
+        &admin_vm_secret,
+        Some(linux("ai-rename-src")),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{ai_created}");
+    let ai_id = ai_created["machine"]["id"].as_str().unwrap().to_owned();
+    let ai_job = ai_created["job"]["id"].as_str().unwrap().to_owned();
+    wait_job(&env.app, &ai_job).await;
+
+    let (s, prod_created) = bearer_call(
+        router,
+        "POST",
+        "/api/machines",
+        &admin_vm_secret,
+        Some(linux("prod-rename-src")),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{prod_created}");
+    let prod_id = prod_created["machine"]["id"].as_str().unwrap().to_owned();
+    let prod_job = prod_created["job"]["id"].as_str().unwrap().to_owned();
+    wait_job(&env.app, &prod_job).await;
+
+    // 1. Read-only token cannot rename -> 403.
+    let (s, v) = bearer_call(
+        router,
+        "PATCH",
+        &format!("/api/machines/{ai_id}"),
+        &read_only_secret,
+        Some(json!({ "name": "ai-rename-denied" })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+
+    // 2. Prefixed token cannot rename an out-of-prefix machine -> 403.
+    let (s, v) = bearer_call(
+        router,
+        "PATCH",
+        &format!("/api/machines/{prod_id}"),
+        &prefixed_vm_secret,
+        Some(json!({ "name": "ai-hijack" })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+
+    // 3. Prefixed token cannot rename an in-prefix machine outside its prefix -> 403.
+    let (s, v) = bearer_call(
+        router,
+        "PATCH",
+        &format!("/api/machines/{ai_id}"),
+        &prefixed_vm_secret,
+        Some(json!({ "name": "prod-escaped" })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+
+    // 4. Prefixed lab:vm token CAN rename within its prefix -> 200.
+    let (s, v) = bearer_call(
+        router,
+        "PATCH",
+        &format!("/api/machines/{ai_id}"),
+        &prefixed_vm_secret,
+        Some(json!({ "name": "ai-rename-dst" })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["name"], "ai-rename-dst");
+}

@@ -147,7 +147,7 @@ fn noop_transport() -> MockTransport {
 async fn initialize_returns_cua_guidance_and_profile_filtering_works() {
     let transport = noop_transport();
 
-    // Full profile (default): 58 tools + CUA workflow instructions.
+    // Full profile (default): 59 tools + CUA workflow instructions.
     let full_cfg = McpConfig::default();
     let init = rpc(
         &transport,
@@ -165,7 +165,7 @@ async fn initialize_returns_cua_guidance_and_profile_filtering_works() {
 
     let full_tools = rpc(&transport, &full_cfg, "tools/list", json!({})).await;
     let full_arr = full_tools["tools"].as_array().unwrap();
-    assert_eq!(full_arr.len(), 58);
+    assert_eq!(full_arr.len(), 59);
 
     // Check camelCase ToolAnnotations serialization on wire JSON.
     let mouse_def = full_arr
@@ -2062,4 +2062,83 @@ async fn every_defined_tool_is_wired_in_dispatch() {
             def.name
         );
     }
+}
+
+#[tokio::test]
+async fn rename_machine_sends_patch_and_enforces_prefix_and_validation() {
+    let mid = Uuid::new_v4();
+    let seen_body: std::sync::Arc<Mutex<Option<Value>>> = std::sync::Arc::new(Mutex::new(None));
+    let seen_body_clone = seen_body.clone();
+
+    let transport = MockTransport::new(
+        Box::new(move |method, path, body| match (method, path) {
+            (HttpMethod::Get, "/api/machines" | "/api/machines?all=true") => {
+                Ok(json!([sample_machine(mid, "ai-old-vm")]))
+            }
+            (HttpMethod::Patch, p) if p == format!("/api/machines/{mid}") => {
+                let b = body.cloned().unwrap_or(Value::Null);
+                *seen_body_clone.lock().unwrap() = Some(b.clone());
+                let new_name = b["name"].as_str().unwrap_or("ai-old-vm");
+                Ok(serde_json::to_value(sample_machine(mid, new_name)).unwrap())
+            }
+            _ => Err(ClientError::local(
+                format!("unexpected call: {method:?} {path}"),
+                None,
+            )),
+        }),
+        Box::new(|_| unreachable!()),
+    );
+
+    let cfg = McpConfig::new(Some("ai-".into())).unwrap();
+
+    // 1. Empty / whitespace name is rejected locally before hitting the API.
+    let res = call_tool(
+        &transport,
+        &cfg,
+        "rename_machine",
+        json!({ "machine": "ai-old-vm", "name": "   " }),
+    )
+    .await;
+    assert!(res.is_error);
+    assert!(transport.take_calls().is_empty());
+
+    // 2. Target name outside --prefix is refused locally.
+    let res = call_tool(
+        &transport,
+        &cfg,
+        "rename_machine",
+        json!({ "machine": "ai-old-vm", "name": "prod-vm" }),
+    )
+    .await;
+    assert!(res.is_error);
+    assert!(transport.take_calls().is_empty());
+
+    // 3. Source machine outside --prefix is refused locally.
+    let res = call_tool(
+        &transport,
+        &cfg,
+        "rename_machine",
+        json!({ "machine": "prod-vm", "name": "ai-new-vm" }),
+    )
+    .await;
+    assert!(res.is_error);
+    assert!(transport.take_calls().is_empty());
+
+    // 4. Valid prefixed rename trims name, sends PATCH with ONLY `name` (no null notes/shared),
+    //    and returns updated Machine JSON.
+    let res = call_tool(
+        &transport,
+        &cfg,
+        "rename_machine",
+        json!({ "machine": "ai-old-vm", "name": "  ai-new-vm  " }),
+    )
+    .await;
+    assert!(!res.is_error, "{res:?}");
+    let body = seen_body.lock().unwrap().clone().unwrap();
+    assert_eq!(body, json!({ "name": "ai-new-vm" }));
+    let ContentBlock::Text { text } = &res.content[0] else {
+        panic!("expected text content block");
+    };
+    let parsed: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(parsed["name"], "ai-new-vm");
 }

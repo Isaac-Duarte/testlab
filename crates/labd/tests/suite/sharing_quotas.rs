@@ -494,3 +494,122 @@ async fn shared_machine_counts_against_its_owners_quota() {
         "{v}"
     );
 }
+
+#[tokio::test]
+async fn rename_machine_validation_rbac_transient_and_audit() {
+    let app = test_app().await;
+    users(&app).await;
+
+    let bob_a = create_ready(&app, BOB, "bob-alpha").await;
+    let bob_b = create_ready(&app, BOB, "bob-beta").await;
+    let id_a = bob_a["id"].as_str().unwrap();
+    let backend_ref_a = bob_a["backend_ref"].as_str().unwrap().to_owned();
+    let _ = bob_b;
+
+    // 1. Non-owner (even when machine is shared) cannot rename -> 403.
+    share(&app, id_a, BOB, true).await;
+    let (s, v) = call(
+        &app,
+        "PATCH",
+        &format!("/api/machines/{id_a}"),
+        Some(CAROL),
+        Some(json!({ "name": "carol-stole-it" })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+
+    // 2. Owner happy-path rename keeps backend_ref unchanged and audits previous_name without null fields.
+    let (s, updated) = call(
+        &app,
+        "PATCH",
+        &format!("/api/machines/{id_a}"),
+        Some(BOB),
+        Some(json!({ "name": "  bob-renamed  " })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{updated}");
+    assert_eq!(updated["name"], "bob-renamed");
+    assert_eq!(updated["backend_ref"], backend_ref_a);
+
+    let (s, audit_page) = get(&app, &format!("/api/machines/{id_a}/audit"), ALICE).await;
+    assert_eq!(s, StatusCode::OK, "{audit_page}");
+    let items = audit_page["items"].as_array().unwrap();
+    let rename_entry = items
+        .iter()
+        .find(|e| e["action"] == "machine.update" && e["detail"]["previous_name"].is_string())
+        .expect("machine.update audit entry with previous_name");
+    assert_eq!(rename_entry["detail"]["previous_name"], "bob-alpha");
+    assert_eq!(rename_entry["detail"]["name"], "bob-renamed");
+    assert!(
+        rename_entry["detail"].get("notes").is_none(),
+        "omitted notes must not serialize as null: {}",
+        rename_entry["detail"]
+    );
+    assert!(
+        rename_entry["detail"].get("shared").is_none(),
+        "omitted shared must not serialize as null: {}",
+        rename_entry["detail"]
+    );
+
+    // 3. Case-only rename on the same machine succeeds.
+    let (s, cased) = call(
+        &app,
+        "PATCH",
+        &format!("/api/machines/{id_a}"),
+        Some(BOB),
+        Some(json!({ "name": "Bob-Renamed" })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{cased}");
+    assert_eq!(cased["name"], "Bob-Renamed");
+
+    // 4. Case-insensitive duplicate against another machine of the same owner -> 400 on field "name".
+    let (s, dup) = call(
+        &app,
+        "PATCH",
+        &format!("/api/machines/{id_a}"),
+        Some(BOB),
+        Some(json!({ "name": "BOB-BETA" })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{dup}");
+    assert_eq!(dup["field"], "name");
+
+    // 5. Invalid machine name -> 400.
+    let (s, bad) = call(
+        &app,
+        "PATCH",
+        &format!("/api/machines/{id_a}"),
+        Some(BOB),
+        Some(json!({ "name": "-bad name!" })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}");
+
+    // 6. Admin can rename another owner's machine.
+    let (s, by_admin) = call(
+        &app,
+        "PATCH",
+        &format!("/api/machines/{id_a}"),
+        Some(ALICE),
+        Some(json!({ "name": "bob-by-admin" })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{by_admin}");
+    assert_eq!(by_admin["name"], "bob-by-admin");
+
+    // 7. Transient state (`creating`) rejects rename with 409 Conflict.
+    let id_a_uuid: Uuid = id_a.parse().unwrap();
+    labd::db::set_machine_state(&app.state.db, id_a_uuid, &MachineState::Creating, None)
+        .await
+        .unwrap();
+    let (s, conflict) = call(
+        &app,
+        "PATCH",
+        &format!("/api/machines/{id_a}"),
+        Some(BOB),
+        Some(json!({ "name": "bob-while-creating" })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{conflict}");
+}

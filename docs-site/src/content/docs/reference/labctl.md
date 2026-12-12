@@ -34,6 +34,7 @@ Commands:
   delete           Delete a machine with its disks and snapshots (owner or admin). Asks you to type the machine's name unless --yes is given; without a terminal, --yes is required
   extend           Set when a machine deletes itself: `7d` (7 days from now, 1d-365d), or `never`. Owner or admin. Example: `labctl extend win11-test 7d`
   keep-running     Keep a machine running even when idle (for long-running tests), or allow idle stop again. Owner or admin. Example: `labctl keep-running win11-test on`
+  rename           Rename a machine's display name in Testlab (owner or admin). Does not change the hypervisor backend handle or guest OS hostname. Example: `labctl rename win11-test win11-clean`
   recordings       List recorded console sessions for a machine (newest first)
   snapshot         Take a snapshot of a machine
   revert           Revert a machine to a snapshot
@@ -874,6 +875,48 @@ Arguments:
           `on` or `off`
           
           [possible values: on, off]
+
+Options:
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help
+```
+
+## labctl rename
+
+```text
+Rename a machine's display name in Testlab (owner or admin). Does not change the hypervisor backend handle or guest OS hostname. Example: `labctl rename win11-test win11-clean`
+
+Usage: labctl rename [OPTIONS] <MACHINE> <NAME>
+
+Arguments:
+  <MACHINE>
+          Machine name, id, or id prefix
+
+  <NAME>
+          New machine name (1-48 chars, [A-Za-z0-9._-], starting with a letter or digit)
 
 Options:
       --url <URL>

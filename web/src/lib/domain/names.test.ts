@@ -37,6 +37,13 @@ describe('machine names (labd validate_name)', () => {
 			message: 'You already have a machine named “win11-dana”. Try “win11-dana-3”.',
 			suggestion: 'win11-dana-3'
 		});
+		// Matches Postgres LOWER(name) uniqueness case-insensitively.
+		const ci = checkMachineName('Win11-Dana', ['win11-dana', 'WIN11-DANA-2']);
+		expect(ci).toEqual({
+			ok: false,
+			message: 'You already have a machine named “Win11-Dana”. Try “Win11-Dana-3”.',
+			suggestion: 'Win11-Dana-3'
+		});
 	});
 });
 
@@ -66,6 +73,11 @@ describe('batch names (several at once)', () => {
 			ok: false,
 			message: 'You already have “agent-2”. Try “agent2”.',
 			suggestion: 'agent2'
+		});
+		expect(checkBatchNames('Agent', 2, ['agent-1'])).toMatchObject({
+			ok: false,
+			message: 'You already have “Agent-1”. Try “Agent2”.',
+			suggestion: 'Agent2'
 		});
 		expect(checkBatchNames('x'.repeat(47), 10, [])).toMatchObject({
 			ok: false,

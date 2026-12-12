@@ -110,14 +110,14 @@ api_type! {
     /// `PATCH /api/machines/{id}`; omitted fields are unchanged.
     #[derive(Default)]
     pub struct UpdateMachineRequest {
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         pub name: Option<String>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         pub notes: Option<String>,
         /// Share with the whole team: every member can open and use it. Owner/admin only.
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         pub shared: Option<bool>,
     }

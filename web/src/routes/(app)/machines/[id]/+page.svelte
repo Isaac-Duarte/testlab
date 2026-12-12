@@ -41,6 +41,7 @@
 	import MakeImageDialog from '#lib/machines/MakeImageDialog.svelte';
 	import OverviewTab from '#lib/machines/OverviewTab.svelte';
 	import RecordingsTab from '#lib/machines/RecordingsTab.svelte';
+	import RenameDialog from '#lib/machines/RenameDialog.svelte';
 	import ResizeDialog from '#lib/machines/ResizeDialog.svelte';
 	import RestoreDialog from '#lib/machines/RestoreDialog.svelte';
 	import RevertDialog from '#lib/machines/RevertDialog.svelte';
@@ -104,6 +105,7 @@
 	let archiveOpen = $state(false);
 	let restoreOpen = $state(false);
 	let makeImageOpen = $state(false);
+	let renameOpen = $state(false);
 	let resizeOpen = $state(false);
 	let cloneOpen = $state(false);
 	let cloneSnapshot = $state<string | null>(null);
@@ -133,6 +135,7 @@
 		archiveOpen = false;
 		restoreOpen = false;
 		makeImageOpen = false;
+		renameOpen = false;
 		resizeOpen = false;
 		cloneOpen = false;
 		cloneSnapshot = null;
@@ -229,8 +232,15 @@
 			});
 		}
 		if (m.state === 'archived') {
-			if (canManage)
-				items.push({ label: 'Delete machine…', red: true, run: () => (deleteOpen = true) });
+			if (canManage) {
+				items.push({ label: 'Rename…', run: () => (renameOpen = true) });
+				items.push({
+					label: 'Delete machine…',
+					red: true,
+					sep: true,
+					run: () => (deleteOpen = true)
+				});
+			}
 			return items;
 		}
 		if (canUse) {
@@ -242,6 +252,7 @@
 			});
 		}
 		if (!canManage) return items;
+		if (m.state !== 'deleting') items.push({ label: 'Rename…', run: () => (renameOpen = true) });
 		if (clean)
 			items.push({
 				label: 'Reset to clean…',
@@ -616,6 +627,7 @@
 					snapshot={cloneSnapshot}
 				/>{/if}
 			{#if canMakeImage}<MakeImageDialog bind:open={makeImageOpen} {m} />{/if}
+			{#if canManage && !creating}<RenameDialog bind:open={renameOpen} {m} />{/if}
 			{#if canUse}
 				<Dialog
 					bind:open={forceStopOpen}

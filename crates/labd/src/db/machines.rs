@@ -568,7 +568,8 @@ pub async fn update_machine_meta(
         Err(e) if is_unique_violation(&e) => Err(LabError::invalid(
             format!("There's already a machine called \"{name}\""),
             Some("Pick a different name."),
-        )),
+        )
+        .on_field("name")),
         Err(e) => Err(internal(e)),
     }
 }

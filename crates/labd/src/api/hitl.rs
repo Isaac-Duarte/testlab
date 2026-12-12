@@ -10,13 +10,14 @@
 //! * `POST /api/machines/{id}/verify-runbook` — run out-of-band verifier Runbook under input lock
 
 use axum::Router;
+use axum::body::Bytes;
 use axum::extract::State;
 use axum::routing::{get, post};
 use lab_core::{GuestTypeSecretRequest, HitlApproval, HitlRequest};
 use uuid::Uuid;
 
 use crate::auth::CurrentUser;
-use crate::error::{ApiJson, ApiPath, AppResult};
+use crate::error::{ApiJson, ApiPath, AppResult, parse_body_no_echo};
 use crate::packs::verify::{self, VerifyRunbookRequest, VerifyRunbookResponse};
 use crate::services::hitl::{self, HitlMachineState, HitlResumeRequest};
 use crate::services::secret_input::{self, TypeSecretResponse};
@@ -202,7 +203,8 @@ pub async fn verify_runbook(
     State(st): State<AppState>,
     user: CurrentUser,
     ApiPath(id): ApiPath<Uuid>,
-    ApiJson(req): ApiJson<VerifyRunbookRequest>,
+    body: Bytes,
 ) -> AppResult<ApiJson<VerifyRunbookResponse>> {
+    let req: VerifyRunbookRequest = parse_body_no_echo(&body)?;
     Ok(ApiJson(verify::verify_runbook(&st, &user, id, &req).await?))
 }

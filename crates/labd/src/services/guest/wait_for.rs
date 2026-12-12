@@ -743,6 +743,50 @@ async fn wait_port(
     }
 }
 
+/// Escape POSIX Extended Regular Expression (`ERE`) metacharacters so `pgrep -fi`
+/// performs a literal case-insensitive substring match without regex injection.
+fn escape_posix_ere(literal: &str) -> String {
+    let mut out = String::with_capacity(literal.len());
+    for ch in literal.chars() {
+        if matches!(
+            ch,
+            '\\' | '.' | '[' | ']' | '(' | ')' | '{' | '}' | '*' | '+' | '?' | '^' | '$' | '|'
+        ) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn build_wait_process_script(os: OsFamily, name: &str) -> (ExecShell, String) {
+    let trimmed = name.trim();
+    match os {
+        OsFamily::Windows => {
+            let name_b64 = B64.encode(trimmed.as_bytes());
+            (
+                ExecShell::PowerShell,
+                format!(
+                    "$n = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{name_b64}')).Trim(); \
+                     $base = $n -replace '\\.exe$', ''; \
+                     if (@(Get-Process -ErrorAction SilentlyContinue | Where-Object {{ $_.ProcessName -ieq $base -or $_.ProcessName -ieq $n }}).Count -gt 0) {{ exit 0 }} else {{ exit 1 }}"
+                ),
+            )
+        }
+        OsFamily::Linux | OsFamily::MacOs => {
+            let escaped = escape_posix_ere(trimmed);
+            let pattern_b64 = B64.encode(escaped.as_bytes());
+            (
+                ExecShell::Sh,
+                format!(
+                    "PATTERN=$(printf '%s' '{pattern_b64}' | base64 -d 2>/dev/null || printf '%s' '{pattern_b64}' | base64 -D 2>/dev/null); \
+                     if pgrep -fi -- \"$PATTERN\" >/dev/null 2>&1; then exit 0; else exit 1; fi"
+                ),
+            )
+        }
+    }
+}
+
 async fn wait_process(
     st: &AppState,
     m: &Machine,
@@ -755,24 +799,7 @@ async fn wait_process(
     let deadline = started + Duration::from_millis(u64::from(timeout_ms));
     let poll = Duration::from_millis(u64::from(poll_ms));
 
-    let name_b64 = B64.encode(name.trim().as_bytes());
-    let (shell, script) = match m.os {
-        OsFamily::Windows => (
-            ExecShell::PowerShell,
-            format!(
-                "$n = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{name_b64}')).Trim(); \
-                 $base = $n -replace '\\.exe$', ''; \
-                 if (@(Get-Process -ErrorAction SilentlyContinue | Where-Object {{ $_.ProcessName -ieq $base -or $_.ProcessName -ieq $n }}).Count -gt 0) {{ exit 0 }} else {{ exit 1 }}"
-            ),
-        ),
-        OsFamily::Linux | OsFamily::MacOs => (
-            ExecShell::Sh,
-            format!(
-                "NAME=$(printf '%s' '{name_b64}' | base64 -d 2>/dev/null || printf '%s' '{name_b64}' | base64 -D 2>/dev/null); \
-                 if pgrep -fi -- \"$NAME\" >/dev/null 2>&1; then exit 0; else exit 1; fi"
-            ),
-        ),
-    };
+    let (shell, script) = build_wait_process_script(m.os, name);
 
     loop {
         let probe_timeout = Duration::from_secs(5).min(
@@ -872,5 +899,36 @@ mod tests {
             })
             .is_ok()
         );
+    }
+
+    #[test]
+    fn escape_posix_ere_escapes_all_regex_metacharacters() {
+        assert_eq!(escape_posix_ere("a.b[0]+(foo)"), r"a\.b\[0\]\+\(foo\)");
+        assert_eq!(
+            escape_posix_ere(r"c++|g^{1,2}?$*\"),
+            r"c\+\+\|g\^\{1,2\}\?\$\*\\"
+        );
+        assert_eq!(escape_posix_ere("firefox-esr"), "firefox-esr");
+    }
+
+    #[test]
+    fn build_wait_process_script_encodes_escaped_ere_pattern_on_unix() {
+        let raw = "  a.b[0]+(foo)  ";
+        let expected_b64 = B64.encode(r"a\.b\[0\]\+\(foo\)".as_bytes());
+        let raw_b64 = B64.encode("a.b[0]+(foo)".as_bytes());
+
+        for os in [OsFamily::Linux, OsFamily::MacOs] {
+            let (shell, script) = build_wait_process_script(os, raw);
+            assert_eq!(shell, ExecShell::Sh);
+            assert!(
+                script.contains(&expected_b64),
+                "script must encode ERE-escaped pattern for {os:?}: {script}"
+            );
+            assert!(
+                !script.contains(&raw_b64),
+                "script must not pass unescaped regex metacharacters for {os:?}: {script}"
+            );
+            assert!(script.contains("pgrep -fi -- \"$PATTERN\""));
+        }
     }
 }

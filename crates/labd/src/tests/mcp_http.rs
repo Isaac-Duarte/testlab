@@ -1616,3 +1616,93 @@ async fn mcp_http_cua_profile_annotations_and_structured_content() {
     assert_eq!(sc["full_height"], 200, "{sc}");
     assert_eq!(sc["format"], "png", "{sc}");
 }
+
+#[tokio::test]
+async fn mcp_http_accepts_over_1mib_payload_and_rejects_over_24mib() {
+    use base64::Engine as _;
+
+    let env = mcp_app().await;
+    let state = &env.app.state;
+    let router = &env.app.router;
+
+    let (alice, _) = db::upsert_user(&state.db, ALICE, "Alice")
+        .await
+        .expect("seed alice");
+    let (_, secret) = db::create_token(
+        &state.db,
+        alice.id,
+        "mcp-large-body",
+        &[TokenScope::Read, TokenScope::Vm, TokenScope::Guest],
+        Some("ai-"),
+        None,
+    )
+    .await
+    .expect("create token");
+
+    // Create a running machine so we can exercise a >1 MiB `guest_push_file` JSON-RPC request.
+    let (s, _, body) = mcp_post(
+        router,
+        &secret,
+        "application/json",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "create_machine",
+                "arguments": {
+                    "name": "ai-bigfile",
+                    "os_variant": "ubuntu-24.04-server",
+                    "take_clean_snapshot": false,
+                    "wait": true
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+
+    // 1. A >1 MiB valid JSON-RPC payload (~1.5 MiB base64 in `guest_push_file`) must succeed
+    //    (previously rejected with 413 under the 1 MiB limit).
+    let raw_bytes = vec![0x5Au8; 1_200_000];
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&raw_bytes);
+    assert!(b64.len() > 1024 * 1024);
+    let (s, _, body) = mcp_post(
+        router,
+        &secret,
+        "application/json",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "guest_push_file",
+                "arguments": {
+                    "machine": "ai-bigfile",
+                    "path": "/tmp/large.bin",
+                    "content_base64": b64
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        s,
+        StatusCode::OK,
+        "1.5 MiB MCP payload must succeed: {body}"
+    );
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert!(v["result"].get("isError").is_none(), "{v}");
+
+    // 2. A payload exceeding 24 MiB must still be rejected with 413 Payload Too Large.
+    let oversized = vec![b' '; 24 * 1024 * 1024 + 64];
+    let req = Request::post("/mcp")
+        .header(header::HOST, "testlab.example.com")
+        .header(header::AUTHORIZATION, format!("Bearer {secret}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ACCEPT, "application/json")
+        .body(Body::from(oversized))
+        .unwrap();
+    let resp = router.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}

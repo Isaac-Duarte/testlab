@@ -1120,8 +1120,7 @@ pub fn check_api_token_route(
             ]
             | ["machines", _, "hitl", _]
             | ["recordings", _, "trajectory"]
-            | ["jobs", _, "log"]
-            | ["images", "backups"],
+            | ["jobs", _, "log"],
         ) => Some(&[TokenScope::Read]),
 
         // Default-deny for any other route when using an API token.

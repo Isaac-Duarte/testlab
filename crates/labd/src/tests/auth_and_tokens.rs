@@ -339,7 +339,8 @@ async fn bearer_token_enforces_scopes_prefix_and_hard_blocks() {
             "/api/settings/theme_notice".into(),
             Some(json!({ "value": "x" })),
         ),
-        // Image downloads & multipart uploads (ISO + pack artifacts)
+        // Image backups, downloads & multipart uploads (ISO + pack artifacts)
+        ("GET", "/api/images/backups".into(), None),
         (
             "POST",
             "/api/images/download".into(),
@@ -800,4 +801,180 @@ async fn deleted_machine_job_isolation_and_sse_event_filtering() {
         ),
         "out-of-prefix or imported machine_deleted event leaked into SSE: {received:?}"
     );
+}
+
+#[tokio::test]
+async fn bearer_jobs_list_paginates_prefix_scoped_and_excludes_imported_in_sql() {
+    use lab_core::{Job, JobKind, JobState, MachineState, OsFamily, ProviderKind};
+
+    let env = composite_app(|_| {}).await;
+    let state = &env.app.state;
+    let router = &env.app.router;
+
+    let (alice, _) = db::upsert_user(&state.db, ALICE, "Alice")
+        .await
+        .expect("seed alice");
+    let (bob, _) = db::upsert_user(&state.db, BOB, "Bob")
+        .await
+        .expect("seed bob");
+    let (_, scoped_secret) = db::create_token(
+        &state.db,
+        alice.id,
+        "ai-reader",
+        &[TokenScope::Read],
+        Some("ai-"),
+        None,
+    )
+    .await
+    .expect("create prefix-scoped token");
+
+    let base_time = db::now();
+    let seed_machine = |name: &'static str, owner_id: Uuid, imported: bool| {
+        let pool = state.db.clone();
+        async move {
+            let id = Uuid::new_v4();
+            let m = lab_core::Machine {
+                id,
+                name: name.into(),
+                owner_id,
+                owner_login: if owner_id == alice.id {
+                    ALICE.into()
+                } else {
+                    BOB.into()
+                },
+                os: OsFamily::Linux,
+                os_variant: "ubuntu-24.04-server".into(),
+                provider: ProviderKind::Libvirt,
+                node_id: db::LOCAL_NODE_ID.into(),
+                node_name: "Local host".into(),
+                backend_ref: format!("ref-{name}"),
+                state: MachineState::Running,
+                resources: Resources {
+                    vcpus: 2,
+                    memory_mib: 2048,
+                    disk_gib: 20,
+                },
+                packs: Vec::new(),
+                ip_address: None,
+                notes: String::new(),
+                shared: true,
+                imported,
+                created_at: base_time,
+                expires_at: None,
+                keep_running: false,
+                last_activity_at: None,
+                idle_stop_at: None,
+                idle_stopped_hours: None,
+                state_changed_at: base_time,
+                disk_used_gib: None,
+                archive: None,
+                network_condition: lab_core::NetworkCondition::default(),
+                network_error: None,
+                stats: None,
+                active_consoles: Vec::new(),
+                forked_from_machine_id: None,
+                forked_from_machine_name: None,
+                forked_from_snapshot: None,
+            };
+            db::insert_machine(&pool, &m).await.unwrap();
+            id
+        }
+    };
+
+    let ai_1 = seed_machine("ai-one", alice.id, false).await;
+    let ai_2 = seed_machine("ai-two", bob.id, false).await;
+    let ai_deleted = seed_machine("ai-deleted", alice.id, false).await;
+    let ai_imported = seed_machine("ai-imported", alice.id, true).await;
+    let prod_1 = seed_machine("prod-one", alice.id, false).await;
+    let prod_2 = seed_machine("prod-two", alice.id, false).await;
+
+    let seed_job = |machine_id: Option<Uuid>, user_id: Uuid, offset_secs: i64| {
+        let pool = state.db.clone();
+        async move {
+            let ts = base_time + time::Duration::seconds(offset_secs);
+            let job = Job {
+                id: Uuid::new_v4(),
+                kind: JobKind::StopMachine,
+                state: JobState::Succeeded,
+                machine_id,
+                user_id,
+                message: format!("job-{offset_secs}"),
+                progress: Some(1.0),
+                eta_seconds: None,
+                steps: vec![],
+                step_index: None,
+                step_count: None,
+                step_label: None,
+                error: None,
+                created_at: ts,
+                updated_at: ts,
+            };
+            db::insert_job(&pool, &job).await.unwrap();
+            job.id
+        }
+    };
+
+    // Older matching jobs (timestamps 1..=4).
+    let match_1 = seed_job(Some(ai_1), alice.id, 1).await;
+    let match_2 = seed_job(Some(ai_2), bob.id, 2).await;
+    let match_3 = seed_job(Some(ai_deleted), alice.id, 3).await;
+    let match_4 = seed_job(Some(ai_1), alice.id, 4).await;
+
+    // Delete `ai-deleted` AFTER inserting its job so the deleted-machine snapshot branch is tested.
+    db::delete_machine(&state.db, ai_deleted).await.unwrap();
+
+    // Newer non-matching jobs (timestamps 10..=15) that would starve naive post-LIMIT filtering!
+    let _ = seed_job(Some(prod_1), alice.id, 10).await;
+    let _ = seed_job(Some(prod_2), alice.id, 11).await;
+    let _ = seed_job(Some(ai_imported), alice.id, 12).await;
+    let _ = seed_job(None, alice.id, 13).await;
+    let _ = seed_job(Some(prod_1), bob.id, 14).await;
+
+    // Page 1 (limit=2, offset=0): must return the 2 newest matching jobs (match_4, match_3).
+    let (s, page1) = bearer_call(
+        router,
+        "GET",
+        "/api/jobs?limit=2&offset=0",
+        &scoped_secret,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{page1}");
+    let ids1: Vec<Uuid> = page1
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|j| j["id"].as_str().unwrap().parse().unwrap())
+        .collect();
+    assert_eq!(ids1, vec![match_4, match_3]);
+
+    // Page 2 (limit=2, offset=2): must return the remaining 2 matching jobs (match_2, match_1).
+    let (s, page2) = bearer_call(
+        router,
+        "GET",
+        "/api/jobs?limit=2&offset=2",
+        &scoped_secret,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{page2}");
+    let ids2: Vec<Uuid> = page2
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|j| j["id"].as_str().unwrap().parse().unwrap())
+        .collect();
+    assert_eq!(ids2, vec![match_2, match_1]);
+
+    // Page 3 (limit=2, offset=4): exhausted -> empty.
+    let (s, page3) = bearer_call(
+        router,
+        "GET",
+        "/api/jobs?limit=2&offset=4",
+        &scoped_secret,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{page3}");
+    assert_eq!(page3.as_array().unwrap().len(), 0);
 }

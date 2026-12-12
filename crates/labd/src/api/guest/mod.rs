@@ -24,6 +24,7 @@ pub mod screenshot;
 pub mod ui_tree;
 
 use axum::Router;
+use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::{get, post};
@@ -35,7 +36,7 @@ use lab_core::{
 use uuid::Uuid;
 
 use crate::auth::CurrentUser;
-use crate::error::{ApiJson, ApiPath, AppResult, OptionalApiJson};
+use crate::error::{ApiJson, ApiPath, AppResult, OptionalApiJson, parse_body_no_echo};
 use crate::services::guest as svc;
 use crate::state::AppState;
 
@@ -216,7 +217,8 @@ pub async fn clipboard(
     State(st): State<AppState>,
     user: CurrentUser,
     ApiPath(id): ApiPath<Uuid>,
-    ApiJson(req): ApiJson<ClipboardRequest>,
+    body: Bytes,
 ) -> AppResult<ApiJson<ClipboardResponse>> {
+    let req: ClipboardRequest = parse_body_no_echo(&body)?;
     Ok(ApiJson(svc::clipboard(&st, &user, id, &req).await?))
 }

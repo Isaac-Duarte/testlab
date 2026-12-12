@@ -1351,3 +1351,224 @@ async fn endpoint_agent_example_pack_toml_full_e2e_and_runbook_bundle_scrubbing(
         "expected before-run-net-diag safety snapshot: {snaps:?}"
     );
 }
+
+#[tokio::test]
+async fn pack_and_runbook_ops_reject_imported_and_hitl_paused_machines() {
+    let app = test_app().await;
+    let (_, _) = get(&app, "/api/me", ALICE).await;
+
+    // 1. Author an automatic pack (with install/uninstall/health_check/action), a guided pack,
+    //    and a runbook for Linux.
+    let (s, auto_pack) = post(
+        &app,
+        "/api/packs",
+        ALICE,
+        json!({
+            "manifest": {
+                "schema_version": 1,
+                "slug": "auto-guard-pack",
+                "name": "Auto Guard Pack",
+                "os": {
+                    "linux": {
+                        "mode": "automatic",
+                        "install": { "shell": "sh", "script": "echo install" },
+                        "uninstall": { "shell": "sh", "script": "echo uninstall" },
+                        "health_check": { "shell": "sh", "script": "echo ok" }
+                    }
+                },
+                "actions": [{
+                    "slug": "ping",
+                    "label": "Ping",
+                    "requires_installed": false,
+                    "os": {
+                        "linux": { "shell": "sh", "script": "echo pong" }
+                    }
+                }]
+            }
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{auto_pack}");
+    let auto_pack_id = auto_pack["id"].as_str().unwrap().to_owned();
+
+    let (s, guided_pack) = post(
+        &app,
+        "/api/packs",
+        ALICE,
+        json!({
+            "manifest": {
+                "schema_version": 1,
+                "slug": "guided-guard-pack",
+                "name": "Guided Guard Pack",
+                "os": {
+                    "linux": {
+                        "mode": "guided",
+                        "guided": { "steps": ["Step 1", "Step 2"] }
+                    }
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{guided_pack}");
+    let guided_pack_id = guided_pack["id"].as_str().unwrap().to_owned();
+
+    let (s, rb) = post(
+        &app,
+        "/api/runbooks",
+        ALICE,
+        json!({
+            "manifest": {
+                "schema_version": 1,
+                "slug": "guard-rb",
+                "name": "Guard Runbook",
+                "os": {
+                    "linux": { "shell": "sh", "script": "echo rb" }
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{rb}");
+
+    // 2. Seed an imported running Linux machine (ADR-0003).
+    let alice = db::get_user_by_login(&app.state.db, ALICE)
+        .await
+        .unwrap()
+        .unwrap();
+    let imported_id = Uuid::new_v4();
+    let now = db::now();
+    db::insert_machine(
+        &app.state.db,
+        &lab_core::Machine {
+            id: imported_id,
+            name: "foreign-linux".into(),
+            owner_id: alice.id,
+            owner_login: ALICE.into(),
+            os: lab_core::OsFamily::Linux,
+            os_variant: "ubuntu-24.04-server".into(),
+            provider: lab_core::ProviderKind::Libvirt,
+            node_id: db::LOCAL_NODE_ID.into(),
+            node_name: "Local host".into(),
+            backend_ref: "foreign-vm".into(),
+            state: lab_core::MachineState::Running,
+            resources: lab_core::Resources {
+                vcpus: 2,
+                memory_mib: 2048,
+                disk_gib: 20,
+            },
+            packs: Vec::new(),
+            ip_address: None,
+            notes: String::new(),
+            shared: true,
+            imported: true,
+            created_at: now,
+            expires_at: None,
+            keep_running: false,
+            last_activity_at: None,
+            idle_stop_at: None,
+            idle_stopped_hours: None,
+            state_changed_at: now,
+            disk_used_gib: None,
+            archive: None,
+            network_condition: lab_core::NetworkCondition::default(),
+            network_error: None,
+            stats: None,
+            active_consoles: Vec::new(),
+            forked_from_machine_id: None,
+            forked_from_machine_name: None,
+            forked_from_snapshot: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    // All 7 pack endpoints + runbook run MUST return 403 Forbidden on imported machines.
+    let endpoints = |mid: &str| {
+        vec![
+            (
+                format!("/api/machines/{mid}/packs/{auto_pack_id}/install"),
+                json!({}),
+            ),
+            (
+                format!("/api/machines/{mid}/packs/{auto_pack_id}/uninstall"),
+                json!({}),
+            ),
+            (
+                format!("/api/machines/{mid}/packs/{auto_pack_id}/check"),
+                json!({}),
+            ),
+            (
+                format!("/api/machines/{mid}/packs/{auto_pack_id}/logs"),
+                json!({}),
+            ),
+            (
+                format!("/api/machines/{mid}/packs/{auto_pack_id}/actions/ping"),
+                json!({}),
+            ),
+            (
+                format!("/api/machines/{mid}/packs/{guided_pack_id}/guided-step"),
+                json!({ "step_index": 0, "done": true }),
+            ),
+            (
+                format!("/api/machines/{mid}/packs/{guided_pack_id}/guided-complete"),
+                json!({}),
+            ),
+            (
+                format!("/api/machines/{mid}/runbooks/guard-rb/run"),
+                json!({}),
+            ),
+        ]
+    };
+
+    for (uri, body) in endpoints(&imported_id.to_string()) {
+        let (s, resp) = post(&app, &uri, ALICE, body).await;
+        assert_eq!(
+            s,
+            StatusCode::FORBIDDEN,
+            "imported machine must be 403 on {uri}, got {s}: {resp}"
+        );
+    }
+
+    // 3. Create a normal running machine and pause it via HITL.
+    let (s, created) = post(
+        &app,
+        "/api/machines",
+        ALICE,
+        json!({
+            "name": "hitl-pack-vm",
+            "os": "linux",
+            "os_variant": "ubuntu-24.04-server",
+            "size": "small",
+            "take_clean_snapshot": false
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{created}");
+    let jid: Uuid = created["job"]["id"].as_str().unwrap().parse().unwrap();
+    crate::tests::wait_job_ok(&app.state.db, jid).await;
+    let mid = created["machine"]["id"].as_str().unwrap().to_owned();
+
+    let (s, pause) = post(
+        &app,
+        &format!("/api/machines/{mid}/hitl/request"),
+        ALICE,
+        json!({ "reason": "Manual verification in progress" }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{pause}");
+
+    // All 7 pack endpoints + runbook run MUST return 409 Conflict (`hitl_paused`) while paused.
+    for (uri, body) in endpoints(&mid) {
+        let (s, resp) = post(&app, &uri, ALICE, body).await;
+        assert_eq!(
+            s,
+            StatusCode::CONFLICT,
+            "HITL-paused machine must be 409 on {uri}, got {s}: {resp}"
+        );
+        assert!(
+            resp.to_string().contains("hitl_paused"),
+            "expected hitl_paused in 409 response for {uri}: {resp}"
+        );
+    }
+}

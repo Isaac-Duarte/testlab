@@ -38,7 +38,7 @@ use crate::auth::{CurrentUser, extract_bearer};
 use crate::db::{self, JoinEnrollParams, NodeJoinTokenRecord};
 use crate::error::{ApiJson, ApiPath, ApiQuery, AppResult, json_error, rate_limited_response};
 use crate::providers::{NodeHandle, NodeTransport};
-use crate::ratelimit::resolve_client_ip;
+use crate::ratelimit::{is_trusted_proxy, resolve_client_ip};
 use crate::state::AppState;
 
 /// Prefix required on every remote node bearer token (distinct from user `lab_...` API tokens).
@@ -768,8 +768,17 @@ impl<S: Send + Sync> FromRequestParts<S> for OptionalPeer {
 
 /// Derive the outbound WebSocket URL returned to joining workers (`wss://` for HTTPS origins,
 /// `ws://` for loopback/HTTP).
-fn derive_ws_url(st: &AppState, headers: &HeaderMap) -> String {
-    if let Some(origin) = st.config.public_origin.as_deref() {
+///
+/// Prefers configured `public_origin` first; otherwise uses `Host` and only honors
+/// `X-Forwarded-Proto` when the TCP peer is in `trusted_proxies`.
+fn derive_ws_url_for(
+    public_origin: Option<&str>,
+    listen: &str,
+    trusted_proxies: &[ipnet::IpNet],
+    peer: Option<SocketAddr>,
+    headers: &HeaderMap,
+) -> String {
+    if let Some(origin) = public_origin {
         let trimmed = origin.trim().trim_end_matches('/');
         if let Some(rest) = trimmed.strip_prefix("https://") {
             return format!("wss://{rest}/api/node/ws");
@@ -782,12 +791,18 @@ fn derive_ws_url(st: &AppState, headers: &HeaderMap) -> String {
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
-        .filter(|h| !h.is_empty())
+        .filter(|h| !h.is_empty() && !h.contains('/') && !h.contains(char::is_whitespace))
     {
-        let forwarded_proto = headers
-            .get("x-forwarded-proto")
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim);
+        let peer_trusted = peer.is_some_and(|p| is_trusted_proxy(p.ip(), trusted_proxies));
+        let forwarded_proto = if peer_trusted {
+            headers
+                .get("x-forwarded-proto")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.split(',').next())
+                .map(str::trim)
+        } else {
+            None
+        };
         let scheme = if forwarded_proto.is_some_and(|p| p.eq_ignore_ascii_case("https")) {
             "wss"
         } else {
@@ -795,7 +810,19 @@ fn derive_ws_url(st: &AppState, headers: &HeaderMap) -> String {
         };
         return format!("{scheme}://{host}/api/node/ws");
     }
-    format!("ws://{}/api/node/ws", st.config.listen)
+    format!("ws://{listen}/api/node/ws")
+}
+
+/// Derive the outbound WebSocket URL returned to joining workers (`wss://` for HTTPS origins,
+/// `ws://` for loopback/HTTP).
+fn derive_ws_url(st: &AppState, peer: Option<SocketAddr>, headers: &HeaderMap) -> String {
+    derive_ws_url_for(
+        st.config.public_origin.as_deref(),
+        &st.config.listen.to_string(),
+        &st.trusted_proxies,
+        peer,
+        headers,
+    )
 }
 
 /// One-time worker enrollment endpoint (`POST /api/node/join`, §7.3, §8.1).
@@ -947,7 +974,7 @@ pub async fn node_join(
     )
     .await;
 
-    let ws_url = derive_ws_url(&st, &headers);
+    let ws_url = derive_ws_url(&st, peer, &headers);
     (
         StatusCode::CREATED,
         axum::Json(NodeJoinResponse {
@@ -1274,5 +1301,60 @@ mod tests {
         assert!(!verify_node_token("lab_12345678_secret", &sha));
         assert!(!verify_node_token("labnode_wrong_secret", &sha));
         assert!(!verify_node_token(&secret, "short"));
+    }
+
+    #[test]
+    fn derive_ws_url_ignores_untrusted_x_forwarded_proto() {
+        let trusted = crate::ratelimit::parse_trusted_proxies(&["127.0.0.0/8".into()]).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, "lab.example.com".parse().unwrap());
+        headers.insert("x-forwarded-proto", "https".parse().unwrap());
+
+        // Untrusted remote peer must NOT be able to spoof X-Forwarded-Proto.
+        let untrusted_peer: SocketAddr = "203.0.113.42:44321".parse().unwrap();
+        assert_eq!(
+            derive_ws_url_for(
+                None,
+                "127.0.0.1:8080",
+                &trusted,
+                Some(untrusted_peer),
+                &headers
+            ),
+            "ws://lab.example.com/api/node/ws"
+        );
+
+        // Missing peer (unknown source) fails closed and ignores X-Forwarded-Proto.
+        assert_eq!(
+            derive_ws_url_for(None, "127.0.0.1:8080", &trusted, None, &headers),
+            "ws://lab.example.com/api/node/ws"
+        );
+
+        // Trusted proxy peer honors X-Forwarded-Proto: https.
+        let trusted_peer: SocketAddr = "127.0.0.1:54321".parse().unwrap();
+        assert_eq!(
+            derive_ws_url_for(
+                None,
+                "127.0.0.1:8080",
+                &trusted,
+                Some(trusted_peer),
+                &headers
+            ),
+            "wss://lab.example.com/api/node/ws"
+        );
+
+        // Configured public_origin always wins and cannot be downgraded by X-Forwarded-Proto.
+        let mut downgrade_headers = HeaderMap::new();
+        downgrade_headers.insert(header::HOST, "evil.example.com".parse().unwrap());
+        downgrade_headers.insert("x-forwarded-proto", "http".parse().unwrap());
+        assert_eq!(
+            derive_ws_url_for(
+                Some("https://portal.example.com/"),
+                "127.0.0.1:8080",
+                &trusted,
+                Some(trusted_peer),
+                &downgrade_headers,
+            ),
+            "wss://portal.example.com/api/node/ws"
+        );
     }
 }

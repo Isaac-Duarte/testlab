@@ -233,12 +233,14 @@ pub async fn start_run_runbook(
     req: &RunRunbookRequest,
 ) -> LabResult<Job> {
     let m = load_usable(st, user, machine_id).await?;
+    crate::services::packs::require_managed(&m, "running runbooks")?;
     if m.state != MachineState::Running {
         return Err(LabError::conflict(
             format!("{} is not running", m.name),
             Some("Start the machine first, then try again."),
         ));
     }
+    crate::services::packs::require_hitl_unpaused(st, m.id).await?;
     let rb = store::get_runbook_by_slug(&st.db, slug)
         .await?
         .ok_or_else(|| LabError::not_found(format!("Runbook '{slug}'")))?;

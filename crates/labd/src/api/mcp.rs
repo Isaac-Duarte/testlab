@@ -55,8 +55,9 @@ use crate::hardening::service_unavailable_json;
 use crate::ratelimit::resolve_client_ip;
 use crate::state::AppState;
 
-/// Maximum JSON-RPC request body size for `POST /mcp` (1 MiB).
-const MCP_BODY_LIMIT_BYTES: usize = 1024 * 1024;
+/// Maximum JSON-RPC request body size for `POST /mcp` (24 MiB, matching `lab-mcp` stdio to
+/// accommodate base64-encoded `MAX_FILE_BYTES = 16 MiB` payloads in `guest_push_file`).
+const MCP_BODY_LIMIT_BYTES: usize = 24 * 1024 * 1024;
 /// Maximum synchronous job-wait cap (seconds) when a caller only accepts `application/json`.
 const JSON_ONLY_MAX_WAIT_SECS: u64 = 60;
 /// Keep-alive heartbeat interval on Streamable HTTP SSE responses (well below Cloudflare's 100s).

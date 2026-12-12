@@ -841,6 +841,34 @@ fn require_running(m: &lab_core::Machine) -> LabResult<()> {
     Ok(())
 }
 
+/// Enforce ADR-0003 instance ownership: reject pack/runbook guest operations on imported VMs.
+pub(crate) fn require_managed(m: &lab_core::Machine, action: &str) -> LabResult<()> {
+    if m.imported {
+        return Err(LabError::forbidden(
+            format!(
+                "{} is an imported machine, so {action} is not allowed",
+                m.name
+            ),
+            Some("Only Testlab-created machines support Software Packs and Runbooks."),
+        ));
+    }
+    Ok(())
+}
+
+/// Reject pack/runbook mutations while the machine is paused by a pending `HITL` gate or
+/// active out-of-band verifier lock.
+pub(crate) async fn require_hitl_unpaused(st: &AppState, machine_id: Uuid) -> LabResult<()> {
+    if st
+        .hitl
+        .is_paused_checked(&st.db, machine_id)
+        .await?
+        .is_some()
+    {
+        st.hitl.require_unpaused(machine_id)?;
+    }
+    Ok(())
+}
+
 pub async fn start_install_pack(
     st: &AppState,
     user: &CurrentUser,
@@ -849,7 +877,9 @@ pub async fn start_install_pack(
     req: &InstallPackRequest,
 ) -> LabResult<Job> {
     let m = load_usable(st, user, machine_id).await?;
+    require_managed(&m, "installing packs")?;
     require_running(&m)?;
+    require_hitl_unpaused(st, m.id).await?;
     let pack = store::require_pack(&st.db, pack_id).await?;
     let profile = match req.profile_id {
         Some(pid) => {
@@ -945,7 +975,9 @@ pub async fn start_uninstall_pack(
     pack_id: Uuid,
 ) -> LabResult<Job> {
     let m = load_usable(st, user, machine_id).await?;
+    require_managed(&m, "uninstalling packs")?;
     require_running(&m)?;
+    require_hitl_unpaused(st, m.id).await?;
     let pack = store::require_pack(&st.db, pack_id).await?;
     if pack
         .manifest
@@ -991,7 +1023,9 @@ pub async fn start_check_pack(
     pack_id: Uuid,
 ) -> LabResult<Job> {
     let m = load_usable(st, user, machine_id).await?;
+    require_managed(&m, "checking pack health")?;
     require_running(&m)?;
+    require_hitl_unpaused(st, m.id).await?;
     let pack = store::require_pack(&st.db, pack_id).await?;
     if pack
         .manifest
@@ -1037,7 +1071,9 @@ pub async fn start_collect_pack_logs(
     pack_id: Uuid,
 ) -> LabResult<Job> {
     let m = load_usable(st, user, machine_id).await?;
+    require_managed(&m, "collecting pack logs")?;
     require_running(&m)?;
+    require_hitl_unpaused(st, m.id).await?;
     let pack = store::require_pack(&st.db, pack_id).await?;
     let provider = node_for_machine(st, &m).await?.provider();
     let existing = store::get_machine_pack(&st.db, machine_id, pack_id).await?;
@@ -1094,7 +1130,9 @@ pub async fn start_pack_action(
     req: &RunPackActionRequest,
 ) -> LabResult<Job> {
     let m = load_usable(st, user, machine_id).await?;
+    require_managed(&m, "running pack actions")?;
     require_running(&m)?;
+    require_hitl_unpaused(st, m.id).await?;
     let pack = store::require_pack(&st.db, pack_id).await?;
     let action = pack
         .manifest
@@ -1182,6 +1220,8 @@ pub async fn guided_step(
     req: &GuidedStepTickRequest,
 ) -> LabResult<MachinePackDetail> {
     let m = load_usable(st, user, machine_id).await?;
+    require_managed(&m, "updating guided pack steps")?;
+    require_hitl_unpaused(st, m.id).await?;
     let pack = store::require_pack(&st.db, pack_id).await?;
     let profile = match req.profile_id {
         Some(pid) => {
@@ -1345,6 +1385,8 @@ pub async fn guided_complete(
     req: &GuidedPackCompleteRequest,
 ) -> LabResult<MachinePackDetail> {
     let m = load_usable(st, user, machine_id).await?;
+    require_managed(&m, "completing guided packs")?;
+    require_hitl_unpaused(st, m.id).await?;
     let pack = store::require_pack(&st.db, pack_id).await?;
     let profile = match req.profile_id {
         Some(pid) => {

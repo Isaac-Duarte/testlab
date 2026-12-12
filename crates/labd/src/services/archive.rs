@@ -1052,6 +1052,7 @@ async fn list_backups_in(root: &Path) -> Vec<ImageBackup> {
 }
 
 pub async fn list_backups(st: &AppState, user: &CurrentUser) -> LabResult<Vec<ImageBackup>> {
+    user.require_human_session()?;
     user.require_admin()?;
     let root = st.storage.require(StorageKind::Archive)?;
     Ok(list_backups_in(&root).await)

@@ -1862,3 +1862,42 @@ async fn hitl_pause_blocks_mouse_until_human_cookie_resume_and_rejects_bearer() 
     assert!(tools.contains(&"hitl_takeover"), "{tools:?}");
     assert!(tools.contains(&"hitl_resume"), "{tools:?}");
 }
+
+#[tokio::test]
+async fn clipboard_and_verify_runbook_never_echo_malformed_secret_bodies() {
+    let app = test_app().await;
+    users(&app).await;
+    let m = create_windows_ready(&app, ALICE, "no-echo-vm").await;
+    let id = m["id"].as_str().unwrap();
+
+    for (path, sentinel, raw_body) in [
+        (
+            format!("/api/machines/{id}/clipboard"),
+            "SUPER-SECRET-CLIPBOARD-9999",
+            r#"{"action":"set","text":"SUPER-SECRET-CLIPBOARD-9999", INVALID_JSON"#,
+        ),
+        (
+            format!("/api/machines/{id}/verify-runbook"),
+            "SUPER-SECRET-VERIFY-8888",
+            r#"{"runbook_slug":"check","params":{"token":"SUPER-SECRET-VERIFY-8888"}, INVALID_JSON"#,
+        ),
+    ] {
+        let req = Request::builder()
+            .method("POST")
+            .uri(&path)
+            .header("x-test-user", ALICE)
+            .header("content-type", "application/json")
+            .body(Body::from(raw_body))
+            .unwrap();
+        let resp = app.router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{path}");
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(
+            !text.contains(sentinel),
+            "malformed JSON error on {path} must never echo secret payload: {text}"
+        );
+    }
+}

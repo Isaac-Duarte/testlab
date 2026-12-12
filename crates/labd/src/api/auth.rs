@@ -552,10 +552,22 @@ pub async fn confirm_password_reset(
         (status = 307, description = "Temporary redirect to OIDC identity provider"),
         (status = 404, body = ApiError, description = "OIDC is not configured"),
     ))]
-pub async fn oidc_login(State(st): State<AppState>) -> AppResult<Response> {
+pub async fn oidc_login(
+    State(st): State<AppState>,
+    extensions: axum::http::Extensions,
+    headers: HeaderMap,
+) -> AppResult<Response> {
     let Some(oidc) = st.oidc.as_ref() else {
         return Err(LabError::not_found("OIDC authentication").into());
     };
+    let peer = extensions.get::<ConnectInfo<SocketAddr>>().map(|c| c.0);
+    let ip = client_ip(&st, peer, &headers);
+    if let Err(retry) = oidc.check_login_rate_limit(&ip) {
+        return Ok(rate_limited_response(
+            retry,
+            "Too many OIDC sign-in attempts",
+        ));
+    }
     let (auth_url, set_cookie) = oidc.begin_login().await?;
     let mut resp = Redirect::temporary(&auth_url).into_response();
     resp.headers_mut().append(header::SET_COOKIE, set_cookie);

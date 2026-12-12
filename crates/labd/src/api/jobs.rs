@@ -2,12 +2,15 @@
 
 use axum::extract::State;
 use axum::http::StatusCode;
-use lab_core::{Job, JobLogLine, JobLogQuery, JobsPage, JobsQuery, LabError, PageQuery};
+use lab_core::{ApiError, Job, JobLogLine, JobLogQuery, JobsPage, JobsQuery, LabError, PageQuery};
+use sqlx::FromRow;
+use sqlx::types::Json;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::auth::{AuthMethod, CurrentUser};
-use crate::db;
-use crate::error::{ApiJson, ApiPath, ApiQuery, AppResult};
+use crate::db::{self, Db};
+use crate::error::{ApiJson, ApiPath, ApiQuery, AppResult, internal};
 use crate::services::machines::{can_manage, load_visible};
 use crate::state::AppState;
 
@@ -99,6 +102,100 @@ pub const DEFAULT_PAGE_LIMIT: u32 = 25;
 /// Maximum page size for paginated machine activity endpoints.
 pub const MAX_PAGE_LIMIT: u32 = 200;
 
+#[derive(FromRow)]
+struct TokenJobRow {
+    id: Uuid,
+    kind: String,
+    state: String,
+    machine_id: Option<Uuid>,
+    user_id: Uuid,
+    message: String,
+    progress: Option<f64>,
+    eta_seconds: Option<i64>,
+    error_json: Option<Json<ApiError>>,
+    created_at: OffsetDateTime,
+    updated_at: OffsetDateTime,
+    steps_json: Json<Vec<String>>,
+    step_index: Option<i64>,
+    step_label: Option<String>,
+}
+
+impl TryFrom<TokenJobRow> for Job {
+    type Error = LabError;
+
+    fn try_from(r: TokenJobRow) -> lab_core::LabResult<Self> {
+        let steps = r.steps_json.0;
+        Ok(Self {
+            id: r.id,
+            kind: db::dec(&r.kind)?,
+            state: db::dec(&r.state)?,
+            machine_id: r.machine_id,
+            user_id: r.user_id,
+            message: r.message,
+            progress: r.progress.map(|p| p as f32),
+            eta_seconds: r.eta_seconds.map(|e| e as u64),
+            step_count: (!steps.is_empty()).then_some(steps.len() as u32),
+            steps,
+            step_index: r.step_index.map(|i| i as u32),
+            step_label: r.step_label,
+            error: r.error_json.map(|e| e.0),
+            created_at: r.created_at,
+            updated_at: r.updated_at,
+        })
+    }
+}
+
+/// Single-query SQL list for API tokens enforcing visibility, non-imported isolation, and
+/// `machine_prefix` BEFORE `LIMIT`/`OFFSET` so pagination is exact and avoids N+1 queries.
+async fn list_jobs_for_api_token(
+    db: &Db,
+    is_admin: bool,
+    user_id: Uuid,
+    machine_prefix: Option<&str>,
+    limit: u32,
+    offset: u32,
+) -> lab_core::LabResult<Vec<Job>> {
+    sqlx::query_as::<_, TokenJobRow>(
+        "SELECT j.id, j.kind, j.state, j.machine_id, j.user_id, j.message, j.progress,
+                j.eta_seconds, j.error_json, j.created_at, j.updated_at, j.steps_json,
+                j.step_index, j.step_label
+         FROM jobs j
+         LEFT JOIN machines m ON m.id = j.machine_id
+         WHERE ($1::boolean OR j.user_id = $2 OR j.machine_id IS NOT NULL)
+           AND (
+             CASE
+               WHEN j.machine_id IS NULL THEN $3::text IS NULL
+               WHEN m.id IS NOT NULL THEN
+                 NOT m.imported
+                 AND ($3::text IS NULL OR starts_with(m.name, $3))
+               ELSE
+                 NOT j.machine_imported
+                 AND (
+                   $3::text IS NULL
+                   OR (
+                     j.user_id = $2
+                     AND j.machine_name IS NOT NULL
+                     AND starts_with(j.machine_name, $3)
+                   )
+                 )
+             END
+           )
+         ORDER BY j.created_at DESC, j.id DESC
+         LIMIT $4 OFFSET $5",
+    )
+    .bind(is_admin)
+    .bind(user_id)
+    .bind(machine_prefix)
+    .bind(i64::from(limit))
+    .bind(i64::from(offset))
+    .fetch_all(db)
+    .await
+    .map_err(internal)?
+    .into_iter()
+    .map(Job::try_from)
+    .collect()
+}
+
 /// List recent jobs visible to the caller (newest first, optional `machine_id` filter).
 #[utoipa::path(get, path = "/api/jobs", tag = "jobs", params(JobsQuery),
     responses((status = 200, body = Vec<Job>)))]
@@ -115,21 +212,24 @@ pub async fn list_jobs(
             db::list_jobs_offset(&st.db, Some(mid), limit, offset).await?,
         ));
     }
-    let mut jobs = if user.is_admin() {
+    if let AuthMethod::ApiToken(claims) = user.auth_method() {
+        let jobs = list_jobs_for_api_token(
+            &st.db,
+            user.is_admin(),
+            user.0.id,
+            claims.machine_prefix.as_deref(),
+            limit,
+            offset,
+        )
+        .await?;
+        return Ok(ApiJson(jobs));
+    }
+    let jobs = if user.is_admin() {
         db::list_jobs_offset(&st.db, None, limit, offset).await?
     } else {
         // Filtered in SQL before LIMIT/OFFSET, so members get up to `limit` visible jobs.
         db::list_jobs_visible_offset(&st.db, user.0.id, None, limit, offset).await?
     };
-    if matches!(user.auth_method(), AuthMethod::ApiToken(_)) {
-        let mut filtered = Vec::with_capacity(jobs.len());
-        for job in jobs {
-            if check_job_token_access(&st, &user, &job).await.is_ok() {
-                filtered.push(job);
-            }
-        }
-        jobs = filtered;
-    }
     Ok(ApiJson(jobs))
 }
 

@@ -234,7 +234,12 @@ pub(super) fn build_windows_clipboard_set_script(text: &str) -> String {
         r"$ErrorActionPreference = 'Stop'
 $text = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{b64}'))
 if ($text.Length -eq 0) {{
-    Set-Clipboard -Value $null
+    if ($PSVersionTable.PSVersion.Major -ge 7) {{
+        Set-Clipboard -Value ''
+    }} else {{
+        Add-Type -AssemblyName System.Windows.Forms
+        [System.Windows.Forms.Clipboard]::Clear()
+    }}
 }} else {{
     Set-Clipboard -Value $text
 }}
@@ -324,6 +329,33 @@ mod tests {
         assert_eq!(
             paste_chord(OsFamily::Linux),
             vec![keycode::LEFTCTRL, keycode::V]
+        );
+    }
+
+    #[test]
+    fn windows_clipboard_set_script_clears_empty_text_without_ps51_null_crash() {
+        let script = build_windows_clipboard_set_script("");
+        assert!(
+            !script.contains("Set-Clipboard -Value $null"),
+            "PS 5.1 rejects `Set-Clipboard -Value $null`: {script}"
+        );
+        assert!(
+            script.contains("[System.Windows.Forms.Clipboard]::Clear()"),
+            "PS 5.1 empty branch should clear via WinForms Clipboard::Clear(): {script}"
+        );
+        assert!(
+            script.contains("Set-Clipboard -Value ''"),
+            "PS 7+ empty branch should use empty string: {script}"
+        );
+        assert!(
+            script.contains("FromBase64String('')"),
+            "empty text should encode to empty base64: {script}"
+        );
+
+        let non_empty = build_windows_clipboard_set_script("hello");
+        assert!(
+            non_empty.contains("Set-Clipboard -Value $text"),
+            "non-empty branch should still set clipboard value: {non_empty}"
         );
     }
 }

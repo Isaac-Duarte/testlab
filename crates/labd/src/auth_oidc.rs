@@ -34,6 +34,7 @@ use zeroize::Zeroizing;
 use crate::auth::Identity;
 use crate::config::OidcConfig;
 use crate::db;
+use crate::ratelimit::RateLimiter;
 
 /// Discovery metadata cache TTL (24 hours).
 const DISCOVERY_CACHE_TTL: Duration = Duration::from_hours(24);
@@ -41,6 +42,11 @@ const DISCOVERY_CACHE_TTL: Duration = Duration::from_hours(24);
 const OIDC_STATE_TTL: Duration = Duration::from_secs(600);
 /// Maximum concurrent in-flight OIDC login attempts tracked in memory.
 const MAX_OIDC_STATES: usize = 4096;
+/// Maximum HTTP response body accepted from OIDC discovery, JWKS, and token endpoints (1 MiB).
+const MAX_OIDC_HTTP_BODY_BYTES: usize = 1024 * 1024;
+/// Per-IP rate limit burst for `GET /api/auth/oidc/login` (20 login starts / 60s).
+const OIDC_LOGIN_RATE_LIMIT_BURST: u32 = 20;
+const OIDC_LOGIN_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 
 /// Cookie name binding an OIDC `state` parameter to the initiating browser (defeats login CSRF).
 pub const SECURE_OIDC_COOKIE_NAME: &str = "__Host-lab_oidc";
@@ -82,14 +88,32 @@ impl<'c> AsyncHttpClient<'c> for Reqwest13HttpClient {
             for (name, value) in &parts.headers {
                 req_builder = req_builder.header(name, value);
             }
-            let response = req_builder.send().await.map_err(Box::new)?;
+            let mut response = req_builder.send().await.map_err(Box::new)?;
             let mut resp_builder = axum::http::Response::builder()
                 .status(response.status())
                 .version(response.version());
             for (name, value) in response.headers() {
                 resp_builder = resp_builder.header(name, value);
             }
-            let bytes = response.bytes().await.map_err(Box::new)?.to_vec();
+            if let Some(len) = response.content_length()
+                && len > MAX_OIDC_HTTP_BODY_BYTES as u64
+            {
+                return Err(HttpClientError::Other(format!(
+                    "OIDC HTTP response body exceeds {MAX_OIDC_HTTP_BODY_BYTES}-byte limit"
+                )));
+            }
+            let initial_cap = response
+                .content_length()
+                .map_or(0, |l| (l as usize).min(MAX_OIDC_HTTP_BODY_BYTES));
+            let mut bytes = Vec::with_capacity(initial_cap);
+            while let Some(chunk) = response.chunk().await.map_err(Box::new)? {
+                if bytes.len().saturating_add(chunk.len()) > MAX_OIDC_HTTP_BODY_BYTES {
+                    return Err(HttpClientError::Other(format!(
+                        "OIDC HTTP response body exceeds {MAX_OIDC_HTTP_BODY_BYTES}-byte limit"
+                    )));
+                }
+                bytes.extend_from_slice(&chunk);
+            }
             resp_builder.body(bytes).map_err(HttpClientError::Http)
         })
     }
@@ -133,6 +157,7 @@ pub struct OidcAuth {
     metadata: RwLock<Option<CachedMetadata>>,
     discover_lock: tokio::sync::Mutex<()>,
     pending: Mutex<HashMap<String, PendingOidcLogin>>,
+    login_rate_limiter: RateLimiter,
 }
 
 impl OidcAuth {
@@ -193,7 +218,16 @@ impl OidcAuth {
             metadata: RwLock::new(None),
             discover_lock: tokio::sync::Mutex::new(()),
             pending: Mutex::new(HashMap::new()),
+            login_rate_limiter: RateLimiter::new(
+                OIDC_LOGIN_RATE_LIMIT_BURST,
+                OIDC_LOGIN_RATE_LIMIT_WINDOW,
+            ),
         })
+    }
+
+    /// Enforce per-client-IP rate limiting on `GET /api/auth/oidc/login`.
+    pub fn check_login_rate_limit(&self, client_ip: &str) -> Result<(), u64> {
+        self.login_rate_limiter.check(client_ip)
     }
 
     /// Human-readable OIDC provider display label (e.g. `"Authentik"`, `"Okta"`).
@@ -318,32 +352,40 @@ impl OidcAuth {
         let (auth_url, csrf_state, nonce) = req.url();
         let (binding_raw, binding_hash) = db::generate_random_secret_and_hash();
 
-        let now = Instant::now();
-        {
-            let mut map = crate::lock_unpoison(&self.pending);
-            map.retain(|_, p| p.expires_at > now);
-            if map.len() >= MAX_OIDC_STATES
-                && let Some(oldest) = map
-                    .iter()
-                    .min_by_key(|(_, p)| p.expires_at)
-                    .map(|(k, _)| k.clone())
-            {
-                map.remove(&oldest);
-            }
-            map.insert(
-                csrf_state.secret().clone(),
-                PendingOidcLogin {
-                    pkce_verifier,
-                    nonce,
-                    binding_hash,
-                    expires_at: now + OIDC_STATE_TTL,
-                },
-            );
-        }
+        self.insert_pending_state(
+            csrf_state.secret().clone(),
+            PendingOidcLogin {
+                pkce_verifier,
+                nonce,
+                binding_hash,
+                expires_at: Instant::now() + OIDC_STATE_TTL,
+            },
+            Instant::now(),
+        )?;
 
         let set_cookie =
             self.build_binding_cookie(&binding_raw, OIDC_STATE_TTL.as_secs() as i64)?;
         Ok((auth_url.to_string(), set_cookie))
+    }
+
+    /// Record an in-flight OIDC state, pruning expired entries first and rejecting new logins
+    /// when full so unauthenticated floods cannot evict legitimate in-flight states.
+    fn insert_pending_state(
+        &self,
+        state: String,
+        entry: PendingOidcLogin,
+        now: Instant,
+    ) -> LabResult<()> {
+        let mut map = crate::lock_unpoison(&self.pending);
+        map.retain(|_, p| p.expires_at > now);
+        if map.len() >= MAX_OIDC_STATES {
+            return Err(LabError::backend(
+                "Too many pending OIDC sign-in sessions; try again shortly",
+                Some("Wait a moment and retry signing in with SSO."),
+            ));
+        }
+        map.insert(state, entry);
+        Ok(())
     }
 
     /// Complete the OIDC callback: validate `state` + browser cookie, exchange `code` + PKCE
@@ -534,5 +576,141 @@ impl OidcAuth {
             return true;
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct AbortOnDrop(tokio::task::JoinHandle<()>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+
+    fn test_oidc_auth() -> OidcAuth {
+        let cfg = OidcConfig {
+            issuer_url: "https://idp.example.com".into(),
+            client_id: "testlab".into(),
+            client_secret: Some("secret".into()),
+            redirect_url: Some("https://lab.example.com/api/auth/oidc/callback".into()),
+            ..OidcConfig::default()
+        };
+        OidcAuth::new(&cfg, Some("https://lab.example.com"), false).unwrap()
+    }
+
+    fn dummy_pending(expires_at: Instant) -> PendingOidcLogin {
+        let (_, pkce_verifier) = PkceCodeChallenge::new_random_sha256();
+        PendingOidcLogin {
+            pkce_verifier,
+            nonce: Nonce::new_random(),
+            binding_hash: "hash".into(),
+            expires_at,
+        }
+    }
+
+    #[test]
+    fn insert_pending_state_prunes_expired_first_and_never_evicts_fresh_entries() {
+        let auth = test_oidc_auth();
+        let now = Instant::now();
+        let fresh_expiry = now + OIDC_STATE_TTL;
+
+        // Fill table to capacity with fresh entries.
+        for i in 0..MAX_OIDC_STATES {
+            auth.insert_pending_state(format!("fresh-{i}"), dummy_pending(fresh_expiry), now)
+                .unwrap();
+        }
+
+        // Next insert must be rejected rather than evicting any fresh entry.
+        let err = auth
+            .insert_pending_state("overflow".into(), dummy_pending(fresh_expiry), now)
+            .unwrap_err();
+        assert!(matches!(err, LabError::Backend { .. }), "{err:?}");
+        {
+            let map = crate::lock_unpoison(&auth.pending);
+            assert_eq!(map.len(), MAX_OIDC_STATES);
+            assert!(map.contains_key("fresh-0"));
+            assert!(!map.contains_key("overflow"));
+        }
+
+        // Replace one entry with an already-expired timestamp; inserting must prune it first
+        // and admit the new entry while keeping all other fresh entries intact.
+        {
+            let mut map = crate::lock_unpoison(&auth.pending);
+            map.insert("fresh-0".into(), dummy_pending(now));
+        }
+        auth.insert_pending_state("after-prune".into(), dummy_pending(fresh_expiry), now)
+            .unwrap();
+        let map = crate::lock_unpoison(&auth.pending);
+        assert_eq!(map.len(), MAX_OIDC_STATES);
+        assert!(!map.contains_key("fresh-0"));
+        assert!(map.contains_key("fresh-1"));
+        assert!(map.contains_key("after-prune"));
+    }
+
+    #[test]
+    fn login_rate_limiter_throttles_burst_per_ip() {
+        let auth = test_oidc_auth();
+        for _ in 0..OIDC_LOGIN_RATE_LIMIT_BURST {
+            assert!(auth.check_login_rate_limit("203.0.113.10").is_ok());
+        }
+        assert!(auth.check_login_rate_limit("203.0.113.10").is_err());
+        // Different client IP stays unaffected.
+        assert!(auth.check_login_rate_limit("203.0.113.11").is_ok());
+    }
+
+    #[tokio::test]
+    async fn oidc_http_client_caps_oversized_response_bodies() {
+        use axum::Router;
+        use axum::body::Body;
+        use axum::routing::get;
+        use futures_util::stream;
+
+        let app = Router::new()
+            .route("/ok", get(|| async { "small-oidc-body" }))
+            .route(
+                "/too-big-cl",
+                get(|| async { vec![b'a'; MAX_OIDC_HTTP_BODY_BYTES + 1] }),
+            )
+            .route(
+                "/too-big-chunked",
+                get(|| async {
+                    let chunk_size = 64 * 1024;
+                    let chunks = (MAX_OIDC_HTTP_BODY_BYTES / chunk_size) + 2;
+                    let s = stream::iter(
+                        (0..chunks).map(move |_| Ok::<_, std::io::Error>(vec![b'b'; chunk_size])),
+                    );
+                    Body::from_stream(s)
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = AbortOnDrop(tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        }));
+
+        let client = Reqwest13HttpClient::new().unwrap();
+
+        let ok_req = axum::http::Request::builder()
+            .uri(format!("http://{addr}/ok"))
+            .body(Vec::new())
+            .unwrap();
+        let ok_resp = client.call(ok_req).await.unwrap();
+        assert_eq!(ok_resp.body(), b"small-oidc-body");
+
+        for path in ["/too-big-cl", "/too-big-chunked"] {
+            let req = axum::http::Request::builder()
+                .uri(format!("http://{addr}{path}"))
+                .body(Vec::new())
+                .unwrap();
+            let err = client.call(req).await.unwrap_err();
+            assert!(
+                matches!(err, HttpClientError::Other(ref msg) if msg.contains("exceeds")),
+                "expected size-cap error for {path}, got {err:?}"
+            );
+        }
     }
 }

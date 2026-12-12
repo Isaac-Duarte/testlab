@@ -266,7 +266,16 @@ pub(crate) fn diff_rgb8_frames(
     h2: u32,
     rgb2: &[u8],
 ) -> RgbDiff {
-    if w1 != w2 || h1 != h2 || rgb1.len() != rgb2.len() || w2 == 0 || h2 == 0 {
+    let expected_len = (w1 as usize)
+        .checked_mul(h1 as usize)
+        .and_then(|n| n.checked_mul(3));
+    if w1 != w2
+        || h1 != h2
+        || rgb1.len() != rgb2.len()
+        || w2 == 0
+        || h2 == 0
+        || expected_len.is_none_or(|n| rgb1.len() < n)
+    {
         return RgbDiff {
             changed_ratio: 1.0,
             changed_bbox: (w2 > 0 && h2 > 0).then_some(CropRegion {
@@ -326,7 +335,10 @@ async fn wait_screen_change(
     let poll = Duration::from_millis(u64::from(poll_ms));
 
     let base_png = provider.screenshot(backend_ref).await?;
-    let (bw, bh, base_rgb) = decode_png_to_rgb8(&base_png)?;
+    let (bw, bh, base_rgb) = tokio::task::spawn_blocking(move || decode_png_to_rgb8(&base_png))
+        .await
+        .map_err(crate::error::internal)??;
+    let base_rgb = std::sync::Arc::new(base_rgb);
     let mut last_diff = RgbDiff {
         changed_ratio: 0.0,
         changed_bbox: None,
@@ -354,8 +366,13 @@ async fn wait_screen_change(
         tokio::time::sleep(poll.min(deadline.saturating_duration_since(now))).await;
 
         let cur_png = provider.screenshot(backend_ref).await?;
-        let (cw, ch, cur_rgb) = decode_png_to_rgb8(&cur_png)?;
-        last_diff = diff_rgb8_frames(bw, bh, &base_rgb, cw, ch, &cur_rgb);
+        let base_ref = base_rgb.clone();
+        last_diff = tokio::task::spawn_blocking(move || -> LabResult<RgbDiff> {
+            let (cw, ch, cur_rgb) = decode_png_to_rgb8(&cur_png)?;
+            Ok(diff_rgb8_frames(bw, bh, &base_ref, cw, ch, &cur_rgb))
+        })
+        .await
+        .map_err(crate::error::internal)??;
         if last_diff.changed_ratio >= threshold {
             let elapsed_ms = started.elapsed().as_millis() as u64;
             return Ok(GuestWaitForResponse {
@@ -426,7 +443,11 @@ async fn wait_screen_settle(
     let deadline = started + cap;
 
     let initial_png = provider.screenshot(backend_ref).await?;
-    let (iw, ih, initial_rgb) = decode_png_to_rgb8(&initial_png)?;
+    let (iw, ih, initial_rgb) =
+        tokio::task::spawn_blocking(move || decode_png_to_rgb8(&initial_png))
+            .await
+            .map_err(crate::error::internal)??;
+    let initial_rgb = std::sync::Arc::new(initial_rgb);
     if !grace.is_zero() {
         let now = tokio::time::Instant::now();
         if now < deadline {
@@ -439,14 +460,35 @@ async fn wait_screen_settle(
 
     loop {
         let cur_png = provider.screenshot(backend_ref).await?;
-        let cur = decode_png_to_rgb8(&cur_png)?;
-        let step_diff = diff_rgb8_frames(prev.0, prev.1, &prev.2, cur.0, cur.1, &cur.2);
+        let prev_for_diff = (prev.0, prev.1, prev.2.clone());
+        let (cur_w, cur_h, cur_rgb, step_diff) = tokio::task::spawn_blocking(
+            move || -> LabResult<(u32, u32, std::sync::Arc<Vec<u8>>, RgbDiff)> {
+                let (cw, ch, crgb) = decode_png_to_rgb8(&cur_png)?;
+                let diff = diff_rgb8_frames(
+                    prev_for_diff.0,
+                    prev_for_diff.1,
+                    &prev_for_diff.2,
+                    cw,
+                    ch,
+                    &crgb,
+                );
+                Ok((cw, ch, std::sync::Arc::new(crgb), diff))
+            },
+        )
+        .await
+        .map_err(crate::error::internal)??;
         let now = tokio::time::Instant::now();
 
         if step_diff.changed_ratio <= threshold {
             let since = *stable_since.get_or_insert(now);
             if now.saturating_duration_since(since) >= stable_target {
-                let total_diff = diff_rgb8_frames(iw, ih, &initial_rgb, cur.0, cur.1, &cur.2);
+                let init_ref = initial_rgb.clone();
+                let cur_ref = cur_rgb.clone();
+                let total_diff = tokio::task::spawn_blocking(move || {
+                    diff_rgb8_frames(iw, ih, &init_ref, cur_w, cur_h, &cur_ref)
+                })
+                .await
+                .map_err(crate::error::internal)?;
                 let elapsed_ms = started.elapsed().as_millis() as u64;
                 return Ok(GuestWaitForResponse {
                     matched: true,
@@ -465,7 +507,13 @@ async fn wait_screen_settle(
         }
 
         if now >= deadline {
-            let total_diff = diff_rgb8_frames(iw, ih, &initial_rgb, cur.0, cur.1, &cur.2);
+            let init_ref = initial_rgb.clone();
+            let cur_ref = cur_rgb.clone();
+            let total_diff = tokio::task::spawn_blocking(move || {
+                diff_rgb8_frames(iw, ih, &init_ref, cur_w, cur_h, &cur_ref)
+            })
+            .await
+            .map_err(crate::error::internal)?;
             let elapsed_ms = started.elapsed().as_millis() as u64;
             return Ok(GuestWaitForResponse {
                 matched: false,
@@ -483,7 +531,7 @@ async fn wait_screen_settle(
             });
         }
 
-        prev = cur;
+        prev = (cur_w, cur_h, cur_rgb);
         tokio::time::sleep(poll.min(deadline.saturating_duration_since(now))).await;
     }
 }
@@ -514,7 +562,10 @@ fn find_matching_element<'a>(
     None
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal polling helper forwarding validated wait_for parameters"
+)]
 async fn wait_ui_element(
     st: &AppState,
     m: &Machine,

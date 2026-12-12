@@ -74,7 +74,8 @@ pub async fn resize_machine(
     }
     check_minimum(&m.os_variant, &target)?;
 
-    let provider = node_for_machine(st, &m).await?.provider();
+    let node = node_for_machine(st, &m).await?;
+    let provider = node.provider();
     let disk_grew = target.disk_gib > m.resources.disk_gib;
     let restart = match m.state {
         MachineState::Stopped => false,
@@ -104,6 +105,7 @@ pub async fn resize_machine(
     };
 
     if disk_grew || restart {
+        let _placement = st.scheduler_lock.lock().await;
         let owner = db::get_user(&st.db, m.owner_id)
             .await?
             .ok_or_else(|| LabError::not_found("The machine's owner"))?;
@@ -118,7 +120,6 @@ pub async fn resize_machine(
         if restart {
             check_running_quota(&owner, user, &owned, Some(m.id), &target)?;
             if target.memory_mib > m.resources.memory_mib {
-                let node = node_for_machine(st, &m).await?;
                 scheduler::admit_node(
                     st,
                     &node,
@@ -258,9 +259,28 @@ async fn run_resize(
     db::update_machine_resources(&st.db, m.id, &target, needs_expand).await?;
     emit_machine(&st, m.id).await?;
 
-    // Step 2: start the VM back up, reapply network conditions, and wait for the guest agent.
+    // Step 2: re-admit under scheduler_lock, start the VM back up, reapply network conditions,
+    // and wait for the guest agent. Both remote worker heartbeats (`running_vms` / `mem_avail`)
+    // and local probes may still reflect the pre-stop snapshot right after Step 0, so re-verify
+    // the positive RAM delta in-place (`add_slots = 0`) while holding `scheduler_lock` around
+    // the transition to `Starting`.
     ctx.step(2, None).await?;
-    set_state(&st, m.id, MachineState::Starting, None).await?;
+    {
+        let _placement = st.scheduler_lock.lock().await;
+        if target.memory_mib > m.resources.memory_mib {
+            let node = node_for_machine(&st, &m).await?;
+            scheduler::admit_node(
+                &st,
+                &node,
+                target.memory_mib - m.resources.memory_mib,
+                0,
+                0,
+                Some(m.id),
+            )
+            .await?;
+        }
+        set_state(&st, m.id, MachineState::Starting, None).await?;
+    }
     if let Err(e) = provider.start(&m.backend_ref).await {
         let _ = refresh_state(&st, &provider, &m, MachineState::Stopped).await;
         return Err(e);
@@ -278,6 +298,7 @@ async fn run_resize(
             took.as_secs()
         ))
         .await?;
+        crate::packs::health::after_boot(&st, &provider, m.id).await;
     }
 
     // Step 3 (when disk grew or expansion was pending): expand guest partition & filesystem.

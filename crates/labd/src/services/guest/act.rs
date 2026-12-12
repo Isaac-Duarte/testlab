@@ -33,6 +33,42 @@ const MAX_STEP_KEYS: usize = 64;
 /// Maximum scroll ticks per axis in `GuestActStep::Scroll`.
 const MAX_SCROLL_DELTA: i32 = 20;
 
+/// Return `true` if any step in `steps` references an accessibility-tree `target_ref`.
+fn steps_use_target_ref(steps: &[GuestActStep]) -> bool {
+    steps.iter().any(|s| match s {
+        GuestActStep::Click { target_ref, .. }
+        | GuestActStep::DoubleClick { target_ref, .. }
+        | GuestActStep::TripleClick { target_ref, .. }
+        | GuestActStep::RightClick { target_ref, .. }
+        | GuestActStep::MiddleClick { target_ref, .. }
+        | GuestActStep::Move { target_ref, .. }
+        | GuestActStep::MouseDown { target_ref, .. }
+        | GuestActStep::MouseUp { target_ref, .. }
+        | GuestActStep::Scroll { target_ref, .. } => target_ref.is_some(),
+        GuestActStep::Drag { .. }
+        | GuestActStep::Key { .. }
+        | GuestActStep::HoldKey { .. }
+        | GuestActStep::Type { .. }
+        | GuestActStep::Sleep { .. } => false,
+    })
+}
+
+/// Extract actual `(width, height)` from a lossless WebP (`RIFF`/`WEBP`/`VP8L`) bitstream header.
+fn parse_vp8l_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 25
+        || &bytes[0..4] != b"RIFF"
+        || &bytes[8..12] != b"WEBP"
+        || &bytes[12..16] != b"VP8L"
+        || bytes[20] != 0x2f
+    {
+        return None;
+    }
+    let bits = u32::from_le_bytes([bytes[21], bytes[22], bytes[23], bytes[24]]);
+    let w = (bits & 0x3fff) + 1;
+    let h = ((bits >> 14) & 0x3fff) + 1;
+    Some((w, h))
+}
+
 /// Execute a sequential batch of guest input steps on the worker node with optional visual-settle
 /// gating and post-action screenshot encoding.
 pub(crate) async fn act(
@@ -47,9 +83,16 @@ pub(crate) async fn act(
     require_hitl_unpaused(st, m.id).await?;
     let provider = node_for_machine(st, &m).await?.provider();
 
-    let geom = resolve_display_geometry(st, &m, provider.as_ref())
-        .await
-        .ok();
+    let uses_target_ref = steps_use_target_ref(&req.steps);
+    let geom = if uses_target_ref {
+        // `target_ref` resolves in authoritative physical framebuffer pixels; require display
+        // geometry so coordinates are never scaled against a mismatched caller `screen_width`.
+        Some(resolve_display_geometry(st, &m, provider.as_ref()).await?)
+    } else {
+        resolve_display_geometry(st, &m, provider.as_ref())
+            .await
+            .ok()
+    };
 
     let resolved_steps = resolve_act_steps(
         &req.steps,
@@ -60,6 +103,7 @@ pub(crate) async fn act(
     )?;
 
     let (eff_w, eff_h) = match (geom, req.screen_width, req.screen_height) {
+        (Some(g), _, _) if uses_target_ref => (Some(g.width), Some(g.height)),
         (Some(g), Some(sw), Some(sh)) if sw <= g.width && sh <= g.height => {
             (Some(g.width), Some(g.height))
         }
@@ -120,16 +164,21 @@ pub(crate) async fn act(
         })?;
         let target_format = req.format.unwrap_or_default();
         if raw_bytes.starts_with(lab_core::png::PNG_MAGIC) {
-            let processed = process_screenshot_with_options(
-                &raw_bytes,
-                ScreenshotOptions {
-                    crop: None,
-                    grid: false,
-                    max_long_edge: req.max_long_edge,
-                    format: target_format,
-                    geometry: geom,
-                },
-            )?;
+            let max_long_edge = req.max_long_edge;
+            let processed = tokio::task::spawn_blocking(move || {
+                process_screenshot_with_options(
+                    &raw_bytes,
+                    ScreenshotOptions {
+                        crop: None,
+                        grid: false,
+                        max_long_edge,
+                        format: target_format,
+                        geometry: geom,
+                    },
+                )
+            })
+            .await
+            .map_err(crate::error::internal)??;
             if processed.full_width > 0 && processed.full_height > 0 {
                 st.display_geometry_cache.put(
                     m.id,
@@ -143,11 +192,14 @@ pub(crate) async fn act(
             resp.screenshot_meta = Some(processed.meta());
             resp.screenshot_base64 = Some(B64.encode(&processed.bytes));
         } else if resp.screenshot_meta.is_none() {
-            // Worker already returned non-PNG encoded bytes (e.g. WebP); keep as-is with default meta.
+            // Worker already returned non-PNG encoded bytes (e.g. WebP); read actual header
+            // dimensions when available instead of fabricating unscaled geometry dimensions.
             if let Some(g) = geom {
+                let (actual_w, actual_h) =
+                    parse_vp8l_dimensions(&raw_bytes).unwrap_or((g.width, g.height));
                 resp.screenshot_meta = Some(lab_core::ScreenshotMeta {
-                    width: g.width,
-                    height: g.height,
+                    width: actual_w,
+                    height: actual_h,
                     full_width: g.width,
                     full_height: g.height,
                     logical_width: g.logical_width,

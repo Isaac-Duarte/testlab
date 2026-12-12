@@ -180,7 +180,13 @@ pub(crate) async fn capture_screenshot(
         opts.geometry = st.display_geometry_cache.get(m.id);
     }
 
-    let processed = match crate::screenshot::process_screenshot_with_options(&raw_png, opts) {
+    let processed_res = tokio::task::spawn_blocking(move || {
+        crate::screenshot::process_screenshot_with_options(&raw_png, opts)
+    })
+    .await
+    .map_err(crate::error::internal)?;
+
+    let processed = match processed_res {
         Ok(p) => p,
         Err(err) => {
             emit_trajectory(

@@ -107,10 +107,15 @@ impl UiEpochStore {
     }
 
     /// Invalidate all refs for `machine_id` (e.g. on stop, revert, reboot, or HITL resume) by
-    /// advancing the monotonic epoch and clearing cached refs.
+    /// advancing the monotonic epoch and clearing cached refs when tracked.
+    ///
+    /// Does not insert an entry for machines that have never recorded a UI tree snapshot, so
+    /// stopping/deleting non-CUA machines cannot evict active CUA agents from the bounded LRU.
     pub fn invalidate(&self, machine_id: Uuid) -> u64 {
         let mut inner = crate::lock_unpoison(&self.inner);
-        let entry = inner.entries.entry(machine_id).or_default();
+        let Some(entry) = inner.entries.get_mut(&machine_id) else {
+            return 0;
+        };
         entry.epoch = entry.epoch.saturating_add(1);
         entry.refs.clear();
         let epoch = entry.epoch;
@@ -275,5 +280,13 @@ mod tests {
         assert_eq!(epoch3, 3);
         assert_eq!(store.current_epoch(mid), 3);
         assert!(store.resolve(mid, Some(epoch2), "e1").is_err());
+
+        // Invalidating > MAX_TRACKED_MACHINES unrelated non-CUA machines must not evict `mid`.
+        let refs_active = assign_refs(&mut tree);
+        let active_epoch = store.record_snapshot(mid, refs_active);
+        for _ in 0..300 {
+            assert_eq!(store.invalidate(Uuid::new_v4()), 0);
+        }
+        assert!(store.resolve(mid, Some(active_epoch), "e1").is_ok());
     }
 }

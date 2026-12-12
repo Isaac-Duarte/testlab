@@ -128,10 +128,14 @@ pub(crate) async fn submit_create(
         && !r.image.baked_packs.is_empty()
     {
         for baked in &r.image.baked_packs {
-            if crate::packs::store::get_pack(&st.db, baked.pack_id)
-                .await?
-                .is_none()
-            {
+            let exists = match crate::packs::store::get_pack(&st.db, baked.pack_id).await {
+                Ok(p) => p.is_some(),
+                Err(e) => {
+                    let _ = db::delete_machine(&st.db, id).await;
+                    return Err(e);
+                }
+            };
+            if !exists {
                 continue;
             }
             let summary = if baked.ready_for_clones {
@@ -145,7 +149,7 @@ pub(crate) async fn submit_create(
                     r.image.name
                 )
             };
-            crate::packs::store::upsert_machine_pack(
+            if let Err(e) = crate::packs::store::upsert_machine_pack(
                 &st.db,
                 &crate::packs::store::UpsertMachinePack {
                     machine_id: id,
@@ -162,7 +166,11 @@ pub(crate) async fn submit_create(
                     checked_at: None,
                 },
             )
-            .await?;
+            .await
+            {
+                let _ = db::delete_machine(&st.db, id).await;
+                return Err(e);
+            }
         }
     }
     let spec = CreateSpec {
@@ -266,6 +274,7 @@ async fn run_create(
         .nodes
         .get(&node_id)
         .and_then(|n| n.v2_session().map(|s| (n.kind, s)));
+    let mut actual_backend_ref = spec.backend_name.clone();
     let result = async {
         ctx.step(0, Some(0.05)).await?;
         let p = if remote_session.is_some() {
@@ -304,6 +313,7 @@ async fn run_create(
         if backend_ref != spec.backend_name {
             db::set_machine_backend_ref(&st.db, id, &backend_ref).await?;
         }
+        actual_backend_ref.clone_from(&backend_ref);
         ctx.step(1, None).await?;
         provider.start(&backend_ref).await?;
         let mut done = "Machine created and started".to_owned();
@@ -452,7 +462,7 @@ async fn run_create(
         let _ = db::set_machine_setup_incomplete(&st.db, id, true).await;
         let _ = set_state(&st, id, MachineState::Error, None).await;
         if let Some(p) = &prepared
-            && provider.state(&spec.backend_name).await.is_err()
+            && provider.state(&actual_backend_ref).await.is_err()
         {
             st.images.release(p.guest.as_ref()).await;
         }
@@ -718,13 +728,31 @@ pub(crate) async fn run_delete(
     m: Machine,
     provider: Arc<dyn Provider>,
 ) -> LabResult<()> {
+    run_delete_maybe_provider(st, ctx, m, Some(provider)).await
+}
+
+pub(super) async fn run_delete_maybe_provider(
+    st: AppState,
+    ctx: JobCtx,
+    m: Machine,
+    provider: Option<Arc<dyn Provider>>,
+) -> LabResult<()> {
     set_state(&st, m.id, MachineState::Deleting, None).await?;
     ctx.update(format!("Deleting {} and its disks", m.name), Some(0.2))
         .await?;
     let r = if m.state == MachineState::Archived {
-        crate::services::archive::discard_archive(&st, &provider, &m).await
+        if let Some(ref p) = provider {
+            crate::services::archive::discard_archive(&st, p, &m).await
+        } else {
+            discard_archive_offline(&st, &m).await
+        }
+    } else if let Some(ref p) = provider {
+        p.delete(&m.backend_ref).await
     } else {
-        provider.delete(&m.backend_ref).await
+        Err(LabError::backend(
+            format!("Compute node '{}' is offline", m.node_id),
+            Some("Wait for the compute node to reconnect and try again."),
+        ))
     };
     match r {
         Ok(()) | Err(LabError::NotFound { .. }) => {}
@@ -735,7 +763,11 @@ pub(crate) async fn run_delete(
             return Err(e);
         }
         Err(e) => {
-            let _ = refresh_state(&st, &provider, &m, MachineState::Error).await;
+            if let Some(ref p) = provider {
+                let _ = refresh_state(&st, p, &m, MachineState::Error).await;
+            } else {
+                let _ = set_state(&st, m.id, MachineState::Error, None).await;
+            }
             return Err(e);
         }
     }
@@ -751,4 +783,37 @@ pub(crate) async fn run_delete(
     st.images.release(guest.as_ref()).await;
     st.events.send_machine_deleted(&m);
     ctx.update(format!("Deleted {}", m.name), Some(1.0)).await
+}
+
+/// Clean up an archived machine's central artifact blob and local archive directory when its
+/// original compute node is offline or decommissioned (best-effort skipping host TPM cleanup).
+async fn discard_archive_offline(st: &AppState, m: &Machine) -> LabResult<()> {
+    let Some(a) = &m.archive else { return Ok(()) };
+    tracing::warn!(
+        machine = %m.name,
+        node_id = %m.node_id,
+        "original compute node is offline while deleting archived machine; skipping host TPM cleanup"
+    );
+    let dir = std::path::PathBuf::from(&a.path);
+    if let Ok(bytes) = tokio::fs::read(dir.join("manifest.json")).await
+        && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes)
+        && let Some(key) = val.get("archive_object_key").and_then(|v| v.as_str())
+        && let Err(e) = st.artifacts.delete(key).await
+    {
+        tracing::warn!(machine = %m.name, key, error = %e, "couldn't delete discarded archive object");
+    }
+    let root = st.storage.path(lab_core::StorageKind::Archive);
+    let (Ok(r), Ok(d)) = (
+        tokio::fs::canonicalize(root).await,
+        tokio::fs::canonicalize(&dir).await,
+    ) else {
+        return Ok(());
+    };
+    if d == r || !d.starts_with(&r) {
+        tracing::warn!(dir = %dir.display(), "not removing a folder outside the archive");
+        return Ok(());
+    }
+    tokio::fs::remove_dir_all(&d)
+        .await
+        .map_err(|e| LabError::backend(format!("can't remove {}: {e}", d.display()), None))
 }

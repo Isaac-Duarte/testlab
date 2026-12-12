@@ -86,11 +86,13 @@ pub(super) fn draw_coordinate_grid(
     }
 
     // Draw left-edge Y coordinate labels at every 100px major horizontal line.
+    let first_major_x_local = align_up(origin_x, MAJOR_GRID_STEP).saturating_sub(origin_x);
     let mut gy = align_up(origin_y, MAJOR_GRID_STEP);
     while gy < end_y {
         let ly = gy - origin_y;
-        // Skip y=0 top-left collision with the X=0 label pill when uncropped.
-        if ly >= 14 || origin_x > 0 {
+        // Skip any top-left Y pill that would overlap the first top-edge X pill (e.g. uncropped
+        // (0,0) or cropped (100,100) where a major X label sits at local x < 36).
+        if ly >= 14 || first_major_x_local >= 36 {
             let label = gy.to_string();
             draw_label_pill(rgb, width, height, 2, ly.saturating_add(2), &label);
         }

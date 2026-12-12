@@ -10,7 +10,7 @@ use tokio_util::task::TaskTracker;
 
 /// Maximum concurrent in-flight HTTP requests before shedding load with `503`.
 pub const MAX_HTTP_IN_FLIGHT: usize = 256;
-/// Maximum concurrent `/api/events` SSE connections before returning `503`.
+/// Maximum concurrent `/api/events` and `POST /mcp` SSE connections before returning `503`.
 pub const MAX_SSE_STREAMS: usize = 32;
 /// Maximum concurrent `/api/console/ws` Guacamole WebSocket tunnels before returning `503`.
 pub const MAX_CONSOLE_WS: usize = 16;
@@ -96,7 +96,7 @@ pub struct Inner {
     pub node_join_failures: crate::ratelimit::RateLimiter,
     /// Global in-flight HTTP request concurrency cap.
     pub http_concurrency: Arc<Semaphore>,
-    /// Active `/api/events` SSE stream concurrency cap.
+    /// Active `/api/events` and `POST /mcp` SSE stream concurrency cap.
     pub sse_concurrency: Arc<Semaphore>,
     /// Active `/api/console/ws` Guacamole tunnel concurrency cap.
     pub ws_concurrency: Arc<Semaphore>,

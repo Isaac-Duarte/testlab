@@ -1,7 +1,9 @@
 //! PostgreSQL `hitl_approvals` operations: `request_human`, `get_approval`, `list_approvals`,
 //! `takeover`, and `resume`.
 
-use lab_core::{HitlApproval, HitlRequest, HitlStatus, LabError, LabResult};
+use lab_core::{
+    HitlApproval, HitlRequest, HitlStatus, LabError, LabResult, MachineState, OsFamily,
+};
 use sqlx::FromRow;
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -9,7 +11,7 @@ use uuid::Uuid;
 use super::{HitlMachineState, HitlResumeRequest};
 use crate::auth::CurrentUser;
 use crate::db::{self, Db, DbExt};
-use crate::services::machines::{audit, emit_machine, load_usable, load_visible};
+use crate::services::machines::{audit, emit_machine, load_usable, load_visible, node_for_machine};
 use crate::services::trajectory::{NewTrajectoryEvent, actor_label, append_event};
 use crate::state::AppState;
 
@@ -176,22 +178,27 @@ pub async fn request_human(
     let id = Uuid::new_v4();
     let created_at = db::now();
     let requested_by = actor_label(user);
-    sqlx::query(
-        "INSERT INTO hitl_approvals
-            (id, machine_id, status, reason, action_summary, requested_by, created_at)
-         VALUES ($1, $2, 'pending', $3, $4, $5, $6)",
-    )
-    .bind(id)
-    .bind(m.id)
-    .bind(reason)
-    .bind(action_summary)
-    .bind(&requested_by)
-    .bind(created_at)
-    .execute(&st.db)
-    .await
-    .db()?;
+    {
+        let lock = st.hitl.machine_lock(m.id);
+        let _guard = lock.lock().await;
+        st.hitl.ensure_warmed(&st.db).await?;
+        sqlx::query(
+            "INSERT INTO hitl_approvals
+                (id, machine_id, status, reason, action_summary, requested_by, created_at)
+             VALUES ($1, $2, 'pending', $3, $4, $5, $6)",
+        )
+        .bind(id)
+        .bind(m.id)
+        .bind(reason)
+        .bind(action_summary)
+        .bind(&requested_by)
+        .bind(created_at)
+        .execute(&st.db)
+        .await
+        .db()?;
 
-    st.hitl.set_approval_paused(m.id, id);
+        st.hitl.set_approval_paused(m.id, id);
+    }
 
     let approval = HitlApproval {
         id,
@@ -270,6 +277,9 @@ pub async fn list_approvals(
     machine_id: Uuid,
 ) -> LabResult<HitlMachineState> {
     let m = load_visible(st, user, machine_id).await?;
+    // Ensure one-shot restart warm-up has run, but NEVER overwrite `paused_by_approval` from this
+    // read-only endpoint (doing so would race concurrent `request_human` / truncate at LIMIT 50).
+    st.hitl.ensure_warmed(&st.db).await?;
     let rows: Vec<HitlRow> = sqlx::query_as(
         "SELECT id, machine_id, status, reason, resolved_by, created_at, resolved_at
          FROM hitl_approvals
@@ -288,11 +298,7 @@ pub async fn list_approvals(
         .map(HitlRow::into_model)
         .collect::<LabResult<_>>()?;
 
-    let active_approval_id = approvals
-        .iter()
-        .find(|a| a.status == HitlStatus::Pending)
-        .map(|a| a.id);
-    st.hitl.sync_pending_approval(m.id, active_approval_id);
+    let active_approval_id = latest_pending_approval_id(&st.db, m.id).await?;
 
     let verifier_locked = st.hitl.is_verifier_locked(m.id);
     let paused = active_approval_id.is_some() || verifier_locked;
@@ -321,20 +327,25 @@ pub async fn takeover(
     // Defense in depth alongside `auth.rs` route scope enforcement (ADR-0006).
     user.require_human_session()?;
     let m = load_usable(st, user, machine_id).await?;
-    let approval = load_approval_row(&st.db, m.id, approval_id).await?;
-    if approval.status != HitlStatus::Pending {
-        return Err(LabError::conflict(
-            format!(
-                "HITL approval {} is already {}",
-                approval.id,
-                status_as_str(approval.status)
-            ),
-            Some("Only pending HITL requests can be taken over."),
-        ));
-    }
-
-    // Ensure the pause lock is present in memory even after a controller restart.
-    st.hitl.set_approval_paused(m.id, approval.id);
+    let approval = {
+        let lock = st.hitl.machine_lock(m.id);
+        let _guard = lock.lock().await;
+        st.hitl.ensure_warmed(&st.db).await?;
+        let approval = load_approval_row(&st.db, m.id, approval_id).await?;
+        if approval.status != HitlStatus::Pending {
+            return Err(LabError::conflict(
+                format!(
+                    "HITL approval {} is already {}",
+                    approval.id,
+                    status_as_str(approval.status)
+                ),
+                Some("Only pending HITL requests can be taken over."),
+            ));
+        }
+        // Ensure the pause lock is present in memory even after a controller restart.
+        st.hitl.set_approval_paused(m.id, approval.id);
+        approval
+    };
 
     if let Err(e) = audit(
         st,
@@ -410,39 +421,65 @@ pub async fn resume(
     };
     let resolved_at = db::now();
 
-    let updated = sqlx::query(
-        "UPDATE hitl_approvals
-         SET status = $1, resolved_by = $2, resolution_note = $3, resolved_at = $4
-         WHERE id = $5 AND machine_id = $6 AND status = 'pending'",
-    )
-    .bind(status_as_str(next_status))
-    .bind(&user.0.login)
-    .bind(note)
-    .bind(resolved_at)
-    .bind(approval_id)
-    .bind(m.id)
-    .execute(&st.db)
-    .await
-    .db()?;
+    let (approval, remaining_pending, resume_gen) = {
+        let lock = st.hitl.machine_lock(m.id);
+        let _guard = lock.lock().await;
+        st.hitl.ensure_warmed(&st.db).await?;
 
-    if updated.rows_affected() == 0 {
-        let existing = load_approval_row(&st.db, m.id, approval_id).await?;
-        return Err(LabError::conflict(
-            format!(
-                "HITL approval {} is already {}",
-                existing.id,
-                status_as_str(existing.status)
-            ),
-            Some("Each HITL approval can only be resolved once."),
-        ));
+        let updated_row: Option<HitlRow> = sqlx::query_as(
+            "UPDATE hitl_approvals
+             SET status = $1, resolved_by = $2, resolution_note = $3, resolved_at = $4
+             WHERE id = $5 AND machine_id = $6 AND status = 'pending'
+             RETURNING id, machine_id, status, reason, resolved_by, created_at, resolved_at",
+        )
+        .bind(status_as_str(next_status))
+        .bind(&user.0.login)
+        .bind(note)
+        .bind(resolved_at)
+        .bind(approval_id)
+        .bind(m.id)
+        .fetch_optional(&st.db)
+        .await
+        .db()?;
+
+        let Some(row) = updated_row else {
+            let existing = load_approval_row(&st.db, m.id, approval_id).await?;
+            return Err(LabError::conflict(
+                format!(
+                    "HITL approval {} is already {}",
+                    existing.id,
+                    status_as_str(existing.status)
+                ),
+                Some("Each HITL approval can only be resolved once."),
+            ));
+        };
+        let approval = row.into_model()?;
+
+        let remaining_pending = latest_pending_approval_id(&st.db, m.id).await?;
+        st.hitl.sync_pending_approval(m.id, remaining_pending);
+        let resume_gen = st.hitl.bump_resume_generation(m.id);
+        st.ui_epochs.invalidate(m.id);
+        (approval, remaining_pending, resume_gen)
+    };
+
+    // On Windows, a human browser takeover uses RDP, which detaches the console desktop session
+    // upon disconnect. Best-effort reattach via `tscon.exe /dest:console` so post-takeover
+    // `guest_ui_tree` works immediately without requiring a separate `guest_unlock` call.
+    if m.os == OsFamily::Windows
+        && m.state == MachineState::Running
+        && remaining_pending.is_none()
+        && let Ok(node) = node_for_machine(st, &m).await
+    {
+        let provider = node.provider();
+        if crate::services::guest::unlock::reattach_windows_console(st, &m, provider.as_ref()).await
+        {
+            tracing::info!(
+                machine = %m.id,
+                approval_id = %approval.id,
+                "reattached Windows console session via tscon after HITL resume"
+            );
+        }
     }
-
-    let remaining_pending = latest_pending_approval_id(&st.db, m.id).await?;
-    st.hitl.sync_pending_approval(m.id, remaining_pending);
-    let resume_gen = st.hitl.bump_resume_generation(m.id);
-    st.ui_epochs.invalidate(m.id);
-
-    let approval = load_approval_row(&st.db, m.id, approval_id).await?;
 
     if let Err(e) = audit(
         st,

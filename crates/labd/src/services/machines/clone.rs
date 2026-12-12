@@ -51,13 +51,15 @@ pub async fn clone_machine(
     let source = load_usable(st, user, id).await?;
     st.jobs.ensure_idle(source.id)?;
     not_while_transient(&source)?;
-    if source.state == MachineState::Hibernated {
+    if source.state == MachineState::Hibernated && !req.warm_checkpoint {
         return Err(LabError::conflict(
             format!(
                 "{} is hibernated and can't be cloned right now",
                 source.name
             ),
-            Some("Resume it or use Force stop to discard its saved state before cloning."),
+            Some(
+                "Resume it, pass warm_checkpoint: true, or use Force stop to discard its saved state before cloning.",
+            ),
         ));
     }
 
@@ -101,11 +103,56 @@ pub async fn clone_machine(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        .or_else(|| {
+            req.from_snapshot
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
         .map(validate_clone_snapshot)
         .transpose()?;
 
+    // Pre-resolve the source node and validate any named snapshot BEFORE acquiring
+    // `st.scheduler_lock` so slow remote WSS `snapshots` RPCs never block cluster placement.
+    let pre_node = node_for_machine(st, &source).await?;
+    if pre_node.is_draining() {
+        return Err(LabError::conflict(
+            format!(
+                "Compute node '{}' is draining and not accepting new clones",
+                pre_node.display_name()
+            ),
+            Some("Undrain the node before cloning machines hosted on it."),
+        ));
+    }
+    if !pre_node.is_schedulable() {
+        return Err(LabError::conflict(
+            format!(
+                "Compute node '{}' is marked unschedulable",
+                pre_node.display_name()
+            ),
+            Some("Enable scheduling on the node before cloning machines hosted on it."),
+        ));
+    }
+    // Fail fast if a named snapshot does not exist on the source machine (outside scheduler_lock).
+    if let Some(ref snap) = snapshot {
+        let snaps = pre_node.provider().snapshots(&source.backend_ref).await?;
+        if !snaps.iter().any(|s| s.name == *snap) {
+            return Err(LabError::not_found(format!(
+                "Snapshot \"{snap}\" on {}",
+                source.name
+            )));
+        }
+    }
+
     // Same-node clone pinning (§5.1): always clone on source.node_id for O(1) CoW/APFS clones.
     let _placement = st.scheduler_lock.lock().await;
+    if db::machine_name_taken(&st.db, user.0.id, &name).await? {
+        return Err(LabError::invalid(
+            format!("You already have a machine called \"{name}\""),
+            Some("Pick a different name."),
+        )
+        .on_field("name"));
+    }
     let node = node_for_machine(st, &source).await?;
     if node.is_draining() {
         return Err(LabError::conflict(
@@ -128,17 +175,6 @@ pub async fn clone_machine(
     let source_node_id = node.id.clone();
     let source_node_name = node.display_name();
     let provider = node.provider();
-
-    // Fail fast if a named snapshot does not exist on the source machine.
-    if let Some(ref snap) = snapshot {
-        let snaps = provider.snapshots(&source.backend_ref).await?;
-        if !snaps.iter().any(|s| s.name == *snap) {
-            return Err(LabError::not_found(format!(
-                "Snapshot \"{snap}\" on {}",
-                source.name
-            )));
-        }
-    }
 
     let start = req.start.unwrap_or(false);
 
@@ -219,15 +255,6 @@ async fn submit_clone(
     notes: String,
     req: &CloneMachineRequest,
 ) -> LabResult<CreateMachineResponse> {
-    if source.state == MachineState::Hibernated {
-        return Err(LabError::conflict(
-            format!(
-                "{} is hibernated and can't be cloned right now",
-                source.name
-            ),
-            Some("Resume it or use Force stop to discard its saved state before cloning."),
-        ));
-    }
     let id = Uuid::new_v4();
     let now = db::now();
     // Forked machines default to `Normal` network condition so forks of offline/isolated VMs
@@ -268,9 +295,20 @@ async fn submit_clone(
         forked_from_snapshot: snapshot.clone(),
     };
     db::insert_machine_on_node(&st.db, &child, source_node_id).await?;
-    crate::packs::store::copy_packs_for_clone(&st.db, source.id, snapshot.as_deref(), id).await?;
+    if let Err(e) =
+        crate::packs::store::copy_packs_for_clone(&st.db, source.id, snapshot.as_deref(), id).await
+    {
+        let _ = db::delete_machine(&st.db, id).await;
+        return Err(e);
+    }
     let mut child = child;
-    child.packs = crate::packs::store::list_machine_pack_summaries(&st.db, id).await?;
+    child.packs = match crate::packs::store::list_machine_pack_summaries(&st.db, id).await {
+        Ok(packs) => packs,
+        Err(e) => {
+            let _ = db::delete_machine(&st.db, id).await;
+            return Err(e);
+        }
+    };
 
     let spec = CloneSpec {
         source_backend_ref: source.backend_ref.clone(),
@@ -321,6 +359,7 @@ async fn submit_clone(
         "source_machine_id": source.id,
         "source_machine_name": source.name,
         "snapshot": snapshot,
+        "warm_checkpoint": req.warm_checkpoint,
         "start": start,
         "expires_at": req.expires_at.map(db::fmt_ts),
     });
@@ -428,4 +467,373 @@ async fn run_clone(
     }
     ctx.update(format!("Cloned and started {}", child.name), Some(1.0))
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use lab_core::{
+        CloneMachineRequest, CloneSpec, ConsoleEndpoint, CreateSpec, DiscoveredMachine, ExecOutput,
+        JobState, LabError, LabResult, Machine, MachineState, OsFamily, Provider, ProviderKind,
+        Resources, Snapshot,
+    };
+    use tokio::sync::Notify;
+    use uuid::Uuid;
+
+    use super::clone_machine;
+    use crate::auth::{AuthMethod, CurrentUser};
+    use crate::capacity::FixedProbe;
+    use crate::config::Config;
+    use crate::db::{self, TestDb};
+    use crate::fake::FakeProvider;
+    use crate::images::FakeImages;
+    use crate::providers::{NodeHandle, NodeRegistry};
+    use crate::secrets::SecretBox;
+    use crate::state::{AppState, Deps};
+    use crate::test_support::{HeaderIdentity, roomy_host};
+
+    /// Test wrapper over [`FakeProvider`] that supports cloning hibernated warm checkpoints
+    /// (matching `lab-libvirt` behavior) and optional `Notify` barriers inside `snapshots()`.
+    struct WarmBarrierProvider {
+        inner: Arc<FakeProvider>,
+        snap_entered: Option<Arc<Notify>>,
+        snap_release: Option<Arc<Notify>>,
+        recorded_specs: std::sync::Mutex<Vec<CloneSpec>>,
+    }
+
+    impl WarmBarrierProvider {
+        fn new(
+            inner: Arc<FakeProvider>,
+            snap_entered: Option<Arc<Notify>>,
+            snap_release: Option<Arc<Notify>>,
+        ) -> Self {
+            Self {
+                inner,
+                snap_entered,
+                snap_release,
+                recorded_specs: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Provider for WarmBarrierProvider {
+        fn kind(&self) -> ProviderKind {
+            self.inner.kind()
+        }
+        async fn list(&self) -> LabResult<Vec<DiscoveredMachine>> {
+            self.inner.list().await
+        }
+        async fn state(&self, r: &str) -> LabResult<MachineState> {
+            self.inner.state(r).await
+        }
+        async fn create(&self, spec: &CreateSpec) -> LabResult<String> {
+            self.inner.create(spec).await
+        }
+        async fn start(&self, r: &str) -> LabResult<()> {
+            self.inner.start(r).await
+        }
+        async fn stop(&self, r: &str, force: bool) -> LabResult<()> {
+            self.inner.stop(r, force).await
+        }
+        async fn hibernate(&self, r: &str) -> LabResult<()> {
+            self.inner.hibernate(r).await
+        }
+        async fn reboot(&self, r: &str) -> LabResult<()> {
+            self.inner.reboot(r).await
+        }
+        async fn delete(&self, r: &str) -> LabResult<()> {
+            self.inner.delete(r).await
+        }
+        async fn snapshots(&self, r: &str) -> LabResult<Vec<Snapshot>> {
+            if let Some(entered) = &self.snap_entered {
+                entered.notify_one();
+            }
+            if let Some(release) = &self.snap_release {
+                release.notified().await;
+            }
+            self.inner.snapshots(r).await
+        }
+        async fn snapshot(&self, r: &str, name: &str, desc: &str) -> LabResult<()> {
+            self.inner.snapshot(r, name, desc).await
+        }
+        async fn revert(&self, r: &str, name: &str) -> LabResult<()> {
+            self.inner.revert(r, name).await
+        }
+        async fn delete_snapshot(&self, r: &str, name: &str) -> LabResult<()> {
+            self.inner.delete_snapshot(r, name).await
+        }
+        async fn consoles(&self, r: &str) -> LabResult<Vec<ConsoleEndpoint>> {
+            self.inner.consoles(r).await
+        }
+        async fn ip_address(&self, r: &str) -> LabResult<Option<String>> {
+            self.inner.ip_address(r).await
+        }
+        async fn exec(
+            &self,
+            r: &str,
+            prog: &str,
+            args: &[String],
+            timeout: Option<Duration>,
+        ) -> LabResult<ExecOutput> {
+            self.inner.exec(r, prog, args, timeout).await
+        }
+        async fn push_file(&self, r: &str, local: &Path, guest: &str) -> LabResult<u64> {
+            self.inner.push_file(r, local, guest).await
+        }
+        async fn pull_file(&self, r: &str, guest: &str, local: &Path) -> LabResult<u64> {
+            self.inner.pull_file(r, guest, local).await
+        }
+        async fn clone_machine(
+            &self,
+            spec: &CloneSpec,
+            progress: lab_core::ProgressFn<'_>,
+        ) -> LabResult<String> {
+            self.recorded_specs.lock().unwrap().push(spec.clone());
+            // Mirror `lab-libvirt`: allow cloning a hibernated warm checkpoint into a Stopped VM.
+            let was_hibernated =
+                self.inner.state(&spec.source_backend_ref).await? == MachineState::Hibernated;
+            if was_hibernated {
+                self.inner
+                    .set_state(&spec.source_backend_ref, MachineState::Stopped);
+            }
+            let res = self.inner.clone_machine(spec, progress).await;
+            if was_hibernated {
+                self.inner
+                    .set_state(&spec.source_backend_ref, MachineState::Hibernated);
+            }
+            res
+        }
+    }
+
+    async fn setup_clone_env(
+        snap_entered: Option<Arc<Notify>>,
+        snap_release: Option<Arc<Notify>>,
+    ) -> (
+        AppState,
+        CurrentUser,
+        Machine,
+        Arc<WarmBarrierProvider>,
+        (tempfile::TempDir, TestDb),
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let test_db = TestDb::create().await.unwrap();
+        let config = Config {
+            data_dir: dir.path().to_owned(),
+            database_url: test_db.url.clone(),
+            ..Config::default()
+        };
+        let db = test_db.pool.clone();
+        db::ensure_local_node(&db, ProviderKind::Libvirt, config.memory_reserve_mib)
+            .await
+            .unwrap();
+        let fake = Arc::new(FakeProvider::new());
+        let wrapped = Arc::new(WarmBarrierProvider::new(
+            fake.clone(),
+            snap_entered,
+            snap_release,
+        ));
+        let nodes = Arc::new(NodeRegistry::new());
+        nodes.register(Arc::new(NodeHandle::local(
+            "local",
+            "Local",
+            wrapped.clone(),
+            config.memory_reserve_mib,
+        )));
+        let st = AppState::try_new(Deps {
+            config,
+            db: db.clone(),
+            nodes,
+            auth: Arc::new(HeaderIdentity),
+            probe: Arc::new(FixedProbe::new(roomy_host())),
+            images: Arc::new(FakeImages),
+            secrets: Arc::new(SecretBox::ephemeral()),
+        })
+        .unwrap();
+        let (user, _) = db::upsert_user(&db, "alice@example.com", "Alice")
+            .await
+            .unwrap();
+        let current = CurrentUser::new(user.clone(), AuthMethod::Dev);
+        let id = Uuid::new_v4();
+        let backend_ref = format!("tl-alice-src-{}", &id.simple().to_string()[..8]);
+        let res = Resources {
+            vcpus: 2,
+            memory_mib: 2048,
+            disk_gib: 25,
+        };
+        fake.add_ours(&backend_ref, MachineState::Running, res.clone());
+        fake.snapshot(&backend_ref, "clean", "baseline")
+            .await
+            .unwrap();
+        fake.snapshot(&backend_ref, "alt", "alternate")
+            .await
+            .unwrap();
+        fake.hibernate(&backend_ref).await.unwrap();
+        let now = db::now();
+        let m = Machine {
+            id,
+            name: "hib-src".into(),
+            owner_id: user.id,
+            owner_login: user.login,
+            os: OsFamily::Linux,
+            os_variant: "ubuntu-24.04-server".into(),
+            provider: ProviderKind::Libvirt,
+            node_id: "local".into(),
+            node_name: "Local".into(),
+            backend_ref,
+            state: MachineState::Hibernated,
+            resources: res,
+            packs: Vec::new(),
+            ip_address: None,
+            notes: String::new(),
+            shared: false,
+            imported: false,
+            created_at: now,
+            expires_at: None,
+            keep_running: false,
+            last_activity_at: None,
+            idle_stop_at: None,
+            idle_stopped_hours: None,
+            state_changed_at: now,
+            disk_used_gib: None,
+            archive: None,
+            network_condition: lab_core::NetworkCondition::normal(),
+            network_error: None,
+            stats: None,
+            active_consoles: Vec::new(),
+            forked_from_machine_id: None,
+            forked_from_machine_name: None,
+            forked_from_snapshot: None,
+        };
+        db::insert_machine_on_node(&db, &m, "local").await.unwrap();
+        (st, current, m, wrapped, (dir, test_db))
+    }
+
+    async fn wait_job_succeeded(st: &AppState, job_id: Uuid) {
+        for _ in 0..200 {
+            let j = db::get_job(&st.db, job_id).await.unwrap().unwrap();
+            match j.state {
+                JobState::Succeeded => return,
+                JobState::Failed | JobState::Cancelled => panic!("job failed: {j:?}"),
+                _ => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        }
+        panic!("job {job_id} timed out");
+    }
+
+    #[tokio::test]
+    async fn clone_warm_checkpoint_allows_hibernated_and_from_snapshot_sets_provenance() {
+        let (st, user, src, provider, _guard) = setup_clone_env(None, None).await;
+
+        // 1. Default (`warm_checkpoint: false`) still rejects a hibernated source with 409.
+        let err = clone_machine(
+            &st,
+            &user,
+            src.id,
+            &CloneMachineRequest {
+                name: "reject-cold".into(),
+                ..CloneMachineRequest::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, LabError::Conflict { ref message, .. } if message.contains("hibernated")),
+            "expected hibernated conflict, got {err:?}"
+        );
+
+        // 2. `warm_checkpoint: true` + `from_snapshot: Some("clean")` succeeds on Hibernated VM
+        //    and persists `forked_from_snapshot = Some("clean")` in both DTO and DB.
+        let resp = clone_machine(
+            &st,
+            &user,
+            src.id,
+            &CloneMachineRequest {
+                name: "warm-fork".into(),
+                warm_checkpoint: true,
+                from_snapshot: Some("clean".into()),
+                ..CloneMachineRequest::default()
+            },
+        )
+        .await
+        .expect("warm_checkpoint: true must allow cloning a hibernated machine");
+        assert_eq!(resp.machine.forked_from_snapshot.as_deref(), Some("clean"));
+        wait_job_succeeded(&st, resp.job.id).await;
+
+        let persisted = db::get_machine(&st.db, resp.machine.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted.forked_from_snapshot.as_deref(), Some("clean"));
+
+        // 3. When both `snapshot` and `from_snapshot` are provided, `snapshot` takes precedence.
+        let resp2 = clone_machine(
+            &st,
+            &user,
+            src.id,
+            &CloneMachineRequest {
+                name: "warm-fork-prec".into(),
+                warm_checkpoint: true,
+                snapshot: Some("alt".into()),
+                from_snapshot: Some("clean".into()),
+                ..CloneMachineRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp2.machine.forked_from_snapshot.as_deref(), Some("alt"));
+        wait_job_succeeded(&st, resp2.job.id).await;
+
+        let specs = provider.recorded_specs.lock().unwrap();
+        assert_eq!(specs.len(), 2);
+        assert_eq!(specs[0].snapshot.as_deref(), Some("clean"));
+        assert_eq!(specs[1].snapshot.as_deref(), Some("alt"));
+    }
+
+    #[tokio::test]
+    async fn clone_does_not_hold_scheduler_lock_during_snapshots_rpc() {
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let (st, user, src, _provider, _guard) =
+            setup_clone_env(Some(entered.clone()), Some(release.clone())).await;
+
+        let st_bg = st.clone();
+        let user_bg = user.clone();
+        let src_id = src.id;
+        let clone_task = tokio::spawn(async move {
+            clone_machine(
+                &st_bg,
+                &user_bg,
+                src_id,
+                &CloneMachineRequest {
+                    name: "lock-free-snap".into(),
+                    warm_checkpoint: true,
+                    from_snapshot: Some("clean".into()),
+                    ..CloneMachineRequest::default()
+                },
+            )
+            .await
+        });
+
+        // Wait until `clone_machine` is actively blocked inside `provider.snapshots(...)`.
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .expect("clone_machine must reach provider.snapshots");
+
+        // `scheduler_lock` MUST be uncontested while the remote `snapshots` RPC is in flight.
+        let lock_res = st.scheduler_lock.try_lock();
+        assert!(
+            lock_res.is_ok(),
+            "scheduler_lock must NOT be held across provider.snapshots RPC"
+        );
+        drop(lock_res);
+
+        release.notify_one();
+        let resp = clone_task.await.unwrap().expect("clone should succeed");
+        wait_job_succeeded(&st, resp.job.id).await;
+    }
 }

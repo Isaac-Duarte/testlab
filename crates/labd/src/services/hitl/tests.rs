@@ -417,3 +417,171 @@ async fn hitl_warm_cache_loads_once_and_skips_db_on_unpaused_hot_path() {
     );
     assert!(fresh.is_warmed());
 }
+
+#[tokio::test]
+async fn concurrent_request_human_vs_resume_and_list_approvals_never_wipes_live_pause_gate() {
+    use lab_core::HitlRequest;
+
+    use crate::auth::AuthMethod;
+
+    let app = test_app().await;
+    let m = create_ready(&app, ALICE, "hitl-race-vm").await;
+    let mid: Uuid = m["id"].as_str().unwrap().parse().unwrap();
+    let alice = crate::db::get_user_by_login(&app.state.db, ALICE)
+        .await
+        .unwrap()
+        .unwrap();
+    let user = CurrentUser::new(alice, AuthMethod::Dev);
+
+    // Repeat 20 concurrent interleavings of `resume(A)` + `request_human(B)` + `list_approvals()`.
+    // Regardless of ordering, approval B remains pending in DB so `is_paused(mid)` MUST remain
+    // `Some(B)` and NEVER be wiped to `None`.
+    for round in 0..20 {
+        let a = request_human(
+            &app.state,
+            &user,
+            mid,
+            &HitlRequest {
+                reason: format!("gate A round {round}"),
+                action_summary: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let resume_req = HitlResumeRequest {
+            approved: true,
+            note: None,
+        };
+        let req_b = HitlRequest {
+            reason: format!("gate B round {round}"),
+            action_summary: None,
+        };
+        let (res_resume, res_req_b, res_list) = tokio::join!(
+            resume(&app.state, &user, mid, a.id, &resume_req),
+            request_human(&app.state, &user, mid, &req_b),
+            list_approvals(&app.state, &user, mid),
+        );
+        res_resume.unwrap();
+        let b = res_req_b.unwrap();
+        res_list.unwrap();
+
+        assert_eq!(
+            app.state.hitl.is_paused(mid),
+            Some(b.id),
+            "round {round}: live HITL pause gate B must never be wiped by concurrent resume(A) or list_approvals()"
+        );
+
+        // Clean up B before next round.
+        resume(
+            &app.state,
+            &user,
+            mid,
+            b.id,
+            &HitlResumeRequest {
+                approved: true,
+                note: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(app.state.hitl.is_paused(mid), None);
+    }
+
+    // Read-only `list_approvals()` also must NEVER mutate a live pause gate in memory.
+    let live = request_human(
+        &app.state,
+        &user,
+        mid,
+        &HitlRequest {
+            reason: "active gate".into(),
+            action_summary: None,
+        },
+    )
+    .await
+    .unwrap();
+    let state = list_approvals(&app.state, &user, mid).await.unwrap();
+    assert!(state.paused);
+    assert_eq!(state.active_approval_id, Some(live.id));
+    assert_eq!(app.state.hitl.is_paused(mid), Some(live.id));
+}
+
+#[tokio::test]
+async fn windows_hitl_resume_triggers_best_effort_tscon_console_reattach() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use axum::http::StatusCode;
+    use lab_core::ExecOutput;
+    use serde_json::json;
+
+    let app = test_app().await;
+    let (s, v) = post(
+        &app,
+        "/api/machines",
+        ALICE,
+        json!({
+            "name": "win-hitl-tscon",
+            "os": "windows",
+            "os_variant": "win11-24h2",
+            "size": "small",
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+    let jid = v["job"]["id"].as_str().unwrap().to_owned();
+    let mid: Uuid = v["machine"]["id"].as_str().unwrap().parse().unwrap();
+    for _ in 0..200 {
+        let (_, j) = get(&app, &format!("/api/jobs/{jid}"), ALICE).await;
+        if j["state"] == "succeeded" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    // Request HITL takeover.
+    let (s, req_body) = post(
+        &app,
+        &format!("/api/machines/{mid}/hitl/request"),
+        ALICE,
+        json!({ "reason": "RDP takeover" }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{req_body}");
+    let aid = req_body["id"].as_str().unwrap();
+
+    // Simulate a disconnected Windows RDP session (session id 2) waiting for `tscon`.
+    let saw_tscon = Arc::new(AtomicBool::new(false));
+    let saw_tscon_c = saw_tscon.clone();
+    *app.provider.exec_handler.lock().unwrap() = Some(Arc::new(move |prog, args| {
+        if prog.to_ascii_lowercase().contains("tscon") {
+            if args == ["2", "/dest:console"] {
+                saw_tscon_c.store(true, Ordering::SeqCst);
+            }
+            return Some(ExecOutput {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            });
+        }
+        Some(ExecOutput {
+            exit_code: 0,
+            stdout: "EXPLORER=1;LOGONUI=0;DISC=2\n".into(),
+            stderr: String::new(),
+        })
+    }));
+
+    let (s, resumed) = post(
+        &app,
+        &format!("/api/machines/{mid}/hitl/{aid}/resume"),
+        ALICE,
+        json!({ "approved": true }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{resumed}");
+    assert_eq!(resumed["status"], "approved");
+    assert!(
+        saw_tscon.load(Ordering::SeqCst),
+        "Windows HITL resume must best-effort reattach disconnected session via tscon 2 /dest:console"
+    );
+}

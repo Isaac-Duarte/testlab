@@ -137,10 +137,21 @@ pub(crate) fn process_screenshot_with_options(
     };
 
     if opts.crop.is_none() && !opts.grid && opts.format == ScreenshotFormat::Png {
-        let (full_w, full_h) = png_dimensions(raw_png).unwrap_or((0, 0));
+        let Some((full_w, full_h)) = png_dimensions(raw_png) else {
+            return Err(LabError::backend(
+                "Screenshot is not a valid PNG image",
+                None,
+            ));
+        };
+        if full_w == 0 || full_h == 0 || full_w > MAX_DIMENSION || full_h > MAX_DIMENSION {
+            return Err(LabError::backend(
+                format!("Unsupported PNG dimensions {full_w}x{full_h}"),
+                None,
+            ));
+        }
         let needs_downscale = opts
             .max_long_edge
-            .is_some_and(|cap| full_w.max(full_h) > cap && full_w > 0 && full_h > 0);
+            .is_some_and(|cap| full_w.max(full_h) > cap);
         if !needs_downscale {
             let (logical_width, logical_height, scale_factor) = resolve_logical(full_w, full_h);
             return Ok(ProcessedScreenshot {
@@ -328,6 +339,15 @@ fn crop_rgb8(src: &[u8], src_w: u32, r: CropRegion) -> Vec<u8> {
 
 /// Decode a standard 8-bit non-interlaced PNG into `(width, height, rgb8_bytes)`.
 pub(crate) fn decode_png_to_rgb8(png: &[u8]) -> LabResult<(u32, u32, Vec<u8>)> {
+    #[derive(Clone, Copy)]
+    enum PngColor {
+        Grayscale,
+        Rgb,
+        Indexed,
+        GrayscaleAlpha,
+        Rgba,
+    }
+
     if !png.starts_with(PNG_MAGIC) {
         return Err(LabError::backend(
             "Screenshot is not a valid PNG image",
@@ -391,6 +411,16 @@ pub(crate) fn decode_png_to_rgb8(png: &[u8]) -> LabResult<(u32, u32, Vec<u8>)> {
                 palette = Some(data.as_chunks::<3>().0.to_vec());
             }
             b"IDAT" => {
+                if idat
+                    .len()
+                    .checked_add(data.len())
+                    .is_none_or(|n| n > MAX_INFLATED_BYTES)
+                {
+                    return Err(LabError::backend(
+                        "PNG IDAT payload exceeds maximum allowed size (64 MiB)",
+                        None,
+                    ));
+                }
                 idat.extend_from_slice(data);
             }
             b"IEND" => break,
@@ -401,11 +431,12 @@ pub(crate) fn decode_png_to_rgb8(png: &[u8]) -> LabResult<(u32, u32, Vec<u8>)> {
     let Some((width, height, _bit_depth, color_type)) = ihdr else {
         return Err(LabError::backend("PNG missing IHDR header", None));
     };
-    let bpp: usize = match color_type {
-        0 | 3 => 1, // Grayscale or Indexed
-        2 => 3,     // RGB
-        4 => 2,     // Grayscale + Alpha
-        6 => 4,     // RGBA
+    let (color, bpp): (PngColor, usize) = match color_type {
+        0 => (PngColor::Grayscale, 1),
+        3 => (PngColor::Indexed, 1),
+        2 => (PngColor::Rgb, 3),
+        4 => (PngColor::GrayscaleAlpha, 2),
+        6 => (PngColor::Rgba, 4),
         other => {
             return Err(LabError::backend(
                 format!("Unsupported PNG color type {other}"),
@@ -413,6 +444,17 @@ pub(crate) fn decode_png_to_rgb8(png: &[u8]) -> LabResult<(u32, u32, Vec<u8>)> {
             ));
         }
     };
+
+    let rgb_len = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(3))
+        .ok_or_else(|| LabError::backend("PNG RGB buffer size overflow", None))?;
+    if rgb_len > MAX_INFLATED_BYTES {
+        return Err(LabError::backend(
+            "Screenshot exceeds maximum decoded RGB size (64 MiB)",
+            None,
+        ));
+    }
 
     let row_bytes = (width as usize)
         .checked_mul(bpp)
@@ -427,7 +469,9 @@ pub(crate) fn decode_png_to_rgb8(png: &[u8]) -> LabResult<(u32, u32, Vec<u8>)> {
         ));
     }
 
-    let mut inflated = Vec::with_capacity(expected_raw);
+    // Cap initial allocation to defend against tiny forged IHDR headers pre-allocating 64 MiB.
+    let initial_cap = expected_raw.min(idat.len().saturating_mul(8).max(4096));
+    let mut inflated = Vec::with_capacity(initial_cap);
     let mut decoder = ZlibDecoder::new(idat.as_slice()).take((expected_raw + 1) as u64);
     decoder
         .read_to_end(&mut inflated)
@@ -438,7 +482,7 @@ pub(crate) fn decode_png_to_rgb8(png: &[u8]) -> LabResult<(u32, u32, Vec<u8>)> {
 
     let mut prev_row = vec![0u8; row_bytes];
     let mut cur_row = vec![0u8; row_bytes];
-    let mut rgb = Vec::with_capacity((width as usize) * (height as usize) * 3);
+    let mut rgb = Vec::with_capacity(rgb_len);
 
     for y in 0..(height as usize) {
         let base = y * (row_bytes + 1);
@@ -446,25 +490,25 @@ pub(crate) fn decode_png_to_rgb8(png: &[u8]) -> LabResult<(u32, u32, Vec<u8>)> {
         let src = &inflated[base + 1..base + 1 + row_bytes];
         unfilter_scanline(filter, src, &prev_row, &mut cur_row, bpp)?;
 
-        match color_type {
-            2 => rgb.extend_from_slice(&cur_row),
-            6 => {
+        match color {
+            PngColor::Rgb => rgb.extend_from_slice(&cur_row),
+            PngColor::Rgba => {
                 for px in cur_row.as_chunks::<4>().0 {
                     rgb.extend_from_slice(&px[..3]);
                 }
             }
-            0 => {
+            PngColor::Grayscale => {
                 for &g in &cur_row {
                     rgb.extend_from_slice(&[g, g, g]);
                 }
             }
-            4 => {
+            PngColor::GrayscaleAlpha => {
                 for px in cur_row.as_chunks::<2>().0 {
                     let g = px[0];
                     rgb.extend_from_slice(&[g, g, g]);
                 }
             }
-            3 => {
+            PngColor::Indexed => {
                 let pal = palette
                     .as_deref()
                     .ok_or_else(|| LabError::backend("Indexed PNG missing PLTE chunk", None))?;
@@ -473,7 +517,6 @@ pub(crate) fn decode_png_to_rgb8(png: &[u8]) -> LabResult<(u32, u32, Vec<u8>)> {
                     rgb.extend_from_slice(&c);
                 }
             }
-            _ => unreachable!(),
         }
         std::mem::swap(&mut prev_row, &mut cur_row);
     }
@@ -750,5 +793,72 @@ mod tests {
         }
         unfilter_scanline(4, &paeth_enc, &prev, &mut out, bpp).unwrap();
         assert_eq!(out, raw);
+    }
+
+    #[test]
+    fn invalid_png_passthrough_and_rgb_amplification_cap_return_err() {
+        // Corrupt non-PNG bytes must return Err even in fast PNG passthrough mode.
+        assert!(process_screenshot(b"not a png at all", None, false).is_err());
+
+        // Craft a minimal valid-header grayscale 6000x6000 PNG: 1 bpp -> 36 MB raw (< 64 MiB),
+        // but 6000 * 6000 * 3 = 108 MB RGB (> MAX_INFLATED_BYTES = 64 MiB) -> must reject!
+        let mut fake_png = Vec::new();
+        fake_png.extend_from_slice(PNG_MAGIC);
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&6000u32.to_be_bytes());
+        ihdr.extend_from_slice(&6000u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 0, 0, 0, 0]); // 8-bit grayscale
+        fake_png.extend_from_slice(&(ihdr.len() as u32).to_be_bytes());
+        fake_png.extend_from_slice(b"IHDR");
+        fake_png.extend_from_slice(&ihdr);
+        fake_png.extend_from_slice(&0u32.to_be_bytes()); // dummy CRC (ignored by decoder)
+        let err = decode_png_to_rgb8(&fake_png).unwrap_err();
+        assert!(
+            err.to_string().contains("64 MiB"),
+            "expected 64 MiB RGB cap error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn cropped_100_100_grid_does_not_overlap_top_left_labels() {
+        let black = vec![0u8; 400 * 400 * 3];
+        let png = lab_core::png::encode_rgb8_png(400, 400, &black).unwrap();
+        // Crop at (100, 100) vs (100, 0): both have X=100 at local (2, 2); the Y=100 label at
+        // local y=0 must be suppressed so it never overwrites the X=100 label pill.
+        let crop_100_100 = process_screenshot(
+            &png,
+            Some(CropRegion {
+                x: 100,
+                y: 100,
+                w: 200,
+                h: 200,
+            }),
+            true,
+        )
+        .unwrap();
+        let crop_100_0 = process_screenshot(
+            &png,
+            Some(CropRegion {
+                x: 100,
+                y: 0,
+                w: 200,
+                h: 200,
+            }),
+            true,
+        )
+        .unwrap();
+        let (_, _, rgb_a) = decode_png_to_rgb8(&crop_100_100.bytes).unwrap();
+        let (_, _, rgb_b) = decode_png_to_rgb8(&crop_100_0.bytes).unwrap();
+        // Top-left label box (x in 2..24, y in 2..13) must be identical (only X="100", no double-blend).
+        for y in 2..13usize {
+            for x in 2..24usize {
+                let i = (y * 200 + x) * 3;
+                assert_eq!(
+                    &rgb_a[i..i + 3],
+                    &rgb_b[i..i + 3],
+                    "top-left pill mismatch at ({x}, {y}) — Y=100 overlapped X=100"
+                );
+            }
+        }
     }
 }

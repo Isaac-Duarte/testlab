@@ -109,7 +109,7 @@ pub struct RateLimiters {
     pub totp_ip: RateLimiter,
     /// TOTP brute-force lockout per account: 5 failures / 900s (15 min lockout).
     pub totp_account: RateLimiter,
-    /// `POST /api/machines` & `/api/machines/batch` per actor: 20 / 60s.
+    /// `POST /api/machines`, `/api/machines/batch`, and `/api/machines/{id}/clone` per actor: 20 / 60s.
     pub machine_create: RateLimiter,
     /// `POST /api/machines/{id}/{exec,unlock}` per actor: 60 / 60s.
     pub guest_exec: RateLimiter,
@@ -132,6 +132,24 @@ impl Default for RateLimiters {
     }
 }
 
+/// Canonicalize IPv4-mapped IPv6 CIDRs (`::ffff:a.b.c.d/96..=128`) into their IPv4 [`IpNet`]
+/// equivalents so [`is_trusted_proxy`] (which canonicalizes peer IPs via `to_canonical()`) matches
+/// them identically to IPv4 CIDRs.
+fn canonicalize_net(net: IpNet) -> IpNet {
+    match net {
+        IpNet::V6(v6) if v6.prefix_len() >= 96 => {
+            if let Some(v4_addr) = v6.addr().to_ipv4_mapped() {
+                let v4_prefix = v6.prefix_len() - 96;
+                if let Ok(v4_net) = ipnet::Ipv4Net::new(v4_addr, v4_prefix) {
+                    return IpNet::V4(v4_net);
+                }
+            }
+            IpNet::V6(v6)
+        }
+        other => other,
+    }
+}
+
 /// Parse configured `trusted_proxies` CIDRs or single IPs into [`IpNet`] prefixes.
 pub fn parse_trusted_proxies(raw: &[String]) -> Result<Vec<IpNet>, String> {
     let mut nets = Vec::with_capacity(raw.len());
@@ -141,7 +159,7 @@ pub fn parse_trusted_proxies(raw: &[String]) -> Result<Vec<IpNet>, String> {
             continue;
         }
         if let Ok(net) = IpNet::from_str(s) {
-            nets.push(net);
+            nets.push(canonicalize_net(net));
         } else if let Ok(ip) = IpAddr::from_str(s) {
             nets.push(IpNet::from(ip.to_canonical()));
         } else {
@@ -278,5 +296,22 @@ mod tests {
             client_ip_key(Some("198.51.100.7:1234".parse().unwrap()), &h),
             "198.51.100.7"
         );
+    }
+
+    #[test]
+    fn parse_trusted_proxies_canonicalizes_ipv4_mapped_v6_cidrs() {
+        let nets = parse_trusted_proxies(&["::ffff:127.0.0.0/104".to_owned()]).unwrap();
+        assert!(is_trusted_proxy(
+            IpAddr::from_str("127.0.0.42").unwrap(),
+            &nets
+        ));
+        assert!(is_trusted_proxy(
+            IpAddr::from_str("::ffff:127.0.0.42").unwrap(),
+            &nets
+        ));
+        assert!(!is_trusted_proxy(
+            IpAddr::from_str("10.0.0.1").unwrap(),
+            &nets
+        ));
     }
 }

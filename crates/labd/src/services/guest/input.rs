@@ -2,7 +2,7 @@
 //! Unicode clipboard paste, and per-machine display geometry caching.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use lab_core::keymap;
@@ -106,6 +106,9 @@ impl DisplayGeometryCache {
         let entry = inner.entries.get(&machine_id).copied()?;
         if entry.cached_at.elapsed() >= GEOMETRY_CACHE_TTL {
             inner.entries.remove(&machine_id);
+            if let Some(pos) = inner.lru.iter().position(|&id| id == machine_id) {
+                inner.lru.remove(pos);
+            }
             return None;
         }
         Some(entry.geometry)
@@ -659,10 +662,33 @@ fn parse_modifier_keycodes(modifiers: &[String]) -> LabResult<Vec<u32>> {
     Ok(codes)
 }
 
+/// Drop guard ensuring held modifier keys are released if the caller cancels the HTTP future
+/// mid-operation (e.g. during a multi-step drag).
+struct ModifierReleaseGuard {
+    provider: Arc<dyn Provider>,
+    backend_ref: String,
+    armed: bool,
+}
+
+impl Drop for ModifierReleaseGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let provider = self.provider.clone();
+            let backend_ref = self.backend_ref.clone();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = provider.release_all_inputs(&backend_ref).await;
+                });
+            }
+        }
+    }
+}
+
 /// Execute `op` while holding `modifier_codes` down via `KeyAction::Down` -> `op` -> `KeyAction::Up`.
-/// On any failure, invokes `provider.release_all_inputs` best-effort so modifiers never stick.
+/// On any failure or future cancellation, invokes `provider.release_all_inputs` best-effort so
+/// modifiers never stick down in the guest.
 async fn with_modifiers<F>(
-    provider: &dyn Provider,
+    provider: &Arc<dyn Provider>,
     backend_ref: &str,
     modifier_codes: &[u32],
     op: F,
@@ -684,11 +710,18 @@ where
         delay_ms: None,
     };
     provider.send_key_sequence(backend_ref, &[down], 0).await?;
+    let mut guard = ModifierReleaseGuard {
+        provider: provider.clone(),
+        backend_ref: backend_ref.to_owned(),
+        armed: true,
+    };
     let res = op.await;
     if let Err(err) = res {
+        guard.armed = false;
         let _ = provider.release_all_inputs(backend_ref).await;
         return Err(err);
     }
+    guard.armed = false;
     if let Err(err) = provider.send_key_sequence(backend_ref, &[up], 0).await {
         let _ = provider.release_all_inputs(backend_ref).await;
         return Err(err);
@@ -786,7 +819,15 @@ pub(crate) async fn mouse(
             MouseAction::Drag => {
                 let to_x = req.to_x.unwrap_or(rx);
                 let to_y = req.to_y.unwrap_or(ry);
-                Some((to_x, to_y))
+                if let Some((sw, sh)) = explicit_dims {
+                    scale_to_tablet(to_x, sw).map_err(|e| e.on_field("to_x"))?;
+                    scale_to_tablet(to_y, sh).map_err(|e| e.on_field("to_y"))?;
+                    let (ftx, fty, _, _) =
+                        rescale_downscaled_point(to_x, to_y, sw, sh, geom.width, geom.height);
+                    Some((ftx, fty))
+                } else {
+                    Some((to_x, to_y))
+                }
             }
             _ => None,
         };
@@ -862,7 +903,7 @@ pub(crate) async fn mouse(
         "epoch": req.epoch,
     });
 
-    if let Err(err) = with_modifiers(provider.as_ref(), &m.backend_ref, &modifier_codes, async {
+    if let Err(err) = with_modifiers(&provider, &m.backend_ref, &modifier_codes, async {
         provider.send_mouse_sequence(&m.backend_ref, &steps).await
     })
     .await
@@ -1012,5 +1053,24 @@ mod tests {
         assert_eq!(cache.get(mid), Some(geom));
         cache.invalidate(mid);
         assert!(cache.get(mid).is_none());
+
+        // Expired entries removed by `get` must also be removed from `lru` (no leak).
+        let stale_id = Uuid::new_v4();
+        {
+            let mut inner = crate::lock_unpoison(&cache.inner);
+            inner.entries.insert(
+                stale_id,
+                CachedGeometry {
+                    geometry: geom,
+                    cached_at: Instant::now()
+                        .checked_sub(GEOMETRY_CACHE_TTL + Duration::from_secs(1))
+                        .unwrap(),
+                },
+            );
+            inner.lru.push_back(stale_id);
+        }
+        assert!(cache.get(stale_id).is_none());
+        let inner = crate::lock_unpoison(&cache.inner);
+        assert!(!inner.lru.contains(&stale_id));
     }
 }

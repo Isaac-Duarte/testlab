@@ -72,6 +72,10 @@ pub struct HitlManager {
     inner: Arc<Mutex<HitlInner>>,
     warmed: Arc<AtomicBool>,
     warm_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Per-machine async locks serializing DB mutations and in-memory pause-gate cache updates
+    /// across `request_human`, `takeover`, and `resume` so concurrent calls can never wipe a
+    /// live pause gate.
+    machine_locks: Arc<Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>>,
 }
 
 /// `RAII` guard that releases a machine's temporary out-of-band verifier input lock on drop.
@@ -223,6 +227,18 @@ impl HitlManager {
             machine_id,
             lock_id,
         })
+    }
+
+    /// Return a per-machine async mutex serializing DB + cache updates on `machine_id`.
+    pub(super) fn machine_lock(&self, machine_id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = crate::lock_unpoison(&self.machine_locks);
+        if locks.len() >= 1024 {
+            locks.retain(|_, v| Arc::strong_count(v) > 1);
+        }
+        locks
+            .entry(machine_id)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
     }
 
     fn set_approval_paused(&self, machine_id: Uuid, approval_id: Uuid) {

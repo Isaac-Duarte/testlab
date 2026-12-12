@@ -269,12 +269,15 @@ try:
         except Exception:
             return None
 
-    def walk(node, depth, sink):
+    MAX_RAW_DEPTH = 32
+
+    def walk(node, emitted_depth, raw_depth, sink):
         if count[0] >= max_elements:
             truncated[0] = True
             return
         next_sink = sink
-        if depth > 0:
+        next_emitted_depth = emitted_depth
+        if raw_depth > 0:
             rec = extract_el(node)
             if rec is not None:
                 if count[0] >= max_elements:
@@ -283,7 +286,11 @@ try:
                 sink.append(rec)
                 count[0] += 1
                 next_sink = rec["children"]
-        if depth < max_depth:
+                next_emitted_depth = emitted_depth + 1
+        # Only emitted interactive/meaningful elements count against `max_depth` so deeply
+        # nested GNOME/GTK wrapper containers (`panel`, `filler`, `box`, `frame`, `scroll pane`)
+        # never exhaust the depth budget before reaching controls; `MAX_RAW_DEPTH` prevents cycles.
+        if next_emitted_depth < max_depth and raw_depth < MAX_RAW_DEPTH:
             try:
                 for child in node:
                     if child is None:
@@ -291,7 +298,7 @@ try:
                     if count[0] >= max_elements:
                         truncated[0] = True
                         break
-                    walk(child, depth + 1, next_sink)
+                    walk(child, next_emitted_depth, raw_depth + 1, next_sink)
             except Exception:
                 pass
 
@@ -299,7 +306,7 @@ try:
         if count[0] >= max_elements:
             truncated[0] = True
             break
-        walk(win, 0, elements)
+        walk(win, 0, 0, elements)
 except Exception:
     pass
 

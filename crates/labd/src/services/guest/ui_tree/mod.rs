@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use super::input::resolve_display_geometry;
 use super::{emit_trajectory, load_running_guest, require_hitl_unpaused, session};
 use crate::auth::CurrentUser;
 use crate::services::machines::{audit, node_for_machine};
@@ -98,6 +99,60 @@ fn clamp_element_tree_rec(elements: &mut Vec<UiElement>, remaining: &mut usize) 
     truncated
 }
 
+/// Multiply every window and element coordinate in `resp` by `scale` (used when macOS AX returned
+/// logical points on a Retina display whose `DisplayGeometry::scale_factor > 1.0`).
+fn scale_ui_tree_coords(resp: &mut UiTreeResponse, scale: f32) {
+    if !scale.is_finite() || (scale - 1.0).abs() <= f32::EPSILON || scale <= 0.0 {
+        return;
+    }
+    let s = f64::from(scale);
+    let scale_i32 = |v: i32| -> i32 {
+        (f64::from(v) * s)
+            .round()
+            .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
+    };
+    for w in &mut resp.windows {
+        w.x = scale_i32(w.x);
+        w.y = scale_i32(w.y);
+        w.width = scale_i32(w.width).max(1);
+        w.height = scale_i32(w.height).max(1);
+        w.center_x = w.x.saturating_add(w.width / 2);
+        w.center_y = w.y.saturating_add(w.height / 2);
+    }
+    scale_elements_rec(&mut resp.elements, s);
+}
+
+fn scale_elements_rec(elements: &mut [UiElement], s: f64) {
+    let scale_i32 = |v: i32| -> i32 {
+        (f64::from(v) * s)
+            .round()
+            .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
+    };
+    for el in elements {
+        el.x = scale_i32(el.x);
+        el.y = scale_i32(el.y);
+        el.width = scale_i32(el.width).max(1);
+        el.height = scale_i32(el.height).max(1);
+        el.center_x = el.x.saturating_add(el.width / 2);
+        el.center_y = el.y.saturating_add(el.height / 2);
+        if !el.children.is_empty() {
+            scale_elements_rec(&mut el.children, s);
+        }
+    }
+}
+
+/// Extract optional `backing_scale_factor` reported by the macOS guest probe so we never
+/// double-scale coordinates that the JXA script already scaled to physical pixels.
+fn extract_guest_backing_scale(stdout: &str) -> Option<f32> {
+    let json_str = stdout
+        .lines()
+        .rev()
+        .find_map(|line| line.trim().strip_prefix(UITREE_JSON_PREFIX))?;
+    let val: serde_json::Value = serde_json::from_str(json_str).ok()?;
+    let scale = val.get("backing_scale_factor")?.as_f64()? as f32;
+    (scale.is_finite() && scale > 0.0).then_some(scale)
+}
+
 /// Fetch and parse a guest UI tree without recording audit entries (reused by `wait_for`).
 pub(crate) async fn fetch_ui_tree_raw(
     st: &AppState,
@@ -145,6 +200,18 @@ pub(crate) async fn fetch_ui_tree_raw(
     }
 
     let mut resp = parse_ui_tree_output(&out.stdout, &out.stderr, out.exit_code)?;
+    // On macOS Retina displays, `System Events` / `AXUIElement` reports logical points while
+    // `UiEpochStore` / `guest_mouse` / `guest_act` operate in physical framebuffer pixels.
+    // If the guest probe did not already apply `backingScaleFactor > 1.0`, scale via `DisplayGeometry`.
+    if m.os == OsFamily::MacOs {
+        let guest_scale = extract_guest_backing_scale(&out.stdout).unwrap_or(1.0);
+        if guest_scale <= 1.0
+            && let Ok(geom) = resolve_display_geometry(st, m, provider).await
+            && geom.scale_factor > 1.0
+        {
+            scale_ui_tree_coords(&mut resp, geom.scale_factor);
+        }
+    }
     if clamp_element_tree(&mut resp.elements, max_elements as usize) {
         resp.truncated = true;
     }
@@ -359,6 +426,13 @@ pub(crate) async fn focus_window(
             return Err(err);
         }
     };
+
+    if m.os == OsFamily::MacOs && out.stdout.contains(macos::MACOS_TCC_DENIED_MARKER) {
+        return Err(LabError::unsupported_with_hint(
+            "Focusing windows on macOS requires Accessibility (TCC) permission",
+            "Enable Accessibility permission for the guest agent in System Settings → Privacy & Security → Accessibility.",
+        ));
+    }
 
     let resp = match parse_focus_window_output(&out.stdout, &out.stderr, out.exit_code) {
         Ok(resp) => resp,
@@ -595,6 +669,8 @@ mod tests {
         assert!(lin.contains("WAYLAND_DISPLAY"));
         assert!(lin.contains("STATE_FOCUSED"));
         assert!(lin.contains("hyprctl"));
+        assert!(lin.contains("MAX_RAW_DEPTH = 32"));
+        assert!(lin.contains("emitted_depth"));
 
         let win = windows::build_ui_tree_script(None, 3, 150);
         assert!(win.contains("HasKeyboardFocus"));
@@ -612,12 +688,88 @@ mod tests {
         assert!(mac.contains("AXIsProcessTrusted"));
         assert!(mac.contains("AXManualAccessibility"));
         assert!(mac.contains("AXEnhancedUserInterface"));
+        assert!(mac.contains("'AXSecureTextField': true"));
+        assert!(mac.contains("backingScaleFactor"));
+        assert!(mac.contains("backing_scale_factor"));
         assert!(mac.contains(macos::MACOS_TCC_DENIED_MARKER));
         assert!(mac.contains("fileHandleWithStandardOutput"));
         assert!(!mac.contains("console.log"));
 
         let mac_focus = macos::build_focus_window_script(Some("Terminal"), None);
+        assert!(mac_focus.contains("AXIsProcessTrusted"));
+        assert!(mac_focus.contains(macos::MACOS_TCC_DENIED_MARKER));
         assert!(mac_focus.contains("fileHandleWithStandardOutput"));
         assert!(!mac_focus.contains("console.log"));
+    }
+
+    #[test]
+    fn retina_scale_ui_tree_coords_doubles_logical_bounds_and_centers() {
+        let payload = serde_json::json!({
+            "windows": [{
+                "title": "Login",
+                "class_name": null,
+                "process_name": "Safari",
+                "x": 100, "y": 50, "width": 600, "height": 400,
+                "center_x": 400, "center_y": 250,
+                "active": true
+            }],
+            "elements": [{
+                "name": "Password",
+                "control_type": "AXSecureTextField",
+                "automation_id": "pw-field",
+                "value": null,
+                "x": 200, "y": 150, "width": 160, "height": 30,
+                "center_x": 280, "center_y": 165,
+                "enabled": true,
+                "children": [{
+                    "name": "Sign In",
+                    "control_type": "AXButton",
+                    "x": 220, "y": 200, "width": 80, "height": 28,
+                    "center_x": 260, "center_y": 214,
+                    "enabled": true
+                }]
+            }],
+            "truncated": false
+        });
+        let stdout = format!("{UITREE_JSON_PREFIX}{payload}\n");
+        let mut resp = parse_ui_tree_output(&stdout, "", 0).unwrap();
+        scale_ui_tree_coords(&mut resp, 2.0);
+
+        let w = &resp.windows[0];
+        assert_eq!(
+            (w.x, w.y, w.width, w.height, w.center_x, w.center_y),
+            (200, 100, 1200, 800, 800, 500)
+        );
+
+        let pw = &resp.elements[0];
+        assert_eq!(pw.control_type, "AXSecureTextField");
+        assert_eq!(pw.value, None);
+        assert_eq!(
+            (pw.x, pw.y, pw.width, pw.height, pw.center_x, pw.center_y),
+            (400, 300, 320, 60, 560, 330)
+        );
+
+        let btn = &pw.children[0];
+        assert_eq!(
+            (
+                btn.x,
+                btn.y,
+                btn.width,
+                btn.height,
+                btn.center_x,
+                btn.center_y
+            ),
+            (440, 400, 160, 56, 520, 428)
+        );
+    }
+
+    #[test]
+    fn linux_desktop_setup_template_enables_a11y_and_retries_apt_update() {
+        let script = include_str!("../../../images/templates/linux-desktop-setup.sh");
+        assert!(script.contains("toolkit-accessibility=true"));
+        assert!(
+            script.contains("if apt update && apt install -y --download-only"),
+            "apt update must be part of the `if` condition so `set -e` does not abort the retry loop"
+        );
     }
 }

@@ -18,8 +18,7 @@ systemctl stop apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.servi
 # The download takes a while; if Ubuntu publishes an update meanwhile, the version the index
 # named is gone (404). So: refresh the index and retry, then install from what's downloaded.
 for attempt in 1 2 3 4; do
-  apt update
-  if apt install -y --download-only ubuntu-desktop-minimal xclip wmctrl python3-pyatspi; then break; fi
+  if apt update && apt install -y --download-only ubuntu-desktop-minimal xclip wmctrl python3-pyatspi; then break; fi
   if [ "$attempt" = 4 ]; then echo "testlab: couldn't download the desktop packages" >&2; exit 100; fi
   echo "testlab: download failed (attempt $attempt), refreshing the package index and retrying"
   sleep $((attempt * 30))
@@ -77,6 +76,11 @@ sleep-inactive-battery-type='nothing'
 idle-dim=false
 EOF
 dconf update
+cat > /etc/profile.d/testlab-a11y.sh <<'EOF'
+export ACCESSIBILITY_ENABLED=1
+export QT_ACCESSIBILITY=1
+EOF
+chmod 0644 /etc/profile.d/testlab-a11y.sh
 systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target
 
 # No "new Ubuntu release" or "updates available" pop-ups over the desktop: test machines

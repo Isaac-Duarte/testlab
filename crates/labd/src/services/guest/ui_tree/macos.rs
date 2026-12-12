@@ -65,10 +65,25 @@ try {{
     }}
 }} catch (e) {{}}
 
+var scaleFactor = 1.0;
+try {{
+    var screens = $.NSScreen.screens;
+    if (screens && !screens.isNil() && screens.count > 0) {{
+        var s0 = Number(screens.objectAtIndex(0).backingScaleFactor);
+        if (s0 > 0 && isFinite(s0)) scaleFactor = s0;
+    }} else {{
+        var ms = $.NSScreen.mainScreen;
+        if (ms && !ms.isNil()) {{
+            var sm = Number(ms.backingScaleFactor);
+            if (sm > 0 && isFinite(sm)) scaleFactor = sm;
+        }}
+    }}
+}} catch (e) {{}}
+
 var interactiveRoles = {{
-    'AXButton': true, 'AXTextField': true, 'AXTextArea': true, 'AXCheckBox': true,
-    'AXRadioButton': true, 'AXPopUpButton': true, 'AXComboBox': true, 'AXMenuItem': true,
-    'AXTab': true, 'AXLink': true, 'AXSlider': true, 'AXStaticText': true,
+    'AXButton': true, 'AXTextField': true, 'AXSecureTextField': true, 'AXTextArea': true,
+    'AXCheckBox': true, 'AXRadioButton': true, 'AXPopUpButton': true, 'AXComboBox': true,
+    'AXMenuItem': true, 'AXTab': true, 'AXLink': true, 'AXSlider': true, 'AXStaticText': true,
     'AXRow': true, 'AXCell': true, 'AXOutlineRow': true, 'AXDisclosureTriangle': true,
     'AXIncrementor': true, 'AXMenuButton': true, 'AXSegmentedControl': true
 }};
@@ -96,8 +111,8 @@ try {{
                 if (flt && wtitle.toLowerCase().indexOf(flt) === -1) continue;
                 var pos = w.position();
                 var sz = w.size();
-                var wx = Math.round(pos[0]), wy = Math.round(pos[1]);
-                var ww = Math.round(sz[0]), wh = Math.round(sz[1]);
+                var wx = Math.round(pos[0] * scaleFactor), wy = Math.round(pos[1] * scaleFactor);
+                var ww = Math.round(sz[0] * scaleFactor), wh = Math.round(sz[1] * scaleFactor);
                 if (ww <= 0 || wh <= 0) continue;
                 var active = isFront && wi === 0;
                 windows.push({{
@@ -135,8 +150,8 @@ function extractNode(node) {{
         if (!name && !aid) return null;
         var pos = node.position();
         var sz = node.size();
-        var x = Math.round(pos[0]), y = Math.round(pos[1]);
-        var w = Math.round(sz[0]), h = Math.round(sz[1]);
+        var x = Math.round(pos[0] * scaleFactor), y = Math.round(pos[1] * scaleFactor);
+        var w = Math.round(sz[0] * scaleFactor), h = Math.round(sz[1] * scaleFactor);
         if (w <= 0 || h <= 0) return null;
         var enabled = true;
         try {{ enabled = Boolean(node.enabled()); }} catch (e) {{}}
@@ -214,6 +229,7 @@ for (var ti = 0; ti < scanTargets.length; ti++) {{
 }}
 
 writeStdout('{UITREE_JSON_PREFIX}' + JSON.stringify({{
+    backing_scale_factor: scaleFactor,
     windows: windows,
     elements: elements,
     truncated: truncated
@@ -231,6 +247,7 @@ pub(crate) fn build_focus_window_script(title: Option<&str>, process_name: Optio
         r"TITLE_B64='{title_b64}' PROC_B64='{proc_b64}' /usr/bin/osascript -l JavaScript <<'JXA'
 ObjC.import('Foundation');
 ObjC.import('AppKit');
+ObjC.import('ApplicationServices');
 
 var env = $.NSProcessInfo.processInfo.environment;
 function decodeB64Env(k) {{
@@ -243,6 +260,11 @@ function decodeB64Env(k) {{
 function writeStdout(s) {{
     var data = $(String(s) + '\n').dataUsingEncoding($.NSUTF8StringEncoding);
     $.NSFileHandle.fileHandleWithStandardOutput.writeData(data);
+}}
+
+if (!$.AXIsProcessTrusted()) {{
+    writeStdout('{MACOS_TCC_DENIED_MARKER}');
+    $.exit(0);
 }}
 
 var titleFlt = decodeB64Env('TITLE_B64');

@@ -15,13 +15,13 @@ They execute on the exact same ephemeral `GuestScriptRunner` as [Software Packs]
 
 ## Authoring & importing runbooks (admins)
 
-Author runbooks under **Admin → Software → Runbooks**, sync `*.runbook.toml` files via `packs_dir`, or import via CLI:
+Author or import runbooks under **Admin → Software → Runbooks**, or sync `*.runbook.toml` files via `packs_dir`. Like Software Packs, creating, editing, importing, or managing secrets on runbooks requires a **human Admin session** (`403` for Bearer tokens).
+
+For read-only discovery from scripts or automation tokens (`lab:read` or `lab:packs`):
 
 ```sh
 labctl runbook list
 ```
-
-Like Software Packs, creating, editing, importing, or managing secrets on runbooks requires a **human Admin session** (`403` for Bearer tokens).
 
 ## Running a runbook
 

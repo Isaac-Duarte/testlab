@@ -50,7 +50,7 @@ Manage nodes from **Admin → Nodes** (node mutations require a human Admin sess
 
 - **Drain / Undrain:** Draining stops new machine placements, base-image builds, and archive restores on that node while keeping existing VMs controllable. Use **Drain VMs** to hibernate or stop running VMs before host maintenance.
 - **Edit limits & labels:** Adjust `memory_reserve_mib`, `max_vms`, display name, or node labels without restarting `labd`.
-- **Warm cache:** Pre-stage a golden base image onto a KVM node ahead of time (**Admin → Nodes → Warm cache**).
+- **Warm cache:** Pre-stage a golden base image onto a KVM node ahead of time (**Admin → Nodes → Warm image cache…**).
 - **Version skew & signed self-upgrade:** **Admin → Nodes** flags nodes behind the controller version (`version_status`). Upgrade in place without stopping running VMs:
   ```sh
   sudo lab-node upgrade --version <semver>

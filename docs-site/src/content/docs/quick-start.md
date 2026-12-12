@@ -3,7 +3,7 @@ title: Quick start
 description: Sign in to Testlab, create a machine, open its console, take a snapshot, and reset it.
 ---
 
-1. **Open Testlab.** Use the address your admin gave you (for example `https://testlab.example.com`) and sign in with your invited account, OIDC provider, or Cloudflare Access. Set up optional TOTP 2FA under **Settings → Security**.
+1. **Open Testlab.** Use the address your admin gave you (for example `https://testlab.example.com`) and sign in with your invited account, OIDC provider, or Cloudflare Access. Set up optional TOTP 2FA under **Security**.
 
 2. **Create a machine.** On **Machines**, press **New machine**. Pick a system (Windows, Linux, or macOS if a Mac node is online), keep the **Medium** size, select any [Software Packs](/docs/packs/install/) to install automatically, choose a target node (or leave **Auto** for cache-aware placement), name it, and press **Create machine**. Only systems with a ready [base image](/docs/images/catalog/) appear in the wizard; if none are available yet, an admin prepares one on **Images** first.
 

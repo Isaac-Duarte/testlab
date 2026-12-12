@@ -3,7 +3,7 @@ title: Automatic cleanup
 description: Admin settings for deleting expired machines and hibernating or stopping idle ones across the fleet.
 ---
 
-**Team and capacity → Automatic cleanup** configures three cluster-wide settings stored in PostgreSQL (and exposed via `GET` / `PATCH /api/host/lifecycle`). Cleanup touches only Testlab-created machines (never imported ones), skips machines with active jobs, pauses safely for offline nodes, and logs every action as `system` in the audit log.
+**Admin → Team and invites → Automatic cleanup** configures three cluster-wide settings stored in PostgreSQL (and exposed via `GET` / `PATCH /api/host/lifecycle`). Cleanup touches only Testlab-created machines (never imported ones), skips machines with active jobs, pauses safely for offline nodes, and logs every action as `system` in the audit log.
 
 | Setting | Default | Behavior |
 | --- | --- | --- |

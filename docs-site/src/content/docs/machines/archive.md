@@ -11,7 +11,7 @@ On the machine page in the Web UI, choose **Archive…** (owner or admin; requir
 
 1. The machine shuts down cleanly (use **Force stop** first if it will not shut down).
 2. The owning `lab-node` compresses disks (`qemu-img convert -c`), bundles NVRAM, XML, and `swtpm/` into an uncompressed `.tar`, computes SHA-256, and uploads it via resumable 64 MiB parts to central storage.
-3. Once promoted with `manifest.json` (keeping guest passwords sealed with `SecretBox`), the VM is removed from the worker node.
+3. Once promoted with `manifest.json` (keeping guest passwords sealed with `SecretBox`), the VM is removed from the worker node. If removing the exported VM (`RemoveExported`) fails after promotion, Testlab keeps the valid archive intact and reports an actionable warning.
 
 Snapshots are folded into the archived disk; snapshot names stay in the manifest for reference. Archived machines appear under **Machines → Archived**.
 

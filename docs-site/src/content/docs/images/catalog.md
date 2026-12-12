@@ -45,7 +45,7 @@ Once Ubuntu Server 24.04 is downloaded, press **Build base image…** on Ubuntu 
 
 ## Pre-warming worker nodes
 
-By default, each KVM worker pulls a golden image once on first VM creation (single-flight deduplicated, full SHA-256 verified) and caches it in `<node_data_dir>/cache/sha256/`. To eliminate cold-pull wait time on a new worker node, pre-stage images from **Admin → Nodes → Warm cache** or `POST /api/nodes/{id}/cache/warm`.
+By default, each KVM worker pulls a golden image once on first VM creation (single-flight deduplicated, full SHA-256 verified) and caches it in `<node_data_dir>/cache/sha256/`. To eliminate cold-pull wait time on a new worker node, pre-stage images from **Admin → Nodes → Warm image cache…** or `POST /api/nodes/{id}/cache/warm`.
 
 ## Deleting an image
 

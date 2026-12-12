@@ -12,7 +12,7 @@ Closing the tab or pressing **Back to machine** leaves the machine running. Whil
 The connection is chosen automatically:
 
 - **Windows** uses Remote Desktop once Windows is up and has a network address, signed in with the machine's Testlab account. Before that (for example during the first boot) it shows the screen directly.
-- **Linux** shows the screen directly.
+- **Linux** and **macOS** show the screen directly (VNC).
 
 ## Toolbar
 

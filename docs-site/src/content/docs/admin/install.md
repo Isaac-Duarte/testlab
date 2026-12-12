@@ -27,7 +27,7 @@ cp deploy/.env.example deploy/.env && chmod 600 deploy/.env
 $EDITOR deploy/.env   # set TESTLAB_DOMAIN, POSTGRES_PASSWORD, and optional R2 settings
 
 # Generate the 32-byte ChaCha20-Poly1305 SecretBox key (mounted via Docker secrets, never env vars;
-# keep mode 0600 and readable by container UID/GID 10001):
+# keep mode 0600 and readable by container UID/GID 10001 — e.g. `sudo chown 10001:10001` on Linux):
 mkdir -p deploy/secrets && chmod 700 deploy/secrets
 od -An -tx1 -N32 /dev/urandom | tr -d ' \n' > deploy/secrets/labd_key
 printf '\n' >> deploy/secrets/labd_key
@@ -79,6 +79,15 @@ sudo deploy/install.sh \
 ```
 
 `deploy/install.sh` installs pure-controller `labd` and `labctl` into `/usr/local/bin/`, creates `/etc/labd/labd.toml` (`0640`) and `/etc/labd/key` (`0600`), configures hardened `labd.service` (no `libvirt` group, no `CAP_NET_ADMIN`, `After=postgresql.service`), starts loopback `guacd` when Docker is present, copies a ready-to-use Caddy snippet to `/usr/local/share/testlab/labd.Caddyfile` (with setup instructions), and optionally configures `cloudflared` (`--expose cloudflared`).
+
+### Uninstall (bare metal)
+
+```sh
+sudo /usr/local/share/testlab/uninstall.sh          # keeps /etc/labd and data_dir
+sudo /usr/local/share/testlab/uninstall.sh --purge  # deletes /etc/labd, data_dir, and user labd
+```
+
+`uninstall.sh` never touches VMs, PostgreSQL databases, R2 buckets, or a co-located `lab-node` worker (run `sudo lab-node leave` separately to remove a worker).
 
 ## Upgrade
 

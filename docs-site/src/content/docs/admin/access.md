@@ -10,10 +10,10 @@ Testlab ships with **invite-only local authentication** enabled by default (requ
 ### 1. Invite-only local auth & TOTP 2FA (primary default)
 
 - **First-boot admin bootstrap:** On an empty database, `labd` logs a single-use bootstrap link (`/bootstrap#token=...`). Tokens travel in URL fragments (`#token=...`) or POST bodies — never logged URL path segments.
-- **Admin-issued invites (zero open signup):** Admins invite people from **Team and capacity → People → Invite**, generating a single-use expiring link (`user_invites`, stored as SHA-256).
-- **Passwords & optional TOTP 2FA:** Passwords are hashed with **Argon2id**. Users enroll optional RFC 6238 TOTP 2FA under **Settings → Security** (QR SVG rendered purely client-side in the browser, secret sealed in `SecretBox`, replay protection via `totp_last_step`, 10 single-use recovery codes, and pre-2FA challenge tokens that cannot satisfy `require_user`).
+- **Admin-issued invites (zero open signup):** Admins invite people from **Admin → Team and invites → Invites and password resets**, generating a single-use expiring link (`user_invites`, stored as SHA-256).
+- **Passwords & optional TOTP 2FA:** Passwords are hashed with **Argon2id**. Users enroll optional RFC 6238 TOTP 2FA under **Security** (QR SVG rendered purely client-side in the browser, secret sealed in `SecretBox`, replay protection via `totp_last_step`, 10 single-use recovery codes, and pre-2FA challenge tokens that cannot satisfy `require_user`).
 - **Sessions & offboarding:** HTTPS deployments use DB-revocable `__Host-lab_session` cookies (`HttpOnly`, `Secure`, `SameSite=Lax`). Password changes, TOTP changes, session revocations, role demotions, and account disabling (`users.disabled_at`) immediately tear down active `/api/console/ws` tunnels and `/api/events` SSE streams.
-- **Recovery without SQL:** Admins can issue single-use password-reset links or reset lost TOTP from **Team and capacity**, or on the controller host via `labd user reset-password` / `labd user reset-totp`.
+- **Recovery without SQL:** Admins can issue single-use password-reset links or reset lost TOTP from **Admin → Team and invites**, or on the controller host via `labd user reset-password` / `labd user reset-totp`.
 
 ### 2. Generic OIDC + PKCE (`S256`)
 
@@ -25,7 +25,7 @@ When deploying behind `--profile cloudflared`, `[auth.cloudflare_access]` verifi
 
 ## Scoped API tokens (CLI and remote MCP)
 
-`labctl` and remote MCP clients (`POST /mcp`) authenticate with **scoped Bearer API tokens** (`Authorization: Bearer lab_...`). Mint tokens in the Web UI (**Settings → API tokens**), via `labctl login`, or on the controller host:
+`labctl` and remote MCP clients (`POST /mcp`) authenticate with **scoped Bearer API tokens** (`Authorization: Bearer lab_...`). Mint tokens in the Web UI (**API tokens**), via `labctl login`, or on the controller host:
 
 ```sh
 labd --config /etc/labd/labd.toml token create \
@@ -65,4 +65,4 @@ Token secrets are shown once; `labd` stores only SHA-256 hashes and checks expir
 | Resource quota | enforced | exempt (node RAM admission still applies) |
 | Manage nodes, join tokens, images, Software Packs, profiles, runbooks, invites, roles, quotas, cleanup, audit log | no | yes |
 
-Every mutation (machines, snapshots, nodes, packs, secret reveals, auth/sessions, API tokens, settings, automatic cleanup) is recorded in the **Audit log** (retained 1 year by default; configurable 30–3650 days under **Team and capacity → Team defaults**).
+Every mutation (machines, snapshots, nodes, packs, secret reveals, auth/sessions, API tokens, settings, automatic cleanup) is recorded in the **Audit log** (retained 1 year by default; configurable 30–3650 days under **Admin → Team and invites → Team defaults**).

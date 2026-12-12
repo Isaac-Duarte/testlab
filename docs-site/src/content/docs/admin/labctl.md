@@ -21,7 +21,7 @@ Exit codes: `0` all green, `1` warnings only, `2` at least one failure. Every re
 
 ## Authenticating `labctl`
 
-Sign in interactively with `labctl login` (or mint a scoped Bearer API token in **Settings → API tokens**):
+Sign in interactively with `labctl login` (or mint a scoped Bearer API token in **API tokens**):
 
 ```sh
 labctl login https://testlab.example.com

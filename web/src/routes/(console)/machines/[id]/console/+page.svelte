@@ -4,16 +4,15 @@
 	import { onMount, untrack } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
-	import type { ConsoleProtocol } from '#lib/api/types/ConsoleProtocol.js';
 	import type { MachineState } from '#lib/api/types/MachineState.js';
 	import HitlBanner from '#lib/components/cua/HitlBanner.svelte';
 	import { MAX_RECONNECTS } from '#lib/console/rules.js';
-	import { ConsoleSession } from '#lib/console/session.svelte.js';
 	import { startMachine } from '#lib/data/actions.js';
 	import { jobs } from '#lib/data/jobs.svelte.js';
 	import { machineQuery, meQuery } from '#lib/data/queries.svelte.js';
 	import { opensTerminal } from '#lib/domain/catalog.js';
 	import { canUse } from '#lib/domain/sharing.js';
+	import { createConsoleController } from './console-controller.svelte.js';
 	import ConsoleOverlay from './ConsoleOverlay.svelte';
 	import ConsoleToolbar from './ConsoleToolbar.svelte';
 
@@ -21,47 +20,22 @@
 	const me = meQuery();
 	const machine = machineQuery(() => id);
 	const m = $derived(machine.data);
-	const readyId = $derived(m?.id ?? '');
 	const terminal = $derived(m ? opensTerminal(m) : false);
 	const what = $derived(terminal ? 'terminal' : 'desktop');
 	// Starting it from here: whoever may use it (owner, admin, or anyone when it's shared).
 	const canAct = $derived(!!m && !!me.data && canUse(me.data, m));
 
 	let host = $state<HTMLDivElement>();
-	let session = $state<ConsoleSession | null>(null);
 	let starting = $state(false);
 	let fullscreen = $state(false);
 
-	// Mount once the screen container and machine ID are ready; dispose on unmount or machine change.
-	$effect(() => {
-		const el = host;
-		const machineId = readyId;
-		if (!el || !machineId) return;
-		const stop = untrack(() => {
-			const name = m?.name ?? machineId;
-			const requested =
-				(page.url.searchParams.get('protocol') as ConsoleProtocol | null) ?? undefined;
-			const readOnlyParam =
-				page.url.searchParams.get('watch') === '1' ||
-				page.url.searchParams.get('read_only') === '1' ||
-				page.url.searchParams.get('read_only') === 'true';
-			const readOnly = readOnlyParam || m?.state === 'creating';
-			const record =
-				page.url.searchParams.get('record') === '1' ||
-				page.url.searchParams.get('record') === 'true';
-			const s = new ConsoleSession(machineId, name, requested, undefined, {
-				readOnly,
-				record,
-				retryConflict: () => m?.state === 'creating' || m?.state === 'starting'
-			});
-			session = s;
-			return s.mount(el);
-		});
-		return () => {
-			stop();
-			session = null;
-		};
+	const controller = createConsoleController({
+		getHost: () => host,
+		getMachine: () => m,
+		getUrl: () => page.url,
+		navigate: (url) => goto(url)
 	});
+	const session = $derived(controller.session);
 
 	let lastMachineState: MachineState | undefined;
 	// Stop retrying immediately if the machine transitions out of running/starting or disappears.
@@ -160,13 +134,7 @@
 			machineName={m.name}
 			{canAct}
 			inConsole
-			ontakeover={() => {
-				if (session?.readOnly) {
-					void goto(`/machines/${encodeURIComponent(m.id)}/console`);
-				} else {
-					host?.focus();
-				}
-			}}
+			ontakeover={() => void controller.takeover()}
 		/>
 	{/if}
 

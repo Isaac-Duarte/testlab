@@ -11,6 +11,23 @@ use crate::keysym::{
 };
 use crate::{RfbError, RfbKeyEvent};
 
+/// Lead/trail settle delay between pressing/releasing modifiers and primary keys in a chord.
+const MODIFIER_SETTLE_DELAY: Duration = Duration::from_millis(8);
+
+const fn is_modifier_keysym(keysym: u32) -> bool {
+    matches!(
+        keysym,
+        x11::SHIFT_L
+            | x11::SHIFT_R
+            | x11::CONTROL_L
+            | x11::CONTROL_R
+            | x11::ALT_L
+            | x11::ALT_R
+            | x11::SUPER_L
+            | x11::SUPER_R
+    )
+}
+
 impl Drop for RfbClient {
     fn drop(&mut self) {
         if self.poisoned || (self.held_keysyms.is_empty() && self.pointer_state.button_mask == 0) {
@@ -76,6 +93,50 @@ impl RfbClient {
             return Ok(());
         }
         let keysyms = chord_to_keysyms_with_shift(evdev_codes, self.is_shift_held())?;
+        let mod_count = keysyms
+            .iter()
+            .take_while(|&&ks| is_modifier_keysym(ks))
+            .count();
+
+        if !hold.is_zero() && mod_count > 0 && mod_count < keysyms.len() {
+            let mod_settle = MODIFIER_SETTLE_DELAY.min(hold);
+            let mut pressed_mods = Vec::with_capacity(mod_count);
+            for &ks in &keysyms[..mod_count] {
+                let already_held = self.held_keysyms.contains(&ks);
+                if let Err(err) = self.send_key_event(ks, true).await {
+                    let _ = self.release_keysyms_reverse(&pressed_mods).await;
+                    return Err(err);
+                }
+                if !already_held {
+                    pressed_mods.push(ks);
+                }
+            }
+
+            tokio::time::sleep(mod_settle).await;
+
+            let mut pressed_keys = Vec::with_capacity(keysyms.len() - mod_count);
+            for &ks in &keysyms[mod_count..] {
+                let already_held = self.held_keysyms.contains(&ks);
+                if let Err(err) = self.send_key_event(ks, true).await {
+                    let _ = self.release_keysyms_reverse(&pressed_keys).await;
+                    let _ = self.release_keysyms_reverse(&pressed_mods).await;
+                    return Err(err);
+                }
+                if !already_held {
+                    pressed_keys.push(ks);
+                }
+            }
+
+            tokio::time::sleep(hold).await;
+
+            self.release_keysyms_reverse(&pressed_keys).await?;
+            if !pressed_mods.is_empty() {
+                tokio::time::sleep(mod_settle).await;
+                self.release_keysyms_reverse(&pressed_mods).await?;
+            }
+            return Ok(());
+        }
+
         let mut pressed_here = Vec::with_capacity(keysyms.len());
 
         for &ks in &keysyms {

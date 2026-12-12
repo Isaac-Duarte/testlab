@@ -158,7 +158,9 @@ pub async fn node_for_machine(
                 let kind_name = db::enc(&m.provider).unwrap_or_else(|_| "unknown".into());
                 LabError::backend(
                     format!("No {kind_name} compute node is registered on this controller"),
-                    Some("Ask an admin to run `labctl doctor` or connect a worker node."),
+                    Some(
+                        "Ask an admin to check the Nodes page or run `lab-node doctor` on a compute host.",
+                    ),
                 )
             })?,
     };

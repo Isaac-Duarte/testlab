@@ -118,7 +118,12 @@ pub async fn create_snapshot(
         req.description.clone(),
         m.backend_ref.clone(),
     );
-    let (st2, login, variant) = (st.clone(), user.0.login.clone(), m.os_variant.clone());
+    let (st2, login, variant, was_running) = (
+        st.clone(),
+        user.0.login.clone(),
+        m.os_variant.clone(),
+        m.state == MachineState::Running,
+    );
     let job = machines::audited_job(
         &st,
         &user,
@@ -138,6 +143,22 @@ pub async fn create_snapshot(
                 .require_snapshots()?
                 .snapshot(&backend_ref, &name, &desc)
                 .await?;
+            // QEMU internal `savevm` transiently pauses vCPUs while capturing RAM state.
+            // Briefly wait for the hypervisor to report non-Paused before releasing the job lock
+            // so the post-job reconciler pass does not observe a lingering Paused frame.
+            if was_running {
+                for _ in 0..20 {
+                    if ctx.cancellation().is_cancelled() {
+                        break;
+                    }
+                    match provider.state(&backend_ref).await {
+                        Ok(MachineState::Paused) => {
+                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        }
+                        _ => break,
+                    }
+                }
+            }
             db::record_snapshot(&st2.db, id, &name, &login).await?;
             ctx.update(format!("Snapshot \"{name}\" taken"), Some(1.0))
                 .await

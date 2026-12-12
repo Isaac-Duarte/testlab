@@ -5,6 +5,8 @@
 //! NVRAM or non-qcow2 disks fall back to external snapshots under
 //! `<machines_dir>/<domain>/snapshots/`.
 
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use lab_core::{LabError, LabResult, Snapshot};
@@ -15,14 +17,156 @@ use virt::enumutil::Enum;
 use virt::error::ErrorNumber;
 use virt::sys;
 
+use crate::agent;
 use crate::connection::{
     Inner, class_of, has_managed_save, hibernated_conflict, is_active, lookup_for,
     lookup_for_with_facts, stamp,
 };
+use crate::disk;
 use crate::error::from_virt;
 use crate::guard::{self, Access, DomainClass};
 use crate::inspect;
+use crate::qga::DomainAgent;
 use crate::xml;
+
+/// Short timeout for best-effort QGA filesystem freeze/thaw calls so an unresponsive
+/// or absent guest agent never stalls snapshot creation.
+const FSFREEZE_TIMEOUT_SECS: i32 = 10;
+
+/// Best-effort RAII guard around QGA `guest-fsfreeze-freeze` / `guest-fsfreeze-thaw`.
+///
+/// Always thaws on drop if freezing succeeded. Use directly ONLY across disk-only
+/// temporary snapshots (never across a live `savevm`, which would save the frozen state
+/// inside guest RAM!). For live snapshots, call [`flush_guest_filesystems`] beforehand.
+pub(crate) struct FsFreezeGuard<'a> {
+    dom: &'a Domain,
+    domain_name: &'a str,
+    frozen: bool,
+}
+
+impl<'a> FsFreezeGuard<'a> {
+    pub(crate) fn try_freeze(dom: &'a Domain, domain_name: &'a str) -> Self {
+        let t = DomainAgent {
+            dom,
+            timeout_secs: FSFREEZE_TIMEOUT_SECS,
+        };
+        match agent::fsfreeze_freeze(&t) {
+            Ok(filesystems) => {
+                tracing::debug!(
+                    domain = %domain_name,
+                    filesystems,
+                    "froze guest filesystems via QGA"
+                );
+                Self {
+                    dom,
+                    domain_name,
+                    frozen: true,
+                }
+            }
+            Err(e) => {
+                tracing::debug!(
+                    domain = %domain_name,
+                    error = %e,
+                    "guest fsfreeze unavailable; continuing without quiescing"
+                );
+                Self {
+                    dom,
+                    domain_name,
+                    frozen: false,
+                }
+            }
+        }
+    }
+}
+
+impl Drop for FsFreezeGuard<'_> {
+    fn drop(&mut self) {
+        if !self.frozen {
+            return;
+        }
+        let t = DomainAgent {
+            dom: self.dom,
+            timeout_secs: FSFREEZE_TIMEOUT_SECS,
+        };
+        match agent::fsfreeze_thaw(&t) {
+            Ok(filesystems) => {
+                tracing::debug!(
+                    domain = %self.domain_name,
+                    filesystems,
+                    "thawed guest filesystems via QGA"
+                );
+            }
+            Err(e) => {
+                tracing::warn!(
+                    domain = %self.domain_name,
+                    error = %e,
+                    "failed to thaw guest filesystems after snapshot"
+                );
+            }
+        }
+    }
+}
+
+/// Best-effort flush barrier before a live snapshot (`savevm`): freezes and immediately
+/// thaws guest filesystems so dirty guest page cache is flushed to disk without capturing
+/// a frozen filesystem inside the saved RAM image.
+pub(crate) fn flush_guest_filesystems(dom: &Domain, domain_name: &str) {
+    let _guard = FsFreezeGuard::try_freeze(dom, domain_name);
+}
+
+/// Best-effort sum of `vm-state-size` per internal snapshot name across the domain's
+/// writable qcow2 disks (from `qemu-img info -U --output=json`).
+fn internal_snapshot_sizes(dom: &Domain, name: &str) -> HashMap<String, u64> {
+    let mut totals: HashMap<String, u64> = HashMap::new();
+    let Ok(xml) = dom.xml_desc(sys::VIR_DOMAIN_XML_INACTIVE) else {
+        return totals;
+    };
+    let Ok(facts) = inspect::parse_domain(&xml) else {
+        return totals;
+    };
+    for d in &facts.disks {
+        if d.device != "disk" || d.readonly || d.format.as_deref() != Some("qcow2") {
+            continue;
+        }
+        let Some(path) = &d.source else {
+            continue;
+        };
+        match disk::detailed_info(path) {
+            Ok(info) => {
+                for (snap_name, vm_size) in info.snapshot_sizes {
+                    *totals.entry(snap_name).or_insert(0) += vm_size;
+                }
+            }
+            Err(e) => {
+                tracing::debug!(
+                    domain = %name,
+                    disk = %path.display(),
+                    error = %e,
+                    "failed to inspect qcow2 snapshot sizes"
+                );
+            }
+        }
+    }
+    totals
+}
+
+fn resolve_snapshot_size_bytes(
+    files: &[PathBuf],
+    name: &str,
+    internal_sizes: &HashMap<String, u64>,
+) -> Option<u64> {
+    if files.is_empty() {
+        internal_sizes.get(name).copied().filter(|&n| n > 0)
+    } else {
+        Some(
+            files
+                .iter()
+                .filter_map(|p| std::fs::metadata(p).ok())
+                .map(|m| m.len())
+                .sum(),
+        )
+    }
+}
 
 /// List all snapshots of `name`, ordered by creation time.
 pub(crate) fn list_blocking(inner: &Inner, conn: &Connect, name: &str) -> LabResult<Vec<Snapshot>> {
@@ -30,25 +174,29 @@ pub(crate) fn list_blocking(inner: &Inner, conn: &Connect, name: &str) -> LabRes
     let snaps = dom
         .list_all_snapshots(0)
         .map_err(|e| from_virt(&e, &format!("list snapshots of '{name}'")))?;
-    let mut out = Vec::with_capacity(snaps.len());
+    let mut parsed = Vec::with_capacity(snaps.len());
     for s in snaps {
         let xml = s
             .xml_desc(0)
             .map_err(|e| from_virt(&e, &format!("read a snapshot of '{name}'")))?;
         let f = inspect::parse_snapshot(&xml)?;
-        // External snapshots have their own files; internal ones live inside the
-        // qcow2 and libvirt cannot report their individual size.
-        let size_bytes = (!f.files.is_empty()).then(|| {
-            f.files
-                .iter()
-                .filter_map(|p| std::fs::metadata(p).ok())
-                .map(|m| m.len())
-                .sum()
-        });
+        let is_current = s.is_current(0).unwrap_or(false);
+        parsed.push((f, is_current));
+    }
+    let internal_sizes = if parsed.iter().any(|(f, _)| f.files.is_empty()) {
+        internal_snapshot_sizes(&dom, name)
+    } else {
+        HashMap::new()
+    };
+    let mut out = Vec::with_capacity(parsed.len());
+    for (f, is_current) in parsed {
+        // External snapshots have their own files; for internal qcow2 snapshots,
+        // `qemu-img info` reports `vm-state-size` (non-zero for live snapshots).
+        let size_bytes = resolve_snapshot_size_bytes(&f.files, &f.name, &internal_sizes);
         out.push(Snapshot {
             created_by: None,
             size_bytes,
-            is_current: s.is_current(0).unwrap_or(false),
+            is_current,
             name: f.name,
             description: f.description,
             created_at: time::OffsetDateTime::from_unix_timestamp(f.creation_time)
@@ -86,6 +234,9 @@ pub(crate) fn create_blocking(
     }
     let what = format!("snapshot '{name}'");
     if f.supports_internal_snapshots() {
+        if active {
+            flush_guest_filesystems(&dom, name);
+        }
         let xml = xml::render_internal_snapshot(snap, description);
         dom.create_snapshot_xml(&xml, 0)
             .map_err(|e| from_virt(&e, &what))?;
@@ -115,7 +266,9 @@ pub(crate) fn create_blocking(
     let mem = dir.join(format!("{snap}.mem"));
     let xml = xml::render_external_snapshot(snap, description, active.then_some(&*mem), &disks);
     let mut flags = sys::VIR_DOMAIN_SNAPSHOT_CREATE_ATOMIC;
-    if !active {
+    if active {
+        flush_guest_filesystems(&dom, name);
+    } else {
         flags |= sys::VIR_DOMAIN_SNAPSHOT_CREATE_DISK_ONLY;
     }
     dom.create_snapshot_xml(&xml, flags)
@@ -195,4 +348,31 @@ pub(crate) fn find_snapshot(dom: &Domain, dname: &str, snap: &str) -> LabResult<
             from_virt(&e, &format!("find snapshot '{snap}' of '{dname}'"))
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_snapshot_size_handles_internal_and_external() {
+        let mut sizes = HashMap::new();
+        sizes.insert("live".to_owned(), 256_000_000);
+        sizes.insert("disk-only".to_owned(), 0);
+
+        assert_eq!(
+            resolve_snapshot_size_bytes(&[], "live", &sizes),
+            Some(256_000_000)
+        );
+        assert_eq!(resolve_snapshot_size_bytes(&[], "disk-only", &sizes), None);
+        assert_eq!(resolve_snapshot_size_bytes(&[], "unknown", &sizes), None);
+
+        let f = std::env::temp_dir().join(format!("tl-snap-size-{}.bin", uuid::Uuid::new_v4()));
+        std::fs::write(&f, [0u8; 123]).unwrap();
+        assert_eq!(
+            resolve_snapshot_size_bytes(std::slice::from_ref(&f), "ext", &sizes),
+            Some(123)
+        );
+        let _ = std::fs::remove_file(&f);
+    }
 }

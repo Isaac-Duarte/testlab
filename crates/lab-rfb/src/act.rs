@@ -25,6 +25,29 @@ pub struct ActStepsOutcome {
     pub error: Option<String>,
 }
 
+/// Default inter-step pause (ms) between consecutive keyboard steps (`Key`, `HoldKey`, `Type`)
+/// so single-key chords like `Return` settle before a subsequent shifted `Type` step.
+const DEFAULT_INTER_STEP_KEY_DELAY_MS: u32 = 40;
+
+const fn is_keyboard_step(step: &GuestActStep) -> bool {
+    matches!(
+        step,
+        GuestActStep::Key { .. } | GuestActStep::HoldKey { .. } | GuestActStep::Type { .. }
+    )
+}
+
+const fn post_keyboard_step_delay_ms(step: &GuestActStep) -> u32 {
+    match step {
+        GuestActStep::Key { delay_ms, .. } | GuestActStep::Type { delay_ms, .. } => match *delay_ms
+        {
+            Some(ms) => ms,
+            None => DEFAULT_INTER_STEP_KEY_DELAY_MS,
+        },
+        GuestActStep::HoldKey { .. } => DEFAULT_INTER_STEP_KEY_DELAY_MS,
+        _ => 0,
+    }
+}
+
 /// Returns `true` when `step` requires physical display geometry to scale pixel coordinates.
 pub const fn step_needs_geometry(step: &GuestActStep) -> bool {
     matches!(
@@ -147,6 +170,15 @@ pub async fn execute_guest_act_steps<P: CuaProvider + ?Sized>(
             break;
         }
         steps_executed = steps_executed.saturating_add(1);
+        if let Some(next) = steps.get(idx + 1)
+            && is_keyboard_step(step)
+            && is_keyboard_step(next)
+        {
+            let gap_ms = post_keyboard_step_delay_ms(step);
+            if gap_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(u64::from(gap_ms))).await;
+            }
+        }
     }
 
     Ok(ActStepsOutcome {
@@ -724,5 +756,70 @@ mod tests {
         assert!(provider.release_calls.load(Ordering::SeqCst) >= 1);
         assert!(resp.screenshot_base64.is_some());
         assert_eq!(provider.screenshot_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn execute_guest_act_steps_paces_consecutive_keyboard_steps_only() {
+        let provider = StubCuaProvider::new(64, 48);
+
+        // Key(Return, delay_ms: None) -> Type("Line 2") pauses 40ms between steps so Shift isn't
+        // dropped immediately after Return.
+        let mut geom = None;
+        let start = tokio::time::Instant::now();
+        let out = execute_guest_act_steps(
+            &provider,
+            "vm-1",
+            &[
+                GuestActStep::Key {
+                    keys: vec!["Return".into()],
+                    delay_ms: None,
+                },
+                GuestActStep::Type {
+                    text: "Line 2".into(),
+                    delay_ms: Some(0),
+                    unicode_mode: None,
+                },
+            ],
+            &mut geom,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.steps_executed, 2);
+        assert_eq!(out.failed_step, None);
+        assert!(
+            start.elapsed() >= Duration::from_millis(u64::from(DEFAULT_INTER_STEP_KEY_DELAY_MS)),
+            "expected inter-step pause >= {DEFAULT_INTER_STEP_KEY_DELAY_MS}ms, got {:?}",
+            start.elapsed()
+        );
+
+        // Explicit `delay_ms: Some(0)` or a following `Sleep` step skips the extra 40ms pause.
+        let start2 = tokio::time::Instant::now();
+        let out2 = execute_guest_act_steps(
+            &provider,
+            "vm-1",
+            &[
+                GuestActStep::Key {
+                    keys: vec!["Return".into()],
+                    delay_ms: Some(0),
+                },
+                GuestActStep::Type {
+                    text: "Line 2".into(),
+                    delay_ms: None,
+                    unicode_mode: None,
+                },
+                GuestActStep::Sleep { ms: 5 },
+            ],
+            &mut geom,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out2.steps_executed, 3);
+        assert!(
+            start2.elapsed() >= Duration::from_millis(5)
+                && start2.elapsed()
+                    < Duration::from_millis(u64::from(DEFAULT_INTER_STEP_KEY_DELAY_MS)),
+            "expected only 5ms explicit Sleep (no extra 40ms pause), got {:?}",
+            start2.elapsed()
+        );
     }
 }

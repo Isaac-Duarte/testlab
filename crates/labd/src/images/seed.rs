@@ -124,6 +124,48 @@ pub fn windows_clone_unattend(
     )
 }
 
+/// YAML `write_files` entries embedded in Linux `user-data` to refresh `/etc/machine-id`
+/// and SSH host keys on first boot of a cloned VM (detected via DMI `product_uuid` change).
+const LINUX_CLONE_ID_WRITE_FILES: &str = r#"write_files:
+  - path: /usr/local/sbin/testlab-clone-id
+    permissions: "0755"
+    owner: root:root
+    content: |
+      #!/bin/sh
+      set -eu
+      STAMP=/var/lib/testlab/vm-uuid
+      UUID=$(cat /sys/class/dmi/id/product_uuid 2>/dev/null || true)
+      [ -n "$UUID" ] || exit 0
+      mkdir -p /var/lib/testlab
+      if [ -f "$STAMP" ] && [ "$(cat "$STAMP")" = "$UUID" ]; then
+        exit 0
+      fi
+      if [ -f "$STAMP" ]; then
+        rm -f /etc/machine-id
+        systemd-machine-id-setup
+        rm -f /etc/ssh/ssh_host_*
+        if command -v ssh-keygen >/dev/null 2>&1; then
+          ssh-keygen -A
+        fi
+      fi
+      printf '%s\n' "$UUID" > "$STAMP"
+  - path: /etc/systemd/system/testlab-clone-id.service
+    permissions: "0644"
+    owner: root:root
+    content: |
+      [Unit]
+      Description=Testlab clone identity refresh
+      After=local-fs.target
+      Before=network-pre.target systemd-networkd.service ssh.service sshd.service
+
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/local/sbin/testlab-clone-id
+
+      [Install]
+      WantedBy=multi-user.target
+"#;
+
 /// cloud-init NoCloud `user-data` for a Linux clone.
 pub fn cloud_init_user_data(
     hostname: &str,
@@ -160,14 +202,33 @@ users:
 ssh_pwauth: true
 package_update: true
 packages: [qemu-guest-agent]
-runcmd:
+{LINUX_CLONE_ID_WRITE_FILES}runcmd:
+  - [/usr/local/sbin/testlab-clone-id]
+  - [systemctl, enable, testlab-clone-id.service]
   - [systemctl, enable, --now, qemu-guest-agent]
+  - [sync]
 final_message: \"Testlab: cloud-init finished after $UPTIME seconds\"
 ",
         h = q(hostname),
         u = q(user),
         p = q(password),
     )
+}
+
+/// cloud-init NoCloud `network-config` (Netplan v2) matching any Ethernet interface by
+/// name prefix (`e*`) rather than pinning to the first boot's MAC address, and using
+/// MAC-based DHCP client identifiers so clones with fresh MACs immediately get DHCP leases.
+pub fn cloud_init_network_config() -> String {
+    "\
+version: 2
+ethernets:
+  default:
+    match:
+      name: \"e*\"
+    dhcp4: true
+    dhcp-identifier: mac
+"
+    .to_owned()
 }
 
 /// cloud-init `user-data` for a Linux desktop build machine: no account (nobody
@@ -613,6 +674,17 @@ mod tests {
             "{u}"
         );
         assert!(u.contains("packages: [qemu-guest-agent]\n"), "{u}");
+        assert!(
+            u.contains("path: /usr/local/sbin/testlab-clone-id\n"),
+            "{u}"
+        );
+        assert!(
+            u.contains("path: /etc/systemd/system/testlab-clone-id.service\n"),
+            "{u}"
+        );
+        assert!(u.contains("systemd-machine-id-setup\n"), "{u}");
+        assert!(u.contains("ssh-keygen -A\n"), "{u}");
+        assert!(u.contains("  - [sync]\n"), "{u}");
         let none = cloud_init_user_data("h", "u", "p", &[]);
         assert!(!none.contains("ssh_authorized_keys"));
         let m = cloud_init_meta_data(Uuid::nil(), "h");
@@ -621,6 +693,11 @@ mod tests {
             "{m}"
         );
         assert!(m.contains("local-hostname: \"h\"\n"), "{m}");
+        let nc = cloud_init_network_config();
+        assert!(nc.contains("version: 2\n"), "{nc}");
+        assert!(nc.contains("name: \"e*\"\n"), "{nc}");
+        assert!(nc.contains("dhcp4: true\n"), "{nc}");
+        assert!(nc.contains("dhcp-identifier: mac\n"), "{nc}");
     }
 
     #[test]

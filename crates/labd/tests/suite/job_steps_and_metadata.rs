@@ -893,3 +893,74 @@ async fn cancel_clone_deletes_child_without_touching_source() {
     assert_eq!(src_after["name"], "clone-src");
     assert!(app.provider.state(src_ref).await.is_ok());
 }
+
+#[tokio::test]
+async fn reconciler_fence_and_guest_self_heal_prevent_stale_paused_and_stopped_desync() {
+    let app = test_app().await;
+    get(&app, "/api/me", ALICE).await;
+    let m = create_ready(&app, ALICE, "desync-vm").await;
+    let id_str = m["id"].as_str().unwrap();
+    let mid: Uuid = id_str.parse().unwrap();
+    let backend_ref = m["backend_ref"].as_str().unwrap();
+
+    // 1. Self-healing live check in `load_running_guest`: simulate a stale `Paused` DB row while
+    //    the hypervisor is actually `Running` (e.g. post-snapshot cache lag). `guest_exec` MUST
+    //    succeed AND heal DB state back to `running`.
+    db::set_machine_state(&app.state.db, mid, &MachineState::Paused, None)
+        .await
+        .unwrap();
+    let (s, exec_resp) = post(
+        &app,
+        &format!("/api/machines/{id_str}/exec"),
+        ALICE,
+        json!({ "command": "echo ok" }),
+    )
+    .await;
+    assert_eq!(
+        s,
+        StatusCode::OK,
+        "load_running_guest must self-heal stale Paused DB state when live VM is Running: {exec_resp}"
+    );
+    let (_, healed) = get(&app, &format!("/api/machines/{id_str}"), ALICE).await;
+    assert_eq!(healed["state"], "running", "{healed}");
+
+    // 2. MachineFence in JobManager: a fence captured before a job finishes detects the
+    //    transition epoch change even after `machine_busy` returns to `false`.
+    let fence_before = app.state.jobs.snapshot_machine_fence();
+    assert!(!fence_before.is_stale(&app.state.jobs, mid));
+    let (s, snap_job) = post(
+        &app,
+        &format!("/api/machines/{id_str}/snapshots"),
+        ALICE,
+        json!({ "name": "after-heal", "description": "fence check" }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{snap_job}");
+    let done = wait_job(&app, snap_job["id"].as_str().unwrap()).await;
+    assert_eq!(done.state, JobState::Succeeded, "{done:?}");
+    assert!(!app.state.jobs.machine_busy(mid));
+    assert!(
+        fence_before.is_stale(&app.state.jobs, mid),
+        "fence captured before a job ran must detect its epoch change after completion"
+    );
+
+    // 3. Deleted-machine job still exposes `machine_name` and `machine_imported` (#8 backend).
+    let (sd, del_job) = call(
+        &app,
+        "DELETE",
+        &format!("/api/machines/{id_str}"),
+        Some(ALICE),
+        Some(json!({ "confirm_name": "desync-vm" })),
+    )
+    .await;
+    assert_eq!(sd, StatusCode::ACCEPTED, "{del_job}");
+    let del_id = del_job["id"].as_str().unwrap();
+    let del_done = wait_job(&app, del_id).await;
+    assert_eq!(del_done.state, JobState::Succeeded, "{del_done:?}");
+    assert!(app.provider.state(backend_ref).await.is_err());
+
+    let (sj, job_json) = get(&app, &format!("/api/jobs/{del_id}"), ALICE).await;
+    assert_eq!(sj, StatusCode::OK, "{job_json}");
+    assert_eq!(job_json["machine_name"], "desync-vm", "{job_json}");
+    assert_eq!(job_json["machine_imported"], false, "{job_json}");
+}

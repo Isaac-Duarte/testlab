@@ -6,7 +6,15 @@ import type { JobState } from "./JobState.js";
 /**
  * A long-running operation. Streamed to the UI over SSE.
  */
-export type Job = { id: string, kind: JobKind, state: JobState, machine_id: string | null, user_id: string, 
+export type Job = { id: string, kind: JobKind, state: JobState, machine_id: string | null, 
+/**
+ * Snapshot of the target machine's name (preserved after machine deletion for job lookups).
+ */
+machine_name?: string, 
+/**
+ * Whether the target machine was imported (preserved after machine deletion for prefix/scope checks).
+ */
+machine_imported?: boolean, user_id: string, 
 /**
  * Human-readable current step, e.g. "Downloading Windows 11 (3.1 of 6.2 GB)"
  */

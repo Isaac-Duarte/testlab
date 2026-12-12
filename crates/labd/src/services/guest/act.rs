@@ -8,15 +8,18 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use lab_core::{
-    DisplayGeometry, GuestActRequest, GuestActResponse, GuestActStep, LabError, LabResult,
-    ScreenshotFormat,
+    CuaProvider, DisplayGeometry, GuestActRequest, GuestActResponse, GuestActStep, LabError,
+    LabResult, Machine, OsFamily, Provider, ScreenshotFormat,
 };
 use uuid::Uuid;
 
-use super::clipboard::MAX_CLIPBOARD_BYTES;
-use super::input::{rescale_downscaled_point, resolve_display_geometry};
+use super::clipboard::{self, CLIPBOARD_PASTE_SETTLE_MS, MAX_CLIPBOARD_BYTES};
+use super::input::{
+    paste_text_via_clipboard, rescale_downscaled_point, resolve_display_geometry,
+    should_use_clipboard_paste,
+};
 use super::ui_tree::epoch::UiEpochStore;
-use super::{emit_trajectory, load_running_guest, require_hitl_unpaused};
+use super::{emit_trajectory, load_running_guest, pause_ms, require_hitl_unpaused};
 use crate::auth::CurrentUser;
 use crate::screenshot::{ScreenshotOptions, process_screenshot_with_options};
 use crate::services::machines::{audit, node_for_machine};
@@ -69,6 +72,279 @@ fn parse_vp8l_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     Some((w, h))
 }
 
+/// Return the text to deliver via guest clipboard paste if `step` is a `Type` step whose
+/// `unicode_mode` routes through the clipboard (`Clipboard`, or `Auto` for non-ASCII / long text).
+fn step_clipboard_text(step: &GuestActStep) -> Option<&str> {
+    let GuestActStep::Type {
+        text, unicode_mode, ..
+    } = step
+    else {
+        return None;
+    };
+    let mode = unicode_mode.unwrap_or_default();
+    should_use_clipboard_paste(text, mode).then_some(text.as_str())
+}
+
+const fn paste_key_spec(os: OsFamily) -> &'static str {
+    match os {
+        OsFamily::MacOs => "Cmd+V",
+        OsFamily::Windows | OsFamily::Linux => "Ctrl+V",
+    }
+}
+
+async fn capture_failure_screenshot(cua: &dyn CuaProvider, backend_ref: &str) -> Option<String> {
+    cua.screenshot(backend_ref)
+        .await
+        .ok()
+        .map(|b| B64.encode(b))
+}
+
+enum ActSegment<'a> {
+    Worker {
+        start_idx: usize,
+        steps: Vec<GuestActStep>,
+    },
+    Clipboard {
+        step_idx: usize,
+        text: &'a str,
+    },
+}
+
+fn partition_act_segments(steps: &[GuestActStep]) -> Vec<ActSegment<'_>> {
+    let mut segments = Vec::new();
+    let mut worker_start: Option<usize> = None;
+    let mut worker_steps: Vec<GuestActStep> = Vec::new();
+
+    for (idx, step) in steps.iter().enumerate() {
+        if let Some(text) = step_clipboard_text(step) {
+            if let Some(start_idx) = worker_start.take() {
+                segments.push(ActSegment::Worker {
+                    start_idx,
+                    steps: std::mem::take(&mut worker_steps),
+                });
+            }
+            segments.push(ActSegment::Clipboard {
+                step_idx: idx,
+                text,
+            });
+        } else {
+            if worker_start.is_none() {
+                worker_start = Some(idx);
+            }
+            worker_steps.push(step.clone());
+        }
+    }
+    if let Some(start_idx) = worker_start {
+        segments.push(ActSegment::Worker {
+            start_idx,
+            steps: worker_steps,
+        });
+    }
+    segments
+}
+
+async fn fail_clipboard_step(
+    cua: &dyn CuaProvider,
+    backend_ref: &str,
+    steps_executed: u32,
+    step_idx: usize,
+    err: &LabError,
+    include_screenshot: bool,
+) -> GuestActResponse {
+    let _ = cua.release_all_inputs(backend_ref).await;
+    let screenshot_base64 = if include_screenshot {
+        capture_failure_screenshot(cua, backend_ref).await
+    } else {
+        None
+    };
+    GuestActResponse {
+        steps_executed,
+        failed_step: Some(u32::try_from(step_idx).unwrap_or(u32::MAX)),
+        error: Some(err.to_string()),
+        settle: None,
+        screenshot_base64,
+        screenshot_meta: None,
+    }
+}
+
+async fn execute_trailing_clipboard_step(
+    st: &AppState,
+    m: &Machine,
+    provider: &dyn Provider,
+    cua: &dyn CuaProvider,
+    step_ctx: (u32, usize, &str),
+    req: &GuestActRequest,
+    eff_dims: (Option<u32>, Option<u32>),
+) -> LabResult<GuestActResponse> {
+    let (steps_executed, step_idx, text) = step_ctx;
+    let saved = match clipboard::swap_clipboard_raw(st, m, provider, text).await {
+        Ok(saved) => saved,
+        Err(err) => {
+            return Ok(fail_clipboard_step(
+                cua,
+                &m.backend_ref,
+                steps_executed,
+                step_idx,
+                &err,
+                req.include_screenshot,
+            )
+            .await);
+        }
+    };
+
+    pause_ms(CLIPBOARD_PASTE_SETTLE_MS).await;
+    let paste_req = GuestActRequest {
+        steps: vec![GuestActStep::Key {
+            keys: vec![paste_key_spec(m.os).into()],
+            delay_ms: None,
+        }],
+        settle: req.settle,
+        include_screenshot: req.include_screenshot,
+        max_long_edge: req.max_long_edge,
+        format: req.format,
+        intent: None,
+        screen_width: eff_dims.0,
+        screen_height: eff_dims.1,
+    };
+    let paste_res = cua.execute_guest_act(&m.backend_ref, &paste_req).await;
+
+    if let Some(prev) = saved
+        && prev != text
+    {
+        if req.settle.is_none() {
+            pause_ms(CLIPBOARD_PASTE_SETTLE_MS).await;
+        }
+        let _ = clipboard::set_clipboard_raw(st, m, provider, &prev).await;
+    }
+
+    let paste_resp = paste_res?;
+    if paste_resp.failed_step.is_some() {
+        return Ok(GuestActResponse {
+            steps_executed,
+            failed_step: Some(u32::try_from(step_idx).unwrap_or(u32::MAX)),
+            error: paste_resp.error,
+            settle: None,
+            screenshot_base64: paste_resp.screenshot_base64,
+            screenshot_meta: paste_resp.screenshot_meta,
+        });
+    }
+    Ok(GuestActResponse {
+        steps_executed: steps_executed.saturating_add(1),
+        failed_step: None,
+        error: None,
+        settle: paste_resp.settle,
+        screenshot_base64: paste_resp.screenshot_base64,
+        screenshot_meta: paste_resp.screenshot_meta,
+    })
+}
+
+/// Execute a batch containing one or more clipboard-routed `Type` steps by interleaving
+/// controller-side clipboard swap/paste/restore with worker-side `execute_guest_act` runs.
+///
+/// When the trailing step is a clipboard `Type`, the paste chord (`Ctrl+V`/`Cmd+V`) is dispatched
+/// through `cua.execute_guest_act` with the caller's `settle` and `include_screenshot` options so
+/// worker-side loopback RFB visual-settle gating and screenshot capture work identically to ASCII
+/// typing.
+async fn execute_act_segmented(
+    st: &AppState,
+    m: &Machine,
+    provider: &dyn Provider,
+    resolved_steps: &[GuestActStep],
+    req: &GuestActRequest,
+    eff_dims: (Option<u32>, Option<u32>),
+) -> LabResult<GuestActResponse> {
+    let cua = provider.require_cua()?;
+    let segments = partition_act_segments(resolved_steps);
+    let last_seg_idx = segments.len().saturating_sub(1);
+    let mut steps_executed = 0u32;
+
+    for (seg_idx, seg) in segments.into_iter().enumerate() {
+        let is_last = seg_idx == last_seg_idx;
+        match seg {
+            ActSegment::Worker { start_idx, steps } => {
+                let seg_req = GuestActRequest {
+                    steps,
+                    settle: if is_last { req.settle } else { None },
+                    include_screenshot: is_last && req.include_screenshot,
+                    max_long_edge: if is_last { req.max_long_edge } else { None },
+                    format: if is_last { req.format } else { None },
+                    intent: None,
+                    screen_width: eff_dims.0,
+                    screen_height: eff_dims.1,
+                };
+                let seg_resp = cua.execute_guest_act(&m.backend_ref, &seg_req).await?;
+                steps_executed = steps_executed.saturating_add(seg_resp.steps_executed);
+                if let Some(local_fail) = seg_resp.failed_step {
+                    let global_fail = u32::try_from(start_idx)
+                        .unwrap_or(u32::MAX)
+                        .saturating_add(local_fail);
+                    let screenshot_base64 = if seg_resp.screenshot_base64.is_some() {
+                        seg_resp.screenshot_base64
+                    } else if req.include_screenshot {
+                        capture_failure_screenshot(cua, &m.backend_ref).await
+                    } else {
+                        None
+                    };
+                    return Ok(GuestActResponse {
+                        steps_executed,
+                        failed_step: Some(global_fail),
+                        error: seg_resp.error,
+                        settle: None,
+                        screenshot_base64,
+                        screenshot_meta: seg_resp.screenshot_meta,
+                    });
+                }
+                if is_last {
+                    return Ok(GuestActResponse {
+                        steps_executed,
+                        failed_step: None,
+                        error: None,
+                        settle: seg_resp.settle,
+                        screenshot_base64: seg_resp.screenshot_base64,
+                        screenshot_meta: seg_resp.screenshot_meta,
+                    });
+                }
+            }
+            ActSegment::Clipboard { step_idx, text } => {
+                if !is_last {
+                    if let Err(err) = paste_text_via_clipboard(st, m, provider, text).await {
+                        return Ok(fail_clipboard_step(
+                            cua,
+                            &m.backend_ref,
+                            steps_executed,
+                            step_idx,
+                            &err,
+                            req.include_screenshot,
+                        )
+                        .await);
+                    }
+                    steps_executed = steps_executed.saturating_add(1);
+                    continue;
+                }
+                return execute_trailing_clipboard_step(
+                    st,
+                    m,
+                    provider,
+                    cua,
+                    (steps_executed, step_idx, text),
+                    req,
+                    eff_dims,
+                )
+                .await;
+            }
+        }
+    }
+
+    Ok(GuestActResponse {
+        steps_executed,
+        failed_step: None,
+        error: None,
+        settle: None,
+        screenshot_base64: None,
+        screenshot_meta: None,
+    })
+}
+
 /// Execute a sequential batch of guest input steps on the worker node with optional visual-settle
 /// gating and post-action screenshot encoding.
 pub(crate) async fn act(
@@ -112,22 +388,36 @@ pub(crate) async fn act(
         (None, _, _) => (None, None),
     };
 
-    let worker_req = GuestActRequest {
-        steps: resolved_steps,
-        settle: req.settle,
-        include_screenshot: req.include_screenshot,
-        max_long_edge: req.max_long_edge,
-        format: req.format,
-        intent: None, // Keep narrative on controller side; never forward extraneous metadata.
-        screen_width: eff_w,
-        screen_height: eff_h,
-    };
-
     let step_kinds: Vec<&'static str> = req.steps.iter().map(act_step_kind).collect();
+    let has_clipboard_step = resolved_steps
+        .iter()
+        .any(|step| step_clipboard_text(step).is_some());
 
-    let act_res = match provider.require_cua() {
-        Ok(cua) => cua.execute_guest_act(&m.backend_ref, &worker_req).await,
-        Err(err) => Err(err),
+    let act_res = if has_clipboard_step {
+        execute_act_segmented(
+            st,
+            &m,
+            provider.as_ref(),
+            &resolved_steps,
+            req,
+            (eff_w, eff_h),
+        )
+        .await
+    } else {
+        let worker_req = GuestActRequest {
+            steps: resolved_steps,
+            settle: req.settle,
+            include_screenshot: req.include_screenshot,
+            max_long_edge: req.max_long_edge,
+            format: req.format,
+            intent: None, // Keep narrative on controller side; never forward extraneous metadata.
+            screen_width: eff_w,
+            screen_height: eff_h,
+        };
+        match provider.require_cua() {
+            Ok(cua) => cua.execute_guest_act(&m.backend_ref, &worker_req).await,
+            Err(err) => Err(err),
+        }
     };
     let mut resp = match act_res {
         Ok(resp) => resp,
@@ -689,5 +979,76 @@ mod tests {
         let err = resolve_act_steps(&stale, mid, &store, None, Some(geom)).unwrap_err();
         assert_eq!(err.code(), "conflict");
         assert!(err.to_string().contains("stale_ref"), "{err}");
+    }
+
+    #[test]
+    fn partition_act_segments_splits_clipboard_and_auto_unicode_steps_only() {
+        use lab_core::UnicodeMode;
+
+        // Short printable ASCII with `Auto` stays in the single worker segment (fast path).
+        let fast_steps = [
+            GuestActStep::Key {
+                keys: vec!["Return".into()],
+                delay_ms: None,
+            },
+            GuestActStep::Type {
+                text: "short ascii".into(),
+                delay_ms: None,
+                unicode_mode: Some(UnicodeMode::Auto),
+            },
+        ];
+        assert!(fast_steps.iter().all(|s| step_clipboard_text(s).is_none()));
+
+        // Mixed worker + Unicode `auto` + worker + `clipboard` splits cleanly with global indices.
+        let mixed = [
+            GuestActStep::Key {
+                keys: vec!["Return".into()],
+                delay_ms: None,
+            },
+            GuestActStep::Type {
+                text: "café 日本語 🚀".into(),
+                delay_ms: None,
+                unicode_mode: Some(UnicodeMode::Auto),
+            },
+            GuestActStep::Key {
+                keys: vec!["Return".into()],
+                delay_ms: None,
+            },
+            GuestActStep::Type {
+                text: "ascii-via-clip".into(),
+                delay_ms: None,
+                unicode_mode: Some(UnicodeMode::Clipboard),
+            },
+        ];
+        let segs = partition_act_segments(&mixed);
+        assert_eq!(segs.len(), 4);
+        assert!(matches!(
+            &segs[0],
+            ActSegment::Worker {
+                start_idx: 0,
+                steps
+            } if steps.len() == 1
+        ));
+        assert!(matches!(
+            &segs[1],
+            ActSegment::Clipboard {
+                step_idx: 1,
+                text: "café 日本語 🚀"
+            }
+        ));
+        assert!(matches!(
+            &segs[2],
+            ActSegment::Worker {
+                start_idx: 2,
+                steps
+            } if steps.len() == 1
+        ));
+        assert!(matches!(
+            &segs[3],
+            ActSegment::Clipboard {
+                step_idx: 3,
+                text: "ascii-via-clip"
+            }
+        ));
     }
 }

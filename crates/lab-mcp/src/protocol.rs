@@ -383,14 +383,14 @@ impl CallToolResult {
             let mut msg = error.message.clone();
             if let Some(ref hint) = error.hint {
                 msg.push_str("\nHint: ");
-                msg.push_str(hint);
+                msg.push_str(mcp_hint(hint));
             }
             let mut structured = serde_json::Map::new();
             structured.insert("code".into(), Value::String(effective_code.to_owned()));
             structured.insert("status".into(), json!(status));
             structured.insert("recoverable".into(), Value::Bool(false));
             if let Some(ref hint) = error.hint {
-                structured.insert("hint".into(), Value::String(hint.clone()));
+                structured.insert("hint".into(), Value::String(mcp_hint(hint).to_owned()));
             }
             if let Some(ref field) = error.field {
                 structured.insert("field".into(), Value::String(field.clone()));
@@ -401,9 +401,23 @@ impl CallToolResult {
         let mut msg = err.message();
         if let Some(hint) = err.hint() {
             msg.push_str("\nHint: ");
-            msg.push_str(&hint);
+            msg.push_str(mcp_hint(&hint));
         }
         Self::error(msg)
+    }
+}
+
+/// Translate shared transport-neutral resource-listing hints into explicit MCP tool names
+/// (mirroring `labctl`'s CLI hint translation in `crates/labctl/src/cli/mod.rs`).
+fn mcp_hint(hint: &str) -> &str {
+    match hint {
+        crate::helpers::LIST_MACHINES_HINT => {
+            "Call list_machines to see available machine names and IDs."
+        }
+        crate::helpers::LIST_IMAGES_HINT => {
+            "Call list_images to see available image names and IDs."
+        }
+        other => other,
     }
 }
 
@@ -478,5 +492,31 @@ pub(crate) fn cua_recovery_guidance(status: u16, code: &str) -> Option<CuaRecove
             instruction: "Inspect the machine state with get_machine or refresh the UI state before retrying the operation.",
         }),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_client_error_translates_resource_hints_to_mcp_tools() {
+        let machine_err = crate::helpers::resolve_machine(&[], "missing-vm").unwrap_err();
+        let res = CallToolResult::from_client_error(&machine_err);
+        assert!(res.is_error);
+        let ContentBlock::Text { text } = &res.content[0] else {
+            panic!("expected text content");
+        };
+        assert!(text.contains("list_machines"), "{text}");
+        assert!(!text.contains("labctl"), "{text}");
+
+        let image_err = crate::helpers::resolve_image(&[], "missing-img").unwrap_err();
+        let res = CallToolResult::from_client_error(&image_err);
+        assert!(res.is_error);
+        let ContentBlock::Text { text } = &res.content[0] else {
+            panic!("expected text content");
+        };
+        assert!(text.contains("list_images"), "{text}");
+        assert!(!text.contains("labctl"), "{text}");
     }
 }

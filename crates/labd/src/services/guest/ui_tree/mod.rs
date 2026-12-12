@@ -668,6 +668,9 @@ mod tests {
         assert!(lin.contains(&format!("MAX_COORD = {MAX_VALID_UI_COORD}")));
         assert!(lin.contains("WAYLAND_DISPLAY"));
         assert!(lin.contains("STATE_FOCUSED"));
+        assert!(lin.contains("STATE_SENSITIVE"));
+        assert!(lin.contains("WINDOW_COORDS"));
+        assert!(lin.contains("_GTK_FRAME_EXTENTS"));
         assert!(lin.contains("hyprctl"));
         assert!(lin.contains("MAX_RAW_DEPTH = 32"));
         assert!(lin.contains("emitted_depth"));
@@ -771,5 +774,220 @@ mod tests {
             script.contains("if apt update && apt install -y --download-only"),
             "apt update must be part of the `if` condition so `set -e` does not abort the retry loop"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linux_ui_tree_script_resolves_gtk4_coords_csd_shadow_and_sensitive_state() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::process::Command;
+
+        if Command::new("python3").arg("--version").output().is_err() {
+            return;
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let bin_dir = tmp.path().join("bin");
+        let py_dir = tmp.path().join("py");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&py_dir).unwrap();
+
+        // Mock wmctrl returning two windows:
+        // - GTK4 Text Editor at (522, 118 822x642) with CSD shadow (26, 26, 23, 29) -> content (548, 141 770x590)
+        // - GTK3 Terminal at (100, 80 600x400) whose AT-SPI DESKTOP_COORDS are already accurate
+        let wmctrl = bin_dir.join("wmctrl");
+        std::fs::write(
+            &wmctrl,
+            "#!/bin/sh\n\
+             printf '0x01a00003  0 4242 522  118  822  642  host Untitled Document 1\\n'\n\
+             printf '0x01b00004  0 5353 100  80   600  400  host Terminal\\n'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&wmctrl, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let xprop = bin_dir.join("xprop");
+        std::fs::write(
+            &xprop,
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"-root\" ]; then\n\
+               printf '_NET_ACTIVE_WINDOW(WINDOW): window id # 0x1a00003\\n'\n\
+             elif [ \"$2\" = \"0x01a00003\" ] && [ \"$3\" = \"_GTK_FRAME_EXTENTS\" ]; then\n\
+               printf '_GTK_FRAME_EXTENTS(CARDINAL) = 26, 26, 23, 29\\n'\n\
+             fi\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&xprop, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Mock pyatspi module exercising:
+        // 1. GTK4 window: DESKTOP_COORDS=(0,0) on window & children, STATE_SENSITIVE without STATE_ENABLED
+        //    - Button "Open" has WINDOW_COORDS=(12, 6, 40, 34) -> screen (560, 147, 40, 34), enabled=true
+        //    - Button "Save" has WINDOW_COORDS=(0, 0, 44, 34) and PARENT_COORDS inside headerbar -> screen (660, 151, 44, 34), enabled=false (neither ENABLED nor SENSITIVE)
+        // 2. GTK3 window: accurate DESKTOP_COORDS=(130, 120, 80, 28), STATE_ENABLED=true -> not double-offset!
+        std::fs::write(
+            py_dir.join("pyatspi.py"),
+            r#"DESKTOP_COORDS = 0
+WINDOW_COORDS = 1
+PARENT_COORDS = 2
+
+STATE_ACTIVE = "active"
+STATE_ENABLED = "enabled"
+STATE_SENSITIVE = "sensitive"
+STATE_FOCUSED = "focused"
+STATE_CHECKED = "checked"
+STATE_SELECTED = "selected"
+STATE_EXPANDABLE = "expandable"
+STATE_EXPANDED = "expanded"
+
+class Rect:
+    def __init__(self, x, y, w, h):
+        self.x, self.y, self.width, self.height = x, y, w, h
+
+class StateSet:
+    def __init__(self, states):
+        self._s = set(states)
+    def contains(self, st):
+        return st in self._s
+
+class Component:
+    def __init__(self, extents_by_coord):
+        self._m = extents_by_coord
+    def getExtents(self, coord_type):
+        r = self._m.get(coord_type)
+        if r is None:
+            return Rect(0, 0, 0, 0)
+        return Rect(*r)
+
+class Node:
+    def __init__(self, name, role, states, extents, children=None, pid=None):
+        self.name = name
+        self._role = role
+        self._states = StateSet(states)
+        self._comp = Component(extents)
+        self._children = list(children or [])
+        self._pid = pid
+    def getRoleName(self):
+        return self._role
+    def getState(self):
+        return self._states
+    def queryComponent(self):
+        return self._comp
+    def get_process_id(self):
+        return self._pid
+    def __iter__(self):
+        return iter(self._children)
+
+gtk4_open = Node(
+    "Open", "push button", [STATE_SENSITIVE],
+    {DESKTOP_COORDS: (0, 0, 40, 34), WINDOW_COORDS: (12, 6, 40, 34), PARENT_COORDS: (12, 6, 40, 34)},
+)
+gtk4_save = Node(
+    "Save", "push button", [],
+    {DESKTOP_COORDS: (0, 0, 44, 34), WINDOW_COORDS: (0, 0, 44, 34), PARENT_COORDS: (92, 6, 44, 34)},
+)
+gtk4_header = Node(
+    "", "panel", [STATE_SENSITIVE],
+    {DESKTOP_COORDS: (0, 0, 770, 46), WINDOW_COORDS: (20, 4, 770, 46), PARENT_COORDS: (20, 4, 770, 46)},
+    children=[gtk4_open, gtk4_save],
+)
+gtk4_win = Node(
+    "Untitled Document 1", "frame", [STATE_ACTIVE, STATE_SENSITIVE],
+    {DESKTOP_COORDS: (0, 0, 770, 590), WINDOW_COORDS: (0, 0, 770, 590)},
+    children=[gtk4_header],
+)
+gtk4_app = Node("gnome-text-editor", "application", [], {}, children=[gtk4_win], pid=4242)
+
+gtk3_btn = Node(
+    "New Tab", "push button", [STATE_ENABLED, STATE_SENSITIVE],
+    {DESKTOP_COORDS: (130, 120, 80, 28), WINDOW_COORDS: (30, 40, 80, 28)},
+)
+gtk3_win = Node(
+    "Terminal", "frame", [STATE_ENABLED, STATE_SENSITIVE],
+    {DESKTOP_COORDS: (100, 80, 600, 400), WINDOW_COORDS: (0, 0, 600, 400)},
+    children=[gtk3_btn],
+)
+gtk3_app = Node("gnome-terminal", "application", [], {}, children=[gtk3_win], pid=5353)
+
+class _Registry:
+    @staticmethod
+    def getDesktop(_idx):
+        return [gtk4_app, gtk3_app]
+
+Registry = _Registry
+"#,
+        )
+        .unwrap();
+
+        let script = linux::build_ui_tree_script(None, 3, 150);
+        let orig_path = std::env::var("PATH").unwrap_or_default();
+        let new_path = format!("{}:{orig_path}", bin_dir.display());
+        let out = Command::new("sh")
+            .arg("-c")
+            .arg(&script)
+            .env("DISPLAY", ":0")
+            .env("PATH", new_path)
+            .env("PYTHONPATH", &py_dir)
+            .output()
+            .expect("run linux ui tree script");
+
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "script failed ({}): stdout={stdout} stderr={stderr}",
+            out.status
+        );
+
+        let resp = parse_ui_tree_output(&stdout, &stderr, 0).expect("parse ui tree");
+        assert_eq!(resp.windows.len(), 2);
+        assert_eq!(resp.elements.len(), 3);
+
+        // Active GTK4 window comes first:
+        // Open: content origin (522+26=548, 118+23=141) + WINDOW_COORDS (12, 6) = (560, 147, 40x34), enabled=true
+        let open = &resp.elements[0];
+        assert_eq!(open.name, "Open");
+        assert_eq!(
+            (
+                open.x,
+                open.y,
+                open.width,
+                open.height,
+                open.center_x,
+                open.center_y
+            ),
+            (560, 147, 40, 34, 580, 164)
+        );
+        assert!(
+            open.enabled,
+            "GTK4 STATE_SENSITIVE-only control must be enabled"
+        );
+
+        // Save: WINDOW_COORDS=(0,0), falls back to accumulated PARENT_COORDS (20+92=112, 4+6=10)
+        // + content origin (548, 141) = (660, 151, 44x34), enabled=false (neither ENABLED nor SENSITIVE)
+        let save = &resp.elements[1];
+        assert_eq!(save.name, "Save");
+        assert_eq!(
+            (
+                save.x,
+                save.y,
+                save.width,
+                save.height,
+                save.center_x,
+                save.center_y
+            ),
+            (660, 151, 44, 34, 682, 168)
+        );
+        assert!(
+            !save.enabled,
+            "control lacking both ENABLED and SENSITIVE must be disabled"
+        );
+
+        // GTK3 Terminal button: DESKTOP_COORDS (130, 120) must NOT be double-offset!
+        let new_tab = &resp.elements[2];
+        assert_eq!(new_tab.name, "New Tab");
+        assert_eq!(
+            (new_tab.x, new_tab.y, new_tab.width, new_tab.height),
+            (130, 120, 80, 28)
+        );
+        assert!(new_tab.enabled);
     }
 }

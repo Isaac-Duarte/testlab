@@ -243,7 +243,7 @@ pub(crate) fn should_use_clipboard_paste(text: &str, mode: UnicodeMode) -> bool 
 /// Atomically save guest clipboard and write `text`, send the OS paste chord, and best-effort
 /// restore the prior clipboard when it differs from `text`. Never logs `text` or clipboard
 /// contents anywhere.
-async fn paste_text_via_clipboard(
+pub(super) async fn paste_text_via_clipboard(
     st: &AppState,
     m: &Machine,
     provider: &dyn Provider,

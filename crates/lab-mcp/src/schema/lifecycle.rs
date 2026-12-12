@@ -449,7 +449,7 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                     "warm_checkpoint": {
                         "type": "boolean",
                         "default": false,
-                        "description": "When true, clone a warm/hibernated checkpoint (including saved RAM state when supported by the hypervisor)."
+                        "description": "When true, request cloning a hibernated checkpoint. On libvirt/KVM, saved RAM state is not cloned so the child clones disk state and cold-boots cleanly with a job warning."
                     },
                     "start": {
                         "type": "boolean",

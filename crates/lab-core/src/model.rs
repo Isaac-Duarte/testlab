@@ -270,6 +270,14 @@ api_type! {
         pub kind: JobKind,
         pub state: JobState,
         pub machine_id: Option<Uuid>,
+        /// Snapshot of the target machine's name (preserved after machine deletion for job lookups).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub machine_name: Option<String>,
+        /// Whether the target machine was imported (preserved after machine deletion for prefix/scope checks).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub machine_imported: Option<bool>,
         pub user_id: Uuid,
         /// Human-readable current step, e.g. "Downloading Windows 11 (3.1 of 6.2 GB)"
         pub message: String,

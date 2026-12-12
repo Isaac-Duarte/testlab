@@ -252,7 +252,7 @@ pub enum Command {
         /// Alias for `--snapshot` used by checkpoint-oriented CUA callers.
         #[arg(long)]
         from_snapshot: Option<String>,
-        /// Clone a warm/hibernated checkpoint (including saved RAM state when supported).
+        /// Allow cloning a hibernated machine's quiescent disk (cold boot on start; saved RAM state is not cloned).
         #[arg(long)]
         warm_checkpoint: bool,
         /// Start the forked machine once disk cloning finishes.

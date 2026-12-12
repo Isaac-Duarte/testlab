@@ -111,6 +111,22 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
             }),
             annotations: ToolAnnotations::write("Make Base Image"),
         },
+        ToolDefinition {
+            name: "delete_image",
+            description: "Permanently delete a custom base image (creator or admin). Refused for catalog images, pending images, or images still in use by any machine. Respects the configured --prefix when set.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["image"],
+                "properties": {
+                    "image": {
+                        "type": "string",
+                        "description": "Custom base image name, UUID, or unique UUID prefix."
+                    }
+                },
+                "additionalProperties": false
+            }),
+            annotations: ToolAnnotations::destructive("Delete Image"),
+        },
         // ---- Network Conditions ----
         ToolDefinition {
             name: "get_network_options",

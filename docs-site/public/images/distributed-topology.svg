@@ -93,7 +93,7 @@
     </g>
     <text x="58" y="308" class="sans card-title">labctl &amp; Remote MCP</text>
     <rect x="206" y="294" width="62" height="18" rx="9" fill="#241d3d"/>
-    <text x="215" y="306.5" class="sans pill" fill="#c6b3ff">59 tools</text>
+    <text x="215" y="306.5" class="sans pill" fill="#c6b3ff">60 tools</text>
     <text x="58" y="328" class="mono code" fill="#c6b3ff">POST /mcp (Streamable HTTP)</text>
     <text x="58" y="346" class="mono code" fill="#d4d4d8">Bearer lab_&lt;prefix&gt;_...</text>
     <text x="58" y="366" class="sans body">Scopes: read • vm • packs • guest</text>

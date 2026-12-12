@@ -220,6 +220,7 @@ pub(crate) async fn submit_create(
             JobSpec {
                 kind: JobKind::CreateMachine,
                 machine_id: Some(id),
+                source_machine_id: None,
                 extra_machines: Vec::new(),
                 user_id: user.0.id,
                 message: format!("Waiting to create {name}"),
@@ -376,6 +377,20 @@ async fn run_create(
             } else {
                 CLEAN_DESCRIPTION
             };
+            // Flush dirty guest filesystem buffers to disk before taking the `clean` snapshot so
+            // disk-only clones forked from `clean` never observe unflushed dpkg/systemd files.
+            if spec.os == OsFamily::Linux
+                && let Some(guest) = provider.as_guest()
+                && let Err(e) = guest
+                    .exec(&backend_ref, "/bin/sync", &[], Some(Duration::from_secs(30)))
+                    .await
+            {
+                tracing::debug!(
+                    backend_ref = %backend_ref,
+                    error = %e,
+                    "best-effort guest sync before clean snapshot failed"
+                );
+            }
             let snap_res = match provider.require_snapshots() {
                 Ok(snaps) => snaps.snapshot(&backend_ref, CLEAN_SNAPSHOT, description).await,
                 Err(e) => Err(e),
@@ -605,9 +620,18 @@ async fn wait_ready(
                         if ctx.cancellation().is_cancelled() {
                             return Ok(WaitReady::Cancelled);
                         }
-                        ctx.log(format!("It's up as {want}: network address {ip}"))
-                            .await?;
-                        true
+                        if *os == OsFamily::Linux
+                            && !linux_cloud_init_finished(provider, backend_ref).await
+                        {
+                            false
+                        } else {
+                            if ctx.cancellation().is_cancelled() {
+                                return Ok(WaitReady::Cancelled);
+                            }
+                            ctx.log(format!("It's up as {want}: network address {ip}"))
+                                .await?;
+                            true
+                        }
                     } else {
                         false
                     }
@@ -715,6 +739,28 @@ async fn guest_hostname_is(
     {
         Ok(o) if o.exit_code == 0 => o.stdout.trim().eq_ignore_ascii_case(want),
         _ => false,
+    }
+}
+
+/// Returns `true` once Linux `cloud-init status` reports first-boot setup is no longer running
+/// (or when `cloud-init` is absent / empty output on fake providers).
+async fn linux_cloud_init_finished(provider: &Arc<dyn Provider>, backend_ref: &str) -> bool {
+    let Some(guest) = provider.as_guest() else {
+        return true;
+    };
+    let args = [
+        "-c".to_owned(),
+        "cloud-init status 2>/dev/null || true".to_owned(),
+    ];
+    match guest
+        .exec(backend_ref, "/bin/sh", &args, Some(Duration::from_secs(15)))
+        .await
+    {
+        Ok(o) if o.exit_code == 0 => {
+            let lower = o.stdout.to_ascii_lowercase();
+            !lower.contains("status: running") && !lower.contains("status: not started")
+        }
+        _ => true,
     }
 }
 

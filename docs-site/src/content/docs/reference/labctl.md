@@ -697,7 +697,7 @@ Options:
           [env: CF_ACCESS_CLIENT_ID]
 
       --warm-checkpoint
-          Clone a warm/hibernated checkpoint (including saved RAM state when supported)
+          Allow cloning a hibernated machine's quiescent disk (cold boot on start; saved RAM state is not cloned)
 
       --cf-client-secret <CF_CLIENT_SECRET>
           Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)

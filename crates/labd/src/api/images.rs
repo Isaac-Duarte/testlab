@@ -175,20 +175,22 @@ async fn load_changeable(
     }
 }
 
-/// Delete an image: admins any, members a custom image they made. Refused while a machine
-/// is cloned from it or a golden image was built from it (ADR-0002 #9). Registered host
-/// files are only forgotten, never deleted.
+/// Delete an image: human admins any, members a custom image they made, and scoped `lab:vm`
+/// API tokens custom base images only (never catalog images; must match `machine_prefix` if
+/// set). Refused while a machine is cloned from it or a golden image was built from it
+/// (ADR-0002 #9). Registered host files are only forgotten, never deleted.
 #[utoipa::path(delete, path = "/api/images/{id}", tag = "images",
     params(("id" = Uuid, Path, description = "Image id")),
     responses((status = 204), (status = 403, body = lab_core::ApiError),
-        (status = 409, body = lab_core::ApiError, description = "In use")))]
+        (status = 404, body = lab_core::ApiError),
+        (status = 409, body = lab_core::ApiError, description = "In use or pending")))]
 pub async fn delete_image(
     State(st): State<AppState>,
     user: CurrentUser,
     ApiPath(id): ApiPath<Uuid>,
 ) -> AppResult<StatusCode> {
-    user.require_human_session()?;
-    load_changeable(&st, &user, id, "delete").await?;
+    let img = load_changeable(&st, &user, id, "delete").await?;
+    user.check_delete_image(&img)?;
     let img = library(&st)?.delete(&st, id).await?;
     audit_image(
         &st,

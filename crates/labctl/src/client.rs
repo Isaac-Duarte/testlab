@@ -633,6 +633,8 @@ pub(crate) mod tests {
                             kind: JobKind::ResizeMachine,
                             state: JobState::Queued,
                             machine_id: Some(id),
+                            machine_name: None,
+                            machine_imported: None,
                             user_id: Uuid::nil(),
                             message: "Resizing machine".into(),
                             progress: None,

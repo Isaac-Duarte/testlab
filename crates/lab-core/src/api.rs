@@ -167,7 +167,8 @@ api_type! {
         #[ts(type = "string | null", optional)]
         #[serde(default, with = "time::serde::rfc3339::option")]
         pub expires_at: Option<OffsetDateTime>,
-        /// When `true`, clone a warm/hibernated checkpoint (including saved RAM state when supported).
+        /// When `true`, allow cloning a hibernated machine's quiescent disk without resuming it first
+        /// (saved RAM state is not copied because clones require a fresh MAC/UUID; starting the clone cold-boots).
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         pub warm_checkpoint: bool,

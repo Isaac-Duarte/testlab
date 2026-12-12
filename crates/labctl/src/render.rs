@@ -1034,6 +1034,8 @@ win11  stopped  win11-24h2            2     8 GiB  80 GiB  -               offli
             kind: JobKind::CreateMachine,
             state,
             machine_id: None,
+            machine_name: None,
+            machine_imported: None,
             user_id: Uuid::nil(),
             message: "Copying disk".into(),
             progress: Some(0.456),

@@ -17,6 +17,8 @@ struct JobRow {
     kind: String,
     state: String,
     machine_id: Option<Uuid>,
+    machine_name: Option<String>,
+    machine_imported: bool,
     user_id: Uuid,
     message: String,
     progress: Option<f64>,
@@ -29,6 +31,21 @@ struct JobRow {
     step_label: Option<String>,
 }
 
+macro_rules! job_select_sql {
+    ($rest:literal) => {
+        concat!(
+            "SELECT j.id, j.kind, j.state, j.machine_id, \
+             COALESCE(m.name, j.machine_name) AS machine_name, \
+             COALESCE(m.imported, j.machine_imported) AS machine_imported, \
+             j.user_id, j.message, j.progress, j.eta_seconds, j.error_json, \
+             j.created_at, j.updated_at, j.steps_json, j.step_index, j.step_label \
+             FROM jobs j \
+             LEFT JOIN machines m ON m.id = j.machine_id ",
+            $rest
+        )
+    };
+}
+
 impl TryFrom<JobRow> for Job {
     type Error = LabError;
     fn try_from(r: JobRow) -> LabResult<Self> {
@@ -38,6 +55,8 @@ impl TryFrom<JobRow> for Job {
             kind: dec(&r.kind)?,
             state: dec(&r.state)?,
             machine_id: r.machine_id,
+            machine_name: r.machine_name,
+            machine_imported: r.machine_id.map(|_| r.machine_imported),
             user_id: r.user_id,
             message: r.message,
             progress: r.progress.map(|p| p as f32),
@@ -54,11 +73,21 @@ impl TryFrom<JobRow> for Job {
 }
 
 pub async fn insert_job(db: &Db, job: &Job) -> LabResult<()> {
+    insert_job_with_source(db, job, None).await
+}
+
+/// Insert a job row with an optional `source_machine_id` (used by `Clone` jobs so the source
+/// machine's job history and `get_machine` diagnostics include clones forked from it).
+pub async fn insert_job_with_source(
+    db: &Db,
+    job: &Job,
+    source_machine_id: Option<Uuid>,
+) -> LabResult<()> {
     sqlx::query(
-        "INSERT INTO jobs (id, kind, state, machine_id, user_id, message, progress, eta_seconds,
-                           error_json, created_at, updated_at, steps_json, step_index, step_label,
-                           machine_name, machine_imported)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
+        "INSERT INTO jobs (id, kind, state, machine_id, source_machine_id, user_id, message,
+                           progress, eta_seconds, error_json, created_at, updated_at, steps_json,
+                           step_index, step_label, machine_name, machine_imported)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,
                  (SELECT name FROM machines WHERE id = $4),
                  COALESCE((SELECT imported FROM machines WHERE id = $4), FALSE))",
     )
@@ -66,6 +95,7 @@ pub async fn insert_job(db: &Db, job: &Job) -> LabResult<()> {
     .bind(enc(&job.kind)?)
     .bind(enc(&job.state)?)
     .bind(job.machine_id)
+    .bind(source_machine_id)
     .bind(job.user_id)
     .bind(&job.message)
     .bind(job.progress.map(f64::from))
@@ -185,7 +215,7 @@ pub async fn job_log(db: &Db, job_id: Uuid, limit: u32) -> LabResult<Vec<JobLogL
 }
 
 pub async fn get_job(db: &Db, id: Uuid) -> LabResult<Option<Job>> {
-    sqlx::query_as::<_, JobRow>("SELECT * FROM jobs WHERE id = $1")
+    sqlx::query_as::<_, JobRow>(job_select_sql!("WHERE j.id = $1"))
         .bind(id)
         .fetch_optional(db)
         .await
@@ -194,22 +224,22 @@ pub async fn get_job(db: &Db, id: Uuid) -> LabResult<Option<Job>> {
         .transpose()
 }
 
-/// Newest first. `machine_id` filters to one machine.
+/// Newest first. `machine_id` filters to one machine (including clones forked from it).
 pub async fn list_jobs(db: &Db, machine_id: Option<Uuid>, limit: u32) -> LabResult<Vec<Job>> {
     list_jobs_offset(db, machine_id, limit, 0).await
 }
 
-/// Newest first with offset. `machine_id` filters to one machine.
+/// Newest first with offset. `machine_id` filters to one machine (including clones forked from it).
 pub async fn list_jobs_offset(
     db: &Db,
     machine_id: Option<Uuid>,
     limit: u32,
     offset: u32,
 ) -> LabResult<Vec<Job>> {
-    sqlx::query_as::<_, JobRow>(
-        "SELECT * FROM jobs WHERE ($1::uuid IS NULL OR machine_id = $1)
-         ORDER BY created_at DESC, id DESC LIMIT $2 OFFSET $3",
-    )
+    sqlx::query_as::<_, JobRow>(job_select_sql!(
+        "WHERE ($1::uuid IS NULL OR j.machine_id = $1 OR j.source_machine_id = $1) \
+         ORDER BY j.created_at DESC, j.id DESC LIMIT $2 OFFSET $3"
+    ))
     .bind(machine_id)
     .bind(i64::from(limit))
     .bind(i64::from(offset))
@@ -240,12 +270,11 @@ pub async fn list_jobs_visible_offset(
     limit: u32,
     offset: u32,
 ) -> LabResult<Vec<Job>> {
-    sqlx::query_as::<_, JobRow>(
-        "SELECT * FROM jobs
-         WHERE ($1::uuid IS NULL OR machine_id = $1)
-           AND (user_id = $2 OR machine_id IS NOT NULL)
-         ORDER BY created_at DESC, id DESC LIMIT $3 OFFSET $4",
-    )
+    sqlx::query_as::<_, JobRow>(job_select_sql!(
+        "WHERE ($1::uuid IS NULL OR j.machine_id = $1 OR j.source_machine_id = $1) \
+           AND (j.user_id = $2 OR j.machine_id IS NOT NULL) \
+         ORDER BY j.created_at DESC, j.id DESC LIMIT $3 OFFSET $4"
+    ))
     .bind(machine_id)
     .bind(user)
     .bind(i64::from(limit))
@@ -258,7 +287,8 @@ pub async fn list_jobs_visible_offset(
     .collect()
 }
 
-/// One page of jobs for a single machine, newest first (deterministic `id DESC` tie-breaker).
+/// One page of jobs for a single machine (including clones forked from it), newest first
+/// (deterministic `id DESC` tie-breaker).
 ///
 /// Runs `COUNT(*)` and `SELECT ... LIMIT $2 OFFSET $3` inside a single
 /// `REPEATABLE READ READ ONLY` transaction so `total` and `items` observe the exact same MVCC
@@ -274,15 +304,16 @@ pub async fn list_machine_jobs_page(
         .execute(&mut *tx)
         .await
         .db()?;
-    let (total,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM jobs WHERE machine_id = $1")
-        .bind(machine_id)
-        .fetch_one(&mut *tx)
-        .await
-        .db()?;
-    let rows = sqlx::query_as::<_, JobRow>(
-        "SELECT * FROM jobs WHERE machine_id = $1
-         ORDER BY created_at DESC, id DESC LIMIT $2 OFFSET $3",
-    )
+    let (total,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM jobs WHERE machine_id = $1 OR source_machine_id = $1")
+            .bind(machine_id)
+            .fetch_one(&mut *tx)
+            .await
+            .db()?;
+    let rows = sqlx::query_as::<_, JobRow>(job_select_sql!(
+        "WHERE j.machine_id = $1 OR j.source_machine_id = $1 \
+         ORDER BY j.created_at DESC, j.id DESC LIMIT $2 OFFSET $3"
+    ))
     .bind(machine_id)
     .bind(i64::from(limit))
     .bind(i64::from(offset))

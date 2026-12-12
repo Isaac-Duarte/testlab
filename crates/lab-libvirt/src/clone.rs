@@ -368,6 +368,10 @@ impl<'a> TempSnapshotGuard<'a> {
             &uuid::Uuid::new_v4().simple().to_string()[..8]
         );
         let snap_xml = xml::render_internal_snapshot(&snap_name, "Temporary snapshot for CoW fork");
+        // Temporary fork snapshots are only extracted disk-only and deleted immediately
+        // (never reverted), so holding fsfreeze across create_snapshot_xml produces a
+        // crash-consistent disk image and the guard unconditionally thaws on return.
+        let _freeze = crate::snapshots::FsFreezeGuard::try_freeze(dom, domain_name);
         dom.create_snapshot_xml(&snap_xml, 0).map_err(|e| {
             from_virt(
                 &e,

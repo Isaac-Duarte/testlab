@@ -72,6 +72,61 @@ pub fn ping(t: &impl AgentTransport) -> bool {
     t.call("guest-ping", None).is_ok()
 }
 
+/// Freeze mounted guest filesystems via QGA `guest-fsfreeze-freeze` so dirty page cache is
+/// flushed to disk. Returns the number of frozen filesystems.
+pub fn fsfreeze_freeze(t: &impl AgentTransport) -> LabResult<u64> {
+    let r = t.call("guest-fsfreeze-freeze", None)?;
+    r.as_u64().ok_or_else(|| {
+        LabError::backend(
+            "guest agent returned an unexpected reply to guest-fsfreeze-freeze",
+            None,
+        )
+    })
+}
+
+/// Thaw guest filesystems previously frozen with [`fsfreeze_freeze`].
+/// Returns the number of thawed filesystems.
+pub fn fsfreeze_thaw(t: &impl AgentTransport) -> LabResult<u64> {
+    let r = t.call("guest-fsfreeze-thaw", None)?;
+    r.as_u64().ok_or_else(|| {
+        LabError::backend(
+            "guest agent returned an unexpected reply to guest-fsfreeze-thaw",
+            None,
+        )
+    })
+}
+
+/// Fallback clock sync for Linux guests when QGA `guest-set-time` fails (e.g. minimal
+/// cloud images missing `/sbin/hwclock` or blocking the RPC).
+pub fn sync_linux_clock_via_exec(
+    t: &impl AgentTransport,
+    seconds: i64,
+    nseconds: u32,
+) -> LabResult<()> {
+    let ts = format!("@{seconds}.{nseconds:09}");
+    let args = vec!["-u".to_owned(), "-s".to_owned(), ts];
+    let out = exec(
+        t,
+        "date",
+        &args,
+        Duration::from_secs(10),
+        Duration::from_millis(50),
+    )?;
+    if out.exit_code != 0 {
+        let detail = out.stderr.trim();
+        let msg = if detail.is_empty() {
+            format!("guest `date -u -s` exited with code {}", out.exit_code)
+        } else {
+            format!(
+                "guest `date -u -s` exited with code {}: {detail}",
+                out.exit_code
+            )
+        };
+        return Err(LabError::backend(msg, None));
+    }
+    Ok(())
+}
+
 /// Run `program args...` in the guest, wait for it (polling `guest-exec-status`) and
 /// collect stdout/stderr.
 pub fn exec(
@@ -298,6 +353,8 @@ mod tests {
         files: RefCell<HashMap<String, Vec<u8>>>,
         open: RefCell<HashMap<i64, (String, usize, bool)>>,
         log: RefCell<Vec<String>>,
+        exec_calls: RefCell<Vec<(String, Vec<String>)>>,
+        exec_exit_code: RefCell<Option<i64>>,
         polls_until_exit: RefCell<u32>,
     }
 
@@ -351,6 +408,16 @@ mod tests {
                 }
                 "guest-exec" => {
                     assert_eq!(a["capture-output"], true);
+                    let path = a["path"].as_str().unwrap_or_default().to_owned();
+                    let args = a["arg"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_str().map(str::to_owned))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    self.exec_calls.borrow_mut().push((path, args));
                     Ok(json!({ "pid": 42 }))
                 }
                 "guest-exec-status" => {
@@ -359,11 +426,13 @@ mod tests {
                         *left -= 1;
                         return Ok(json!({ "exited": false }));
                     }
+                    let code = self.exec_exit_code.borrow().unwrap_or(3);
                     Ok(json!({
-                        "exited": true, "exitcode": 3,
+                        "exited": true, "exitcode": code,
                         "out-data": B64.encode("hello\n"), "err-data": B64.encode("oops")
                     }))
                 }
+                "guest-fsfreeze-freeze" | "guest-fsfreeze-thaw" => Ok(json!(2)),
                 other => panic!("unexpected {other}"),
             }
         }
@@ -492,5 +561,36 @@ mod tests {
         let d = std::env::temp_dir();
         assert_eq!(pull_target("C:\\logs\\agent.log", &d), d.join("agent.log"));
         assert_eq!(pull_target("/var/log/x.log", &d), d.join("x.log"));
+    }
+
+    #[test]
+    fn fsfreeze_roundtrip() {
+        let a = FakeAgent::default();
+        assert_eq!(fsfreeze_freeze(&a).unwrap(), 2);
+        assert_eq!(fsfreeze_thaw(&a).unwrap(), 2);
+        assert_eq!(
+            *a.log.borrow(),
+            vec!["guest-fsfreeze-freeze", "guest-fsfreeze-thaw"]
+        );
+    }
+
+    #[test]
+    fn sync_linux_clock_via_exec_runs_date_utc() {
+        let a = FakeAgent::default();
+        *a.exec_exit_code.borrow_mut() = Some(0);
+        sync_linux_clock_via_exec(&a, 1_700_000_000, 42_000_005).unwrap();
+        let calls = a.exec_calls.borrow();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "date");
+        assert_eq!(calls[0].1, vec!["-u", "-s", "@1700000000.042000005"]);
+    }
+
+    #[test]
+    fn sync_linux_clock_via_exec_surfaces_nonzero_exit() {
+        let a = FakeAgent::default();
+        *a.exec_exit_code.borrow_mut() = Some(1);
+        let err = sync_linux_clock_via_exec(&a, 1_700_000_000, 0).unwrap_err();
+        assert!(err.to_string().contains("exited with code 1"), "{err}");
+        assert!(err.to_string().contains("oops"), "{err}");
     }
 }

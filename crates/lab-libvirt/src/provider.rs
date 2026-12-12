@@ -15,7 +15,8 @@ use lab_core::{
     ArchiveProvider, CloneSpec, ConsoleEndpoint, CreateSpec, CuaProvider, DiscoveredMachine,
     DisplayGeometry, DomainSample, ExecOutput, GuestActRequest, GuestActResponse, GuestProvider,
     KeyChordStep, LabError, LabResult, MachineOpsProvider, MachineState, MouseStep,
-    NetworkProvider, Ownership, Provider, ProviderKind, Resources, Snapshot, SnapshotProvider,
+    NetworkProvider, OsFamily, Ownership, Provider, ProviderKind, Resources, Snapshot,
+    SnapshotProvider,
 };
 use virt::connect::Connect;
 use virt::domain::Domain;
@@ -652,9 +653,47 @@ impl GuestProvider for LibvirtProvider {
                     LabError::backend(format!("host clock is before Unix epoch: {e}"), None)
                 })?;
             let seconds = i64::try_from(now.as_secs()).unwrap_or(i64::MAX);
-            let nseconds = now.subsec_nanos() as i32;
-            dom.set_time(seconds, nseconds, 0)
-                .map_err(|e| from_virt(&e, &format!("sync guest clock on '{name}'")))
+            let subsec_nanos = now.subsec_nanos();
+            let nseconds = i32::try_from(subsec_nanos).unwrap_or(0);
+            match dom.set_time(seconds, nseconds, 0) {
+                Ok(()) => Ok(()),
+                Err(virt_err) => {
+                    let is_linux = dom
+                        .xml_desc(sys::VIR_DOMAIN_XML_INACTIVE)
+                        .ok()
+                        .and_then(|xml| inspect::parse_domain(&xml).ok())
+                        .is_some_and(|facts| facts.os_hint() == OsFamily::Linux);
+                    if is_linux {
+                        tracing::debug!(
+                            domain = %name,
+                            error = %virt_err,
+                            "guest-set-time failed on Linux guest; falling back to `date -u -s`"
+                        );
+                        let t = DomainAgent {
+                            dom,
+                            timeout_secs: 10,
+                        };
+                        if let Err(fallback_err) =
+                            agent::sync_linux_clock_via_exec(&t, seconds, subsec_nanos)
+                        {
+                            tracing::debug!(
+                                domain = %name,
+                                error = %fallback_err,
+                                "Linux `date -u -s` clock sync fallback also failed"
+                            );
+                            return Err(from_virt(
+                                &virt_err,
+                                &format!("sync guest clock on '{name}'"),
+                            ));
+                        }
+                        return Ok(());
+                    }
+                    Err(from_virt(
+                        &virt_err,
+                        &format!("sync guest clock on '{name}'"),
+                    ))
+                }
+            }
         })
         .await
     }

@@ -466,7 +466,7 @@ pub(crate) fn resolve_build_node(
         };
         LabError::backend(
             msg,
-            Some("Ensure a Linux KVM node is online (`labctl doctor` / Nodes page), then start the build again."),
+            Some("Ensure a Linux KVM node is online (`lab-node doctor` / Nodes page), then start the build again."),
         )
     })
 }

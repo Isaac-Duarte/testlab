@@ -327,7 +327,7 @@ impl Catalog {
         self.entry(id).ok_or_else(|| {
             LabError::invalid(
                 format!("\"{id}\" isn't in the OS catalog"),
-                Some("Run `labctl catalog` to see the ids."),
+                Some("List available catalog entries to see valid IDs."),
             )
         })
     }

@@ -47,6 +47,7 @@ use uuid::Uuid;
 
 use crate::auth::{
     AuthMethod, CurrentUser, PostRateLimitBucket, check_api_token_route, classify_post_rate_limit,
+    extract_bearer, plausible_api_token_prefix, post_rate_limit_key,
 };
 use crate::auth_local::SessionRevocation;
 use crate::db::{self, Db};
@@ -207,8 +208,30 @@ async fn handle_mcp_post(
         &st.trusted_proxies,
         st.config.auth.cloudflare_access.is_some(),
     );
-    if let Some(retry) = st.ratelimit.auth_failures.is_limited(&ip_key) {
+    let raw_bearer = extract_bearer(&headers);
+    let plausible_prefix = raw_bearer.and_then(plausible_api_token_prefix);
+    let prefix_key = plausible_prefix
+        .as_deref()
+        .map(|p| format!("mcp-prefix:{ip_key}:{p}"));
+    if let Some(ref pk) = prefix_key
+        && let Some(retry) = st.ratelimit.auth_failures.is_limited(pk)
+    {
         return rate_limited_response(retry, "Too many failed authentication attempts");
+    }
+
+    let limited_retry = st.ratelimit.auth_failures.is_limited(&ip_key);
+    let lockout_probe_key = limited_retry.map(|_| format!("mcp-lockout:{ip_key}"));
+    if let Some(retry) = limited_retry {
+        // Keep missing/malformed credentials and random-prefix sprays hard-blocked during IP
+        // lockout while allowing legitimate agents carrying a syntactically plausible 256-bit
+        // `lab_...` Bearer token behind the same NAT/proxy IP to authenticate.
+        let probe_limited = lockout_probe_key
+            .as_deref()
+            .and_then(|k| st.ratelimit.auth_failures.is_limited(k))
+            .is_some();
+        if plausible_prefix.is_none() || probe_limited {
+            return rate_limited_response(retry, "Too many failed authentication attempts");
+        }
     }
 
     // 1. Authenticate strictly via Bearer API token (or Dev mode for local development/tests).
@@ -217,6 +240,13 @@ async fn handle_mcp_post(
         Ok(Some(r)) => match r.method {
             AuthMethod::ApiToken(_) | AuthMethod::Dev => r,
             AuthMethod::LocalSession { .. } | AuthMethod::CloudflareAccess => {
+                if let Some(retry) = limited_retry {
+                    if let Some(ref probe_key) = lockout_probe_key {
+                        let _ = st.ratelimit.auth_failures.check(probe_key);
+                        let _ = st.ratelimit.auth_failures.check(probe_key);
+                    }
+                    return rate_limited_response(retry, "Too many failed authentication attempts");
+                }
                 let _ = st.ratelimit.auth_failures.check(&ip_key);
                 let mut resp = json_error(
                     StatusCode::UNAUTHORIZED,
@@ -232,6 +262,16 @@ async fn handle_mcp_post(
             }
         },
         Ok(None) => {
+            if let Some(ref pk) = prefix_key {
+                let _ = st.ratelimit.auth_failures.check(pk);
+            }
+            if let Some(retry) = limited_retry {
+                if let Some(ref probe_key) = lockout_probe_key {
+                    let _ = st.ratelimit.auth_failures.check(probe_key);
+                    let _ = st.ratelimit.auth_failures.check(probe_key);
+                }
+                return rate_limited_response(retry, "Too many failed authentication attempts");
+            }
             let _ = st.ratelimit.auth_failures.check(&ip_key);
             let mut resp = json_error(
                 StatusCode::UNAUTHORIZED,
@@ -592,8 +632,9 @@ impl InProcessTransport {
             _ => format!("usr:{}", self.user.0.id),
         };
         if method == Method::POST
-            && let Some(bucket) = classify_post_rate_limit(path_only)
+            && let Some((bucket, mid)) = classify_post_rate_limit(path_only)
         {
+            let rate_key = post_rate_limit_key(&actor_key, mid);
             let (limiter, message) = match bucket {
                 PostRateLimitBucket::MachineCreate => (
                     &self.state.ratelimit.machine_create,
@@ -608,7 +649,7 @@ impl InProcessTransport {
                     "Too many guest interaction requests",
                 ),
             };
-            if let Err(retry) = limiter.check(&actor_key) {
+            if let Err(retry) = limiter.check(&rate_key) {
                 return Err(ClientError::Api {
                     status: StatusCode::TOO_MANY_REQUESTS.as_u16(),
                     error: ApiError {
@@ -988,10 +1029,10 @@ mod tests {
             "excessive CUA abuse burst (>300) must still trigger 429 rate limiting"
         );
 
-        // 3. `clone_machine` MUST be bucketed under `machine_create` (20/60s), not unthrottled.
-        //    (1 create_machine already consumed 1 token, so <= 20 clone attempts must hit 429.)
+        // 3. `clone_machine` MUST be bucketed under `machine_create` (40/60s), not unthrottled.
+        //    (1 create_machine already consumed 1 token, so <= 40 clone attempts must hit 429.)
         let mut clone_rate_limited = false;
-        for i in 0..25u32 {
+        for i in 0..45u32 {
             let (_s, body) = call_mcp(
                 &h.router,
                 &h.token_secret,
@@ -1188,5 +1229,137 @@ mod tests {
         let _r2 = cache.get_or_init(&h.state);
         let ptr2 = std::ptr::from_ref(cache.0.get().unwrap());
         assert_eq!(ptr1, ptr2, "cached router must not be rebuilt across calls");
+    }
+
+    #[tokio::test]
+    async fn mcp_guest_exec_is_scoped_per_machine_and_valid_bearer_bypasses_ip_lockout() {
+        let h = build_mcp_harness(None).await;
+
+        // 1. Exhaust `auth_failures` on the shared IP with 10 invalid/missing Bearer attempts.
+        for _ in 0..10 {
+            let (status, _) = call_mcp(
+                &h.router,
+                "lab_deadbeef_short",
+                "application/json",
+                json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+        // Attempt 11 with a malformed token is hard-blocked with 429.
+        let (blocked_status, _) = call_mcp(
+            &h.router,
+            "lab_deadbeef_short",
+            "application/json",
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+        )
+        .await;
+        assert_eq!(blocked_status, StatusCode::TOO_MANY_REQUESTS);
+
+        // A valid `lab_...` Bearer token from the exact same locked-out IP MUST still succeed.
+        let (ok_status, ok_body) = call_mcp(
+            &h.router,
+            &h.token_secret,
+            "application/json",
+            json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }),
+        )
+        .await;
+        assert_eq!(
+            ok_status,
+            StatusCode::OK,
+            "valid Bearer API token must bypass unrelated IP auth_failures lockout: {ok_body}"
+        );
+
+        // 2. `guest_exec` rate limit (120/60s) is isolated per (actor, machine): exhausting
+        //    machine A never throttles machine B sharing the same API token.
+        let (_, m1) = call_mcp(
+            &h.router,
+            &h.token_secret,
+            "application/json",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "create_machine",
+                    "arguments": {
+                        "name": "exec-m1",
+                        "os_variant": "ubuntu-24.04-server",
+                        "wait": true,
+                        "take_clean_snapshot": false
+                    }
+                }
+            }),
+        )
+        .await;
+        assert!(m1["result"].get("isError").is_none(), "{m1}");
+        let (_, m2) = call_mcp(
+            &h.router,
+            &h.token_secret,
+            "application/json",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "create_machine",
+                    "arguments": {
+                        "name": "exec-m2",
+                        "os_variant": "ubuntu-24.04-server",
+                        "wait": true,
+                        "take_clean_snapshot": false
+                    }
+                }
+            }),
+        )
+        .await;
+        assert!(m2["result"].get("isError").is_none(), "{m2}");
+
+        let mut hit_429_on_m1 = false;
+        for i in 0..125u32 {
+            let (_s, body) = call_mcp(
+                &h.router,
+                &h.token_secret,
+                "application/json",
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 100 + i,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "guest_exec",
+                        "arguments": { "machine": "exec-m1", "command": "true" }
+                    }
+                }),
+            )
+            .await;
+            if body["result"]["isError"] == json!(true)
+                && body.to_string().contains("Too many guest command requests")
+            {
+                hit_429_on_m1 = true;
+                break;
+            }
+        }
+        assert!(hit_429_on_m1, "exec-m1 should hit 429 after 120 calls");
+
+        // Machine B with the exact same API token must NOT be rate-limited!
+        let (_s, m2_exec) = call_mcp(
+            &h.router,
+            &h.token_secret,
+            "application/json",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 500,
+                "method": "tools/call",
+                "params": {
+                    "name": "guest_exec",
+                    "arguments": { "machine": "exec-m2", "command": "true" }
+                }
+            }),
+        )
+        .await;
+        assert!(
+            m2_exec["result"].get("isError").is_none(),
+            "exec-m2 must not be throttled by exec-m1's guest_exec bucket: {m2_exec}"
+        );
     }
 }

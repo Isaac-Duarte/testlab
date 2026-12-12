@@ -1969,3 +1969,196 @@ async fn clipboard_and_verify_runbook_never_echo_malformed_secret_bodies() {
         );
     }
 }
+
+#[tokio::test]
+async fn guest_act_type_supports_unicode_auto_and_clipboard_modes_on_windows_and_linux() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as B64;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let app = test_app().await;
+    users(&app).await;
+    let win = create_windows_ready(&app, BOB, "act-unicode-win").await;
+    let win_id = win["id"].as_str().unwrap();
+    let lin = create_ready(&app, BOB, "act-unicode-lin").await;
+    let lin_id = lin["id"].as_str().unwrap();
+
+    let exec_calls = Arc::new(AtomicUsize::new(0));
+    let exec_calls_cb = Arc::clone(&exec_calls);
+    let prior_clip = format!(
+        "{}{}\n",
+        labd::api::guest::CLIPBOARD_B64_PREFIX,
+        B64.encode("prior-clip-value")
+    );
+    *app.provider.exec_handler.lock().unwrap() = Some(Arc::new(move |prog, _args| {
+        exec_calls_cb.fetch_add(1, Ordering::SeqCst);
+        if prog == labd::images::golden::POWERSHELL {
+            let wrap = json!({
+                "timed_out": false,
+                "exit_code": 0,
+                "stdout_b64": B64.encode(&prior_clip),
+                "stderr_b64": "",
+            });
+            return Some(ExecOutput {
+                exit_code: 0,
+                stdout: format!(
+                    "{}{wrap}\n",
+                    labd::services::guest::session::WIN_IX_RESULT_PREFIX
+                ),
+                stderr: String::new(),
+            });
+        }
+        Some(ExecOutput {
+            exit_code: 0,
+            stdout: prior_clip.clone(),
+            stderr: String::new(),
+        })
+    }));
+
+    let unicode_payload = "café 日本語 🚀";
+
+    // 1. Trailing `type` with `unicode_mode: "auto"` + Unicode on Windows & Linux:
+    //    swaps clipboard, sends Ctrl+V via worker execute_guest_act (with screenshot), restores prior clipboard.
+    for mid in [win_id, lin_id] {
+        app.provider.sent_keys.lock().unwrap().clear();
+        exec_calls.store(0, Ordering::SeqCst);
+        let (s, v) = post(
+            &app,
+            &format!("/api/machines/{mid}/act"),
+            BOB,
+            json!({
+                "steps": [
+                    { "action": "key", "keys": ["Return"] },
+                    { "action": "type", "text": unicode_payload, "unicode_mode": "auto" }
+                ],
+                "include_screenshot": true
+            }),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{mid}: {v}");
+        assert_eq!(v["steps_executed"], 2, "{v}");
+        assert!(v["failed_step"].is_null(), "{v}");
+        assert!(
+            v["screenshot_base64"]
+                .as_str()
+                .is_some_and(|b| !b.is_empty())
+        );
+        // Two interactive execs: swap (read prior + write unicode) and restore prior clipboard.
+        assert_eq!(exec_calls.load(Ordering::SeqCst), 2, "{mid}");
+        let keys: Vec<Vec<u32>> = app
+            .provider
+            .sent_keys
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, k)| k.clone())
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                vec![lab_core::keymap::code::ENTER],
+                vec![lab_core::keymap::code::LEFTCTRL, lab_core::keymap::code::V],
+            ],
+            "{mid}"
+        );
+    }
+
+    // 2. Intermediate `type` with `unicode_mode: "clipboard"` followed by `key("Return")` on Linux.
+    app.provider.sent_keys.lock().unwrap().clear();
+    exec_calls.store(0, Ordering::SeqCst);
+    let (s, v) = post(
+        &app,
+        &format!("/api/machines/{lin_id}/act"),
+        BOB,
+        json!({
+            "steps": [
+                { "action": "key", "keys": ["Tab"] },
+                { "action": "type", "text": "clip-middle-🚀", "unicode_mode": "clipboard" },
+                { "action": "key", "keys": ["Return"] }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["steps_executed"], 3, "{v}");
+    assert!(v["failed_step"].is_null(), "{v}");
+    assert_eq!(exec_calls.load(Ordering::SeqCst), 2);
+    let keys: Vec<Vec<u32>> = app
+        .provider
+        .sent_keys
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, k)| k.clone())
+        .collect();
+    assert_eq!(
+        keys,
+        vec![
+            vec![lab_core::keymap::code::TAB],
+            vec![lab_core::keymap::code::LEFTCTRL, lab_core::keymap::code::V],
+            vec![lab_core::keymap::code::ENTER],
+        ]
+    );
+
+    // 3. Short ASCII with `unicode_mode: "auto"` stays on the direct keycode fast path (0 clipboard execs).
+    app.provider.sent_keys.lock().unwrap().clear();
+    exec_calls.store(0, Ordering::SeqCst);
+    let (s, v) = post(
+        &app,
+        &format!("/api/machines/{lin_id}/act"),
+        BOB,
+        json!({
+            "steps": [
+                { "action": "type", "text": "hi", "unicode_mode": "auto" }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["steps_executed"], 1, "{v}");
+    assert_eq!(exec_calls.load(Ordering::SeqCst), 0);
+
+    // 4. Mid-batch clipboard failure fails fast with accurate global step index and optional screenshot.
+    *app.provider.exec_handler.lock().unwrap() = Some(Arc::new(|_prog, _args| {
+        Some(ExecOutput {
+            exit_code: 127,
+            stdout: String::new(),
+            stderr: String::new(),
+        })
+    }));
+    let (s, v) = post(
+        &app,
+        &format!("/api/machines/{lin_id}/act"),
+        BOB,
+        json!({
+            "steps": [
+                { "action": "key", "keys": ["Return"] },
+                { "action": "type", "text": unicode_payload, "unicode_mode": "clipboard" },
+                { "action": "key", "keys": ["Return"] }
+            ],
+            "include_screenshot": true
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["steps_executed"], 1, "{v}");
+    assert_eq!(v["failed_step"], 1, "{v}");
+    assert!(v["error"].as_str().is_some_and(|e| e.contains("Clipboard")));
+    assert!(
+        v["screenshot_base64"]
+            .as_str()
+            .is_some_and(|b| !b.is_empty())
+    );
+
+    // 5. Typed Unicode text must NEVER leak into audit records.
+    let (_, audit) = get(&app, "/api/audit?limit=30", ALICE).await;
+    let audit_str = audit.to_string();
+    assert!(
+        !audit_str.contains(unicode_payload),
+        "unicode text leaked in audit!"
+    );
+    assert!(
+        !audit_str.contains("clip-middle-"),
+        "clipboard text leaked in audit!"
+    );
+}

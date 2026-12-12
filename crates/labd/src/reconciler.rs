@@ -100,12 +100,18 @@ pub async fn reconcile_once(st: &AppState) -> LabResult<Report> {
     let mut report = Report::default();
     let known = db::list_machines_with_nodes(&st.db).await?;
 
+    let mut skipped_finished = false;
     for node in st.nodes.list() {
         // §5.2: Skip offline nodes cleanly — never clobber their machines to Unknown or forget them.
         if !node.is_online() {
             tracing::trace!(node_id = %node.id, "skipping offline compute node during reconcile");
             continue;
         }
+        // Snapshot busy machines and per-machine job-transition epochs BEFORE `provider.list()` so
+        // transient hypervisor states sampled mid-job (e.g. QEMU `PAUSED` during `savevm`, or
+        // `Stopped` before a cloned VM starts) can never overwrite fresh DB state after the job
+        // finishes.
+        let fence = st.jobs.snapshot_machine_fence();
         let provider = node.provider();
         let discovered = match provider.list().await {
             Ok(d) => d,
@@ -132,9 +138,12 @@ pub async fn reconcile_once(st: &AppState) -> LabResult<Report> {
                 })
             {
                 seen.insert(d.backend_ref.as_str());
-                if !st.jobs.machine_busy(restoring.machine.id)
-                    && finish_restored_adoption(st, &node.id, &provider, &restoring.machine, d)
-                        .await?
+                if fence.is_stale(&st.jobs, restoring.machine.id) {
+                    if !st.jobs.machine_busy(restoring.machine.id) {
+                        skipped_finished = true;
+                    }
+                } else if finish_restored_adoption(st, &node.id, &provider, &restoring.machine, d)
+                    .await?
                 {
                     report.updated += 1;
                 }
@@ -159,7 +168,17 @@ pub async fn reconcile_once(st: &AppState) -> LabResult<Report> {
             seen.insert(d.backend_ref.as_str());
             match existing {
                 Some(mw) => {
-                    if update_known(st, &node.id, &provider, mw, d).await? {
+                    if update_known(
+                        st,
+                        &node.id,
+                        &provider,
+                        mw,
+                        d,
+                        &fence,
+                        &mut skipped_finished,
+                    )
+                    .await?
+                    {
                         report.updated += 1;
                     }
                 }
@@ -175,7 +194,10 @@ pub async fn reconcile_once(st: &AppState) -> LabResult<Report> {
             .iter()
             .filter(|mw| mw.node_id == node.id && !seen.contains(mw.machine.backend_ref.as_str()))
         {
-            if st.jobs.machine_busy(mw.machine.id) {
+            if fence.is_stale(&st.jobs, mw.machine.id) {
+                if !st.jobs.machine_busy(mw.machine.id) {
+                    skipped_finished = true;
+                }
                 continue;
             }
             if was_adopted(&mw.machine) {
@@ -185,6 +207,10 @@ pub async fn reconcile_once(st: &AppState) -> LabResult<Report> {
                 report.missing += 1;
             }
         }
+    }
+    if skipped_finished {
+        // A job finished while `provider.list()` was in flight; schedule one immediate clean pass.
+        st.reconcile.notify_one();
     }
     Ok(report)
 }
@@ -230,11 +256,19 @@ async fn update_known(
     provider: &Arc<dyn Provider>,
     mw: &MachineWithNode,
     d: &DiscoveredMachine,
+    fence: &crate::jobs::MachineFence,
+    skipped_finished: &mut bool,
 ) -> LabResult<bool> {
     let m = &mw.machine;
     if m.state == MachineState::Archived {
         // Same-node Restore disconnect recovery: adopt if this node was the restore target.
-        if mw.restore_target_node_id.as_deref() == Some(node_id) && !st.jobs.machine_busy(m.id) {
+        if mw.restore_target_node_id.as_deref() == Some(node_id) {
+            if fence.is_stale(&st.jobs, m.id) {
+                if !st.jobs.machine_busy(m.id) {
+                    *skipped_finished = true;
+                }
+                return Ok(false);
+            }
             return finish_restored_adoption(st, node_id, provider, m, d).await;
         }
         // Its VM was removed when it was archived; a domain by that name is not its disk.
@@ -242,8 +276,11 @@ async fn update_known(
     }
     // Disk usage changes slowly and constantly: store it quietly, no event.
     db::set_machine_disk_used(&st.db, m.id, d.disk_used_bytes).await?;
-    if st.jobs.machine_busy(m.id) {
-        return Ok(false); // a job owns this machine's state until it finishes
+    if fence.is_stale(&st.jobs, m.id) {
+        if !st.jobs.machine_busy(m.id) {
+            *skipped_finished = true;
+        }
+        return Ok(false); // a job owned or transitioned this machine during this pass
     }
     // §3.2 Create/Clone disconnect recovery: never silently flip a half-initialized Error VM
     // (setup_incomplete = true) back to healthy Running/Stopped.

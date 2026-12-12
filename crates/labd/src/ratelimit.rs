@@ -111,11 +111,11 @@ pub struct RateLimiters {
     pub totp_ip: RateLimiter,
     /// TOTP brute-force lockout per account: 5 failures / 900s (15 min lockout).
     pub totp_account: RateLimiter,
-    /// `POST /api/machines`, `/api/machines/batch`, and `/api/machines/{id}/clone` per actor: 20 / 60s.
+    /// `POST /api/machines`, `/api/machines/batch`, and `/api/machines/{id}/clone` per actor: 40 / 60s.
     pub machine_create: RateLimiter,
-    /// `POST /api/machines/{id}/{exec,unlock}` per actor: 60 / 60s.
+    /// `POST /api/machines/{id}/{exec,unlock}` per `(actor, machine)`: 120 / 60s.
     pub guest_exec: RateLimiter,
-    /// High-frequency guest CUA input & observation `POST` endpoints per actor: 300 / 60s.
+    /// High-frequency guest CUA input & observation `POST` endpoints per `(actor, machine)`: 300 / 60s.
     pub guest_input: RateLimiter,
 }
 
@@ -128,8 +128,8 @@ impl Default for RateLimiters {
             login_account: RateLimiter::new(5, Duration::from_secs(300)),
             totp_ip: RateLimiter::new(10, Duration::from_secs(60)),
             totp_account: RateLimiter::new(5, Duration::from_mins(15)),
-            machine_create: RateLimiter::new(20, Duration::from_secs(60)),
-            guest_exec: RateLimiter::new(60, Duration::from_secs(60)),
+            machine_create: RateLimiter::new(40, Duration::from_secs(60)),
+            guest_exec: RateLimiter::new(120, Duration::from_secs(60)),
             guest_input: RateLimiter::new(300, Duration::from_secs(60)),
         }
     }

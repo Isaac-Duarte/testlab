@@ -32,6 +32,40 @@ pub const DEFAULT_KEY_HOLD: Duration = Duration::from_millis(12);
 /// while `default_hold` is non-zero.
 const MIN_FAST_KEY_HOLD: Duration = Duration::from_millis(4);
 
+/// Lead/trail settle delay between pressing/releasing modifiers and primary keys in a chord.
+///
+/// Prevents guest OSes (notably Windows 11 PS/2 `i8042` + `WinUI` 3) from dropping `Shift` when
+/// modifier and base key arrive in the same millisecond burst.
+const MODIFIER_SETTLE_DELAY: Duration = Duration::from_millis(8);
+
+const fn is_modifier_evdev(keycode: u32) -> bool {
+    use lab_core::keymap::code;
+    matches!(
+        keycode,
+        code::LEFTCTRL
+            | code::RIGHTCTRL
+            | code::LEFTSHIFT
+            | code::RIGHTSHIFT
+            | code::LEFTALT
+            | code::RIGHTALT
+            | code::LEFTMETA
+            | code::RIGHTMETA
+    )
+}
+
+fn split_chord_modifiers(keycodes: &[u32]) -> (Vec<u32>, Vec<u32>) {
+    let mut mods = Vec::new();
+    let mut keys = Vec::new();
+    for &kc in keycodes {
+        if is_modifier_evdev(kc) {
+            mods.push(kc);
+        } else {
+            keys.push(kc);
+        }
+    }
+    (mods, keys)
+}
+
 /// Safety auto-release timeout for keys or mouse buttons intentionally left held down via
 /// [`KeyAction::Down`] or `MouseDown`, preventing stuck modifiers if a caller disconnects.
 pub const DEFAULT_HELD_INPUT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -593,6 +627,38 @@ async fn execute_press_or_hold(
     keycodes: &[u32],
     hold: Duration,
 ) -> LabResult<()> {
+    if !hold.is_zero() {
+        let (mods, keys) = split_chord_modifiers(keycodes);
+        if !mods.is_empty() && !keys.is_empty() {
+            let mod_settle = MODIFIER_SETTLE_DELAY.min(hold);
+
+            let mods_down = qmp_key::qmp_key_chord_event(&mods, true)?;
+            sink.send_qmp_verified(vm, token, mods_down).await?;
+            tracker.record_keys_down(vm, &mods, Some(Arc::clone(sink)));
+
+            tokio::time::sleep(mod_settle).await;
+
+            let keys_down = qmp_key::qmp_key_chord_event(&keys, true)?;
+            sink.send_qmp_verified(vm, token, keys_down).await?;
+            tracker.record_keys_down(vm, &keys, Some(Arc::clone(sink)));
+
+            tokio::time::sleep(hold).await;
+
+            let keys_up = qmp_key::qmp_key_chord_event(&keys, false)?;
+            sink.send_qmp_verified(vm, token, keys_up).await?;
+            tracker.record_keys_up(vm, &keys);
+
+            tokio::time::sleep(mod_settle).await;
+
+            let mods_up = qmp_key::qmp_key_chord_event(&mods, false)?;
+            let mods_up_res = sink.send_qmp_verified(vm, token, mods_up).await;
+            if mods_up_res.is_ok() {
+                tracker.record_keys_up(vm, &mods);
+            }
+            return mods_up_res;
+        }
+    }
+
     let down_cmd = qmp_key::qmp_key_chord_event(keycodes, true)?;
     sink.send_qmp_verified(vm, token, down_cmd).await?;
     tracker.record_keys_down(vm, keycodes, Some(Arc::clone(sink)));
@@ -839,15 +905,35 @@ mod tests {
         assert_eq!(tracker.snapshot_held("tl-vm1"), (vec![], vec![]));
 
         let cmds = mock.commands();
-        // Press(down+up) + Hold(down+up) + Down + MouseDown + release(key up) + release(btn up) = 8
-        assert_eq!(cmds.len(), 8);
-        assert_eq!(cmds[6]["arguments"]["events"][0]["data"]["down"], false);
+        // Press(down+up=2) + staged Hold(shift down, b down, b up, shift up=4) + Down(1) + MouseDown(1) + release(key up=1, btn up=1) = 10
+        assert_eq!(cmds.len(), 10);
         assert_eq!(
-            cmds[6]["arguments"]["events"][0]["data"]["key"]["data"],
+            cmds[2]["arguments"]["events"][0]["data"]["key"]["data"],
+            "shift"
+        );
+        assert_eq!(cmds[2]["arguments"]["events"][0]["data"]["down"], true);
+        assert_eq!(
+            cmds[3]["arguments"]["events"][0]["data"]["key"]["data"],
+            "b"
+        );
+        assert_eq!(cmds[3]["arguments"]["events"][0]["data"]["down"], true);
+        assert_eq!(
+            cmds[4]["arguments"]["events"][0]["data"]["key"]["data"],
+            "b"
+        );
+        assert_eq!(cmds[4]["arguments"]["events"][0]["data"]["down"], false);
+        assert_eq!(
+            cmds[5]["arguments"]["events"][0]["data"]["key"]["data"],
+            "shift"
+        );
+        assert_eq!(cmds[5]["arguments"]["events"][0]["data"]["down"], false);
+        assert_eq!(cmds[8]["arguments"]["events"][0]["data"]["down"], false);
+        assert_eq!(
+            cmds[8]["arguments"]["events"][0]["data"]["key"]["data"],
             "ctrl"
         );
-        assert_eq!(cmds[7]["arguments"]["events"][0]["data"]["down"], false);
-        assert_eq!(cmds[7]["arguments"]["events"][0]["data"]["button"], "left");
+        assert_eq!(cmds[9]["arguments"]["events"][0]["data"]["down"], false);
+        assert_eq!(cmds[9]["arguments"]["events"][0]["data"]["button"], "left");
     }
 
     #[tokio::test]
@@ -901,9 +987,9 @@ mod tests {
             delay_ms: None,
         }];
 
-        // Cancel the future after 20ms while it is sleeping inside the 5s hold.
+        // Cancel the future after 40ms (past the 8ms modifier lead) while sleeping inside the 5s hold.
         let timed = tokio::time::timeout(
-            Duration::from_millis(20),
+            Duration::from_millis(40),
             execute_key_sequence(
                 &tracker,
                 &sink,
@@ -916,11 +1002,22 @@ mod tests {
         .await;
         assert!(timed.is_err(), "expected hold future to time out and drop");
 
-        // RAII Drop guard immediately released Tab + LeftAlt in reverse LIFO order!
+        // Staged press emitted alt-down then tab-down; RAII Drop guard immediately released
+        // Tab + LeftAlt in reverse LIFO order!
         assert_eq!(tracker.snapshot_held("tl-vm1"), (vec![], vec![]));
         let cmds = mock.commands();
-        assert_eq!(cmds.len(), 2);
-        let release_events = cmds[1]["arguments"]["events"].as_array().unwrap();
+        assert_eq!(cmds.len(), 3);
+        assert_eq!(
+            cmds[0]["arguments"]["events"][0]["data"]["key"]["data"],
+            "alt"
+        );
+        assert_eq!(cmds[0]["arguments"]["events"][0]["data"]["down"], true);
+        assert_eq!(
+            cmds[1]["arguments"]["events"][0]["data"]["key"]["data"],
+            "tab"
+        );
+        assert_eq!(cmds[1]["arguments"]["events"][0]["data"]["down"], true);
+        let release_events = cmds[2]["arguments"]["events"].as_array().unwrap();
         assert_eq!(release_events.len(), 2);
         assert_eq!(release_events[0]["data"]["down"], false);
         assert_eq!(release_events[0]["data"]["key"]["data"], "tab");
@@ -1075,5 +1172,79 @@ mod tests {
             (vec![code::LEFTCTRL, code::LEFTSHIFT], vec![])
         );
         assert_eq!(tracker.snapshot_held("tl-vm1"), (vec![], vec![]));
+    }
+
+    #[tokio::test]
+    async fn shifted_press_stages_modifier_lead_and_trail_and_releases_on_mid_chord_error() {
+        let tracker = Arc::new(InputTracker::with_hold_timeout(Duration::from_secs(30)));
+        let mock = MockQmpSink::new();
+        let sink: Arc<dyn QmpInputSink> = mock.clone();
+
+        // Typing 'L' with DEFAULT_KEY_HOLD stages Shift down -> 8ms -> L down -> 12ms -> L up -> 8ms -> Shift up.
+        let start = tokio::time::Instant::now();
+        execute_key_sequence(
+            &tracker,
+            &sink,
+            "tl-vm1",
+            &[KeyChordStep::press(vec![code::LEFTSHIFT, code::L])],
+            DEFAULT_KEY_HOLD,
+            Duration::from_millis(40),
+        )
+        .await
+        .unwrap();
+        let min_elapsed = MODIFIER_SETTLE_DELAY + DEFAULT_KEY_HOLD + MODIFIER_SETTLE_DELAY;
+        assert!(
+            start.elapsed() >= min_elapsed,
+            "expected staged chord >= {min_elapsed:?}, got {:?}",
+            start.elapsed()
+        );
+        let cmds = mock.commands();
+        assert_eq!(cmds.len(), 4);
+        let seq: Vec<(&str, bool)> = cmds
+            .iter()
+            .map(|c| {
+                let ev = &c["arguments"]["events"][0]["data"];
+                (
+                    ev["key"]["data"].as_str().unwrap(),
+                    ev["down"].as_bool().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            seq,
+            vec![("shift", true), ("l", true), ("l", false), ("shift", false),]
+        );
+        assert_eq!(tracker.snapshot_held("tl-vm1"), (vec![], vec![]));
+
+        // If pressing 'L' fails after Shift went down (call index 1), Shift is auto-released.
+        let fail_mock = MockQmpSink::failing_at(1);
+        let fail_sink: Arc<dyn QmpInputSink> = fail_mock.clone();
+        let err = execute_key_sequence(
+            &tracker,
+            &fail_sink,
+            "tl-vm1",
+            &[KeyChordStep::press(vec![code::LEFTSHIFT, code::L])],
+            DEFAULT_KEY_HOLD,
+            Duration::from_millis(40),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), "backend");
+        assert_eq!(tracker.snapshot_held("tl-vm1"), (vec![], vec![]));
+        let fail_cmds = fail_mock.commands();
+        assert_eq!(fail_cmds.len(), 2);
+        assert_eq!(
+            fail_cmds[0]["arguments"]["events"][0]["data"]["key"]["data"],
+            "shift"
+        );
+        assert_eq!(fail_cmds[0]["arguments"]["events"][0]["data"]["down"], true);
+        assert_eq!(
+            fail_cmds[1]["arguments"]["events"][0]["data"]["key"]["data"],
+            "shift"
+        );
+        assert_eq!(
+            fail_cmds[1]["arguments"]["events"][0]["data"]["down"],
+            false
+        );
     }
 }

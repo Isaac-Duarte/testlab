@@ -108,6 +108,8 @@ struct TokenJobRow {
     kind: String,
     state: String,
     machine_id: Option<Uuid>,
+    machine_name: Option<String>,
+    machine_imported: bool,
     user_id: Uuid,
     message: String,
     progress: Option<f64>,
@@ -130,6 +132,8 @@ impl TryFrom<TokenJobRow> for Job {
             kind: db::dec(&r.kind)?,
             state: db::dec(&r.state)?,
             machine_id: r.machine_id,
+            machine_name: r.machine_name,
+            machine_imported: r.machine_id.map(|_| r.machine_imported),
             user_id: r.user_id,
             message: r.message,
             progress: r.progress.map(|p| p as f32),
@@ -156,7 +160,10 @@ async fn list_jobs_for_api_token(
     offset: u32,
 ) -> lab_core::LabResult<Vec<Job>> {
     sqlx::query_as::<_, TokenJobRow>(
-        "SELECT j.id, j.kind, j.state, j.machine_id, j.user_id, j.message, j.progress,
+        "SELECT j.id, j.kind, j.state, j.machine_id,
+                COALESCE(m.name, j.machine_name) AS machine_name,
+                COALESCE(m.imported, j.machine_imported) AS machine_imported,
+                j.user_id, j.message, j.progress,
                 j.eta_seconds, j.error_json, j.created_at, j.updated_at, j.steps_json,
                 j.step_index, j.step_label
          FROM jobs j
@@ -208,9 +215,11 @@ pub async fn list_jobs(
     let offset = q.offset.unwrap_or(0);
     if let Some(mid) = q.machine_id {
         load_visible(&st, &user, mid).await?;
-        return Ok(ApiJson(
-            db::list_jobs_offset(&st.db, Some(mid), limit, offset).await?,
-        ));
+        let mut jobs = db::list_jobs_offset(&st.db, Some(mid), limit, offset).await?;
+        if let AuthMethod::ApiToken(claims) = user.auth_method() {
+            retain_token_visible_child_jobs(&mut jobs, mid, claims.machine_prefix.as_deref());
+        }
+        return Ok(ApiJson(jobs));
     }
     if let AuthMethod::ApiToken(claims) = user.auth_method() {
         let jobs = list_jobs_for_api_token(
@@ -252,9 +261,32 @@ pub async fn list_machine_jobs(
         .unwrap_or(DEFAULT_PAGE_LIMIT)
         .clamp(1, MAX_PAGE_LIMIT);
     let offset = q.offset.unwrap_or(0);
-    Ok(ApiJson(
-        db::list_machine_jobs_page(&st.db, id, limit, offset).await?,
-    ))
+    let mut page = db::list_machine_jobs_page(&st.db, id, limit, offset).await?;
+    if let AuthMethod::ApiToken(claims) = user.auth_method() {
+        let before = page.items.len();
+        retain_token_visible_child_jobs(&mut page.items, id, claims.machine_prefix.as_deref());
+        let removed = before.saturating_sub(page.items.len()) as u64;
+        page.total = page.total.saturating_sub(removed);
+        page.has_more = u64::from(offset).saturating_add(page.items.len() as u64) < page.total;
+    }
+    Ok(ApiJson(page))
+}
+
+/// Filter out child jobs (e.g. clones forked from `source_id`) whose target child machine is
+/// imported or outside the API token's `machine_prefix`.
+fn retain_token_visible_child_jobs(jobs: &mut Vec<Job>, queried_id: Uuid, prefix: Option<&str>) {
+    jobs.retain(|j| {
+        if j.machine_id == Some(queried_id) {
+            return true;
+        }
+        if j.machine_imported == Some(true) {
+            return false;
+        }
+        match prefix {
+            Some(p) => j.machine_name.as_deref().is_some_and(|n| n.starts_with(p)),
+            None => true,
+        }
+    });
 }
 
 /// Inspect one job's current state, progress, and step status.

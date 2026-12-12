@@ -14,6 +14,7 @@ use super::{
     resolve_target_machine, wait_timeout,
 };
 use crate::McpConfig;
+use crate::error::ClientError;
 use crate::protocol::{CallToolResult, ProgressSink};
 use crate::transport::{ApiClient, ApiTransport};
 
@@ -187,6 +188,13 @@ pub(super) async fn list_recordings<T: ApiTransport + ?Sized>(
     }
 }
 
+fn prefixed_target_refused(query: &str, prefix: &str) -> CallToolResult {
+    CallToolResult::error(format!(
+        "Refused or not found: target '{query}' was not found or is outside the allowed --prefix '{prefix}' \
+         (this MCP server only operates on '{prefix}*' machines)."
+    ))
+}
+
 /// Verify that `job_id` is accessible under the active MCP safety guardrails (`--prefix` and
 /// non-imported machine isolation) and return the fetched [`Job`].
 async fn enforce_job_access<T: ApiTransport + ?Sized>(
@@ -199,11 +207,51 @@ async fn enforce_job_access<T: ApiTransport + ?Sized>(
         .await
         .map_err(|e| CallToolResult::from_client_error(&e))?;
     match job.machine_id {
-        Some(mid) => {
-            // Enforce both --prefix and non-imported checks (and fail closed if the target
-            // machine cannot be verified).
-            resolve_target_machine(client, config, &mid.to_string()).await?;
-        }
+        Some(mid) => match client.machine(mid).await {
+            Ok(m) => {
+                // Enforce prefix BEFORE imported check so out-of-prefix imported machines never
+                // leak their real name or imported status.
+                if let Some(prefix) = config.prefix()
+                    && !m.name.starts_with(prefix)
+                {
+                    return Err(prefixed_target_refused(&mid.to_string(), prefix));
+                }
+                if m.imported {
+                    return Err(CallToolResult::error(format!(
+                        "Refused: '{}' ({}) is an imported machine and cannot be targeted through MCP.",
+                        m.name, m.id
+                    )));
+                }
+            }
+            Err(ClientError::Api { status: 404, .. }) => {
+                // Machine was deleted (e.g. completed `delete_machine` or cancelled create/clone).
+                // Fall back to snapshotted job metadata, checking prefix BEFORE imported and
+                // failing closed whenever isolation metadata is absent.
+                if let Some(prefix) = config.prefix() {
+                    let in_prefix = job
+                        .machine_name
+                        .as_deref()
+                        .is_some_and(|n| n.starts_with(prefix));
+                    if !in_prefix {
+                        return Err(prefixed_target_refused(&mid.to_string(), prefix));
+                    }
+                }
+                match job.machine_imported {
+                    Some(false) => {}
+                    Some(true) => {
+                        return Err(CallToolResult::error(format!(
+                            "Refused: job '{job_id}' belongs to an imported machine and cannot be targeted through MCP."
+                        )));
+                    }
+                    None => {
+                        return Err(CallToolResult::error(format!(
+                            "Refused: machine '{mid}' for job '{job_id}' no longer exists and its isolation metadata is unavailable."
+                        )));
+                    }
+                }
+            }
+            Err(e) => return Err(CallToolResult::from_client_error(&e)),
+        },
         None => {
             if let Some(prefix) = config.prefix() {
                 return Err(CallToolResult::error(format!(
@@ -329,7 +377,9 @@ where
     }
     match poll_job_outcome_with_clock(client, id, timeout, progress, now_fn, sleep_fn).await {
         Ok(PollJobOutcome::Finished(job, logs)) => {
-            let failed = job.state != JobState::Succeeded;
+            // `wait_for_job` is an observation tool: `succeeded` and `cancelled` are valid
+            // terminal outcomes (e.g. confirming a `cancel_job` call); only `failed` is an error.
+            let failed = job.state == JobState::Failed;
             CallToolResult::json_with_error(&json!({ "job": job, "logs": logs }), failed)
         }
         Ok(PollJobOutcome::TimedOut {
@@ -594,5 +644,241 @@ mod tests {
         let payload = parse_result_json(&res);
         assert_eq!(payload["timed_out"], json!(true));
         assert_eq!(payload["waited_secs"], json!(45));
+    }
+
+    #[tokio::test]
+    async fn wait_for_job_treats_cancelled_as_structured_non_error_and_failed_as_error() {
+        for (state, expect_error) in [("succeeded", false), ("cancelled", false), ("failed", true)]
+        {
+            let id = Uuid::new_v4();
+            let mut payload = running_job_json(id);
+            payload["state"] = json!(state);
+            let transport = StubJobTransport {
+                job_payload: payload,
+                log_payload: json!([
+                    { "at": "2026-01-01T00:00:02Z", "message": format!("ended {state}") }
+                ]),
+            };
+            let client = ApiClient::new(&transport);
+            let res = wait_for_job(
+                &client,
+                &McpConfig::default(),
+                json!({ "job_id": id.to_string() }),
+                None,
+            )
+            .await;
+            assert_eq!(
+                res.is_error, expect_error,
+                "state={state} expected is_error={expect_error}, got {res:?}"
+            );
+            let body = parse_result_json(&res);
+            assert_eq!(body["job"]["state"], json!(state));
+            assert_eq!(body["logs"][0]["message"], json!(format!("ended {state}")));
+        }
+    }
+
+    #[tokio::test]
+    async fn get_machine_not_found_hint_mentions_list_machines_not_labctl() {
+        struct EmptyMachinesTransport;
+
+        #[async_trait::async_trait]
+        impl ApiTransport for EmptyMachinesTransport {
+            async fn request_json(
+                &self,
+                method: HttpMethod,
+                path: &str,
+                _body: Option<Value>,
+                _timeout: Option<Duration>,
+            ) -> ClientResult<Value> {
+                assert_eq!(method, HttpMethod::Get);
+                assert!(path.starts_with("/api/machines"), "unexpected path: {path}");
+                Ok(json!([]))
+            }
+
+            async fn get_bytes(
+                &self,
+                _path: &str,
+                _timeout: Option<Duration>,
+            ) -> ClientResult<Vec<u8>> {
+                unreachable!()
+            }
+        }
+
+        let transport = EmptyMachinesTransport;
+        let client = ApiClient::new(&transport);
+        let res = super::get_machine(
+            &client,
+            &McpConfig::default(),
+            json!({ "machine": "nonexistent-vm" }),
+        )
+        .await;
+        assert!(res.is_error);
+        let text = extract_text(&res);
+        assert!(text.contains("list_machines"), "{text}");
+        assert!(!text.contains("labctl"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn deleted_machine_job_access_uses_snapshot_metadata_and_fails_closed() {
+        struct DeletedMachineJobTransport {
+            job_payload: Value,
+            log_payload: Value,
+        }
+
+        #[async_trait::async_trait]
+        impl ApiTransport for DeletedMachineJobTransport {
+            async fn request_json(
+                &self,
+                method: HttpMethod,
+                path: &str,
+                _body: Option<Value>,
+                _timeout: Option<Duration>,
+            ) -> ClientResult<Value> {
+                assert_eq!(method, HttpMethod::Get);
+                if path.starts_with("/api/machines/") {
+                    return Err(crate::error::ClientError::Api {
+                        status: 404,
+                        error: lab_core::ApiError {
+                            code: "not_found".into(),
+                            message: "That machine was not found".into(),
+                            hint: None,
+                            field: None,
+                        },
+                    });
+                }
+                if path.contains("/log") {
+                    return Ok(self.log_payload.clone());
+                }
+                Ok(self.job_payload.clone())
+            }
+
+            async fn get_bytes(
+                &self,
+                _path: &str,
+                _timeout: Option<Duration>,
+            ) -> ClientResult<Vec<u8>> {
+                unreachable!()
+            }
+        }
+
+        let make_deleted_job = |id: Uuid, mid: Uuid, name: Option<&str>, imported: Option<bool>| {
+            let mut v = json!({
+                "id": id,
+                "kind": "delete_machine",
+                "state": "succeeded",
+                "machine_id": mid,
+                "user_id": Uuid::nil(),
+                "message": "Deleted",
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:05Z"
+            });
+            if let Some(n) = name {
+                v["machine_name"] = json!(n);
+            }
+            if let Some(imp) = imported {
+                v["machine_imported"] = json!(imp);
+            }
+            v
+        };
+
+        let prefixed = McpConfig::new(Some("ifd-".into())).unwrap();
+        let unprefixed = McpConfig::default();
+
+        // 1. Deleted in-prefix non-imported machine: wait_for_job, get_job, get_job_logs succeed.
+        let ok_id = Uuid::new_v4();
+        let ok_mid = Uuid::new_v4();
+        let ok_transport = DeletedMachineJobTransport {
+            job_payload: make_deleted_job(ok_id, ok_mid, Some("ifd-box"), Some(false)),
+            log_payload: json!([{ "at": "2026-01-01T00:00:05Z", "message": "Removed VM" }]),
+        };
+        let ok_client = ApiClient::new(&ok_transport);
+        for cfg in [&prefixed, &unprefixed] {
+            let waited = wait_for_job(
+                &ok_client,
+                cfg,
+                json!({ "job_id": ok_id.to_string() }),
+                None,
+            )
+            .await;
+            assert!(!waited.is_error, "{waited:?}");
+            assert_eq!(
+                parse_result_json(&waited)["job"]["state"],
+                json!("succeeded")
+            );
+
+            let got = super::get_job(&ok_client, cfg, json!({ "job_id": ok_id.to_string() })).await;
+            assert!(!got.is_error, "{got:?}");
+            assert_eq!(parse_result_json(&got)["machine_name"], json!("ifd-box"));
+
+            let logs =
+                super::get_job_logs(&ok_client, cfg, json!({ "job_id": ok_id.to_string() })).await;
+            assert!(!logs.is_error, "{logs:?}");
+        }
+
+        // 2. Deleted out-of-prefix imported machine: refused with anti-oracle message under prefix
+        // (never leaks real name or imported status).
+        let foreign_imp_id = Uuid::new_v4();
+        let foreign_imp_mid = Uuid::new_v4();
+        let foreign_imp_transport = DeletedMachineJobTransport {
+            job_payload: make_deleted_job(
+                foreign_imp_id,
+                foreign_imp_mid,
+                Some("prod-imp"),
+                Some(true),
+            ),
+            log_payload: json!([]),
+        };
+        let foreign_imp_client = ApiClient::new(&foreign_imp_transport);
+        let refused = wait_for_job(
+            &foreign_imp_client,
+            &prefixed,
+            json!({ "job_id": foreign_imp_id.to_string() }),
+            None,
+        )
+        .await;
+        assert!(refused.is_error);
+        let text = extract_text(&refused);
+        assert!(text.contains("--prefix 'ifd-'"), "{text}");
+        assert!(!text.contains("imported"), "{text}");
+        assert!(!text.contains("prod-imp"), "{text}");
+
+        // 3. Deleted in-prefix imported machine: refused even without --prefix.
+        let imp_id = Uuid::new_v4();
+        let imp_mid = Uuid::new_v4();
+        let imp_transport = DeletedMachineJobTransport {
+            job_payload: make_deleted_job(imp_id, imp_mid, Some("ifd-imp"), Some(true)),
+            log_payload: json!([]),
+        };
+        let imp_client = ApiClient::new(&imp_transport);
+        for cfg in [&prefixed, &unprefixed] {
+            let res = wait_for_job(
+                &imp_client,
+                cfg,
+                json!({ "job_id": imp_id.to_string() }),
+                None,
+            )
+            .await;
+            assert!(res.is_error);
+            assert!(extract_text(&res).contains("imported"), "{res:?}");
+        }
+
+        // 4. Deleted machine with missing isolation metadata: fails closed.
+        let missing_meta_id = Uuid::new_v4();
+        let missing_meta_mid = Uuid::new_v4();
+        let missing_meta_transport = DeletedMachineJobTransport {
+            job_payload: make_deleted_job(missing_meta_id, missing_meta_mid, Some("ifd-box"), None),
+            log_payload: json!([]),
+        };
+        let missing_meta_client = ApiClient::new(&missing_meta_transport);
+        for cfg in [&prefixed, &unprefixed] {
+            let res = wait_for_job(
+                &missing_meta_client,
+                cfg,
+                json!({ "job_id": missing_meta_id.to_string() }),
+                None,
+            )
+            .await;
+            assert!(res.is_error, "missing machine_imported must fail closed");
+        }
     }
 }

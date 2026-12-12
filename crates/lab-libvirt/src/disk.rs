@@ -3,6 +3,7 @@
 //! Shelling out to `qemu-img` instead of using libvirt storage pools keeps each machine's
 //! overlay disk and qcow2 NVRAM in a plain per-machine directory.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
 
@@ -16,7 +17,7 @@ pub(crate) struct ImageInfo {
     pub virtual_size: u64,
 }
 
-/// Extended `qemu-img info` metadata needed for copy-on-write cloning decisions.
+/// Extended `qemu-img info` metadata needed for copy-on-write cloning and snapshot sizing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DetailedImageInfo {
     pub format: String,
@@ -24,6 +25,8 @@ pub(crate) struct DetailedImageInfo {
     pub backing_filename: Option<String>,
     pub backing_format: Option<String>,
     pub snapshots: Vec<String>,
+    /// Per-snapshot saved VM state size (`vm-state-size`) reported by `qemu-img info`.
+    pub snapshot_sizes: HashMap<String, u64>,
 }
 
 pub(crate) fn run(args: &[&std::ffi::OsStr]) -> LabResult<String> {
@@ -77,15 +80,21 @@ pub(crate) fn parse_info(json: &str) -> LabResult<ImageInfo> {
 pub(crate) fn parse_detailed_info(json: &str) -> LabResult<DetailedImageInfo> {
     let v: serde_json::Value = serde_json::from_str(json)
         .map_err(|e| LabError::backend(format!("unexpected qemu-img output: {e}"), None))?;
-    let snapshots = v
-        .get("snapshots")
-        .and_then(|s| s.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|item| item.get("name").and_then(|n| n.as_str()).map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut snapshots = Vec::new();
+    let mut snapshot_sizes = HashMap::new();
+    if let Some(arr) = v.get("snapshots").and_then(serde_json::Value::as_array) {
+        for item in arr {
+            if let Some(name) = item.get("name").and_then(serde_json::Value::as_str) {
+                snapshots.push(name.to_owned());
+                if let Some(vm_size) = item
+                    .get("vm-state-size")
+                    .and_then(serde_json::Value::as_u64)
+                {
+                    *snapshot_sizes.entry(name.to_owned()).or_insert(0) += vm_size;
+                }
+            }
+        }
+    }
     let format = v
         .get("format")
         .and_then(|f| f.as_str())
@@ -107,6 +116,7 @@ pub(crate) fn parse_detailed_info(json: &str) -> LabResult<DetailedImageInfo> {
             .and_then(|f| f.as_str())
             .map(str::to_owned),
         snapshots,
+        snapshot_sizes,
     })
 }
 
@@ -190,5 +200,23 @@ mod tests {
         assert!(parse_info("{}").is_err());
         assert!(parse_info(r#"{"format":"qcow2"}"#).is_err());
         assert!(parse_info(r#"{"virtual-size":1024}"#).is_err());
+    }
+
+    #[test]
+    fn parses_internal_snapshot_vm_state_sizes() {
+        let info = parse_detailed_info(
+            r#"{
+                "virtual-size": 42949672960,
+                "format": "qcow2",
+                "snapshots": [
+                    {"id": "1", "name": "live-clean", "vm-state-size": 536870912},
+                    {"id": "2", "name": "disk-only", "vm-state-size": 0}
+                ]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(info.snapshots, vec!["live-clean", "disk-only"]);
+        assert_eq!(info.snapshot_sizes.get("live-clean"), Some(&536_870_912));
+        assert_eq!(info.snapshot_sizes.get("disk-only"), Some(&0));
     }
 }

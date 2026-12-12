@@ -102,6 +102,7 @@ pub(crate) async fn dispatch<T: ApiTransport + ?Sized>(
         "revert_snapshot" => snapshots::revert_snapshot(client, config, args, progress).await,
         "delete_snapshot" => snapshots::delete_snapshot(client, config, args, progress).await,
         "make_base_image" => snapshots::make_base_image(client, config, args, progress).await,
+        "delete_image" => snapshots::delete_image(client, config, args).await,
         // Network Conditions
         "get_network_options" => network::get_network_options(client, args).await,
         "set_network_condition" => network::set_network_condition(client, config, args).await,

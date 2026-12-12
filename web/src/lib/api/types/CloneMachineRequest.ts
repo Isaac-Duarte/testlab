@@ -26,7 +26,8 @@ notes?: string,
  */
 expires_at?: string | null, 
 /**
- * When `true`, clone a warm/hibernated checkpoint (including saved RAM state when supported).
+ * When `true`, allow cloning a hibernated machine's quiescent disk without resuming it first
+ * (saved RAM state is not copied because clones require a fresh MAC/UUID; starting the clone cold-boots).
  */
 warm_checkpoint?: boolean, 
 /**

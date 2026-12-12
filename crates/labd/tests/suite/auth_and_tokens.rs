@@ -635,6 +635,8 @@ async fn deleted_machine_job_isolation_and_sse_event_filtering() {
         kind: JobKind::StopMachine,
         state: JobState::Succeeded,
         machine_id: Some(imported_id),
+        machine_name: None,
+        machine_imported: None,
         user_id: alice.id,
         message: "stopped".into(),
         progress: Some(1.0),
@@ -897,6 +899,8 @@ async fn bearer_jobs_list_paginates_prefix_scoped_and_excludes_imported_in_sql()
                 kind: JobKind::StopMachine,
                 state: JobState::Succeeded,
                 machine_id,
+                machine_name: None,
+                machine_imported: None,
                 user_id,
                 message: format!("job-{offset_secs}"),
                 progress: Some(1.0),
@@ -1088,4 +1092,276 @@ async fn bearer_token_rename_enforces_scope_and_machine_prefix() {
     .await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["name"], "ai-rename-dst");
+}
+
+#[tokio::test]
+async fn bearer_token_delete_image_enforces_custom_only_scope_and_prefix() {
+    use lab_core::{
+        CustomImageInfo, Image, ImageKind, ImageState, Machine, OsFamily, ProviderKind,
+    };
+    use labd::catalog::Catalog;
+    use labd::images::ImageLibrary;
+    use labd::images::store::{self, GuestRecord, ImageRecord};
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().to_owned();
+    let lib = ImageLibrary::new(Catalog::embedded().clone(), data.clone());
+    let env = composite_test_app(Arc::new(lib), move |c| {
+        c.data_dir = data;
+    })
+    .await;
+    let router = &env.app.router;
+    let state = &env.app.state;
+
+    let (alice, _) = db::upsert_user(&state.db, ALICE, "Alice").await.unwrap();
+    let (bob, _) = db::upsert_user(&state.db, BOB, "Bob").await.unwrap();
+
+    let (_, alice_all_secret) = db::create_token(
+        &state.db,
+        alice.id,
+        "alice-all",
+        TokenScope::ALL,
+        None,
+        Some(db::now() + time::Duration::days(1)),
+    )
+    .await
+    .unwrap();
+    let (_, alice_prefixed_vm) = db::create_token(
+        &state.db,
+        alice.id,
+        "alice-ai-vm",
+        &[TokenScope::Read, TokenScope::Vm],
+        Some("ai-"),
+        Some(db::now() + time::Duration::days(1)),
+    )
+    .await
+    .unwrap();
+    let (_, alice_read_only) = db::create_token(
+        &state.db,
+        alice.id,
+        "alice-read",
+        &[TokenScope::Read],
+        Some("ai-"),
+        Some(db::now() + time::Duration::days(1)),
+    )
+    .await
+    .unwrap();
+    let (_, bob_vm) = db::create_token(
+        &state.db,
+        bob.id,
+        "bob-vm",
+        &[TokenScope::Read, TokenScope::Vm],
+        None,
+        Some(db::now() + time::Duration::days(1)),
+    )
+    .await
+    .unwrap();
+
+    let golden_dir = dir.path().join("images/golden");
+    std::fs::create_dir_all(&golden_dir).unwrap();
+
+    let insert_img = |name: &str, custom: Option<CustomImageInfo>| {
+        let id = Uuid::new_v4();
+        let path = golden_dir.join(format!("{id}.qcow2"));
+        std::fs::write(&path, b"img").unwrap();
+        let rec = ImageRecord {
+            image: Image {
+                id,
+                catalog_id: "ubuntu-24.04-server".into(),
+                kind: ImageKind::Golden,
+                name: name.into(),
+                path: path.to_string_lossy().into(),
+                state: ImageState::Ready,
+                size_bytes: Some(3),
+                sha256: None,
+                managed: true,
+                used_by: 0,
+                used_by_names: vec![],
+                job_id: None,
+                error: None,
+                created_at: db::now(),
+                custom,
+                baked_packs: Vec::new(),
+            },
+            source_url: None,
+            built_from: None,
+        };
+        (id, rec)
+    };
+
+    let custom_info = |owner: &lab_core::User, src: &str| CustomImageInfo {
+        description: String::new(),
+        os: OsFamily::Linux,
+        created_by: owner.id,
+        created_by_login: owner.login.clone(),
+        source_machine_id: Uuid::new_v4(),
+        source_machine_name: src.into(),
+        disk_gib: 24,
+    };
+
+    let (catalog_id, catalog_rec) = insert_img("ubuntu-24.04-server", None);
+    let (unprefixed_id, unprefixed_rec) =
+        insert_img("shared-base", Some(custom_info(&alice, "prod-src")));
+    let (prefixed_id, prefixed_rec) =
+        insert_img("ai-custom-base", Some(custom_info(&alice, "ai-src")));
+    let (in_use_id, in_use_rec) =
+        insert_img("ai-in-use-base", Some(custom_info(&alice, "ai-src2")));
+
+    for rec in [catalog_rec, unprefixed_rec, prefixed_rec, in_use_rec] {
+        store::insert_image(&state.db, &rec).await.unwrap();
+    }
+
+    // Attach a machine guest record to `in_use_id` so it is actively referenced.
+    let m_id = Uuid::new_v4();
+    db::insert_machine(
+        &state.db,
+        &Machine {
+            id: m_id,
+            name: "ai-clone-child".into(),
+            owner_id: alice.id,
+            owner_login: alice.login.clone(),
+            os: OsFamily::Linux,
+            os_variant: "ubuntu-24.04-server".into(),
+            provider: ProviderKind::Libvirt,
+            node_id: "local".into(),
+            node_name: "local".into(),
+            backend_ref: format!("tl-alice-clone-{}", &m_id.simple().to_string()[..8]),
+            state: MachineState::Stopped,
+            resources: Resources {
+                vcpus: 2,
+                memory_mib: 2048,
+                disk_gib: 24,
+            },
+            packs: Vec::new(),
+            ip_address: None,
+            notes: String::new(),
+            shared: false,
+            imported: false,
+            created_at: db::now(),
+            expires_at: None,
+            keep_running: false,
+            last_activity_at: None,
+            idle_stop_at: None,
+            idle_stopped_hours: None,
+            state_changed_at: db::now(),
+            disk_used_gib: None,
+            archive: None,
+            network_condition: lab_core::NetworkCondition::default(),
+            network_error: None,
+            stats: None,
+            active_consoles: Vec::new(),
+            forked_from_machine_id: None,
+            forked_from_machine_name: None,
+            forked_from_snapshot: None,
+        },
+    )
+    .await
+    .unwrap();
+    store::insert_guest(
+        &state.db,
+        &state.secrets,
+        &GuestRecord {
+            machine_id: m_id,
+            image_id: Some(in_use_id),
+            hostname: "ai-clone-child".into(),
+            username: "testlab".into(),
+            password: "pw".into(),
+            seed_path: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    // 1. Catalog image is ALWAYS 403 for Bearer tokens, even admin token with ALL scopes.
+    let (s, v) = bearer_call(
+        router,
+        "DELETE",
+        &format!("/api/images/{catalog_id}"),
+        &alice_all_secret,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+
+    // 2. PATCH /api/images/{id} remains hard-blocked for Bearer tokens.
+    let (s, v) = bearer_call(
+        router,
+        "PATCH",
+        &format!("/api/images/{prefixed_id}"),
+        &alice_all_secret,
+        Some(json!({ "name": "ai-renamed" })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+
+    // 3. Read-only token cannot delete even a matching custom image -> 403.
+    let (s, v) = bearer_call(
+        router,
+        "DELETE",
+        &format!("/api/images/{prefixed_id}"),
+        &alice_read_only,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+
+    // 4. Prefixed token cannot delete an unprefixed custom image -> 403.
+    let (s, v) = bearer_call(
+        router,
+        "DELETE",
+        &format!("/api/images/{unprefixed_id}"),
+        &alice_prefixed_vm,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+
+    // 5. Non-admin member token cannot delete another user's custom image -> 403.
+    let (s, v) = bearer_call(
+        router,
+        "DELETE",
+        &format!("/api/images/{prefixed_id}"),
+        &bob_vm,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+
+    // 6. Custom image still referenced by a machine -> 409 Conflict.
+    let (s, v) = bearer_call(
+        router,
+        "DELETE",
+        &format!("/api/images/{in_use_id}"),
+        &alice_prefixed_vm,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+
+    // 7. Prefixed lab:vm token CAN delete a matching unused custom image -> 204 + audit entry.
+    let (s, v) = bearer_call(
+        router,
+        "DELETE",
+        &format!("/api/images/{prefixed_id}"),
+        &alice_prefixed_vm,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
+    assert!(
+        store::get_image(&state.db, prefixed_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let audit_rows = db::list_audit(&state.db, None, 20).await.unwrap();
+    let del_audit = audit_rows
+        .iter()
+        .find(|e| {
+            e.action == "image.delete" && e.target_id.as_deref() == Some(&prefixed_id.to_string())
+        })
+        .expect("image.delete audit entry");
+    assert_eq!(del_audit.detail["auth_method"], "api_token");
+    assert_eq!(del_audit.detail["token_name"], "alice-ai-vm");
 }

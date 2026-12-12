@@ -395,6 +395,13 @@ impl<'a, T: ApiTransport + ?Sized> ApiClient<'a, T> {
         .await
     }
 
+    pub async fn delete_image(&self, id: Uuid) -> ClientResult<()> {
+        self.transport
+            .request_json(HttpMethod::Delete, &format!("/api/images/{id}"), None, None)
+            .await?;
+        Ok(())
+    }
+
     pub async fn network_options(&self) -> ClientResult<NetworkOptions> {
         self.get("/api/network-conditions").await
     }

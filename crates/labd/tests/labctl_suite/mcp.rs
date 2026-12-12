@@ -326,9 +326,10 @@ async fn handshake_protocol_negotiation_and_tool_schemas() {
     // and explicit MCP 2025-06-18 annotations.
     let list = mcp.request("tools/list", json!({})).await;
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 59);
+    assert_eq!(tools.len(), 60);
     assert!(tools.iter().any(|t| t["name"] == "list_nodes"));
     assert!(tools.iter().any(|t| t["name"] == "rename_machine"));
+    assert!(tools.iter().any(|t| t["name"] == "delete_image"));
     assert!(tools.iter().any(|t| t["name"] == "guest_act"));
     assert!(tools.iter().any(|t| t["name"] == "get_trajectory"));
 
@@ -973,7 +974,7 @@ async fn prefix_isolation_and_imported_machine_refusal() {
     let text = missing_uuid["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("--prefix 'e2e-'"), "{text}");
 
-    // A nonexistent name within the prefix reports normal not-found.
+    // A nonexistent name within the prefix reports normal not-found with MCP list_machines hint.
     let missing_in_prefix = mcp
         .call_tool("get_machine", json!({ "machine": "e2e-does-not-exist" }))
         .await;
@@ -983,6 +984,8 @@ async fn prefix_isolation_and_imported_machine_refusal() {
         text.contains("no machine called 'e2e-does-not-exist'"),
         "{text}"
     );
+    assert!(text.contains("list_machines"), "{text}");
+    assert!(!text.contains("labctl"), "{text}");
 
     // Imported VM is refused even though its name matches `e2e-`!
     for (tool, args) in [
@@ -1018,10 +1021,37 @@ async fn prefix_isolation_and_imported_machine_refusal() {
         .await;
     assert_eq!(exec["exit_code"], 0);
 
-    let del = mcp
-        .call_tool_json("delete_machine", json!({ "machine": "e2e-linux-1" }))
+    // Async delete_machine followed by wait_for_job/get_job/get_job_logs must succeed under
+    // --prefix even after the machine record has been deleted.
+    let queued_del = mcp
+        .call_tool_json(
+            "delete_machine",
+            json!({ "machine": "e2e-linux-1", "wait": false }),
+        )
         .await;
-    assert_eq!(del["job"]["state"], "succeeded");
+    let del_job_id = queued_del["job"]["id"].as_str().unwrap().to_owned();
+    let waited = mcp
+        .call_tool_json("wait_for_job", json!({ "job_id": del_job_id }))
+        .await;
+    assert_eq!(waited["job"]["state"], "succeeded");
+    assert_eq!(waited["job"]["machine_name"], "e2e-linux-1");
+    assert_eq!(waited["job"]["machine_imported"], false);
+
+    // Calling wait_for_job, get_job, and get_job_logs again after deletion is already complete
+    // exercises the deleted-machine metadata fallback directly.
+    let waited_after = mcp
+        .call_tool_json("wait_for_job", json!({ "job_id": del_job_id }))
+        .await;
+    assert_eq!(waited_after["job"]["state"], "succeeded");
+    let got_after = mcp
+        .call_tool_json("get_job", json!({ "job_id": del_job_id }))
+        .await;
+    assert_eq!(got_after["state"], "succeeded");
+    assert_eq!(got_after["machine_name"], "e2e-linux-1");
+    let logs_after = mcp
+        .call_tool_json("get_job_logs", json!({ "job_id": del_job_id }))
+        .await;
+    assert_eq!(logs_after["job_id"], del_job_id);
 
     mcp.shutdown().await;
 }

@@ -12,6 +12,7 @@ use super::{
     wait_timeout,
 };
 use crate::McpConfig;
+use crate::helpers::resolve_image;
 use crate::protocol::{CallToolResult, ProgressSink};
 use crate::transport::{ApiClient, ApiTransport};
 
@@ -278,6 +279,57 @@ pub(super) async fn make_base_image<T: ApiTransport + ?Sized>(
                 failed,
             )
         }
+        Err(e) => CallToolResult::from_client_error(&e),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeleteImageArgs {
+    image: String,
+}
+
+pub(super) async fn delete_image<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    config: &McpConfig,
+    args: Value,
+) -> CallToolResult {
+    let args: DeleteImageArgs = match parse_args(args) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let query = args.image.trim();
+    if query.is_empty() {
+        return CallToolResult::error("image must not be empty.");
+    }
+    let images = match client.images().await {
+        Ok(v) => v,
+        Err(e) => return CallToolResult::from_client_error(&e),
+    };
+    let img = match resolve_image(&images, query) {
+        Ok(i) => i,
+        Err(e) => return CallToolResult::from_client_error(&e),
+    };
+    if img.custom.is_none() {
+        return CallToolResult::error(format!(
+            "Refused: '{}' is a catalog image; only custom base images can be deleted through MCP.",
+            img.name
+        ));
+    }
+    if let Some(prefix) = config.prefix()
+        && !img.name.starts_with(prefix)
+    {
+        return CallToolResult::error(format!(
+            "Refused: custom image '{}' does not start with the required --prefix '{prefix}'.",
+            img.name
+        ));
+    }
+    match client.delete_image(img.id).await {
+        Ok(()) => CallToolResult::json(&json!({
+            "deleted": true,
+            "id": img.id,
+            "name": img.name,
+        })),
         Err(e) => CallToolResult::from_client_error(&e),
     }
 }

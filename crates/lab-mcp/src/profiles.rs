@@ -66,6 +66,7 @@ pub const INFRA_PROFILE_TOOLS: &[&str] = &[
     "revert_snapshot",
     "delete_snapshot",
     "make_base_image",
+    "delete_image",
     "get_network_options",
     "set_network_condition",
     // Software packs & runbooks

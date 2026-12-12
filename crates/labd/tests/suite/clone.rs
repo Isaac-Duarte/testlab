@@ -554,7 +554,8 @@ async fn clone_locks_source_machine_against_concurrent_mutations() {
     let job_id = resp["job"]["id"].as_str().expect("job id").to_owned();
     barrier.wait_entered(1, Duration::from_secs(5)).await;
 
-    // Concurrent stop, delete, and second clone on the source must all be refused with 409 Conflict.
+    // Concurrent destructive mutations (stop, delete) on the source must be refused with
+    // 409 Conflict and identify the blocking clone job.
     let (s, v) = post(
         &app,
         &format!("/api/machines/{src_id}/stop"),
@@ -564,16 +565,11 @@ async fn clone_locks_source_machine_against_concurrent_mutations() {
     .await;
     assert_eq!(s, StatusCode::CONFLICT, "{v}");
     assert_api_error(&v, "conflict");
-
-    let (s, v) = post(
-        &app,
-        &format!("/api/machines/{src_id}/clone"),
-        ALICE,
-        json!({ "name": "busy-fork-2" }),
-    )
-    .await;
-    assert_eq!(s, StatusCode::CONFLICT, "{v}");
-    assert_api_error(&v, "conflict");
+    let stop_msg = v["message"].as_str().unwrap_or("");
+    assert!(
+        stop_msg.contains("clone") && stop_msg.contains(&job_id),
+        "expected blocking clone job diagnostics in stop 409 message, got: {stop_msg}"
+    );
 
     let (s, v) = call(
         &app,
@@ -585,12 +581,48 @@ async fn clone_locks_source_machine_against_concurrent_mutations() {
     .await;
     assert_eq!(s, StatusCode::CONFLICT, "{v}");
     assert_api_error(&v, "conflict");
+    let del_msg = v["message"].as_str().unwrap_or("");
+    assert!(
+        del_msg.contains("clone") && del_msg.contains(&job_id),
+        "expected blocking clone job diagnostics in delete 409 message, got: {del_msg}"
+    );
 
-    // Release the clone barrier; once the clone finishes, source lock is released and actions succeed again.
+    // A second concurrent clone of the same source is accepted (202) and serializes its
+    // disk copy behind the first clone rather than failing 409.
+    let (s, resp2) = post(
+        &app,
+        &format!("/api/machines/{src_id}/clone"),
+        ALICE,
+        json!({ "name": "busy-fork-2" }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{resp2}");
+    let job_id_2 = resp2["job"]["id"]
+        .as_str()
+        .expect("second job id")
+        .to_owned();
+
+    // Release the clone barrier; both queued clones finish cleanly, appear on the source's
+    // job history, and release the source lock so stop succeeds again.
     *app.provider.op_gate.lock().expect("lock gate") = None;
     barrier.release();
     let j = wait_job(&app, &job_id).await;
     assert_eq!(j.state, JobState::Succeeded, "{j:?}");
+    let j2 = wait_job(&app, &job_id_2).await;
+    assert_eq!(j2.state, JobState::Succeeded, "{j2:?}");
+
+    let (s, src_jobs) = get(&app, &format!("/api/jobs?machine_id={src_id}"), ALICE).await;
+    assert_eq!(s, StatusCode::OK, "{src_jobs}");
+    let src_job_ids: Vec<&str> = src_jobs
+        .as_array()
+        .expect("jobs array")
+        .iter()
+        .filter_map(|row| row["id"].as_str())
+        .collect();
+    assert!(
+        src_job_ids.contains(&job_id.as_str()) && src_job_ids.contains(&job_id_2.as_str()),
+        "source machine job list must include both clone jobs: {src_job_ids:?}"
+    );
 
     let stop_j = act(
         &app,

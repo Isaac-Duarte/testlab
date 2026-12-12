@@ -147,7 +147,7 @@ fn noop_transport() -> MockTransport {
 async fn initialize_returns_cua_guidance_and_profile_filtering_works() {
     let transport = noop_transport();
 
-    // Full profile (default): 59 tools + CUA workflow instructions.
+    // Full profile (default): 60 tools + CUA workflow instructions.
     let full_cfg = McpConfig::default();
     let init = rpc(
         &transport,
@@ -165,7 +165,7 @@ async fn initialize_returns_cua_guidance_and_profile_filtering_works() {
 
     let full_tools = rpc(&transport, &full_cfg, "tools/list", json!({})).await;
     let full_arr = full_tools["tools"].as_array().unwrap();
-    assert_eq!(full_arr.len(), 59);
+    assert_eq!(full_arr.len(), 60);
 
     // Check camelCase ToolAnnotations serialization on wire JSON.
     let mouse_def = full_arr
@@ -2141,4 +2141,150 @@ async fn rename_machine_sends_patch_and_enforces_prefix_and_validation() {
     };
     let parsed: Value = serde_json::from_str(text).unwrap();
     assert_eq!(parsed["name"], "ai-new-vm");
+}
+
+#[tokio::test]
+async fn delete_image_enforces_custom_only_and_prefix_and_sends_delete() {
+    let catalog_id = Uuid::new_v4();
+    let other_custom_id = Uuid::new_v4();
+    let prefixed_custom_id = Uuid::new_v4();
+    let deleted_paths: std::sync::Arc<Mutex<Vec<String>>> = std::sync::Arc::new(Mutex::new(vec![]));
+    let deleted_paths_clone = deleted_paths.clone();
+
+    let images_json = json!([
+        {
+            "id": catalog_id,
+            "catalog_id": "ubuntu-24.04-server",
+            "kind": "golden",
+            "name": "Ubuntu 24.04 Server",
+            "path": "/var/lib/testlab/images/ubuntu.qcow2",
+            "state": "ready",
+            "size_bytes": 1024,
+            "sha256": null,
+            "managed": true,
+            "used_by": 0,
+            "used_by_names": [],
+            "job_id": null,
+            "error": null,
+            "created_at": "2026-01-01T00:00:00Z",
+            "baked_packs": []
+        },
+        {
+            "id": other_custom_id,
+            "catalog_id": "ubuntu-24.04-server",
+            "kind": "golden",
+            "name": "shared-base",
+            "path": "/var/lib/testlab/images/custom-other.qcow2",
+            "state": "ready",
+            "size_bytes": 1024,
+            "sha256": null,
+            "managed": true,
+            "used_by": 0,
+            "used_by_names": [],
+            "job_id": null,
+            "error": null,
+            "created_at": "2026-01-01T00:00:00Z",
+            "custom": {
+                "description": "",
+                "os": "linux",
+                "created_by": Uuid::nil(),
+                "created_by_login": "alice@example.com",
+                "source_machine_id": Uuid::nil(),
+                "source_machine_name": "src",
+                "disk_gib": 24
+            },
+            "baked_packs": []
+        },
+        {
+            "id": prefixed_custom_id,
+            "catalog_id": "ubuntu-24.04-server",
+            "kind": "golden",
+            "name": "ai-custom-base",
+            "path": "/var/lib/testlab/images/custom-ai.qcow2",
+            "state": "ready",
+            "size_bytes": 1024,
+            "sha256": null,
+            "managed": true,
+            "used_by": 0,
+            "used_by_names": [],
+            "job_id": null,
+            "error": null,
+            "created_at": "2026-01-01T00:00:00Z",
+            "custom": {
+                "description": "",
+                "os": "linux",
+                "created_by": Uuid::nil(),
+                "created_by_login": "alice@example.com",
+                "source_machine_id": Uuid::nil(),
+                "source_machine_name": "ai-src",
+                "disk_gib": 24
+            },
+            "baked_packs": []
+        }
+    ]);
+
+    let transport = MockTransport::new(
+        Box::new(move |method, path, _body| match (method, path) {
+            (HttpMethod::Get, "/api/images") => Ok(images_json.clone()),
+            (HttpMethod::Delete, p) if p.starts_with("/api/images/") => {
+                deleted_paths_clone.lock().unwrap().push(p.to_owned());
+                Ok(Value::Null)
+            }
+            _ => Err(ClientError::local(
+                format!("unexpected call: {method:?} {path}"),
+                None,
+            )),
+        }),
+        Box::new(|_| unreachable!()),
+    );
+
+    let cfg = McpConfig::new(Some("ai-".into())).unwrap();
+
+    // 1. Empty image query is rejected locally before hitting the API.
+    let res = call_tool(&transport, &cfg, "delete_image", json!({ "image": "  " })).await;
+    assert!(res.is_error);
+    assert!(transport.take_calls().is_empty());
+
+    // 2. Catalog image is refused locally (never sends DELETE).
+    let res = call_tool(
+        &transport,
+        &cfg,
+        "delete_image",
+        json!({ "image": "Ubuntu 24.04 Server" }),
+    )
+    .await;
+    assert!(res.is_error);
+    assert!(deleted_paths.lock().unwrap().is_empty());
+
+    // 3. Unprefixed custom image is refused locally under --prefix.
+    let res = call_tool(
+        &transport,
+        &cfg,
+        "delete_image",
+        json!({ "image": "shared-base" }),
+    )
+    .await;
+    assert!(res.is_error);
+    assert!(deleted_paths.lock().unwrap().is_empty());
+
+    // 4. Prefixed custom image succeeds and sends DELETE /api/images/{id}.
+    let res = call_tool(
+        &transport,
+        &cfg,
+        "delete_image",
+        json!({ "image": "ai-custom-base" }),
+    )
+    .await;
+    assert!(!res.is_error, "{res:?}");
+    assert_eq!(
+        *deleted_paths.lock().unwrap(),
+        vec![format!("/api/images/{prefixed_custom_id}")]
+    );
+    let ContentBlock::Text { text } = &res.content[0] else {
+        panic!("expected text content block");
+    };
+    let parsed: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(parsed["deleted"], true);
+    assert_eq!(parsed["id"], prefixed_custom_id.to_string());
+    assert_eq!(parsed["name"], "ai-custom-base");
 }

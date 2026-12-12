@@ -53,6 +53,39 @@ pub(super) async fn load_running_guest(
         ));
     }
     if m.state != MachineState::Running {
+        // Self-healing live check: if DB state lagged behind the hypervisor (e.g. transient
+        // `Paused` during snapshot or stale `Stopped` right after boot) while no job owns the
+        // machine, probe the online node once before refusing guest ops.
+        if matches!(
+            m.state,
+            MachineState::Paused
+                | MachineState::Stopped
+                | MachineState::Starting
+                | MachineState::Unknown
+        ) && !st.jobs.machine_busy(m.id)
+            && let Ok(node) = node_for_machine(st, &m).await
+        {
+            let provider = node.provider();
+            if provider.state(&m.backend_ref).await.ok() == Some(MachineState::Running) {
+                let ip = provider.ip_address(&m.backend_ref).await.ok().flatten();
+                if let Ok(refreshed) = crate::services::machines::set_state(
+                    st,
+                    m.id,
+                    MachineState::Running,
+                    ip.as_deref(),
+                )
+                .await
+                {
+                    return Ok(refreshed);
+                }
+                let mut live = m;
+                live.state = MachineState::Running;
+                if ip.is_some() {
+                    live.ip_address = ip;
+                }
+                return Ok(live);
+            }
+        }
         return Err(LabError::conflict(
             format!("Machine must be running ({} is not running)", m.name),
             Some("Start the machine first."),

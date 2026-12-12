@@ -66,7 +66,7 @@ pub struct NewMachine {
     pub base_image: Option<Uuid>,
 }
 
-pub const NO_IMAGE_HINT: &str = "Ask an admin to add it on the Images page (`labctl images`).";
+pub const NO_IMAGE_HINT: &str = "Ask an admin to add it on the Images page.";
 
 #[async_trait]
 pub trait ImageCatalog: Send + Sync {
@@ -323,7 +323,7 @@ impl ImageLibrary {
         if busy.contains_key(id) {
             return Err(LabError::conflict(
                 format!("\"{id}\" is already being downloaded, checked or built"),
-                Some("Wait for that job to finish (see `labctl images`)."),
+                Some("Wait for that job to finish."),
             ));
         }
         busy.insert(id.to_owned(), what);
@@ -661,7 +661,7 @@ impl ImageLibrary {
         if self.ready(&st.db, catalog_id, kind).await?.is_some() {
             return Err(LabError::conflict(
                 format!("{} already has a ready image", entry.name()),
-                Some("Delete the old one first (`labctl images`)."),
+                Some("Delete the old one first."),
             ));
         }
         if golden {
@@ -778,7 +778,7 @@ impl ImageLibrary {
         let o = self.catalog.os_entry(catalog_id).ok_or_else(|| {
             LabError::invalid(
                 format!("\"{catalog_id}\" isn't an operating system in the catalog"),
-                Some("Run `labctl catalog` to see the ids."),
+                Some("List the OS catalog to see valid IDs."),
             )
         })?;
         if let Some(r) = &o.unavailable {
@@ -1182,7 +1182,11 @@ impl ImageLibrary {
                         &self.ssh_keys,
                     );
                     let md = seed::cloud_init_meta_data(m.id, &hostname);
-                    ("cidata", vec![("user-data", ud), ("meta-data", md)])
+                    let nc = seed::cloud_init_network_config();
+                    (
+                        "cidata",
+                        vec![("user-data", ud), ("meta-data", md), ("network-config", nc)],
+                    )
                 }
                 InstallMethod::Manual | InstallMethod::Tart => return Err(no_image(&o.id)),
             };

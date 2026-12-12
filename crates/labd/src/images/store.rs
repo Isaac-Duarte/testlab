@@ -422,7 +422,7 @@ pub async fn delete_image_checked(
     if img.state == ImageState::Pending {
         return Err(LabError::conflict(
             format!("{} is still being downloaded, checked or built", img.name),
-            Some("Cancel its job first (`labctl jobs`), or wait for it to finish."),
+            Some("Cancel its job first, or wait for it to finish."),
         ));
     }
 

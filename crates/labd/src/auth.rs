@@ -23,7 +23,7 @@ use axum::middleware::Next;
 use axum::response::Response;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use lab_core::{LabError, LabResult, Machine, Role, TokenScope, User};
+use lab_core::{Image, LabError, LabResult, Machine, Role, TokenScope, User};
 use serde::Deserialize;
 use serde_json::Value;
 use subtle::ConstantTimeEq as _;
@@ -950,6 +950,39 @@ impl CurrentUser {
         Ok(())
     }
 
+    /// Enforce API token restrictions when deleting a base image:
+    /// - Catalog/built-in images (`img.custom.is_none()`) can never be deleted with a Bearer token
+    ///   (even an admin token).
+    /// - When `machine_prefix` is set on the token, only custom images whose name starts with that
+    ///   prefix may be deleted.
+    pub fn check_delete_image(&self, img: &Image) -> LabResult<()> {
+        if let AuthMethod::ApiToken(claims) = &self.1 {
+            if img.custom.is_none() {
+                return Err(LabError::forbidden(
+                    format!(
+                        "API tokens can only delete custom base images (\"{}\" is a catalog image)",
+                        img.name
+                    ),
+                    Some("Sign in through the Testlab web portal to manage catalog images."),
+                ));
+            }
+            if let Some(prefix) = &claims.machine_prefix
+                && !img.name.starts_with(prefix)
+            {
+                return Err(LabError::forbidden(
+                    format!(
+                        "API token '{}' can only delete custom images starting with '{prefix}'",
+                        claims.name
+                    ),
+                    Some(&format!(
+                        "Target a custom image whose name starts with '{prefix}'."
+                    )),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Enrich an audit log `detail_json` object with `auth_method` (and token/MCP metadata when applicable).
     pub fn audit_detail(&self, mut detail: Value) -> Value {
         if let Some(obj) = detail.as_object_mut() {
@@ -1014,7 +1047,7 @@ pub fn check_api_token_route(
             | ["nodes", "join-tokens", ..]
             | ["packs" | "images", "uploads", ..],
         )
-        | ("PATCH", ["host"] | ["host", "lifecycle"])
+        | ("PATCH", ["host"] | ["host", "lifecycle"] | ["images", _])
         | (
             "POST" | "PATCH" | "DELETE" | "PUT",
             ["nodes" | "packs" | "pack-profiles" | "runbooks", ..],
@@ -1036,7 +1069,6 @@ pub fn check_api_token_route(
             | ["images", "builds", _, "console"],
         )
         | ("DELETE", ["recordings", _])
-        | ("DELETE" | "PATCH", ["images", _])
         | ("PUT", ["me", "tour"]) => return blocked(),
 
         // Guest inspection, execution, CUA input, HITL request, and headless recording (`lab:guest`).
@@ -1097,7 +1129,7 @@ pub fn check_api_token_route(
             | ["jobs", _, "cancel"],
         )
         | ("PATCH" | "DELETE", ["machines", _])
-        | ("DELETE", ["machines", _, "snapshots", _])
+        | ("DELETE", ["machines", _, "snapshots", _] | ["images", _])
         | ("PUT", ["machines", _, "expiry" | "keep-running" | "network"]) => {
             Some(&[TokenScope::Vm])
         }
@@ -1151,23 +1183,52 @@ pub(crate) enum PostRateLimitBucket {
     GuestInput,
 }
 
-/// Classify a normalized `/api/*`-stripped `POST` path into its per-actor rate-limit bucket.
+/// Classify a normalized `/api/*`-stripped `POST` path into its rate-limit bucket and optional
+/// target machine ID (so high-frequency guest actions are scoped per `(actor, machine)` rather
+/// than starving unrelated machines under multi-agent load).
 ///
 /// `GET /machines/{id}/screenshot` is intentionally excluded (unthrottled).
-pub(crate) fn classify_post_rate_limit(norm_path: &str) -> Option<PostRateLimitBucket> {
+pub(crate) fn classify_post_rate_limit(
+    norm_path: &str,
+) -> Option<(PostRateLimitBucket, Option<&str>)> {
     if norm_path == "/machines"
         || norm_path == "/machines/batch"
         || (norm_path.starts_with("/machines/") && norm_path.ends_with("/clone"))
     {
-        return Some(PostRateLimitBucket::MachineCreate);
+        return Some((PostRateLimitBucket::MachineCreate, None));
     }
     let rest = norm_path.strip_prefix("/machines/")?;
-    let (_id, action) = rest.split_once('/')?;
+    let (id, action) = rest.split_once('/')?;
     match action {
-        "exec" | "unlock" => Some(PostRateLimitBucket::GuestExec),
+        "exec" | "unlock" => Some((PostRateLimitBucket::GuestExec, Some(id))),
         "mouse" | "keys" | "release-inputs" | "ui-tree" | "focus-window" | "act" | "wait-for"
-        | "clipboard" | "type-secret" => Some(PostRateLimitBucket::GuestInput),
+        | "clipboard" | "type-secret" => Some((PostRateLimitBucket::GuestInput, Some(id))),
         _ => None,
+    }
+}
+
+/// Build the per-actor (and per-machine when `machine_id` is present) rate-limit key.
+pub(crate) fn post_rate_limit_key(actor_key: &str, machine_id: Option<&str>) -> String {
+    match machine_id {
+        Some(mid) => format!("{actor_key}:{mid}"),
+        None => actor_key.to_owned(),
+    }
+}
+
+/// Returns the lowercase `lab_<8hex>` prefix only when `raw_token` has the exact syntactic shape
+/// of a generated 256-bit API token (`lab_<8hex>_<43-char base64url>`).
+pub(crate) fn plausible_api_token_prefix(raw_token: &str) -> Option<String> {
+    let trimmed = raw_token.trim();
+    let prefix = db::extract_token_prefix(trimmed, "lab_")?;
+    let (_, body) = trimmed.strip_prefix("lab_")?.split_once('_')?;
+    if body.len() == 43
+        && body
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        Some(prefix)
+    } else {
+        None
     }
 }
 
@@ -1294,26 +1355,48 @@ pub async fn require_user(
     let cf_enabled = st.config.auth.cloudflare_access.is_some();
     let ip_key = resolve_client_ip(peer, req.headers(), &st.trusted_proxies, cf_enabled);
 
+    let raw_bearer = extract_bearer(req.headers());
+    let bearer_prefix = raw_bearer.and_then(plausible_api_token_prefix);
+    let bearer_prefix_key = bearer_prefix
+        .as_deref()
+        .map(|p| format!("api-prefix:{ip_key}:{p}"));
+    if let Some(ref pk) = bearer_prefix_key
+        && let Some(retry) = st.ratelimit.auth_failures.is_limited(pk)
+    {
+        return Ok(rate_limited_response(
+            retry,
+            "Too many failed authentication attempts",
+        ));
+    }
+
     let limited_retry = st.ratelimit.auth_failures.is_limited(&ip_key);
-    let lockout_probe_key = limited_retry.map(|_| format!("browser-lockout:{ip_key}"));
+    let has_auth_header = req.headers().contains_key(header::AUTHORIZATION);
+    let lockout_probe_key = limited_retry.map(|_| {
+        if has_auth_header {
+            format!("api-lockout:{ip_key}")
+        } else {
+            format!("browser-lockout:{ip_key}")
+        }
+    });
     if let Some(retry) = limited_retry {
-        // Keep unauthenticated and Bearer-token brute-force traffic hard-blocked by IP lockout,
-        // while allowing already signed-in browser sessions (syntactically valid 256-bit session
-        // cookie or Cloudflare Access JWT, no Bearer header) to authenticate so another device
-        // behind the same NAT cannot lock out an active user. Dummy cookies (e.g. `=x`) are
-        // rejected immediately, and bogus probes during lockout are capped tightly via
-        // `lockout_probe_key`.
-        let has_bearer = req.headers().contains_key(header::AUTHORIZATION);
-        let has_cookie = has_plausible_session_cookie(
-            req.headers(),
-            st.config.auth.local.allow_insecure_lan_cookie,
-        );
-        let has_cf_jwt = has_plausible_cf_jwt(req.headers(), cf_enabled);
+        // Keep unauthenticated and malformed Bearer brute-force traffic hard-blocked by IP
+        // lockout, while allowing already signed-in browser sessions (256-bit session cookie or
+        // Cloudflare Access JWT) or syntactically plausible 256-bit `lab_...` API tokens to
+        // authenticate so another device/tab behind the same NAT cannot lock out an active user
+        // or agent. Bogus probes during lockout are capped tightly via `lockout_probe_key` and
+        // per-prefix buckets.
+        let has_cookie = !has_auth_header
+            && has_plausible_session_cookie(
+                req.headers(),
+                st.config.auth.local.allow_insecure_lan_cookie,
+            );
+        let has_cf_jwt = !has_auth_header && has_plausible_cf_jwt(req.headers(), cf_enabled);
+        let has_plausible_bearer = has_auth_header && bearer_prefix.is_some();
         let probe_limited = lockout_probe_key
             .as_deref()
             .and_then(|k| st.ratelimit.auth_failures.is_limited(k))
             .is_some();
-        if has_bearer || (!has_cookie && !has_cf_jwt) || probe_limited {
+        if (!has_cookie && !has_cf_jwt && !has_plausible_bearer) || probe_limited {
             return Ok(rate_limited_response(
                 retry,
                 "Too many failed authentication attempts",
@@ -1323,9 +1406,12 @@ pub async fn require_user(
 
     let Some((resolved, preloaded_user)) = st.auth.identify_with_user(peer, req.headers()).await?
     else {
+        if let Some(ref pk) = bearer_prefix_key {
+            let _ = st.ratelimit.auth_failures.check(pk);
+        }
         if let Some(retry) = limited_retry {
-            // Penalize failed browser-auth probes during IP lockout (2 tokens -> max 5 probes/60s)
-            // so even syntactically valid fake cookies/JWTs cannot hammer DB/JWKS.
+            // Penalize failed plausible-credential probes during IP lockout (2 tokens -> max 5
+            // probes/60s) so even syntactically valid fake cookies/JWTs/tokens cannot hammer DB.
             if let Some(ref probe_key) = lockout_probe_key {
                 let _ = st.ratelimit.auth_failures.check(probe_key);
                 let _ = st.ratelimit.auth_failures.check(probe_key);
@@ -1401,24 +1487,27 @@ pub async fn require_user(
     let norm_path = path.strip_prefix("/api").unwrap_or(path);
     if *req.method() == Method::POST {
         match classify_post_rate_limit(norm_path) {
-            Some(PostRateLimitBucket::MachineCreate) => {
-                if let Err(retry) = st.ratelimit.machine_create.check(&actor_key) {
+            Some((PostRateLimitBucket::MachineCreate, mid)) => {
+                let key = post_rate_limit_key(&actor_key, mid);
+                if let Err(retry) = st.ratelimit.machine_create.check(&key) {
                     return Ok(rate_limited_response(
                         retry,
                         "Too many machine creation requests",
                     ));
                 }
             }
-            Some(PostRateLimitBucket::GuestExec) => {
-                if let Err(retry) = st.ratelimit.guest_exec.check(&actor_key) {
+            Some((PostRateLimitBucket::GuestExec, mid)) => {
+                let key = post_rate_limit_key(&actor_key, mid);
+                if let Err(retry) = st.ratelimit.guest_exec.check(&key) {
                     return Ok(rate_limited_response(
                         retry,
                         "Too many guest execution requests",
                     ));
                 }
             }
-            Some(PostRateLimitBucket::GuestInput) => {
-                if let Err(retry) = st.ratelimit.guest_input.check(&actor_key) {
+            Some((PostRateLimitBucket::GuestInput, mid)) => {
+                let key = post_rate_limit_key(&actor_key, mid);
+                if let Err(retry) = st.ratelimit.guest_input.check(&key) {
                     return Ok(rate_limited_response(
                         retry,
                         "Too many guest interaction requests",
@@ -1767,6 +1856,16 @@ mod tests {
             );
         }
 
+        // DELETE /images/{id} requires TokenScope::Vm (while PATCH /images/{id} & POST /images/download stay blocked).
+        let vm_only = TokenClaims {
+            scopes: vec![TokenScope::Vm],
+            ..all_scopes.clone()
+        };
+        assert!(check_api_token_route(&Method::DELETE, "/images/1", &vm_only).is_ok());
+        assert!(check_api_token_route(&Method::DELETE, "/images/1", &read_only).is_err());
+        assert!(check_api_token_route(&Method::PATCH, "/images/1", &all_scopes).is_err());
+        assert!(check_api_token_route(&Method::POST, "/images/download", &all_scopes).is_err());
+
         // Out-of-band verifier runbook requires TokenScope::Packs.
         let packs_only = TokenClaims {
             scopes: vec![TokenScope::Packs],
@@ -1788,20 +1887,20 @@ mod tests {
     fn post_rate_limit_splits_guest_exec_and_guest_input_buckets() {
         assert_eq!(
             classify_post_rate_limit("/machines"),
-            Some(PostRateLimitBucket::MachineCreate)
+            Some((PostRateLimitBucket::MachineCreate, None))
         );
         assert_eq!(
             classify_post_rate_limit("/machines/batch"),
-            Some(PostRateLimitBucket::MachineCreate)
+            Some((PostRateLimitBucket::MachineCreate, None))
         );
         assert_eq!(
             classify_post_rate_limit("/machines/m1/clone"),
-            Some(PostRateLimitBucket::MachineCreate)
+            Some((PostRateLimitBucket::MachineCreate, None))
         );
         for p in ["/machines/m1/exec", "/machines/m1/unlock"] {
             assert_eq!(
                 classify_post_rate_limit(p),
-                Some(PostRateLimitBucket::GuestExec),
+                Some((PostRateLimitBucket::GuestExec, Some("m1"))),
                 "{p}"
             );
         }
@@ -1818,24 +1917,36 @@ mod tests {
         ] {
             assert_eq!(
                 classify_post_rate_limit(p),
-                Some(PostRateLimitBucket::GuestInput),
+                Some((PostRateLimitBucket::GuestInput, Some("m1"))),
                 "{p}"
             );
         }
         assert_eq!(classify_post_rate_limit("/machines/m1/screenshot"), None);
         assert_eq!(classify_post_rate_limit("/machines/m1/start"), None);
 
-        // Verify distinct capacities in RateLimiters::default() (60 vs 300).
+        // Verify distinct capacities in RateLimiters::default() (40 create / 120 exec / 300 input)
+        // and per-(actor, machine) key isolation for multi-agent workloads.
         let rl = crate::ratelimit::RateLimiters::default();
-        for _ in 0..60 {
-            assert!(rl.guest_exec.check("actor-a").is_ok());
+        for _ in 0..40 {
+            assert!(rl.machine_create.check("actor-a").is_ok());
         }
-        assert!(rl.guest_exec.check("actor-a").is_err());
-        // High-frequency guest_input bucket is independent and permits 300 burst.
+        assert!(rl.machine_create.check("actor-a").is_err());
+        let exec_m1 = post_rate_limit_key("actor-a", Some("m1"));
+        let exec_m2 = post_rate_limit_key("actor-a", Some("m2"));
+        for _ in 0..120 {
+            assert!(rl.guest_exec.check(&exec_m1).is_ok());
+        }
+        assert!(rl.guest_exec.check(&exec_m1).is_err());
+        assert!(
+            rl.guest_exec.check(&exec_m2).is_ok(),
+            "guest_exec must be isolated per machine so parallel agents don't starve each other"
+        );
+        // High-frequency guest_input bucket is independent and permits 300 burst per machine.
+        let input_m1 = post_rate_limit_key("actor-a", Some("m1"));
         for _ in 0..300 {
-            assert!(rl.guest_input.check("actor-a").is_ok());
+            assert!(rl.guest_input.check(&input_m1).is_ok());
         }
-        assert!(rl.guest_input.check("actor-a").is_err());
+        assert!(rl.guest_input.check(&input_m1).is_err());
     }
 
     #[tokio::test]

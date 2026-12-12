@@ -7,7 +7,7 @@
 //! and [`JobCtx::log`] line goes to the job's log (`GET /api/jobs/{id}/log`, capped at
 //! [`db::JOB_LOG_CAP`] lines per job).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,6 +35,56 @@ const CANCEL_CLEANUP_TIMEOUT: Duration = Duration::from_secs(30);
 /// while the job still holds its `active` machine lock.
 pub type CancelHook = Box<dyn FnOnce(JobCtx) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
 
+/// Snapshot of busy machines and per-machine job-transition epochs captured BEFORE a reconciler
+/// `provider.list()` RPC so stale observations captured mid-job never overwrite fresh DB state.
+#[derive(Debug, Clone)]
+pub struct MachineFence {
+    busy_before: HashSet<Uuid>,
+    epochs_before: HashMap<Uuid, u64>,
+}
+
+impl MachineFence {
+    /// Returns `true` if `machine_id` was busy when this fence was captured, is busy now, or had
+    /// any job start/release/finish since the fence was captured.
+    #[must_use]
+    pub fn is_stale(&self, jobs: &JobManager, machine_id: Uuid) -> bool {
+        if self.busy_before.contains(&machine_id) || jobs.machine_busy(machine_id) {
+            return true;
+        }
+        let before = self.epochs_before.get(&machine_id).copied().unwrap_or(0);
+        jobs.machine_epoch(machine_id) != before
+    }
+}
+
+fn job_kind_label(kind: JobKind) -> &'static str {
+    match kind {
+        JobKind::CreateMachine => "create",
+        JobKind::StartMachine => "start",
+        JobKind::StopMachine => "stop",
+        JobKind::Hibernate => "hibernate",
+        JobKind::RebootMachine => "reboot",
+        JobKind::ResizeMachine => "resize",
+        JobKind::DeleteMachine => "delete",
+        JobKind::Snapshot => "snapshot",
+        JobKind::Revert => "revert",
+        JobKind::DeleteSnapshot => "delete_snapshot",
+        JobKind::DownloadImage => "download_image",
+        JobKind::BuildGolden => "build_image",
+        JobKind::MakeImage => "make_image",
+        JobKind::ArchiveMachine => "archive",
+        JobKind::RestoreMachine => "restore",
+        JobKind::BackupImage => "backup_image",
+        JobKind::RestoreImage => "restore_image",
+        JobKind::InstallPack => "install_pack",
+        JobKind::UninstallPack => "uninstall_pack",
+        JobKind::CheckPackHealth => "check_pack_health",
+        JobKind::CollectPackLogs => "collect_pack_logs",
+        JobKind::RunPackAction => "run_pack_action",
+        JobKind::RunRunbook => "run_runbook",
+        JobKind::Clone => "clone",
+    }
+}
+
 #[derive(Clone)]
 struct Active {
     kind: JobKind,
@@ -54,6 +104,16 @@ impl Active {
         self.machine_id == Some(machine_id) || self.extra_machines.contains(&machine_id)
     }
 
+    /// True if this active job blocks a new `Clone` targeting `source_id`.
+    /// Concurrent `Clone` jobs on the same source share `source_id` in `extra_machines` and
+    /// serialize their disk copy via [`JobManager::clone_source_gate`] instead of failing 409.
+    fn blocks_clone_of(&self, source_id: Uuid) -> bool {
+        if self.machine_id == Some(source_id) {
+            return true;
+        }
+        self.kind != JobKind::Clone && self.extra_machines.contains(&source_id)
+    }
+
     /// Nothing will ever finish this job: its task ended (it panicked, or was aborted)
     /// without freeing the entry, or it never got a task at all.
     fn orphaned(&self) -> bool {
@@ -71,6 +131,9 @@ const NO_TASK_GRACE: Duration = Duration::from_secs(60);
 pub struct JobSpec {
     pub kind: JobKind,
     pub machine_id: Option<Uuid>,
+    /// Optional source machine ID persisted on the `jobs` row (e.g. for `Clone` jobs so the
+    /// source machine's job history and `get_machine` diagnostics include active/past clones).
+    pub source_machine_id: Option<Uuid>,
     /// Additional machines to hold busy while this job is queued or running (e.g. clone source).
     pub extra_machines: Vec<Uuid>,
     pub user_id: Uuid,
@@ -88,6 +151,10 @@ pub struct JobManager {
     events: EventBus,
     workers: Arc<Semaphore>,
     active: Arc<Mutex<HashMap<Uuid, Active>>>,
+    /// Per-machine monotonic transition counter bumped on job start, extra-lock release, and finish.
+    machine_epochs: Arc<Mutex<HashMap<Uuid, u64>>>,
+    /// Per-source 1-permit semaphores serializing Step 0 disk clones against the same source VM.
+    clone_source_gates: Arc<Mutex<HashMap<Uuid, Arc<Semaphore>>>>,
     /// Poked after every job so the reconciler refreshes machine state.
     reconcile: Arc<Notify>,
     /// Parent shutdown token: every submitted job derives a child token so leader-lock
@@ -105,6 +172,8 @@ pub struct JobCtx {
     events: EventBus,
     token: CancellationToken,
     user_cancelled: Arc<AtomicBool>,
+    active: Arc<Mutex<HashMap<Uuid, Active>>>,
+    machine_epochs: Arc<Mutex<HashMap<Uuid, u64>>>,
     /// What to record this run's duration as, if it succeeds (see [`Self::time_as`]).
     timing: Arc<Mutex<Option<(&'static str, String)>>>,
 }
@@ -220,6 +289,25 @@ impl JobCtx {
     pub fn is_user_cancelled(&self) -> bool {
         self.user_cancelled.load(Ordering::SeqCst)
     }
+
+    /// Release an auxiliary machine lock (e.g. a clone's source machine once Step 0 disk copying
+    /// finishes) so the source is unlocked while the child continues booting.
+    pub fn release_extra_machine(&self, machine_id: Uuid) {
+        let job_id = self.id();
+        {
+            let mut active = crate::lock_unpoison(&self.active);
+            if let Some(a) = active.get_mut(&job_id) {
+                a.extra_machines.retain(|&m| m != machine_id);
+            }
+        }
+        bump_machine_epoch(&self.machine_epochs, machine_id);
+    }
+}
+
+fn bump_machine_epoch(epochs: &Mutex<HashMap<Uuid, u64>>, machine_id: Uuid) {
+    let mut map = crate::lock_unpoison(epochs);
+    let entry = map.entry(machine_id).or_insert(0);
+    *entry = entry.wrapping_add(1);
 }
 
 enum Outcome {
@@ -235,6 +323,8 @@ impl JobManager {
             events,
             workers: Arc::new(Semaphore::new(workers.max(1))),
             active: Arc::default(),
+            machine_epochs: Arc::default(),
+            clone_source_gates: Arc::default(),
             reconcile,
             shutdown: Arc::new(OnceLock::new()),
             tracker: Arc::new(OnceLock::new()),
@@ -265,6 +355,51 @@ impl JobManager {
         }
     }
 
+    /// Snapshot all currently busy machine IDs and per-machine transition epochs before a
+    /// reconciler `provider.list()` RPC.
+    #[must_use]
+    pub fn snapshot_machine_fence(&self) -> MachineFence {
+        let busy_before = {
+            let active = crate::lock_unpoison(&self.active);
+            let mut ids = HashSet::with_capacity(active.len() * 2);
+            for a in active.values() {
+                if let Some(mid) = a.machine_id {
+                    ids.insert(mid);
+                }
+                ids.extend(a.extra_machines.iter().copied());
+            }
+            ids
+        };
+        let epochs_before = crate::lock_unpoison(&self.machine_epochs).clone();
+        MachineFence {
+            busy_before,
+            epochs_before,
+        }
+    }
+
+    /// Current monotonic job-transition epoch for `machine_id` (0 if no job has touched it).
+    #[must_use]
+    pub fn machine_epoch(&self, machine_id: Uuid) -> u64 {
+        crate::lock_unpoison(&self.machine_epochs)
+            .get(&machine_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Return (creating if needed) the 1-permit semaphore serializing Step 0 disk clones against
+    /// `source_id`, pruning unreferenced entries to keep memory bounded.
+    #[must_use]
+    pub fn clone_source_gate(&self, source_id: Uuid) -> Arc<Semaphore> {
+        let mut gates = crate::lock_unpoison(&self.clone_source_gates);
+        if gates.len() >= 256 {
+            gates.retain(|k, v| *k == source_id || Arc::strong_count(v) > 1);
+        }
+        gates
+            .entry(source_id)
+            .or_insert_with(|| Arc::new(Semaphore::new(1)))
+            .clone()
+    }
+
     /// Is a queued/running job attached to or locking this machine?
     pub fn machine_busy(&self, machine_id: Uuid) -> bool {
         crate::lock_unpoison(&self.active)
@@ -273,9 +408,35 @@ impl JobManager {
     }
 
     pub fn ensure_idle(&self, machine_id: Uuid) -> LabResult<()> {
-        if self.machine_busy(machine_id) {
+        let blocker = crate::lock_unpoison(&self.active)
+            .iter()
+            .find(|(_, a)| a.locks(machine_id))
+            .map(|(id, a)| (*id, a.kind));
+        if let Some((job_id, kind)) = blocker {
             return Err(LabError::conflict(
-                "Another operation is already running on this machine",
+                format!(
+                    "Another operation ({}, job {job_id}) is already running on this machine",
+                    job_kind_label(kind)
+                ),
+                Some(BUSY_HINT),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Ensure `source_id` has no exclusive operation running on it, while permitting concurrent
+    /// `Clone` jobs targeting `source_id` to queue behind each other.
+    pub fn ensure_cloneable(&self, source_id: Uuid) -> LabResult<()> {
+        let blocker = crate::lock_unpoison(&self.active)
+            .iter()
+            .find(|(_, a)| a.blocks_clone_of(source_id))
+            .map(|(id, a)| (*id, a.kind));
+        if let Some((job_id, kind)) = blocker {
+            return Err(LabError::conflict(
+                format!(
+                    "Another operation ({}, job {job_id}) is already running on this machine",
+                    job_kind_label(kind)
+                ),
                 Some(BUSY_HINT),
             ));
         }
@@ -335,6 +496,7 @@ impl JobManager {
             JobSpec {
                 kind,
                 machine_id,
+                source_machine_id: None,
                 extra_machines: Vec::new(),
                 user_id,
                 message: message.into(),
@@ -358,6 +520,7 @@ impl JobManager {
         let JobSpec {
             kind,
             machine_id,
+            source_machine_id,
             extra_machines,
             user_id,
             message,
@@ -379,15 +542,39 @@ impl JobManager {
         let user_cancelled = Arc::new(AtomicBool::new(false));
         {
             let mut active = crate::lock_unpoison(&self.active);
-            let conflict = machine_id
-                .into_iter()
-                .chain(extra_machines.iter().copied())
-                .any(|m| active.values().any(|a| a.locks(m)));
-            if conflict {
+            let primary_blocker = machine_id.and_then(|m| {
+                active
+                    .iter()
+                    .find(|(_, a)| a.locks(m))
+                    .map(|(jid, a)| (*jid, a.kind))
+            });
+            let extra_blocker = if primary_blocker.is_some() {
+                None
+            } else {
+                extra_machines.iter().copied().find_map(|m| {
+                    active
+                        .iter()
+                        .find(|(_, a)| {
+                            if kind == JobKind::Clone {
+                                a.blocks_clone_of(m)
+                            } else {
+                                a.locks(m)
+                            }
+                        })
+                        .map(|(jid, a)| (*jid, a.kind))
+                })
+            };
+            if let Some((blocking_id, blocking_kind)) = primary_blocker.or(extra_blocker) {
                 return Err(LabError::conflict(
-                    "Another operation is already running on this machine",
+                    format!(
+                        "Another operation ({}, job {blocking_id}) is already running on this machine",
+                        job_kind_label(blocking_kind)
+                    ),
                     Some(BUSY_HINT),
                 ));
+            }
+            for mid in machine_id.into_iter().chain(extra_machines.iter().copied()) {
+                bump_machine_epoch(&self.machine_epochs, mid);
             }
             active.insert(
                 id,
@@ -408,6 +595,8 @@ impl JobManager {
             kind,
             state: JobState::Queued,
             machine_id,
+            machine_name: None,
+            machine_imported: None,
             user_id,
             message,
             progress: None,
@@ -427,8 +616,12 @@ impl JobManager {
         let (queued_tx, queued_rx) = oneshot::channel();
         let this = self.clone();
         let fut = async move {
-            if let Err(e) = db::insert_job(&this.db, &job).await {
-                crate::lock_unpoison(&this.active).remove(&id);
+            if let Err(e) = db::insert_job_with_source(&this.db, &job, source_machine_id).await {
+                if let Some(removed) = crate::lock_unpoison(&this.active).remove(&id) {
+                    for mid in removed.machine_id.into_iter().chain(removed.extra_machines) {
+                        bump_machine_epoch(&this.machine_epochs, mid);
+                    }
+                }
                 let _ = queued_tx.send(Err(e));
                 return;
             }
@@ -534,6 +727,8 @@ impl JobManager {
             events: self.events.clone(),
             token: token.clone(),
             user_cancelled: user_cancelled.clone(),
+            active: self.active.clone(),
+            machine_epochs: self.machine_epochs.clone(),
             timing: timing.clone(),
         };
         let mut ran_for = Duration::ZERO;
@@ -621,9 +816,15 @@ impl JobManager {
         }
         let done = {
             let mut j = crate::lock_unpoison(&shared);
-            // Free the machine before anyone can see the job as finished: a client that
-            // waits for "succeeded" and immediately acts must not get "busy".
-            crate::lock_unpoison(&self.active).remove(&j.id);
+            // Bump machine epochs BEFORE releasing `self.active` so any in-flight reconciler pass
+            // whose `provider.list()` overlapped this job sees a changed epoch and skips stale data.
+            if let Some(removed) = crate::lock_unpoison(&self.active).remove(&j.id) {
+                for mid in removed.machine_id.into_iter().chain(removed.extra_machines) {
+                    bump_machine_epoch(&self.machine_epochs, mid);
+                }
+            } else if let Some(mid) = j.machine_id {
+                bump_machine_epoch(&self.machine_epochs, mid);
+            }
             j.updated_at = db::now();
             j.eta_seconds = None;
             match &outcome {

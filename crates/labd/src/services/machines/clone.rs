@@ -49,7 +49,7 @@ pub async fn clone_machine(
     req: &CloneMachineRequest,
 ) -> LabResult<CreateMachineResponse> {
     let source = load_usable(st, user, id).await?;
-    st.jobs.ensure_idle(source.id)?;
+    st.jobs.ensure_cloneable(source.id)?;
     not_while_transient(&source)?;
     if source.state == MachineState::Hibernated && !req.warm_checkpoint {
         return Err(LabError::conflict(
@@ -333,6 +333,8 @@ async fn submit_clone(
     let source_name = source.name.clone();
     let source_node_id_cancel = source_node_id.to_owned();
     let provider_cancel = provider.clone();
+    let cold_boot_from_hibernated =
+        req.warm_checkpoint && source.state == MachineState::Hibernated && snapshot.is_none();
     let (audited_tx, audited_rx) = tokio::sync::oneshot::channel::<()>();
     let job = st
         .jobs
@@ -340,8 +342,10 @@ async fn submit_clone(
             JobSpec {
                 kind: JobKind::Clone,
                 machine_id: Some(id),
-                // Lock the source machine for the duration of the clone so concurrent stop/
-                // delete/revert/resize/idle-stop/clone cannot mutate it mid-copy.
+                source_machine_id: Some(source.id),
+                // Lock the source machine during Step 0 disk copying (released early once the
+                // independent child disk exists, before Step 1 boot/wait_up). Concurrent clones
+                // against the same source share this lock and serialize Step 0 via `clone_source_gate`.
                 extra_machines: vec![source.id],
                 user_id: user.0.id,
                 message: format!("Waiting to clone {source_name} into {name}"),
@@ -359,7 +363,17 @@ async fn submit_clone(
             },
             move |ctx| async move {
                 let _ = audited_rx.await;
-                run_clone(st2, ctx, source_id, child_for_job, provider, spec, start).await
+                run_clone(
+                    st2,
+                    ctx,
+                    source_id,
+                    child_for_job,
+                    provider,
+                    spec,
+                    start,
+                    cold_boot_from_hibernated,
+                )
+                .await
             },
         )
         .await;
@@ -388,6 +402,14 @@ async fn submit_clone(
     })
 }
 
+/// Upper bound on waiting for a cloned guest's agent after boot (Linux: 3 min, Windows/macOS: 5 min).
+const CLONE_WAIT_CAP_LINUX_SECS: u64 = 180;
+const CLONE_WAIT_CAP_OTHER_SECS: u64 = 300;
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "clone job passes explicit state, context, source id, child, provider, spec, start, and warm-checkpoint flag"
+)]
 async fn run_clone(
     st: AppState,
     ctx: JobCtx,
@@ -396,9 +418,27 @@ async fn run_clone(
     provider: Arc<dyn Provider>,
     spec: CloneSpec,
     start: bool,
+    cold_boot_from_hibernated: bool,
 ) -> LabResult<()> {
     let step_count = if start { 2 } else { 1 };
+    // Serialize Step 0 disk clones against the same source machine so concurrent `clone_machine`
+    // calls queue cleanly and then boot their children in parallel once the disk copy finishes.
+    let source_gate = st.jobs.clone_source_gate(source_id);
+    let source_permit = tokio::select! {
+        p = source_gate.acquire_owned() => p.map_err(|_| LabError::Other("clone source gate closed".into()))?,
+        () = ctx.cancellation().cancelled() => {
+            return Err(LabError::conflict("Machine clone was cancelled", None));
+        }
+    };
+
     ctx.step(0, Some(0.05)).await?;
+    if cold_boot_from_hibernated {
+        let _ = ctx
+            .log(
+                "Warning: saved RAM state is not cloned (fresh MAC/UUID required); cloned quiescent disk only — starting will cold-boot.",
+            )
+            .await;
+    }
     let (report, reporting) = crate::services::archive::reporter(&ctx, 0, step_count);
     let clone_res = match provider.require_machine_ops() {
         Ok(ops) => ops.clone_machine(&spec, &report).await,
@@ -449,21 +489,38 @@ async fn run_clone(
         child.backend_ref = backend_ref;
     }
 
-    // Copy stored guest credentials from the source machine (clearing seed_path so deleting
-    // the fork never touches the source's seed ISO).
+    // Copy stored guest credentials from the source machine with a fresh unique hostname for the
+    // child (clearing seed_path so deleting the fork never touches the source's seed ISO).
+    let child_hostname = crate::images::seed::guest_hostname(
+        &child.name,
+        child.id,
+        child.os == lab_core::OsFamily::Windows,
+    );
     if let Ok(Some(mut guest)) = image_store::get_guest(&st.db, &st.secrets, source_id).await {
         guest.machine_id = child.id;
+        guest.hostname.clone_from(&child_hostname);
         guest.seed_path = None;
         if let Err(e) = image_store::insert_guest(&st.db, &st.secrets, &guest).await {
             tracing::warn!(machine = %child.id, error = %e, "failed to copy guest login to forked machine");
         }
     }
 
+    // Step 0 is complete and the child now has its own independent disk: unlock the source machine
+    // immediately so queued clones and other source operations don't wait on child boot.
+    drop(source_permit);
+    ctx.release_extra_machine(source_id);
+
     if !start {
         set_state(&st, child.id, MachineState::Stopped, None).await?;
-        return ctx
-            .update(format!("Cloned {} (stopped)", child.name), Some(1.0))
-            .await;
+        let msg = if cold_boot_from_hibernated {
+            format!(
+                "Cloned {} (stopped; saved RAM state not preserved)",
+                child.name
+            )
+        } else {
+            format!("Cloned {} (stopped)", child.name)
+        };
+        return ctx.update(msg, Some(1.0)).await;
     }
 
     ctx.step(1, None).await?;
@@ -474,7 +531,12 @@ async fn run_clone(
     }
     refresh_state(&st, &provider, &child, MachineState::Running).await?;
     crate::netcond::after_boot(&st, child.id, Some(&ctx), false).await;
-    let limit = Duration::from_secs(st.config.ready_timeout_secs);
+    let wait_cap = if child.os == lab_core::OsFamily::Linux {
+        CLONE_WAIT_CAP_LINUX_SECS
+    } else {
+        CLONE_WAIT_CAP_OTHER_SECS
+    };
+    let limit = Duration::from_secs(st.config.ready_timeout_secs.min(wait_cap));
     if !limit.is_zero() && crate::guest::expects_agent(&st, &child).await {
         let took = crate::guest::wait_up(&ctx, &provider, &child, limit, None, 0.85).await?;
         let _ = refresh_state(&st, &provider, &child, MachineState::Running).await;
@@ -484,9 +546,37 @@ async fn run_clone(
             took.as_secs()
         ))
         .await?;
+        if child.os == lab_core::OsFamily::Linux
+            && let Some(guest) = provider.as_guest()
+        {
+            let args = vec!["set-hostname".to_owned(), child_hostname.clone()];
+            if let Err(e) = guest
+                .exec(
+                    &child.backend_ref,
+                    "hostnamectl",
+                    &args,
+                    Some(Duration::from_secs(10)),
+                )
+                .await
+            {
+                tracing::debug!(
+                    machine = %child.name,
+                    hostname = %child_hostname,
+                    error = %e,
+                    "best-effort clone hostname sync failed"
+                );
+            }
+        }
     }
-    ctx.update(format!("Cloned and started {}", child.name), Some(1.0))
-        .await
+    let done_msg = if cold_boot_from_hibernated {
+        format!(
+            "Cloned and started {} (cold boot; saved RAM state not preserved)",
+            child.name
+        )
+    } else {
+        format!("Cloned and started {}", child.name)
+    };
+    ctx.update(done_msg, Some(1.0)).await
 }
 
 #[cfg(test)]
@@ -858,5 +948,101 @@ mod tests {
         release.notify_one();
         let resp = clone_task.await.unwrap().expect("clone should succeed");
         wait_job_succeeded(&st, resp.job.id).await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_clones_queue_release_source_early_record_source_jobs_and_warn_warm_checkpoint()
+     {
+        let (st, user, src, _provider, _guard) = setup_clone_env(None, None).await;
+
+        // 1. Concurrent clones against the same hibernated source (warm_checkpoint: true, no snapshot)
+        //    MUST both be accepted (queued on Step 0) rather than rejecting the 2nd with 409.
+        let r1 = clone_machine(
+            &st,
+            &user,
+            src.id,
+            &CloneMachineRequest {
+                name: "concurrent-c1".into(),
+                warm_checkpoint: true,
+                ..CloneMachineRequest::default()
+            },
+        )
+        .await
+        .expect("first clone must succeed");
+        let r2 = clone_machine(
+            &st,
+            &user,
+            src.id,
+            &CloneMachineRequest {
+                name: "concurrent-c2".into(),
+                warm_checkpoint: true,
+                ..CloneMachineRequest::default()
+            },
+        )
+        .await
+        .expect("second concurrent clone against the same source must queue, not 409");
+
+        wait_job_succeeded(&st, r1.job.id).await;
+        wait_job_succeeded(&st, r2.job.id).await;
+
+        // 2. Both clone jobs must appear in the source machine's job history & paginated page (#9).
+        let src_jobs = db::list_jobs(&st.db, Some(src.id), 20).await.unwrap();
+        let src_job_ids: Vec<Uuid> = src_jobs.iter().map(|j| j.id).collect();
+        assert!(src_job_ids.contains(&r1.job.id), "{src_job_ids:?}");
+        assert!(src_job_ids.contains(&r2.job.id), "{src_job_ids:?}");
+        let page = db::list_machine_jobs_page(&st.db, src.id, 25, 0)
+            .await
+            .unwrap();
+        assert!(page.items.iter().any(|j| j.id == r1.job.id));
+        assert!(page.items.iter().any(|j| j.id == r2.job.id));
+
+        // 3. Warm-checkpoint clone from hibernated VM logs explicit cold-boot warning (#4).
+        let j1 = db::get_job(&st.db, r1.job.id).await.unwrap().unwrap();
+        assert!(
+            j1.message.contains("saved RAM state not preserved"),
+            "expected explicit warm_checkpoint completion message, got: {}",
+            j1.message
+        );
+        let logs = db::job_log(&st.db, r1.job.id, 50).await.unwrap();
+        assert!(
+            logs.iter()
+                .any(|l| l.message.contains("saved RAM state is not cloned")),
+            "expected warm_checkpoint warning in job log: {logs:?}"
+        );
+
+        // 4. Busy conflict error includes the blocking job kind and ID (#9).
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let gate_bg = gate.clone();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let entered_bg = entered.clone();
+        let blocker = st
+            .jobs
+            .submit(
+                lab_core::JobKind::Snapshot,
+                Some(src.id),
+                user.0.id,
+                "Holding source",
+                move |_ctx| async move {
+                    entered_bg.notify_one();
+                    gate_bg.notified().await;
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .unwrap();
+        let err = st
+            .jobs
+            .ensure_cloneable(src.id)
+            .expect_err("exclusive snapshot job on source must block clone");
+        assert!(
+            err.to_string().contains("snapshot")
+                && err.to_string().contains(&blocker.id.to_string()),
+            "conflict message must name blocking kind and job id, got: {err}"
+        );
+        gate.notify_one();
+        wait_job_succeeded(&st, blocker.id).await;
     }
 }

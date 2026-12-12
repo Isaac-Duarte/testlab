@@ -1181,3 +1181,56 @@ async fn prevalidates_chord_steps_and_preserves_already_held_modifiers() {
     let rec = recorded.lock().unwrap();
     assert!(!rec.key_events.iter().any(|&(_, ks)| ks == x11::CONTROL_L));
 }
+
+#[tokio::test]
+async fn send_key_chord_with_hold_stages_modifier_lead_and_trail() {
+    let (addr, recorded) = spawn_mock_rfb(MockRfbConfig {
+        require_password: None,
+        width: 100,
+        height: 100,
+        bgra_pixels: vec![0u8; 100 * 100 * 4],
+        split_tiles: false,
+        resize_on_first_update: None,
+    })
+    .await;
+
+    let mut client = RfbClient::connect_loopback(addr, None, Duration::from_secs(3))
+        .await
+        .unwrap();
+
+    // Non-zero hold stages Shift_L down -> lead -> 'L' down -> hold -> 'L' up -> trail -> Shift_L up.
+    client
+        .send_key_chord(&[code::LEFTSHIFT, code::L], Duration::from_millis(10))
+        .await
+        .unwrap();
+    assert!(client.held_keysyms().is_empty());
+
+    // Pre-held Shift is preserved across a staged non-zero hold chord.
+    client.send_key_event(x11::SHIFT_L, true).await.unwrap();
+    client
+        .send_key_chord(&[code::LEFTSHIFT, code::L], Duration::from_millis(5))
+        .await
+        .unwrap();
+    assert_eq!(client.held_keysyms(), &[x11::SHIFT_L]);
+    client.release_all_inputs().await.unwrap();
+    assert!(client.held_keysyms().is_empty());
+
+    drop(client);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let rec = recorded.lock().unwrap();
+    assert_eq!(
+        rec.key_events,
+        vec![
+            (true, x11::SHIFT_L),
+            (true, u32::from(b'L')),
+            (false, u32::from(b'L')),
+            (false, x11::SHIFT_L),
+            // Pre-held Shift + staged Shift+L + final release_all_inputs:
+            (true, x11::SHIFT_L),
+            (true, x11::SHIFT_L),
+            (true, u32::from(b'L')),
+            (false, u32::from(b'L')),
+            (false, x11::SHIFT_L),
+        ]
+    );
+}

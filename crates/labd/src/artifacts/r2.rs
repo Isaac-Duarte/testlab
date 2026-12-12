@@ -2,6 +2,7 @@
 //! (`default-features = false, features = ["aws"]`) on `labd` ONLY (§6.1, §6.4).
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, bail};
@@ -24,9 +25,48 @@ use crate::db::UploadTargetKind;
 /// Maximum multipart parts allowed by Cloudflare R2 / S3.
 const MAX_MULTIPART_PARTS: usize = 10_000;
 
+/// Drop-safe cleanup guard ensuring an in-flight R2/S3 multipart upload is aborted if
+/// `put_local_file` returns an error or is cancelled/dropped before completion.
+struct MultipartAbortGuard {
+    client: Arc<AmazonS3>,
+    path: ObjPath,
+    upload_id: Option<String>,
+}
+
+impl MultipartAbortGuard {
+    fn disarm(&mut self) {
+        self.upload_id = None;
+    }
+
+    async fn abort_now(&mut self) {
+        if let Some(ref upload_id) = self.upload_id {
+            let _ = MultipartStore::abort_multipart(&*self.client, &self.path, upload_id).await;
+        }
+        self.upload_id = None;
+    }
+}
+
+impl Drop for MultipartAbortGuard {
+    fn drop(&mut self) {
+        if let Some(upload_id) = self.upload_id.take() {
+            let client = Arc::clone(&self.client);
+            let path = self.path.clone();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(30),
+                        MultipartStore::abort_multipart(&*client, &path, &upload_id),
+                    )
+                    .await;
+                });
+            }
+        }
+    }
+}
+
 /// Cloudflare R2 / S3-compatible central artifact store (`labd` control plane only).
 pub struct R2ArtifactStore {
-    client: AmazonS3,
+    client: Arc<AmazonS3>,
     storage_origin: String,
     part_size_bytes: u64,
 }
@@ -79,22 +119,26 @@ impl R2ArtifactStore {
             .context("failed to initialize R2/S3 object_store client")?;
 
         Ok(Self {
-            client,
+            client: Arc::new(client),
             storage_origin,
             part_size_bytes: cfg.part_size_bytes(),
         })
     }
 
     fn obj_path(key: &str) -> LabResult<ObjPath> {
-        let trimmed = key.trim().trim_start_matches('/');
-        if trimmed.is_empty() || trimmed.contains("..") {
-            return Err(LabError::invalid(
-                format!("Invalid artifact object key {key:?}"),
-                None,
-            ));
-        }
-        ObjPath::parse(trimmed).map_err(|e| {
+        let normalized = super::validate_object_key(key, false)?;
+        ObjPath::parse(normalized).map_err(|e| {
             LabError::invalid(format!("Invalid artifact object key {key:?}: {e}"), None)
+        })
+    }
+
+    fn list_prefix_path(prefix: &str) -> LabResult<Option<ObjPath>> {
+        if prefix.is_empty() {
+            return Ok(None);
+        }
+        let normalized = super::validate_object_key(prefix, true)?;
+        ObjPath::parse(normalized).map(Some).map_err(|e| {
+            LabError::invalid(format!("Invalid artifact prefix {prefix:?}: {e}"), None)
         })
     }
 
@@ -146,12 +190,7 @@ impl ArtifactStore for R2ArtifactStore {
     }
 
     async fn list(&self, prefix: &str) -> LabResult<Vec<ArtifactMeta>> {
-        let trimmed = prefix.trim().trim_start_matches('/');
-        let parsed = if trimmed.is_empty() {
-            None
-        } else {
-            Some(Self::obj_path(trimmed)?)
-        };
+        let parsed = Self::list_prefix_path(prefix)?;
         let mut stream = self.client.list(parsed.as_ref());
         let mut out = Vec::new();
         while let Some(item) = stream.next().await {
@@ -185,23 +224,42 @@ impl ArtifactStore for R2ArtifactStore {
             LabError::backend(format!("Couldn't stat {}: {e}", src.display()), None)
         })?;
         let size = meta.len();
-        let part_size = self.part_size_bytes.max(1) as usize;
+        let part_size_u64 = self.part_size_bytes.max(1);
+        let part_size = usize::try_from(part_size_u64).unwrap_or(usize::MAX);
 
-        if size <= part_size as u64 {
+        if size <= part_size_u64 {
             let data = tokio::fs::read(src).await.map_err(|e| {
                 LabError::backend(format!("Couldn't read {}: {e}", src.display()), None)
             })?;
+            let actual_len = data.len() as u64;
             self.client
                 .put(&path, PutPayload::from(Bytes::from(data)))
                 .await
                 .map_err(|e| Self::map_err("put", key, &e))?;
-            return Ok(size);
+            return Ok(actual_len);
+        }
+
+        // Preflight check before creating a billable multipart upload.
+        let expected_parts = size.div_ceil(part_size_u64);
+        if expected_parts > MAX_MULTIPART_PARTS as u64 {
+            return Err(LabError::invalid(
+                format!(
+                    "File {} ({size} bytes) requires {expected_parts} multipart parts at {part_size_u64}-byte part size, exceeding R2/S3 limit of {MAX_MULTIPART_PARTS}",
+                    src.display()
+                ),
+                None,
+            ));
         }
 
         // Fixed uniform part_size_bytes multipart upload satisfying R2 rule 10048.
-        let upload_id = MultipartStore::create_multipart(&self.client, &path)
+        let upload_id = MultipartStore::create_multipart(&*self.client, &path)
             .await
             .map_err(|e| Self::map_err("create_multipart", key, &e))?;
+        let mut abort_guard = MultipartAbortGuard {
+            client: Arc::clone(&self.client),
+            path: path.clone(),
+            upload_id: Some(upload_id.clone()),
+        };
 
         let upload_res = async {
             let mut file = tokio::fs::File::open(src).await.map_err(|e| {
@@ -209,6 +267,7 @@ impl ArtifactStore for R2ArtifactStore {
             })?;
             let mut parts = Vec::new();
             let mut part_idx = 0usize;
+            let mut uploaded_bytes = 0u64;
             loop {
                 let mut buf = Vec::with_capacity(part_size);
                 let mut remaining = part_size;
@@ -227,8 +286,18 @@ impl ArtifactStore for R2ArtifactStore {
                 if buf.is_empty() {
                     break;
                 }
+                if part_idx >= MAX_MULTIPART_PARTS {
+                    return Err(LabError::invalid(
+                        format!(
+                            "File {} exceeded R2/S3 multipart limit of {MAX_MULTIPART_PARTS} parts while reading",
+                            src.display()
+                        ),
+                        None,
+                    ));
+                }
+                let chunk_len = buf.len() as u64;
                 let part = MultipartStore::put_part(
-                    &self.client,
+                    &*self.client,
                     &path,
                     &upload_id,
                     part_idx,
@@ -238,19 +307,25 @@ impl ArtifactStore for R2ArtifactStore {
                 .map_err(|e| Self::map_err("put_part", key, &e))?;
                 parts.push(part);
                 part_idx += 1;
+                uploaded_bytes = uploaded_bytes.saturating_add(chunk_len);
             }
-            MultipartStore::complete_multipart(&self.client, &path, &upload_id, parts)
+            MultipartStore::complete_multipart(&*self.client, &path, &upload_id, parts)
                 .await
                 .map_err(|e| Self::map_err("complete_multipart", key, &e))?;
-            Ok::<(), LabError>(())
+            Ok::<u64, LabError>(uploaded_bytes)
         }
         .await;
 
-        if let Err(e) = upload_res {
-            let _ = MultipartStore::abort_multipart(&self.client, &path, &upload_id).await;
-            return Err(e);
+        match upload_res {
+            Ok(uploaded_bytes) => {
+                abort_guard.disarm();
+                Ok(uploaded_bytes)
+            }
+            Err(e) => {
+                abort_guard.abort_now().await;
+                Err(e)
+            }
         }
-        Ok(size)
     }
 
     async fn get_to_local_file(&self, key: &str, dest: &Path) -> LabResult<u64> {
@@ -296,7 +371,7 @@ impl ArtifactStore for R2ArtifactStore {
 
     async fn create_multipart(&self, key: &str) -> LabResult<String> {
         let path = Self::obj_path(key)?;
-        MultipartStore::create_multipart(&self.client, &path)
+        MultipartStore::create_multipart(&*self.client, &path)
             .await
             .map_err(|e| Self::map_err("create_multipart", key, &e))
     }
@@ -373,7 +448,7 @@ impl ArtifactStore for R2ArtifactStore {
         }
 
         let path = Self::obj_path(key)?;
-        MultipartStore::complete_multipart(&self.client, &path, &upload_id.to_owned(), part_ids)
+        MultipartStore::complete_multipart(&*self.client, &path, &upload_id.to_owned(), part_ids)
             .await
             .map_err(|e| Self::map_err("complete_multipart", key, &e))?;
 
@@ -384,7 +459,7 @@ impl ArtifactStore for R2ArtifactStore {
                 None,
             )
         })?;
-        if expected_size > 0 && head.size_bytes != expected_size {
+        if head.size_bytes != expected_size {
             let _ = self.delete(key).await;
             return Err(LabError::invalid(
                 format!(
@@ -399,7 +474,7 @@ impl ArtifactStore for R2ArtifactStore {
 
     async fn abort_multipart(&self, key: &str, upload_id: &str) -> LabResult<()> {
         let path = Self::obj_path(key)?;
-        match MultipartStore::abort_multipart(&self.client, &path, &upload_id.to_owned()).await {
+        match MultipartStore::abort_multipart(&*self.client, &path, &upload_id.to_owned()).await {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
             Err(e) => Err(Self::map_err("abort_multipart", key, &e)),
         }
@@ -507,6 +582,386 @@ mod tests {
             err.to_string().contains("secret_access_key_file")
                 || err.to_string().contains("/nonexistent/r2-secret-key"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn obj_path_and_list_prefix_enforce_shared_key_validation() {
+        for bad in [
+            "",
+            "goldens",
+            "goldens/",
+            "../evil",
+            "goldens/../evil",
+            "goldens/.",
+            "goldens/./a",
+            "goldens/a\0b",
+            "goldens/a\nb",
+            "goldens/a\rb",
+            "goldens/a\\b",
+            "/goldens/sha256/abc.qcow2",
+        ] {
+            assert!(
+                R2ArtifactStore::obj_path(bad).is_err(),
+                "expected obj_path({bad:?}) to fail"
+            );
+        }
+        assert!(R2ArtifactStore::obj_path("goldens/sha256/abc.qcow2").is_ok());
+
+        // `list_prefix_path` allows empty string and namespace roots, but still rejects traversal
+        // and control characters.
+        assert!(R2ArtifactStore::list_prefix_path("").unwrap().is_none());
+        assert!(
+            R2ArtifactStore::list_prefix_path("goldens/")
+                .unwrap()
+                .is_some()
+        );
+        assert!(R2ArtifactStore::list_prefix_path("../evil").is_err());
+        assert!(R2ArtifactStore::list_prefix_path("goldens/a\0b").is_err());
+        assert!(R2ArtifactStore::list_prefix_path("goldens/a\nb").is_err());
+    }
+
+    type MultipartMap =
+        std::collections::HashMap<String, (String, std::collections::BTreeMap<u32, Vec<u8>>)>;
+
+    #[derive(Clone, Default)]
+    struct MiniS3State {
+        objects: Arc<tokio::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>>,
+        multiparts: Arc<tokio::sync::Mutex<MultipartMap>>,
+        created_uploads: Arc<std::sync::atomic::AtomicUsize>,
+        aborted_uploads: Arc<tokio::sync::Mutex<Vec<(String, String)>>>,
+        abort_notify: Arc<tokio::sync::Notify>,
+        put_part_started: Arc<tokio::sync::Notify>,
+        block_put_part: Arc<std::sync::atomic::AtomicBool>,
+        release_put_part: Arc<tokio::sync::Notify>,
+    }
+
+    struct MiniS3Server {
+        endpoint: String,
+        state: MiniS3State,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for MiniS3Server {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    #[derive(serde::Deserialize)]
+    struct MiniS3Query {
+        uploads: Option<String>,
+        #[serde(rename = "uploadId")]
+        upload_id: Option<String>,
+        #[serde(rename = "partNumber")]
+        part_number: Option<u32>,
+    }
+
+    impl MiniS3Server {
+        async fn start() -> Self {
+            use axum::extract::{Path as AxumPath, Query, State as AxumState};
+            use axum::http::{HeaderValue, StatusCode, header};
+            use axum::response::{IntoResponse, Response};
+            use axum::routing::post;
+            use std::sync::atomic::Ordering;
+
+            async fn handle_bucket_post(
+                AxumState(st): AxumState<MiniS3State>,
+                AxumPath(_bucket): AxumPath<String>,
+                body: Bytes,
+            ) -> Response {
+                use std::fmt::Write as _;
+
+                let text = String::from_utf8_lossy(&body);
+                let mut deleted = Vec::new();
+                let mut rest = text.as_ref();
+                while let Some(start) = rest.find("<Key>") {
+                    rest = &rest[start + 5..];
+                    let Some(end) = rest.find("</Key>") else {
+                        break;
+                    };
+                    let key = rest[..end].to_owned();
+                    rest = &rest[end + 6..];
+                    st.objects.lock().await.remove(&key);
+                    deleted.push(key);
+                }
+
+                let mut xml = String::from(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+                     <DeleteResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">",
+                );
+                for k in deleted {
+                    let _ = write!(xml, "<Deleted><Key>{k}</Key></Deleted>");
+                }
+                xml.push_str("</DeleteResult>");
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "application/xml")],
+                    xml,
+                )
+                    .into_response()
+            }
+
+            async fn handle_post(
+                AxumState(st): AxumState<MiniS3State>,
+                AxumPath((bucket, key)): AxumPath<(String, String)>,
+                Query(q): Query<MiniS3Query>,
+            ) -> Response {
+                if q.uploads.is_some() {
+                    let seq = st.created_uploads.fetch_add(1, Ordering::SeqCst) + 1;
+                    let upload_id = format!("up-{seq}");
+                    st.multiparts.lock().await.insert(
+                        upload_id.clone(),
+                        (key.clone(), std::collections::BTreeMap::new()),
+                    );
+                    let xml = format!(
+                        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+                         <InitiateMultipartUploadResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+                           <Bucket>{bucket}</Bucket>\
+                           <Key>{key}</Key>\
+                           <UploadId>{upload_id}</UploadId>\
+                         </InitiateMultipartUploadResult>"
+                    );
+                    return (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/xml")],
+                        xml,
+                    )
+                        .into_response();
+                }
+                if let Some(upload_id) = q.upload_id {
+                    let Some((mp_key, parts)) = st.multiparts.lock().await.remove(&upload_id)
+                    else {
+                        return StatusCode::NOT_FOUND.into_response();
+                    };
+                    if mp_key != key {
+                        return StatusCode::BAD_REQUEST.into_response();
+                    }
+                    let mut full = Vec::new();
+                    for (_, chunk) in parts {
+                        full.extend_from_slice(&chunk);
+                    }
+                    st.objects.lock().await.insert(key.clone(), full);
+                    let xml = format!(
+                        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+                         <CompleteMultipartUploadResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+                           <Location>/{bucket}/{key}</Location>\
+                           <Bucket>{bucket}</Bucket>\
+                           <Key>{key}</Key>\
+                           <ETag>\"complete-etag\"</ETag>\
+                         </CompleteMultipartUploadResult>"
+                    );
+                    return (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/xml")],
+                        xml,
+                    )
+                        .into_response();
+                }
+                StatusCode::BAD_REQUEST.into_response()
+            }
+
+            async fn handle_put(
+                AxumState(st): AxumState<MiniS3State>,
+                AxumPath((_bucket, key)): AxumPath<(String, String)>,
+                Query(q): Query<MiniS3Query>,
+                body: Bytes,
+            ) -> Response {
+                if let (Some(upload_id), Some(part_num)) = (q.upload_id, q.part_number) {
+                    if st.block_put_part.load(Ordering::SeqCst) {
+                        st.put_part_started.notify_one();
+                        st.release_put_part.notified().await;
+                    }
+                    let mut mps = st.multiparts.lock().await;
+                    let Some((mp_key, parts)) = mps.get_mut(&upload_id) else {
+                        return StatusCode::NOT_FOUND.into_response();
+                    };
+                    if *mp_key != key {
+                        return StatusCode::BAD_REQUEST.into_response();
+                    }
+                    parts.insert(part_num, body.to_vec());
+                    let mut resp = StatusCode::OK.into_response();
+                    if let Ok(v) = HeaderValue::from_str(&format!("\"etag-{part_num}\"")) {
+                        resp.headers_mut().insert(header::ETAG, v);
+                    }
+                    return resp;
+                }
+                st.objects.lock().await.insert(key, body.to_vec());
+                let mut resp = StatusCode::OK.into_response();
+                resp.headers_mut()
+                    .insert(header::ETAG, HeaderValue::from_static("\"put-etag\""));
+                resp
+            }
+
+            async fn handle_head(
+                AxumState(st): AxumState<MiniS3State>,
+                AxumPath((_bucket, key)): AxumPath<(String, String)>,
+            ) -> Response {
+                let objs = st.objects.lock().await;
+                let Some(data) = objs.get(&key) else {
+                    return StatusCode::NOT_FOUND.into_response();
+                };
+                let mut resp = StatusCode::OK.into_response();
+                if let Ok(v) = HeaderValue::from_str(&data.len().to_string()) {
+                    resp.headers_mut().insert(header::CONTENT_LENGTH, v);
+                }
+                resp.headers_mut()
+                    .insert(header::ETAG, HeaderValue::from_static("\"complete-etag\""));
+                resp
+            }
+
+            async fn handle_delete(
+                AxumState(st): AxumState<MiniS3State>,
+                AxumPath((_bucket, key)): AxumPath<(String, String)>,
+                Query(q): Query<MiniS3Query>,
+            ) -> Response {
+                if let Some(upload_id) = q.upload_id {
+                    st.multiparts.lock().await.remove(&upload_id);
+                    st.aborted_uploads.lock().await.push((key, upload_id));
+                    st.abort_notify.notify_one();
+                    return StatusCode::NO_CONTENT.into_response();
+                }
+                st.objects.lock().await.remove(&key);
+                StatusCode::NO_CONTENT.into_response()
+            }
+
+            let state = MiniS3State::default();
+            let app = axum::Router::new()
+                .route("/{bucket}", post(handle_bucket_post))
+                .route(
+                    "/{bucket}/{*key}",
+                    post(handle_post)
+                        .put(handle_put)
+                        .head(handle_head)
+                        .delete(handle_delete),
+                )
+                .with_state(state.clone());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let task = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            Self {
+                endpoint: format!("http://{addr}"),
+                state,
+                task,
+            }
+        }
+
+        fn store(&self, part_size_bytes: u64) -> R2ArtifactStore {
+            let cfg = ArtifactsConfig {
+                backend: ArtifactBackend::R2,
+                endpoint: Some(self.endpoint.clone()),
+                bucket: Some("test-bucket".into()),
+                region: "auto".into(),
+                access_key_id: Some("AKIAEXAMPLE".into()),
+                secret_access_key: Some("secret-example-key".into()),
+                secret_access_key_file: None,
+                allow_http: true,
+                test_part_size_bytes: Some(part_size_bytes),
+            };
+            R2ArtifactStore::from_config(&cfg).unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn put_local_file_preflight_rejects_exceeding_max_multipart_parts() {
+        let s3 = MiniS3Server::start().await;
+        let store = s3.store(1024);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("huge.qcow2");
+        // Sparse file requiring MAX_MULTIPART_PARTS + 1 parts at 1 KiB part size.
+        let f = std::fs::File::create(&file).unwrap();
+        f.set_len((MAX_MULTIPART_PARTS as u64) * 1024 + 1).unwrap();
+
+        let key = format!("goldens/sha256/{}.qcow2", "a".repeat(64));
+        let err = store
+            .put_local_file(&key, &file)
+            .await
+            .expect_err("file exceeding MAX_MULTIPART_PARTS must fail preflight");
+        assert!(matches!(err, LabError::Invalid { .. }), "got {err:?}");
+        assert_eq!(
+            s3.state
+                .created_uploads
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "must reject before creating a multipart upload"
+        );
+    }
+
+    #[tokio::test]
+    async fn put_local_file_cancellation_aborts_in_flight_multipart_upload() {
+        let s3 = MiniS3Server::start().await;
+        s3.state
+            .block_put_part
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let store = s3.store(4096);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("multi.qcow2");
+        std::fs::write(&file, vec![0x5a_u8; 4096 * 2 + 128]).unwrap();
+
+        let key = format!("goldens/sha256/{}.qcow2", "b".repeat(64));
+        {
+            let put_fut = store.put_local_file(&key, &file);
+            tokio::pin!(put_fut);
+
+            // Poll until the mock S3 server has accepted create_multipart and entered put_part.
+            tokio::select! {
+                _ = &mut put_fut => panic!("put_local_file should still be blocked in put_part"),
+                () = s3.state.put_part_started.notified() => {}
+            }
+            // Leaving this block drops the pinned future mid-upload; MultipartAbortGuard must
+            // abort the active multipart upload.
+        }
+        s3.state.release_put_part.notify_waiters();
+
+        tokio::time::timeout(Duration::from_secs(5), s3.state.abort_notify.notified())
+            .await
+            .expect("MultipartAbortGuard must abort in-flight multipart upload on drop");
+        let aborted = s3.state.aborted_uploads.lock().await;
+        assert_eq!(aborted.len(), 1);
+        assert_eq!(aborted[0].0, key);
+    }
+
+    #[tokio::test]
+    async fn complete_multipart_enforces_expected_size_even_when_zero() {
+        let s3 = MiniS3Server::start().await;
+        let store = s3.store(4096);
+        let key = format!("goldens/sha256/{}.qcow2", "c".repeat(64));
+
+        let upload_id = store.create_multipart(&key).await.unwrap();
+        let path = R2ArtifactStore::obj_path(&key).unwrap();
+        let part = MultipartStore::put_part(
+            &*store.client,
+            &path,
+            &upload_id,
+            0,
+            PutPayload::from(Bytes::from_static(b"non-empty-payload")),
+        )
+        .await
+        .unwrap();
+
+        let err = store
+            .complete_multipart(
+                &key,
+                &upload_id,
+                &[CompletedPart {
+                    part_number: 1,
+                    etag: part.content_id,
+                }],
+                0,
+            )
+            .await
+            .expect_err("expected_size == 0 must reject non-empty completed object");
+        assert!(matches!(err, LabError::Invalid { .. }), "got {err:?}");
+        assert!(
+            err.to_string().contains("size mismatch"),
+            "unexpected error: {err}"
+        );
+        // Mismatched object must be deleted immediately.
+        assert!(
+            !s3.state.objects.lock().await.contains_key(&key),
+            "mismatched object must be deleted after size check failure"
         );
     }
 }

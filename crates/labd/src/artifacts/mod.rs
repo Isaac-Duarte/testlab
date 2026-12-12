@@ -109,15 +109,90 @@ pub fn pack_key(sha256: &str) -> LabResult<String> {
     Ok(format!("packs/sha256/{hex}"))
 }
 
+/// Validate an artifact object key (or list prefix when `allow_namespace_root` is `true`),
+/// returning the normalized key slice without any trailing slash.
+///
+/// Rejects empty keys, leading `/`, leading or trailing whitespace, control characters (`\0`,
+/// `\n`, `\r`, `< 0x20`, `\x7f`), backslashes (`\`), empty segments (`//`), `.` and `..`
+/// segments, and — unless `allow_namespace_root` is `true` — trailing slashes or bare namespace
+/// prefixes without a relative object path (such as `"goldens"` or `"goldens/"`).
+pub fn validate_object_key(key: &str, allow_namespace_root: bool) -> LabResult<&str> {
+    if key.is_empty()
+        || key != key.trim()
+        || key.starts_with('/')
+        || key.contains('\\')
+        || key.chars().any(char::is_control)
+    {
+        return Err(LabError::invalid(
+            format!("Invalid artifact object key {key:?}"),
+            None,
+        ));
+    }
+
+    let normalized = if allow_namespace_root {
+        key.strip_suffix('/').unwrap_or(key)
+    } else {
+        if key.ends_with('/') {
+            return Err(LabError::invalid(
+                format!("Artifact object key {key:?} must not end with '/'"),
+                None,
+            ));
+        }
+        key
+    };
+
+    if normalized.is_empty() {
+        return Err(LabError::invalid(
+            format!("Invalid artifact object key {key:?}"),
+            None,
+        ));
+    }
+
+    let mut seg_count = 0usize;
+    for seg in normalized.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(LabError::invalid(
+                format!("Invalid artifact object key {key:?}"),
+                None,
+            ));
+        }
+        seg_count += 1;
+    }
+
+    if Path::new(normalized).components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::CurDir
+                | std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
+        )
+    }) {
+        return Err(LabError::invalid(
+            format!("Invalid artifact object key {key:?}"),
+            None,
+        ));
+    }
+
+    if !allow_namespace_root && seg_count < 2 {
+        return Err(LabError::invalid(
+            format!("Artifact object key {key:?} must include a namespace and relative path"),
+            None,
+        ));
+    }
+
+    Ok(normalized)
+}
+
 /// Check whether `key` is a valid R2 image object key under `goldens/` or `library/` (safe
-/// against traversal or local filesystem paths).
+/// against traversal, control characters, empty prefixes, or local filesystem paths).
 #[must_use]
 pub fn is_valid_r2_image_key(key: &str) -> bool {
-    (key.starts_with("library/") || key.starts_with("goldens/"))
-        && !key.starts_with('/')
-        && !key.contains("..")
-        && !key.contains('\\')
-        && !key.chars().any(char::is_whitespace)
+    let Ok(normalized) = validate_object_key(key, false) else {
+        return false;
+    };
+    !normalized.chars().any(char::is_whitespace)
+        && (normalized.starts_with("library/") || normalized.starts_with("goldens/"))
 }
 
 /// Unified central artifact store abstraction (`R2ArtifactStore` primary + `LocalFsArtifactStore`
@@ -312,5 +387,75 @@ mod tests {
         assert!(archive_key("../escape").is_err());
         assert!(archive_key("a/b").is_err());
         assert!(pack_key("").is_err());
+    }
+
+    #[test]
+    fn validate_object_key_and_is_valid_r2_image_key_reject_malformed_inputs() {
+        let rejected_objects = [
+            "",
+            "/",
+            "goldens",
+            "goldens/",
+            "goldens///",
+            "library/",
+            "../evil",
+            "goldens/../evil",
+            "goldens/.",
+            "goldens/./a",
+            "goldens/a//b",
+            "goldens/a/",
+            "goldens/a\0b",
+            "goldens/a\nb",
+            "goldens/a\rb",
+            "goldens/a\x1bb",
+            "goldens/a\tb",
+            "goldens/a\\b",
+            "/goldens/sha256/abc.qcow2",
+            " goldens/sha256/abc.qcow2",
+            "goldens/sha256/abc.qcow2 ",
+        ];
+        for bad in rejected_objects {
+            assert!(
+                validate_object_key(bad, false).is_err(),
+                "expected validate_object_key({bad:?}, false) to fail"
+            );
+            assert!(
+                !is_valid_r2_image_key(bad),
+                "expected is_valid_r2_image_key({bad:?}) to be false"
+            );
+        }
+
+        // Namespace roots are allowed only when `allow_namespace_root` is true.
+        for prefix in ["goldens", "goldens/", "goldens/sha256", "goldens/sha256/"] {
+            assert!(
+                validate_object_key(prefix, true).is_ok(),
+                "expected validate_object_key({prefix:?}, true) to succeed"
+            );
+        }
+        for bad_prefix in [
+            "",
+            "/",
+            "goldens///",
+            "../evil",
+            "goldens/../evil",
+            "goldens/a\0b",
+            "goldens/a\nb",
+            "goldens/a\\b",
+        ] {
+            assert!(
+                validate_object_key(bad_prefix, true).is_err(),
+                "expected validate_object_key({bad_prefix:?}, true) to fail"
+            );
+        }
+
+        // Valid object keys.
+        assert_eq!(
+            validate_object_key("goldens/sha256/abc.qcow2", false).unwrap(),
+            "goldens/sha256/abc.qcow2"
+        );
+        assert!(is_valid_r2_image_key("goldens/sha256/abc.qcow2"));
+        assert!(is_valid_r2_image_key("library/sha256/abc.iso"));
+        assert!(!is_valid_r2_image_key("packs/sha256/abc"));
+        assert!(!is_valid_r2_image_key("goldens/a b.qcow2"));
     }
 }

@@ -26,6 +26,9 @@ pub struct UploadGrantRecord {
     pub expires_at: OffsetDateTime,
     /// Optional fixed object key (e.g. `archives/<machine_id>-<stamp>.tar`).
     pub object_key_override: Option<String>,
+    /// Single-session consumption flag: flipped to `true` when `validate_node_grant` accepts the
+    /// grant so an active grant cannot be replayed to start additional upload sessions.
+    pub consumed: bool,
 }
 
 /// Sidecar metadata attached to an active upload session until `complete` promotes it into
@@ -97,6 +100,7 @@ impl UploadManager {
             max_bytes,
             expires_at,
             object_key_override,
+            consumed: false,
         };
         crate::write_unpoison(&self.grants).insert(grant_id, record);
         lab_node::UploadGrant {
@@ -106,8 +110,9 @@ impl UploadManager {
         }
     }
 
-    /// Validate that `grant_id` exists, belongs to `node_id`, matches `purpose`, has not expired,
-    /// and permits `size_bytes <= max_bytes`.
+    /// Validate and atomically consume a single-use `UploadGrant`, ensuring `grant_id` exists,
+    /// belongs to `node_id`, has not expired or been used already, matches `purpose`, has a
+    /// non-zero `max_bytes`, and permits `0 < size_bytes <= max_bytes`.
     pub fn validate_node_grant(
         &self,
         grant_id: Uuid,
@@ -115,8 +120,8 @@ impl UploadManager {
         purpose: UploadPurpose,
         size_bytes: u64,
     ) -> LabResult<UploadGrantRecord> {
-        let guard = crate::read_unpoison(&self.grants);
-        let Some(rec) = guard.get(&grant_id) else {
+        let mut guard = crate::write_unpoison(&self.grants);
+        let Some(rec) = guard.get_mut(&grant_id) else {
             return Err(LabError::forbidden(
                 "Upload grant is missing, expired, or already revoked",
                 None,
@@ -128,16 +133,34 @@ impl UploadManager {
                 None,
             ));
         }
+        if db::now() >= rec.expires_at {
+            return Err(LabError::forbidden("Upload grant has expired", None));
+        }
+        if rec.consumed {
+            return Err(LabError::forbidden(
+                "Upload grant has already been used",
+                None,
+            ));
+        }
         if rec.purpose != purpose {
             return Err(LabError::invalid(
                 "Upload purpose does not match the issued upload grant",
                 None,
             ));
         }
-        if db::now() >= rec.expires_at {
-            return Err(LabError::forbidden("Upload grant has expired", None));
+        if rec.max_bytes == 0 {
+            return Err(LabError::invalid(
+                "Upload grant max_bytes must be greater than zero",
+                None,
+            ));
         }
-        if rec.max_bytes > 0 && size_bytes > rec.max_bytes {
+        if size_bytes == 0 {
+            return Err(LabError::invalid(
+                "Artifact upload size_bytes must be greater than zero",
+                None,
+            ));
+        }
+        if size_bytes > rec.max_bytes {
             return Err(LabError::Capacity {
                 message: format!(
                     "Artifact size ({size_bytes} bytes) exceeds upload grant limit ({} bytes)",
@@ -146,6 +169,7 @@ impl UploadManager {
                 hint: None,
             });
         }
+        rec.consumed = true;
         Ok(rec.clone())
     }
 
@@ -374,4 +398,72 @@ pub fn spawn_upload_reaper(st: AppState) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_node_grant_rejects_zero_max_bytes() {
+        let mgr = UploadManager::new();
+        let grant = mgr.issue_node_grant(
+            "node-1",
+            None,
+            UploadPurpose::Golden,
+            0,
+            time::Duration::hours(1),
+            None,
+        );
+        let grant_id = Uuid::parse_str(&grant.grant_id).unwrap();
+
+        let err = mgr
+            .validate_node_grant(grant_id, "node-1", UploadPurpose::Golden, 1024)
+            .expect_err("max_bytes == 0 must never be treated as unlimited");
+        assert!(matches!(err, LabError::Invalid { .. }), "got {err:?}");
+
+        let err_zero_size = mgr
+            .validate_node_grant(grant_id, "node-1", UploadPurpose::Golden, 0)
+            .expect_err("max_bytes == 0 with zero size must also be rejected");
+        assert!(
+            matches!(err_zero_size, LabError::Invalid { .. }),
+            "got {err_zero_size:?}"
+        );
+    }
+
+    #[test]
+    fn validate_node_grant_blocks_replay_after_single_use() {
+        let mgr = UploadManager::new();
+        let grant = mgr.issue_node_grant(
+            "node-1",
+            None,
+            UploadPurpose::Archive,
+            4096,
+            time::Duration::hours(6),
+            None,
+        );
+        let grant_id = Uuid::parse_str(&grant.grant_id).unwrap();
+
+        // Over-limit request fails without consuming the grant.
+        let over = mgr
+            .validate_node_grant(grant_id, "node-1", UploadPurpose::Archive, 8192)
+            .expect_err("over-limit size must fail");
+        assert!(matches!(over, LabError::Capacity { .. }), "got {over:?}");
+
+        // First valid claim succeeds and marks the grant consumed.
+        let rec = mgr
+            .validate_node_grant(grant_id, "node-1", UploadPurpose::Archive, 2048)
+            .expect("first valid grant claim must succeed");
+        assert!(rec.consumed);
+        assert_eq!(rec.max_bytes, 4096);
+
+        // Replay of the same active grant must be rejected.
+        let replay = mgr
+            .validate_node_grant(grant_id, "node-1", UploadPurpose::Archive, 1024)
+            .expect_err("replaying an already-consumed grant must be rejected");
+        assert!(
+            matches!(replay, LabError::Forbidden { .. }),
+            "got {replay:?}"
+        );
+    }
 }

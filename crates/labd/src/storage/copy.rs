@@ -5,7 +5,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
@@ -58,7 +58,7 @@ pub fn walk(root: &Path, filter: &dyn Fn(&Path) -> bool) -> std::io::Result<Vec<
                 out.push(Entry::File {
                     rel: r,
                     len: meta.len(),
-                    alloc: meta.blocks() * 512,
+                    alloc: meta.blocks().saturating_mul(512),
                 });
             }
             // Sockets, FIFOs, devices: not Testlab's; skipped.
@@ -71,13 +71,12 @@ pub fn walk(root: &Path, filter: &dyn Fn(&Path) -> bool) -> std::io::Result<Vec<
 
 /// Bytes the files of a tree take on disk.
 pub fn allocated(entries: &[Entry]) -> u64 {
-    entries
-        .iter()
-        .map(|e| match e {
+    entries.iter().fold(0u64, |acc, e| {
+        acc.saturating_add(match e {
             Entry::File { alloc, .. } => *alloc,
             _ => 4096,
         })
-        .sum()
+    })
 }
 
 fn is_root() -> bool {
@@ -98,7 +97,11 @@ pub(crate) fn copy_meta(src: &std::fs::Metadata, dst: &Path) -> std::io::Result<
 pub fn copy_sparse(src: &Path, dst: &Path, progress: &mut dyn FnMut(u64)) -> std::io::Result<()> {
     let mut from = File::open(src)?;
     let len = from.metadata()?.len();
-    let mut to = OpenOptions::new().write(true).create_new(true).open(dst)?;
+    let mut to = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(dst)?;
     let mut buf = vec![0u8; 4 << 20];
     let mut pos = 0u64;
     while pos < len {
@@ -123,7 +126,7 @@ pub fn copy_sparse(src: &Path, dst: &Path, progress: &mut dyn FnMut(u64)) -> std
             left -= n as u64;
             progress(n as u64);
         }
-        pos = hole.max(data + 1);
+        pos = hole.max(data.saturating_add(1));
     }
     to.set_len(len)?;
     to.sync_all()?;
@@ -157,7 +160,7 @@ pub fn copy_tree(
             }
             Entry::File { .. } => {
                 copy_sparse(&from, &to, &mut |n| {
-                    done += n;
+                    done = done.saturating_add(n);
                     progress(done);
                 })?;
             }
@@ -321,5 +324,59 @@ mod tests {
         std::fs::write(t.path().join("keep"), b"x").unwrap();
         let e = walk(t.path(), &|r| r != Path::new("archive")).unwrap();
         assert_eq!(e.len(), 1);
+    }
+
+    #[test]
+    fn copy_sparse_creates_destination_0600_before_writing_and_preserves_final_mode() {
+        let t = tempfile::tempdir().unwrap();
+
+        // 1. Sensitive 0600 file stays 0600 both in-flight and after completion.
+        let secret_src = t.path().join("secret.key");
+        let secret_dst = t.path().join("secret.key.copy");
+        std::fs::write(&secret_src, b"top-secret-key-material").unwrap();
+        std::fs::set_permissions(&secret_src, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let mut mid_secret_mode = None;
+        copy_sparse(&secret_src, &secret_dst, &mut |_| {
+            mid_secret_mode = Some(std::fs::metadata(&secret_dst).unwrap().mode() & 0o777);
+        })
+        .unwrap();
+        assert_eq!(mid_secret_mode, Some(0o600));
+        assert_eq!(
+            std::fs::metadata(&secret_dst).unwrap().mode() & 0o777,
+            0o600
+        );
+
+        // 2. A 0644 file is also created 0600 during copy, then promoted to 0644 by copy_meta.
+        let pub_src = t.path().join("public.bin");
+        let pub_dst = t.path().join("public.bin.copy");
+        std::fs::write(&pub_src, b"public-payload").unwrap();
+        std::fs::set_permissions(&pub_src, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let mut mid_pub_mode = None;
+        copy_sparse(&pub_src, &pub_dst, &mut |_| {
+            mid_pub_mode = Some(std::fs::metadata(&pub_dst).unwrap().mode() & 0o777);
+        })
+        .unwrap();
+        assert_eq!(mid_pub_mode, Some(0o600));
+        assert_eq!(std::fs::metadata(&pub_dst).unwrap().mode() & 0o777, 0o644);
+    }
+
+    #[test]
+    fn allocated_saturates_without_overflow() {
+        let entries = vec![
+            Entry::File {
+                rel: PathBuf::from("a"),
+                len: 1,
+                alloc: u64::MAX - 10,
+            },
+            Entry::File {
+                rel: PathBuf::from("b"),
+                len: 1,
+                alloc: 100,
+            },
+            Entry::Dir(PathBuf::from("dir")),
+        ];
+        assert_eq!(allocated(&entries), u64::MAX);
     }
 }

@@ -5,7 +5,7 @@
 //! atomic `rename()` never fails with `EXDEV`, and `/proc/self/mountinfo` removable-mount guards
 //! via [`Storage`].
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -52,29 +52,11 @@ impl LocalFsArtifactStore {
     }
 
     /// Resolve a logical object key to its `(StorageKind, PathBuf)` strictly within canonical
-    /// controller directories (rejecting traversal, empty relative paths, and unknown prefixes).
+    /// controller directories (rejecting traversal, control characters, empty relative paths, and
+    /// unknown prefixes).
     pub fn resolve_key(&self, key: &str) -> LabResult<(StorageKind, PathBuf)> {
-        let trimmed = key.trim().trim_start_matches('/');
-        let rel = Path::new(trimmed);
-        if trimmed.is_empty()
-            || trimmed.split('/').any(|seg| seg == "." || seg == "..")
-            || rel.components().any(|c| {
-                matches!(
-                    c,
-                    Component::CurDir
-                        | Component::ParentDir
-                        | Component::RootDir
-                        | Component::Prefix(_)
-                )
-            })
-        {
-            return Err(LabError::invalid(
-                format!("Invalid artifact object key {key:?}"),
-                None,
-            ));
-        }
-
-        let Some((ns, rest)) = trimmed.split_once('/') else {
+        let normalized = super::validate_object_key(key, false)?;
+        let Some((ns, rest)) = normalized.split_once('/') else {
             return Err(LabError::invalid(
                 format!("Unknown artifact key namespace in {key:?}"),
                 None,
@@ -86,14 +68,7 @@ impl LocalFsArtifactStore {
                 None,
             ));
         };
-        let rest_trimmed = rest.trim_matches('/');
-        if rest_trimmed.is_empty() {
-            return Err(LabError::invalid(
-                format!("Artifact object key {key:?} must include a relative path"),
-                None,
-            ));
-        }
-        Ok((kind, root.join(rest_trimmed)))
+        Ok((kind, root.join(rest)))
     }
 
     /// Per-target `.staging` directory paths for startup orphan `.part` sweeping.
@@ -177,8 +152,7 @@ impl ArtifactStore for LocalFsArtifactStore {
     }
 
     async fn list(&self, prefix: &str) -> LabResult<Vec<ArtifactMeta>> {
-        let trimmed = prefix.trim().trim_start_matches('/').trim_end_matches('/');
-        let roots: Vec<(String, StorageKind, PathBuf)> = if trimmed.is_empty() {
+        let roots: Vec<(String, StorageKind, PathBuf)> = if prefix.is_empty() {
             ["goldens", "library", "archives", "packs"]
                 .into_iter()
                 .filter_map(|ns| {
@@ -186,11 +160,14 @@ impl ArtifactStore for LocalFsArtifactStore {
                     Some((ns.to_owned(), kind, path))
                 })
                 .collect()
-        } else if let Some((kind, path)) = self.namespace_root(trimmed) {
-            vec![(trimmed.to_owned(), kind, path)]
         } else {
-            let (kind, path) = self.resolve_key(trimmed)?;
-            vec![(trimmed.to_owned(), kind, path)]
+            let normalized = super::validate_object_key(prefix, true)?;
+            if let Some((kind, path)) = self.namespace_root(normalized) {
+                vec![(normalized.to_owned(), kind, path)]
+            } else {
+                let (kind, path) = self.resolve_key(normalized)?;
+                vec![(normalized.to_owned(), kind, path)]
+            }
         };
 
         let mut out = Vec::new();
@@ -219,10 +196,17 @@ impl ArtifactStore for LocalFsArtifactStore {
         if let Err((reason, hint)) = st.usable {
             return Err(LabError::conflict(reason, Some(&hint)));
         }
-        if !tokio::fs::try_exists(&path).await.unwrap_or(false) {
-            return Err(LabError::not_found(format!("Artifact {key}")));
+        match tokio::fs::metadata(&path).await {
+            Ok(meta) if meta.is_file() => Ok(ArtifactDownload::LocalFile(path)),
+            Ok(_) => Err(LabError::not_found(format!("Artifact {key}"))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Err(LabError::not_found(format!("Artifact {key}")))
+            }
+            Err(e) => Err(LabError::backend(
+                format!("Couldn't stat {}: {e}", path.display()),
+                None,
+            )),
         }
-        Ok(ArtifactDownload::LocalFile(path))
     }
 
     async fn put_local_file(&self, key: &str, src: &Path) -> LabResult<u64> {
@@ -432,9 +416,15 @@ mod tests {
             "library/",
             "archives/",
             "packs/",
+            "../evil",
             "goldens/.",
             "goldens/./a",
             "goldens/../escape",
+            "goldens/a\0b",
+            "goldens/a\nb",
+            "goldens/a\rb",
+            "goldens/a\\b",
+            "/goldens/sha256/abc.qcow2",
             "unknown/file.bin",
         ] {
             assert!(
@@ -477,5 +467,30 @@ mod tests {
 
         let err = store.list("bogus/").await;
         assert!(err.is_err());
+    }
+
+    #[tokio::test]
+    async fn download_action_rejects_directories_and_accepts_regular_files() {
+        let (dir, store) = test_store();
+        let subdir = dir.path().join("images/golden/sha256");
+        std::fs::create_dir_all(&subdir).unwrap();
+        std::fs::write(subdir.join("img.qcow2"), b"qcow2-bytes").unwrap();
+
+        // Directory key must be rejected with NotFound rather than returning LocalFile(dir).
+        let err = store
+            .download_action("goldens/sha256")
+            .await
+            .expect_err("directory key must not be downloadable");
+        assert!(matches!(err, LabError::NotFound { .. }), "got {err:?}");
+
+        // Regular file succeeds.
+        let action = store
+            .download_action("goldens/sha256/img.qcow2")
+            .await
+            .unwrap();
+        assert_eq!(
+            action,
+            ArtifactDownload::LocalFile(subdir.join("img.qcow2"))
+        );
     }
 }

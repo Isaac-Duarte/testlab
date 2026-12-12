@@ -908,6 +908,7 @@ impl ImageLibrary {
             iso,
             virtio,
             golden_id: id,
+            node_id: build_node.id.clone(),
             keep_vm_on_failure,
             timeouts: self.timeouts.clone(),
             vm_prefix: self.build_prefix.clone(),
@@ -1023,6 +1024,7 @@ impl ImageLibrary {
             entry: o.clone(),
             base,
             golden_id: id,
+            node_id: build_node.id.clone(),
             keep_vm_on_failure,
             timeouts: self.timeouts.clone(),
             vm_prefix: self.build_prefix.clone(),
@@ -1055,63 +1057,53 @@ impl ImageLibrary {
     }
 
     /// Delete an image (ADR-0002 #9: refused while anything depends on it).
+    ///
+    /// Commits the DB row deletion inside a single transaction (locking the row `FOR UPDATE`,
+    /// verifying zero dependents, and checking whether any remaining row still shares the
+    /// same local `path` or R2 content-addressed key) BEFORE unlinking local files or
+    /// deleting R2 objects.
     pub async fn delete(&self, st: &AppState, id: Uuid) -> LabResult<Image> {
-        let rec = store::get_image(&st.db, id)
-            .await?
-            .ok_or_else(|| LabError::not_found("That image"))?;
-        let img = rec.image;
-        if img.state == ImageState::Pending {
-            return Err(LabError::conflict(
-                format!("{} is still being downloaded, checked or built", img.name),
-                Some("Cancel its job first (`labctl jobs`), or wait for it to finish."),
-            ));
-        }
-        let machines = store::machines_using(&st.db, id).await?;
-        if !machines.is_empty() {
-            return Err(LabError::conflict(
-                format!(
-                    "{} is the base of {} machine(s): {}",
-                    img.name,
-                    machines.len(),
-                    machines.join(", ")
-                ),
-                Some(
-                    "Machines are linked clones of their base image. Delete those machines first.",
-                ),
-            ));
-        }
-        let goldens = store::images_built_from(&st.db, id).await?;
-        if !goldens.is_empty() {
-            return Err(LabError::conflict(
-                format!(
-                    "{} was used to build {} base image(s): {}",
-                    img.name,
-                    goldens.len(),
-                    goldens.join(", ")
-                ),
-                Some("Delete those base images first."),
-            ));
-        }
+        self.delete_with_store(st, st.artifacts.as_ref(), id).await
+    }
+
+    async fn delete_with_store(
+        &self,
+        st: &AppState,
+        artifacts: &dyn crate::artifacts::ArtifactStore,
+        id: Uuid,
+    ) -> LabResult<Image> {
+        let is_r2 = artifacts.backend() == crate::config::ArtifactBackend::R2;
+        let deleted = store::delete_image_checked(&st.db, id, |img, path_still_referenced| {
+            if !is_r2 && img.managed && !img.path.is_empty() && !path_still_referenced {
+                // A file on a drive that's unplugged can't be deleted now; refuse rather than
+                // forget it (it would stay on the drive forever).
+                st.storage.require_readable(Path::new(&img.path))?;
+            }
+            Ok(())
+        })
+        .await?;
+        let img = deleted.image;
         if img.managed && !img.path.is_empty() {
-            if st.artifacts.backend() == crate::config::ArtifactBackend::R2 {
-                let target_key = if crate::artifacts::is_valid_r2_image_key(&img.path) {
-                    Some(img.path.clone())
-                } else {
-                    img.sha256.as_deref().and_then(|sha| match img.kind {
-                        ImageKind::Golden => crate::artifacts::golden_key(sha).ok(),
-                        ImageKind::Iso => crate::artifacts::iso_key(sha).ok(),
-                    })
-                };
-                if let Some(key) = target_key
-                    && let Err(e) = st.artifacts.delete(&key).await
+            if is_r2 {
+                if deleted.r2_still_referenced {
+                    tracing::info!(
+                        image = %img.id,
+                        key = ?deleted.r2_key,
+                        "keeping shared R2 image object still referenced by another image"
+                    );
+                } else if let Some(key) = deleted.r2_key
+                    && let Err(e) = artifacts.delete(&key).await
                 {
                     tracing::warn!(%key, error = %e, "failed to delete R2 image object");
                 }
+            } else if deleted.path_still_referenced {
+                tracing::info!(
+                    image = %img.id,
+                    path = %img.path,
+                    "keeping shared local image file still referenced by another image"
+                );
             } else {
                 let p = Path::new(&img.path);
-                // A file on a drive that's unplugged can't be deleted now; refuse rather than
-                // forget it (it would stay on the drive forever).
-                st.storage.require_readable(p)?;
                 // Only ever delete inside our own images folder or the library.
                 if p.starts_with(self.images_dir())
                     || p.starts_with(st.storage.path(StorageKind::Library))
@@ -1121,10 +1113,11 @@ impl ImageLibrary {
                             Ok(()) => tracing::info!(file = %f.display(), "deleted image file"),
                             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                             Err(e) => {
-                                return Err(LabError::backend(
-                                    format!("couldn't delete {}: {e}", f.display()),
-                                    Some("Check the file's permissions on the host."),
-                                ));
+                                tracing::warn!(
+                                    file = %f.display(),
+                                    error = %e,
+                                    "failed to delete image file after DB row removal"
+                                );
                             }
                         }
                     }
@@ -1133,7 +1126,6 @@ impl ImageLibrary {
                 }
             }
         }
-        store::delete_image(&st.db, id).await?;
         Ok(img)
     }
 
@@ -1363,5 +1355,216 @@ impl ImageCatalog for ImageLibrary {
 
     fn library(&self) -> Option<&ImageLibrary> {
         Some(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::artifacts::{ArtifactDownload, ArtifactMeta, ArtifactStore};
+    use crate::config::ArtifactBackend;
+    use crate::db::UploadTargetKind;
+    use lab_core::CompletedPart;
+    use std::time::Duration;
+
+    #[derive(Default)]
+    struct MockR2Store {
+        deleted_keys: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl ArtifactStore for MockR2Store {
+        fn backend(&self) -> ArtifactBackend {
+            ArtifactBackend::R2
+        }
+        fn storage_origin(&self) -> Option<String> {
+            Some("https://r2.example.test".to_owned())
+        }
+        async fn head(&self, _key: &str) -> LabResult<Option<ArtifactMeta>> {
+            Ok(None)
+        }
+        async fn delete(&self, key: &str) -> LabResult<()> {
+            crate::lock_unpoison(&self.deleted_keys).push(key.to_owned());
+            Ok(())
+        }
+        async fn copy(&self, _from: &str, _to: &str) -> LabResult<()> {
+            Ok(())
+        }
+        async fn list(&self, _prefix: &str) -> LabResult<Vec<ArtifactMeta>> {
+            Ok(vec![])
+        }
+        async fn download_action(&self, _key: &str) -> LabResult<ArtifactDownload> {
+            Err(LabError::unsupported("mock"))
+        }
+        async fn put_local_file(&self, _key: &str, _src: &Path) -> LabResult<u64> {
+            Ok(0)
+        }
+        async fn get_to_local_file(&self, _key: &str, _dest: &Path) -> LabResult<u64> {
+            Ok(0)
+        }
+        async fn create_multipart(&self, _key: &str) -> LabResult<String> {
+            Err(LabError::unsupported("mock"))
+        }
+        async fn presign_upload_part(
+            &self,
+            _key: &str,
+            _upload_id: &str,
+            _part_number: u32,
+            _expires_in: Duration,
+        ) -> LabResult<String> {
+            Err(LabError::unsupported("mock"))
+        }
+        async fn complete_multipart(
+            &self,
+            _key: &str,
+            _upload_id: &str,
+            _parts: &[CompletedPart],
+            _expected_size: u64,
+        ) -> LabResult<u64> {
+            Err(LabError::unsupported("mock"))
+        }
+        async fn abort_multipart(&self, _key: &str, _upload_id: &str) -> LabResult<()> {
+            Ok(())
+        }
+        fn local_path(&self, _key: &str) -> Option<PathBuf> {
+            None
+        }
+        fn staging_dir(&self, _target_kind: UploadTargetKind) -> LabResult<PathBuf> {
+            Err(LabError::unsupported("mock"))
+        }
+        async fn promote_staging(
+            &self,
+            _staging_path: &Path,
+            _key: &str,
+            _read_only: bool,
+        ) -> LabResult<PathBuf> {
+            Err(LabError::unsupported("mock"))
+        }
+    }
+
+    fn ready_golden(id: Uuid, name: &str, path: String, sha256: &str) -> ImageRecord {
+        ImageRecord {
+            image: Image {
+                id,
+                catalog_id: "ubuntu-24.04".to_owned(),
+                kind: ImageKind::Golden,
+                name: name.to_owned(),
+                path,
+                state: ImageState::Ready,
+                size_bytes: Some(128),
+                sha256: Some(sha256.to_owned()),
+                managed: true,
+                used_by: 0,
+                used_by_names: vec![],
+                job_id: None,
+                error: None,
+                created_at: crate::db::now(),
+                custom: None,
+                baked_packs: vec![],
+            },
+            source_url: None,
+            built_from: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_preserves_shared_backing_file_and_r2_object_until_last_reference() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().to_owned();
+        let lib = Arc::new(ImageLibrary::new(Catalog::embedded().clone(), data.clone()));
+        let data_for_cfg = data.clone();
+        let app = crate::test_support::test_app_custom(lib.clone(), move |c| {
+            c.data_dir = data_for_cfg;
+        })
+        .await;
+        let fs = Arc::new(crate::storage::fs::FakeFs::default());
+        fs.mount("/", 1, "/dev/test", "8:1", 2 << 40, 1 << 40);
+        fs.dir(&data.to_string_lossy());
+        app.state.storage.replace_fs(fs);
+
+        let sha = "a".repeat(64);
+
+        // 1. LocalFS mode: two rows sharing the same local path.
+        let shared_file = lib.images_dir().join("golden").join("shared.qcow2");
+        std::fs::create_dir_all(shared_file.parent().unwrap()).unwrap();
+        std::fs::write(&shared_file, b"golden-bytes").unwrap();
+        let local_a = Uuid::new_v4();
+        let local_b = Uuid::new_v4();
+        store::insert_image(
+            &app.state.db,
+            &ready_golden(
+                local_a,
+                "Local Copy A",
+                shared_file.to_string_lossy().into_owned(),
+                &sha,
+            ),
+        )
+        .await
+        .unwrap();
+        store::insert_image(
+            &app.state.db,
+            &ready_golden(
+                local_b,
+                "Local Copy B",
+                shared_file.to_string_lossy().into_owned(),
+                &sha,
+            ),
+        )
+        .await
+        .unwrap();
+
+        lib.delete(&app.state, local_a).await.unwrap();
+        assert!(
+            store::get_image(&app.state.db, local_a)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            shared_file.exists(),
+            "shared local file must be preserved while second row still references it"
+        );
+
+        lib.delete(&app.state, local_b).await.unwrap();
+        assert!(
+            !shared_file.exists(),
+            "local file must be deleted once the final referencing row is deleted"
+        );
+
+        // 2. R2 mode: two rows sharing the same content-addressed (kind, sha256) / key.
+        let r2_mock = MockR2Store::default();
+        let r2_key = crate::artifacts::golden_key(&sha).unwrap();
+        let r2_a = Uuid::new_v4();
+        let r2_b = Uuid::new_v4();
+        store::insert_image(
+            &app.state.db,
+            &ready_golden(r2_a, "R2 Copy A", r2_key.clone(), &sha),
+        )
+        .await
+        .unwrap();
+        // Second row references the same SHA-256 (even if stored with a different path string).
+        store::insert_image(
+            &app.state.db,
+            &ready_golden(r2_b, "R2 Copy B", "/legacy/path.qcow2".to_owned(), &sha),
+        )
+        .await
+        .unwrap();
+
+        lib.delete_with_store(&app.state, &r2_mock, r2_a)
+            .await
+            .unwrap();
+        assert!(
+            crate::lock_unpoison(&r2_mock.deleted_keys).is_empty(),
+            "shared R2 object must NOT be deleted while another row shares its (kind, sha256)"
+        );
+
+        lib.delete_with_store(&app.state, &r2_mock, r2_b)
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::lock_unpoison(&r2_mock.deleted_keys).as_slice(),
+            &[r2_key],
+            "R2 object must be deleted once the final referencing row is deleted"
+        );
     }
 }

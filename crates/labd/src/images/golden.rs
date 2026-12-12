@@ -366,7 +366,12 @@ if (-not (Test-Path $answer) -or -not (Test-Path 'C:\Windows\Setup\Scripts\testl
     'missing the clone first-boot files'
     exit 3
 }
-Start-Process -FilePath 'C:\Windows\System32\Sysprep\sysprep.exe' -ArgumentList '/generalize', '/oobe', '/shutdown', '/quiet', '/mode:vm', "/unattend:$answer"
+try {
+    Start-Process -FilePath 'C:\Windows\System32\Sysprep\sysprep.exe' -ArgumentList '/generalize', '/oobe', '/shutdown', '/quiet', '/mode:vm', "/unattend:$answer" -ErrorAction Stop
+} catch {
+    Write-Output "sysprep launch failed: $($_.Exception.Message)"
+    exit 5
+}
 'sysprep started'
 "#;
 
@@ -376,6 +381,8 @@ pub struct WindowsBuild {
     pub virtio: ImageRecord,
     /// The pending golden image row to fill in.
     pub golden_id: Uuid,
+    /// The compute node admitted by `start_build`.
+    pub node_id: String,
     pub keep_vm_on_failure: bool,
     pub timeouts: BuildTimeouts,
     /// Name prefix of the build VM (see [`build_vm_name_with`]).
@@ -438,6 +445,55 @@ pub fn build_vm_name_with(prefix: &str, catalog_id: &str) -> String {
     )
 }
 
+/// Look up the admitted build node by id (falling back to the first Libvirt node only when
+/// `node_id` is empty) and require it to be online.
+pub(crate) fn resolve_build_node(
+    st: &AppState,
+    node_id: &str,
+) -> LabResult<Arc<crate::providers::NodeHandle>> {
+    let handle = if node_id.is_empty() {
+        st.nodes.first_for_provider(ProviderKind::Libvirt)
+    } else {
+        st.nodes.get(node_id)
+    };
+    handle.filter(|n| n.is_online()).ok_or_else(|| {
+        let msg = if node_id.is_empty() {
+            "the libvirt backend isn't available, so images can't be built".to_owned()
+        } else {
+            format!(
+                "the admitted build node \"{node_id}\" is offline or unavailable, so images can't be built"
+            )
+        };
+        LabError::backend(
+            msg,
+            Some("Ensure a Linux KVM node is online (`labctl doctor` / Nodes page), then start the build again."),
+        )
+    })
+}
+
+/// Mark a pending golden image `Failed` when a build fails before acquiring its node/VM.
+pub(crate) async fn fail_image_before_node(
+    st: &AppState,
+    golden_id: Uuid,
+    log: &BuildLog<'_>,
+    err: &LabError,
+) {
+    log.line(format!("BUILD FAILED: {err}")).await;
+    if let Some(h) = err.hint() {
+        log.line(format!("Hint: {h}")).await;
+    }
+    store::set_image_result(
+        &st.db,
+        golden_id,
+        ImageState::Failed,
+        None,
+        None,
+        Some(&err.to_string()),
+    )
+    .await
+    .ok();
+}
+
 /// The whole Windows build (runs inside a `BuildGolden` job).
 ///
 /// Runs in its own task: when the job is cancelled the job manager drops this future, but the
@@ -455,16 +511,13 @@ async fn build_task(st: AppState, ctx: JobCtx, b: WindowsBuild) -> LabResult<()>
     let log = BuildLog::new(images.join("logs").join(format!("{}.log", ctx.id())), &ctx);
     let vm = build_vm_name_with(&b.vm_prefix, &b.entry.id);
     let work = images.join("build").join(&vm);
-    let node = st
-        .nodes
-        .first_for_provider(ProviderKind::Libvirt)
-        .filter(|n| n.is_online())
-        .ok_or_else(|| {
-            LabError::backend(
-                "the libvirt backend isn't available, so images can't be built",
-                Some("Run `labctl doctor` on the host and fix what it reports, then restart labd."),
-            )
-        })?;
+    let node = match resolve_build_node(&st, &b.node_id) {
+        Ok(node) => node,
+        Err(e) => {
+            fail_image_before_node(&st, b.golden_id, &log, &e).await;
+            return Err(e);
+        }
+    };
     let provider = node.provider();
     let _ = crate::db::register_active_build_vm(&st.db, &node.id, &vm, Some(ctx.id())).await;
     log.line(format!(
@@ -537,6 +590,19 @@ pub(crate) fn image_ref_for_record(rec: &ImageRecord) -> lab_node::ImageRef {
     }
 }
 
+struct GrantRevokeGuard<'a> {
+    uploads: &'a crate::artifacts::UploadManager,
+    grant_id: Option<Uuid>,
+}
+
+impl Drop for GrantRevokeGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(gid) = self.grant_id.take() {
+            self.uploads.revoke_grant(gid);
+        }
+    }
+}
+
 /// Flatten `vm` on a remote Protocol v2 worker and upload it via `UploadGrant` + `FlattenAndUpload`.
 pub(crate) async fn remote_flatten_golden(
     st: &AppState,
@@ -563,14 +629,15 @@ pub(crate) async fn remote_flatten_golden(
         time::Duration::hours(6),
         None,
     );
-    let grant_uuid = Uuid::parse_str(&grant.grant_id).ok();
+    let grant_guard = GrantRevokeGuard {
+        uploads: &st.uploads,
+        grant_id: Uuid::parse_str(&grant.grant_id).ok(),
+    };
     let remote = lab_node::RemoteProvider::new(session, node.kind, st.config.stop_timeout_secs);
     let bridge = crate::artifacts::JobRpcBridge::start(ctx, step, total_steps);
     let uploaded = remote.flatten_and_upload(vm, grant, bridge.options()).await;
     bridge.finish().await;
-    if let Some(gid) = grant_uuid {
-        st.uploads.revoke_grant(gid);
-    }
+    drop(grant_guard);
     let uploaded = uploaded?;
     let sha = crate::artifacts::normalize_sha256(&uploaded.sha256)?;
     let stored_path = Uuid::parse_str(&uploaded.upload_id)
@@ -973,15 +1040,46 @@ async fn send_boot_prompt_keys(
     None
 }
 
-/// `qemu-img convert` `src` → `dest` (qcow2, via `.part`), then make it read-only.
-pub async fn save_golden(src: &Path, dest: &Path) -> LabResult<(u64, String)> {
-    if let Some(d) = dest.parent() {
-        tokio::fs::create_dir_all(d)
-            .await
-            .map_err(|e| LabError::backend(format!("can't create {}: {e}", d.display()), None))?;
+/// Synchronous RAII guard that removes a temporary `.part` file on error or future cancellation.
+struct PartCleanupGuard(Option<PathBuf>);
+
+impl PartCleanupGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
     }
-    let part = dest.with_extension("qcow2.part");
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for PartCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+/// `qemu-img convert` `src` → `dest` (qcow2, via unique sibling `.part`), then make it read-only.
+pub async fn save_golden(src: &Path, dest: &Path) -> LabResult<(u64, String)> {
+    let parent = dest
+        .parent()
+        .ok_or_else(|| LabError::backend("golden image path has no parent directory", None))?;
+    tokio::fs::create_dir_all(parent)
+        .await
+        .map_err(|e| LabError::backend(format!("can't create {}: {e}", parent.display()), None))?;
+    let nonce = &Uuid::new_v4().simple().to_string()[..12];
+    let mut part_name = dest.file_name().map_or_else(
+        || std::ffi::OsString::from("golden.qcow2"),
+        ToOwned::to_owned,
+    );
+    part_name.push(format!(".{nonce}.part"));
+    let part = parent.join(part_name);
+    // Declared before spawning `qemu-img` so cancellation kills the child first, then unlinks `.part`.
+    let mut part_guard = PartCleanupGuard::new(part.clone());
     let out = tokio::process::Command::new("qemu-img")
+        .kill_on_drop(true)
         .args(["convert", "-O", "qcow2"])
         .arg(src)
         .arg(&part)
@@ -994,7 +1092,6 @@ pub async fn save_golden(src: &Path, dest: &Path) -> LabResult<(u64, String)> {
             )
         })?;
     if !out.status.success() {
-        let _ = tokio::fs::remove_file(&part).await;
         return Err(LabError::backend(
             format!(
                 "copying the disk into the golden image failed: {}",
@@ -1006,6 +1103,7 @@ pub async fn save_golden(src: &Path, dest: &Path) -> LabResult<(u64, String)> {
     tokio::fs::rename(&part, dest).await.map_err(|e| {
         LabError::backend(format!("can't move the golden image into place: {e}"), None)
     })?;
+    part_guard.disarm();
     make_read_only(dest).await?;
     super::download::hash_file(None, dest, "the golden image").await
 }
@@ -1281,5 +1379,263 @@ mod tests {
                 idx + 1
             );
         }
+    }
+
+    #[test]
+    fn win_setup_ps1_enforces_strict_step_errors_and_exit_code_checks() {
+        let script = seed::WIN_SETUP_PS1;
+        let step_fn_start = script
+            .find("function Step($name, [scriptblock]$body)")
+            .expect("Step function");
+        let step_fn_end = script[step_fn_start..]
+            .find("function Find-Root")
+            .expect("Find-Root after Step");
+        let step_fn = &script[step_fn_start..step_fn_start + step_fn_end];
+        assert!(
+            step_fn.contains("$ErrorActionPreference = 'Stop'"),
+            "Step must enforce ErrorActionPreference = 'Stop':\n{step_fn}"
+        );
+        assert!(
+            step_fn.contains("finally"),
+            "Step should restore ErrorActionPreference in finally:\n{step_fn}"
+        );
+
+        // Both msiexec invocations check exit codes against @(0, 3010).
+        let msi_checks = script.matches("$p.ExitCode -notin @(0, 3010)").count();
+        assert_eq!(
+            msi_checks, 2,
+            "expected exit-code check @(0, 3010) on both virtio-win and qemu-ga msiexec calls"
+        );
+
+        // $virtio is validated before Join-Path in all virtio steps.
+        assert!(
+            script.matches("if (-not $virtio) { throw").count() >= 3,
+            "all virtio steps must validate $virtio before Join-Path"
+        );
+
+        // certutil.exe and tzutil.exe check $LASTEXITCODE.
+        assert!(script.contains("certutil.exe failed with exit code $LASTEXITCODE"));
+        assert!(script.contains("tzutil.exe failed with exit code $LASTEXITCODE"));
+    }
+
+    #[tokio::test]
+    async fn multinode_build_selects_admitted_online_node_and_marks_failed_on_disconnect() {
+        use std::sync::atomic::Ordering;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().to_owned();
+        let mut lib =
+            crate::images::ImageLibrary::new(crate::catalog::Catalog::embedded().clone(), &data);
+        lib.timeouts.poll = Duration::from_millis(10);
+        let data_for_cfg = data.clone();
+        let app = crate::test_support::test_app_custom(Arc::new(lib), move |c| {
+            c.data_dir = data_for_cfg;
+        })
+        .await;
+        let fs = Arc::new(crate::storage::fs::FakeFs::default());
+        fs.mount("/", 1, "/dev/test", "8:1", 2 << 40, 1 << 40);
+        fs.dir(&data.to_string_lossy());
+        app.state.storage.replace_fs(fs);
+
+        // Replace default node with two Libvirt nodes: node-a (offline) and node-b (online).
+        app.state.nodes.remove(crate::db::LOCAL_NODE_ID);
+        let fake_a = Arc::new(crate::fake::FakeProvider::new());
+        let handle_a = Arc::new(crate::providers::NodeHandle::local(
+            "node-a",
+            "Node A",
+            fake_a.clone(),
+            512,
+        ));
+        if let crate::providers::NodeTransport::Local { online, .. } = &handle_a.transport {
+            online.store(false, Ordering::SeqCst);
+        }
+        let fake_b = Arc::new(crate::fake::FakeProvider::new());
+        let handle_b = Arc::new(crate::providers::NodeHandle::local(
+            "node-b",
+            "Node B",
+            fake_b.clone(),
+            512,
+        ));
+        app.state.nodes.register(handle_a);
+        app.state.nodes.register(handle_b.clone());
+
+        let (owner, _) = crate::db::upsert_user(&app.state.db, "multi@test.local", "Multi")
+            .await
+            .unwrap();
+        let entry = crate::catalog::Catalog::embedded()
+            .os_entry("win11-24h2")
+            .unwrap()
+            .clone();
+
+        // 1. Admitted online node (node-b) is selected even though node-a sorts first and is offline.
+        let resolved = resolve_build_node(&app.state, "node-b").unwrap();
+        assert_eq!(resolved.id, "node-b");
+
+        // Run a Windows build targeting node-b whose provider.create fails immediately; confirm
+        // node-b (not node-a) received the call and the golden row transitions to Failed.
+        if seed::xorriso_available() {
+            let iso_path = data.join("images").join("iso").join("win11.iso");
+            let virtio_path = data.join("images").join("iso").join("virtio.iso");
+            std::fs::create_dir_all(iso_path.parent().unwrap()).unwrap();
+            std::fs::write(&iso_path, b"iso").unwrap();
+            std::fs::write(&virtio_path, b"virtio").unwrap();
+
+            let mk_iso = |catalog_id: &str, path: &Path| ImageRecord {
+                image: lab_core::Image {
+                    id: Uuid::new_v4(),
+                    catalog_id: catalog_id.to_owned(),
+                    kind: lab_core::ImageKind::Iso,
+                    name: catalog_id.to_owned(),
+                    path: path.to_string_lossy().into_owned(),
+                    state: ImageState::Ready,
+                    size_bytes: Some(4),
+                    sha256: None,
+                    managed: true,
+                    used_by: 0,
+                    used_by_names: vec![],
+                    job_id: None,
+                    error: None,
+                    created_at: crate::db::now(),
+                    custom: None,
+                    baked_packs: vec![],
+                },
+                source_url: None,
+                built_from: None,
+            };
+            let iso = mk_iso("win11-24h2", &iso_path);
+            let virtio = mk_iso("virtio-win", &virtio_path);
+            store::insert_image(&app.state.db, &iso).await.unwrap();
+            store::insert_image(&app.state.db, &virtio).await.unwrap();
+
+            *fake_b.fail_next.lock().unwrap() = Some("stop after create on node-b".into());
+            let job = app
+                .state
+                .images
+                .library()
+                .unwrap()
+                .start_build(&app.state, owner.id, "win11-24h2", false)
+                .await
+                .unwrap();
+
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let j = crate::db::get_job(&app.state.db, job.id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if matches!(j.state, lab_core::JobState::Failed) {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "build job timed out: {j:?}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(
+                fake_a.calls().is_empty(),
+                "offline node-a must never be touched: {:?}",
+                fake_a.calls()
+            );
+            assert!(
+                fake_b.calls().iter().any(|c| c.starts_with("create:")),
+                "admitted node-b must receive the build create call: {:?}",
+                fake_b.calls()
+            );
+        }
+
+        // 2. If the admitted node disconnects before build_task starts, the pending golden row
+        //    must be marked ImageState::Failed (never stranded as Pending).
+        if let crate::providers::NodeTransport::Local { online, .. } = &handle_b.transport {
+            online.store(false, Ordering::SeqCst);
+        }
+        let golden_id = Uuid::new_v4();
+        let pending = ImageRecord {
+            image: lab_core::Image {
+                id: golden_id,
+                catalog_id: "win11-24h2".to_owned(),
+                kind: lab_core::ImageKind::Golden,
+                name: "Windows 11 base image".to_owned(),
+                path: String::new(),
+                state: ImageState::Pending,
+                size_bytes: None,
+                sha256: None,
+                managed: true,
+                used_by: 0,
+                used_by_names: vec![],
+                job_id: None,
+                error: None,
+                created_at: crate::db::now(),
+                custom: None,
+                baked_packs: vec![],
+            },
+            source_url: None,
+            built_from: None,
+        };
+        store::insert_image(&app.state.db, &pending).await.unwrap();
+
+        let dummy_rec = pending.clone();
+        let build = WindowsBuild {
+            entry,
+            iso: dummy_rec.clone(),
+            virtio: dummy_rec,
+            golden_id,
+            node_id: "node-b".to_owned(),
+            keep_vm_on_failure: false,
+            timeouts: BuildTimeouts::default(),
+            vm_prefix: GOLDEN_PREFIX.to_owned(),
+        };
+        let st_for_job = app.state.clone();
+        let job = app
+            .state
+            .jobs
+            .submit_with_steps(
+                lab_core::JobKind::BuildGolden,
+                None,
+                owner.id,
+                "disconnect test",
+                build_steps_plan(),
+                move |ctx| run_windows_build(st_for_job, ctx, build),
+            )
+            .await
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let final_job = loop {
+            let j = crate::db::get_job(&app.state.db, job.id)
+                .await
+                .unwrap()
+                .unwrap();
+            if matches!(
+                j.state,
+                lab_core::JobState::Succeeded
+                    | lab_core::JobState::Failed
+                    | lab_core::JobState::Cancelled
+            ) {
+                break j;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "disconnect test timed out: {j:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(final_job.state, lab_core::JobState::Failed);
+
+        let updated = store::get_image(&app.state.db, golden_id)
+            .await
+            .unwrap()
+            .expect("golden row exists");
+        assert_eq!(
+            updated.image.state,
+            ImageState::Failed,
+            "disconnected build node must mark golden Failed instead of leaking Pending"
+        );
+        assert!(
+            updated
+                .image
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("node-b")),
+            "error should name disconnected admitted node: {:?}",
+            updated.image.error
+        );
     }
 }

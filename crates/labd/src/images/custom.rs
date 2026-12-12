@@ -209,14 +209,14 @@ pub async fn start(
         .export_size(&m.backend_ref)
         .await?;
     let memory = if was_running {
-        m.resources.memory_mib << 20
+        m.resources.memory_mib.saturating_mul(1 << 20)
     } else {
         0
     };
     if st.artifacts.backend() == crate::config::ArtifactBackend::LocalFs {
         st.storage.require_space(
             StorageKind::Data,
-            image_bytes + memory,
+            image_bytes.saturating_add(memory),
             &format!("Making the base image \"{name}\""),
         )?;
     }
@@ -331,11 +331,37 @@ struct Progress {
 }
 
 async fn run(st: AppState, ctx: JobCtx, p: Plan) -> LabResult<()> {
-    let node = node_for_machine(&st, &p.m).await?;
+    let node = match node_for_machine(&st, &p.m).await {
+        Ok(node) => node,
+        Err(e) => {
+            let _ = ctx.log(format!("FAILED: {e}")).await;
+            let _ = store::set_image_result(
+                &st.db,
+                p.image_id,
+                ImageState::Failed,
+                None,
+                None,
+                Some(&e.to_string()),
+            )
+            .await;
+            return Err(e);
+        }
+    };
     let provider = node.provider();
     let mut prog = Progress::default();
     let started = Instant::now();
-    let result = make(&st, &ctx, &node, &provider, &p, &mut prog).await;
+    let token = ctx.cancellation().clone();
+    let make_result = tokio::select! {
+        r = make_disk(&st, &ctx, &node, &provider, &p, &mut prog) => r,
+        () = token.cancelled() => Err(cancelled()),
+    };
+    let result = match make_result {
+        Ok((size, sha)) => match check_cancelled(&token) {
+            Ok(()) => finish_make(&st, &ctx, &provider, &p, &mut prog, size, &sha).await,
+            Err(e) => Err(e),
+        },
+        Err(e) => Err(e),
+    };
     match result {
         Ok(()) => {
             ctx.log(format!(
@@ -412,14 +438,14 @@ async fn remove_image_file(dest: &Path) {
     let _ = tokio::fs::remove_file(dest).await;
 }
 
-async fn make(
+async fn make_disk(
     st: &AppState,
     ctx: &JobCtx,
     node: &Arc<crate::providers::NodeHandle>,
     provider: &Arc<dyn Provider>,
     p: &Plan,
     prog: &mut Progress,
-) -> LabResult<()> {
+) -> LabResult<(u64, String)> {
     let vm = p.m.backend_ref.as_str();
     let token = ctx.cancellation().clone();
     let check = || check_cancelled(&token);
@@ -533,7 +559,18 @@ async fn make(
     ))
     .await?;
     check()?;
+    Ok((size, sha))
+}
 
+async fn finish_make(
+    st: &AppState,
+    ctx: &JobCtx,
+    provider: &Arc<dyn Provider>,
+    p: &Plan,
+    prog: &mut Progress,
+    size: u64,
+    sha: &str,
+) -> LabResult<()> {
     // 5. The machine back as it was.
     ctx.step(5, None).await?;
     put_back(st, ctx, provider, p).await?;
@@ -543,7 +580,7 @@ async fn make(
         p.image_id,
         ImageState::Ready,
         Some(size),
-        Some(&sha),
+        Some(sha),
         None,
     )
     .await?;
@@ -988,32 +1025,39 @@ echo generalized
 pub fn sysprep_script() -> String {
     format!(
         r#"{SYSPREP_MARKER}
-$ErrorActionPreference = 'SilentlyContinue'
+$ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-Stop-Process -Name sysprep -Force
+Stop-Process -Name sysprep -Force -ErrorAction SilentlyContinue
 foreach ($k in 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending',
                'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired') {{
-    if (Test-Path $k) {{ 'Windows has updates waiting for a restart'; exit 4 }}
+    if (Test-Path $k -ErrorAction SilentlyContinue) {{ 'Windows has updates waiting for a restart'; exit 4 }}
 }}
 # The clone first-boot files (see labd's golden build): sysprep's answer file, the script it
 # runs early in each clone's first boot, and the script that grows C: at the end of setup.
-New-Item -ItemType Directory -Force -Path 'C:\Windows\Setup\Scripts' | Out-Null
-[IO.File]::WriteAllBytes('C:\Windows\System32\Sysprep\testlab-generalize.xml', [Convert]::FromBase64String('{generalize}'))
-[IO.File]::WriteAllBytes('C:\Windows\Setup\Scripts\testlab-specialize.ps1', [Convert]::FromBase64String('{bootstrap}'))
-[IO.File]::WriteAllBytes('C:\Windows\Setup\Scripts\testlab-grow-c.ps1', [Convert]::FromBase64String('{grow}'))
-$grow = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\Windows\Setup\Scripts\testlab-grow-c.ps1 > C:\Windows\Temp\testlab-clone.log 2>&1'
-Set-Content -Path 'C:\Windows\Setup\Scripts\SetupComplete.cmd' -Value $grow -Encoding Ascii
+try {{
+    New-Item -ItemType Directory -Force -Path 'C:\Windows\Setup\Scripts' -ErrorAction Stop | Out-Null
+    [IO.File]::WriteAllBytes('C:\Windows\System32\Sysprep\testlab-generalize.xml', [Convert]::FromBase64String('{generalize}'))
+    [IO.File]::WriteAllBytes('C:\Windows\Setup\Scripts\testlab-specialize.ps1', [Convert]::FromBase64String('{bootstrap}'))
+    [IO.File]::WriteAllBytes('C:\Windows\Setup\Scripts\testlab-grow-c.ps1', [Convert]::FromBase64String('{grow}'))
+    $grow = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\Windows\Setup\Scripts\testlab-grow-c.ps1 > C:\Windows\Temp\testlab-clone.log 2>&1'
+    Set-Content -Path 'C:\Windows\Setup\Scripts\SetupComplete.cmd' -Value $grow -Encoding Ascii -ErrorAction Stop
+}} catch {{
+    Write-Output "failed writing clone first-boot files: $($_.Exception.Message)"
+    exit 5
+}}
 # Leftovers of this machine's own first boot.
-Remove-Item -Force -Path 'C:\Windows\Panther\unattend.xml', 'C:\Windows\Panther\autounattend.xml', 'C:\Windows\Panther\Unattend\*', 'C:\Windows\System32\Sysprep\unattend.xml'
-Remove-ItemProperty -Path 'HKLM:\SYSTEM\Setup' -Name UnattendFile
-Remove-Item -Force -Path 'C:\Windows\System32\Sysprep\Panther\setupact.log', 'C:\Windows\System32\Sysprep\Panther\setuperr.log'
+Remove-Item -Force -ErrorAction SilentlyContinue -Path 'C:\Windows\Panther\unattend.xml', 'C:\Windows\Panther\autounattend.xml', 'C:\Windows\Panther\Unattend\*', 'C:\Windows\System32\Sysprep\unattend.xml'
+Remove-ItemProperty -ErrorAction SilentlyContinue -Path 'HKLM:\SYSTEM\Setup' -Name UnattendFile
+Remove-Item -Force -ErrorAction SilentlyContinue -Path 'C:\Windows\System32\Sysprep\Panther\setupact.log', 'C:\Windows\System32\Sysprep\Panther\setuperr.log'
 # Sign everyone out: a Store app can't be removed for a signed-in user (it stays "pending
 # removal" and sysprep still refuses it). The safety snapshot brings the session back.
-foreach ($line in @(query session 2>$null)) {{
-    if ($line -match '\s(\d+)\s+(Active|Disc)') {{
-        if ([int]$Matches[1] -gt 0) {{ logoff $Matches[1]; "Signed out session $($Matches[1]) (Store apps can't be removed while it's signed in)" }}
+try {{
+    foreach ($line in @(query session 2>$null)) {{
+        if ($line -match '\s(\d+)\s+(Active|Disc)') {{
+            if ([int]$Matches[1] -gt 0) {{ logoff $Matches[1] 2>$null; "Signed out session $($Matches[1]) (Store apps can't be removed while it's signed in)" }}
+        }}
     }}
-}}
+}} catch {{}}
 Start-Sleep -Seconds 10
 # Store apps installed or updated for one user but not provisioned for all make sysprep fail.
 # Get-AppxProvisionedPackage names bundles (..._neutral_~_..., with a bundle version such as
@@ -1022,9 +1066,11 @@ Start-Sleep -Seconds 10
 # AppxProvisioning.xml lists the provisioned packages' own full names.
 $prov = @{{}}
 $x = "$env:ProgramData\Microsoft\Windows\AppxProvisioning.xml"
-if (Test-Path $x) {{ foreach ($p in ([xml](Get-Content -Raw $x)).AppxProvisionList.Provisioned.Package) {{ $prov[$p.FullName] = 1 }} }}
-Get-AppxProvisionedPackage -Online | ForEach-Object {{ $prov["$($_.DisplayName)_$($_.Version)"] = 1 }}
-Get-AppxPackage -AllUsers | Where-Object {{
+try {{
+    if (Test-Path $x -ErrorAction SilentlyContinue) {{ foreach ($p in ([xml](Get-Content -Raw $x)).AppxProvisionList.Provisioned.Package) {{ $prov[$p.FullName] = 1 }} }}
+}} catch {{}}
+Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue | ForEach-Object {{ $prov["$($_.DisplayName)_$($_.Version)"] = 1 }}
+Get-AppxPackage -AllUsers -ErrorAction SilentlyContinue | Where-Object {{
     -not $_.NonRemovable -and -not $_.IsFramework -and $_.SignatureKind -eq 'Store' -and
     -not $prov.ContainsKey($_.PackageFullName) -and -not $prov.ContainsKey("$($_.Name)_$($_.Version)")
 }} | ForEach-Object {{
@@ -1035,7 +1081,12 @@ Get-AppxPackage -AllUsers | Where-Object {{
         "Couldn't remove Store app $($_.Name): $($_.Exception.Message)"
     }}
 }}
-Start-Process -FilePath 'C:\Windows\System32\Sysprep\sysprep.exe' -ArgumentList '/generalize', '/oobe', '/shutdown', '/quiet', '/mode:vm', '/unattend:C:\Windows\System32\Sysprep\testlab-generalize.xml'
+try {{
+    Start-Process -FilePath 'C:\Windows\System32\Sysprep\sysprep.exe' -ArgumentList '/generalize', '/oobe', '/shutdown', '/quiet', '/mode:vm', '/unattend:C:\Windows\System32\Sysprep\testlab-generalize.xml' -ErrorAction Stop
+}} catch {{
+    Write-Output "failed to start sysprep.exe: $($_.Exception.Message)"
+    exit 5
+}}
 'sysprep started'
 "#,
         generalize = b64(seed::WIN_GENERALIZE_UNATTEND),
@@ -1102,6 +1153,14 @@ mod tests {
             golden::encoded(&s).len() < 30_000,
             "{}",
             golden::encoded(&s).len()
+        );
+        assert!(
+            s.contains("$ErrorActionPreference = 'Stop'"),
+            "sysprep_script must enforce ErrorActionPreference = 'Stop'"
+        );
+        assert!(
+            s.contains("-ErrorAction Stop") && s.contains("exit 5"),
+            "sysprep_script must fail loudly (exit 5) on file-write or Start-Process errors"
         );
     }
 
@@ -1258,5 +1317,281 @@ mod tests {
         let expected_sha = hex::encode(Sha256::digest(&bytes));
         assert_eq!(saved.image.size_bytes, Some(bytes.len() as u64));
         assert_eq!(saved.image.sha256.as_deref(), Some(expected_sha.as_str()));
+    }
+
+    #[tokio::test]
+    async fn custom_run_marks_image_failed_when_node_missing() {
+        let app = crate::test_support::test_app().await;
+        // Remove all compute nodes so `node_for_machine` fails at the start of `custom::run`.
+        app.state.nodes.remove(db::LOCAL_NODE_ID);
+        let (owner, _) = db::upsert_user(&app.state.db, "cust-fail@test.local", "CustFail")
+            .await
+            .unwrap();
+        let now = db::now();
+        let machine = Machine {
+            id: Uuid::new_v4(),
+            name: "offline-box".to_owned(),
+            owner_id: owner.id,
+            owner_login: owner.login.clone(),
+            os: OsFamily::Windows,
+            os_variant: "win11-24h2".to_owned(),
+            provider: lab_core::ProviderKind::Libvirt,
+            node_id: "node-gone".to_owned(),
+            node_name: "Gone".to_owned(),
+            backend_ref: "tl-gone".to_owned(),
+            state: MachineState::Running,
+            resources: lab_core::Resources {
+                vcpus: 2,
+                memory_mib: 4096,
+                disk_gib: 64,
+            },
+            packs: Vec::new(),
+            ip_address: None,
+            notes: String::new(),
+            shared: false,
+            imported: false,
+            created_at: now,
+            expires_at: None,
+            keep_running: false,
+            last_activity_at: None,
+            idle_stop_at: None,
+            idle_stopped_hours: None,
+            state_changed_at: now,
+            disk_used_gib: None,
+            archive: None,
+            network_condition: lab_core::NetworkCondition::default(),
+            network_error: None,
+            stats: None,
+            active_consoles: vec![],
+            forked_from_machine_id: None,
+            forked_from_machine_name: None,
+            forked_from_snapshot: None,
+        };
+        db::insert_machine(&app.state.db, &machine).await.unwrap();
+
+        let image_id = Uuid::new_v4();
+        let pending = ImageRecord {
+            image: Image {
+                id: image_id,
+                catalog_id: "win11-24h2".to_owned(),
+                kind: ImageKind::Golden,
+                name: "Pending Custom".to_owned(),
+                path: String::new(),
+                state: ImageState::Pending,
+                size_bytes: None,
+                sha256: None,
+                managed: true,
+                used_by: 0,
+                used_by_names: vec![],
+                job_id: None,
+                error: None,
+                created_at: now,
+                custom: None,
+                baked_packs: vec![],
+            },
+            source_url: None,
+            built_from: None,
+        };
+        store::insert_image(&app.state.db, &pending).await.unwrap();
+
+        let plan = Plan {
+            image_id,
+            name: "Pending Custom".to_owned(),
+            m: machine.clone(),
+            was_running: true,
+            by: owner.clone(),
+            dest: app.state.config.data_dir.join("images/golden/custom.qcow2"),
+            timeouts: golden::BuildTimeouts::default(),
+            ready_timeout: Duration::from_secs(10),
+        };
+        let st2 = app.state.clone();
+        let job = app
+            .state
+            .jobs
+            .submit_with_steps(
+                JobKind::MakeImage,
+                Some(machine.id),
+                owner.id,
+                "offline node test",
+                make_steps_for(OsFamily::Windows),
+                move |ctx| run(st2, ctx, plan),
+            )
+            .await
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let final_job = loop {
+            let j = db::get_job(&app.state.db, job.id).await.unwrap().unwrap();
+            if matches!(
+                j.state,
+                lab_core::JobState::Succeeded
+                    | lab_core::JobState::Failed
+                    | lab_core::JobState::Cancelled
+            ) {
+                break j;
+            }
+            assert!(Instant::now() < deadline, "job timed out: {j:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(final_job.state, lab_core::JobState::Failed);
+
+        let img = store::get_image(&app.state.db, image_id)
+            .await
+            .unwrap()
+            .expect("image row exists");
+        assert_eq!(
+            img.image.state,
+            ImageState::Failed,
+            "node_for_machine failure must mark custom image Failed instead of leaking Pending"
+        );
+    }
+
+    #[tokio::test]
+    async fn custom_run_aborts_promptly_when_cancelled_during_make() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().to_owned();
+        let mut lib =
+            crate::images::ImageLibrary::new(crate::catalog::Catalog::embedded().clone(), &data);
+        // Set a very long poll interval so without `tokio::select!` on `token.cancelled()`,
+        // cancellation would block for 60 seconds inside wait_windows_ready.
+        lib.timeouts.poll = Duration::from_secs(60);
+        let data_for_cfg = data.clone();
+        let app = crate::test_support::test_app_custom(Arc::new(lib), move |c| {
+            c.data_dir = data_for_cfg;
+        })
+        .await;
+        let fs = Arc::new(crate::storage::fs::FakeFs::default());
+        fs.mount("/", 1, "/dev/test", "8:1", 2 << 40, 1 << 40);
+        fs.dir(&data.to_string_lossy());
+        app.state.storage.replace_fs(fs);
+
+        let (owner, _) = db::upsert_user(&app.state.db, "cancel@test.local", "Cancel")
+            .await
+            .unwrap();
+        let backend_ref = "tl-cancel-custom";
+        app.provider
+            .create(&lab_core::CreateSpec {
+                backend_name: backend_ref.to_owned(),
+                os: OsFamily::Windows,
+                os_variant: "win11-24h2".to_owned(),
+                resources: lab_core::Resources {
+                    vcpus: 2,
+                    memory_mib: 4096,
+                    disk_gib: 64,
+                },
+                base_image: None,
+                install_media: vec![],
+                network: "default".to_owned(),
+            })
+            .await
+            .unwrap();
+        app.provider.start(backend_ref).await.unwrap();
+        // Keep guest setup reporting "not complete" so wait_windows_ready sleeps on `poll`.
+        *app.provider.exec_handler.lock().unwrap() = Some(Arc::new(|_, _| {
+            Some(lab_core::ExecOutput {
+                exit_code: 0,
+                stdout: "    ImageState    REG_SZ    IMAGE_STATE_UNDEPLOYABLE".to_owned(),
+                stderr: String::new(),
+            })
+        }));
+
+        let now = db::now();
+        let machine = Machine {
+            id: Uuid::new_v4(),
+            name: "cancel-src".to_owned(),
+            owner_id: owner.id,
+            owner_login: owner.login.clone(),
+            os: OsFamily::Windows,
+            os_variant: "win11-24h2".to_owned(),
+            provider: lab_core::ProviderKind::Libvirt,
+            node_id: db::LOCAL_NODE_ID.to_owned(),
+            node_name: "Local host".to_owned(),
+            backend_ref: backend_ref.to_owned(),
+            state: MachineState::Running,
+            resources: lab_core::Resources {
+                vcpus: 2,
+                memory_mib: 4096,
+                disk_gib: 64,
+            },
+            packs: Vec::new(),
+            ip_address: None,
+            notes: String::new(),
+            shared: false,
+            imported: false,
+            created_at: now,
+            expires_at: None,
+            keep_running: false,
+            last_activity_at: None,
+            idle_stop_at: None,
+            idle_stopped_hours: None,
+            state_changed_at: now,
+            disk_used_gib: None,
+            archive: None,
+            network_condition: lab_core::NetworkCondition::default(),
+            network_error: None,
+            stats: None,
+            active_consoles: vec![],
+            forked_from_machine_id: None,
+            forked_from_machine_name: None,
+            forked_from_snapshot: None,
+        };
+        db::insert_machine(&app.state.db, &machine).await.unwrap();
+
+        let (img, job) = start(
+            &app.state,
+            &owner,
+            machine,
+            &MakeImageRequest {
+                name: "Cancelled Custom".to_owned(),
+                description: "verifies prompt cancellation".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+
+        // Wait until safety snapshot has been taken and job is waiting in step 2.
+        let step_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let j = db::get_job(&app.state.db, job.id).await.unwrap().unwrap();
+            if j.step_index.unwrap_or(0) >= 2 {
+                break;
+            }
+            assert!(
+                Instant::now() < step_deadline,
+                "job did not reach step 2: {j:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let cancelled_at = Instant::now();
+        assert!(app.state.jobs.cancel(job.id));
+
+        let cancel_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let j = db::get_job(&app.state.db, job.id).await.unwrap().unwrap();
+            if matches!(
+                j.state,
+                lab_core::JobState::Cancelled | lab_core::JobState::Failed
+            ) {
+                break;
+            }
+            assert!(
+                Instant::now() < cancel_deadline,
+                "cancellation did not abort promptly: {j:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            cancelled_at.elapsed() < Duration::from_secs(5),
+            "cancel must abort immediately instead of waiting out 60s poll"
+        );
+        // After clean revert on cancel, pending custom image row is deleted.
+        assert!(
+            store::get_image(&app.state.db, img.id)
+                .await
+                .unwrap()
+                .is_none(),
+            "cancelled custom image should be cleaned up after revert"
+        );
     }
 }

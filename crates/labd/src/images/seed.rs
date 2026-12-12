@@ -207,66 +207,178 @@ pub fn cloud_init_meta_data(instance_id: Uuid, hostname: &str) -> String {
     )
 }
 
+/// Synchronous RAII guard that deletes a temporary directory on error or future cancellation.
+struct DirCleanupGuard(Option<PathBuf>);
+
+impl DirCleanupGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for DirCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_dir_all(p);
+        }
+    }
+}
+
+/// Synchronous RAII guard that deletes a temporary file on error or future cancellation.
+struct FileCleanupGuard(Option<PathBuf>);
+
+impl FileCleanupGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for FileCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+async fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    let mut builder = tokio::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        builder.mode(0o700);
+    }
+    builder.create(path).await
+}
+
+async fn create_private_dirs(path: &Path) -> std::io::Result<()> {
+    let mut builder = tokio::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        builder.mode(0o700);
+    }
+    builder.create(path).await
+}
+
+async fn write_private_file(path: &Path, body: &str) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt as _;
+
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path).await?;
+    f.write_all(body.as_bytes()).await?;
+    f.flush().await
+}
+
+fn unique_part_path(parent: &Path, target: &Path, nonce: &str) -> PathBuf {
+    let mut name = target
+        .file_name()
+        .map_or_else(|| std::ffi::OsString::from("seed.iso"), ToOwned::to_owned);
+    name.push(format!(".{nonce}.part"));
+    parent.join(name)
+}
+
 /// Write `files` (relative path, contents) into a fresh ISO at `iso` with volume `label`.
-/// Builds in a temporary directory next to `iso`, then renames into place.
+/// Builds in a private (`0700`) temporary directory next to `iso` and writes to a unique
+/// `.part` sibling, cleaning both up synchronously if the call errors or is cancelled.
 pub async fn write_iso(iso: &Path, label: &str, files: &[(&str, String)]) -> LabResult<()> {
+    write_iso_with_program("xorriso", iso, label, files, None).await
+}
+
+#[cfg(test)]
+type OnStagedHook = Box<dyn FnOnce(&Path, &Path) + Send>;
+
+async fn write_iso_with_program(
+    program: &str,
+    iso: &Path,
+    label: &str,
+    files: &[(&str, String)],
+    #[cfg(test)] on_staged: Option<OnStagedHook>,
+    #[cfg(not(test))] _on_staged: Option<()>,
+) -> LabResult<()> {
     let parent = iso
         .parent()
         .ok_or_else(|| LabError::backend("seed path has no parent directory", None))?;
     tokio::fs::create_dir_all(parent)
         .await
         .map_err(|e| LabError::backend(format!("can't create {}: {e}", parent.display()), None))?;
-    let stage = parent.join(format!(
-        ".stage-{}",
-        &Uuid::new_v4().simple().to_string()[..8]
-    ));
-    let result = async {
-        for (rel, body) in files {
-            let p = stage.join(rel);
-            if let Some(d) = p.parent() {
-                tokio::fs::create_dir_all(d).await.map_err(|e| io_err(&e))?;
-            }
-            tokio::fs::write(&p, body).await.map_err(|e| io_err(&e))?;
+    let nonce = Uuid::new_v4().simple().to_string();
+    let short = &nonce[..12];
+    let stage = parent.join(format!(".stage-{short}"));
+    let tmp = unique_part_path(parent, iso, short);
+
+    // Declared before child spawn so on drop/cancel the child is killed first,
+    // then `tmp_guard` removes `.part` and `stage_guard` removes `.stage-*`.
+    let mut stage_guard = DirCleanupGuard::new(stage.clone());
+    let mut tmp_guard = FileCleanupGuard::new(tmp.clone());
+
+    create_private_dir(&stage).await.map_err(|e| io_err(&e))?;
+    for (rel, body) in files {
+        let p = stage.join(rel);
+        if let Some(d) = p.parent()
+            && d != stage
+        {
+            create_private_dirs(d).await.map_err(|e| io_err(&e))?;
         }
-        let tmp: PathBuf = iso.with_extension("iso.part");
-        let out = tokio::process::Command::new("xorriso")
-            .args([
-                "-as",
-                "mkisofs",
-                "-quiet",
-                "-J",
-                "-joliet-long",
-                "-r",
-                "-V",
-                label,
-                "-o",
-            ])
-            .arg(&tmp)
-            .arg(&stage)
-            .output()
-            .await
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    LabError::backend("xorriso is not installed on the host", Some(XORRISO_HINT))
-                } else {
-                    LabError::backend(format!("could not run xorriso: {e}"), Some(XORRISO_HINT))
-                }
-            })?;
-        if !out.status.success() {
-            let _ = tokio::fs::remove_file(&tmp).await;
-            return Err(LabError::backend(
-                format!(
-                    "xorriso failed to write the seed disc: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                ),
-                Some("Check free disk space in Testlab's data folder."),
-            ));
-        }
-        tokio::fs::rename(&tmp, iso).await.map_err(|e| io_err(&e))
+        write_private_file(&p, body).await.map_err(|e| io_err(&e))?;
     }
-    .await;
-    let _ = tokio::fs::remove_dir_all(&stage).await;
-    result
+
+    #[cfg(test)]
+    if let Some(hook) = on_staged {
+        hook(&stage, &tmp);
+    }
+
+    let out = tokio::process::Command::new(program)
+        .kill_on_drop(true)
+        .args([
+            "-as",
+            "mkisofs",
+            "-quiet",
+            "-J",
+            "-joliet-long",
+            "-r",
+            "-V",
+            label,
+            "-o",
+        ])
+        .arg(&tmp)
+        .arg(&stage)
+        .output()
+        .await
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                LabError::backend("xorriso is not installed on the host", Some(XORRISO_HINT))
+            } else {
+                LabError::backend(format!("could not run xorriso: {e}"), Some(XORRISO_HINT))
+            }
+        })?;
+    if !out.status.success() {
+        return Err(LabError::backend(
+            format!(
+                "xorriso failed to write the seed disc: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+            Some("Check free disk space in Testlab's data folder."),
+        ));
+    }
+    tokio::fs::rename(&tmp, iso).await.map_err(|e| io_err(&e))?;
+    tmp_guard.disarm();
+    if tokio::fs::remove_dir_all(&stage).await.is_ok() {
+        stage_guard.disarm();
+    }
+    Ok(())
 }
 
 fn io_err(e: &std::io::Error) -> LabError {
@@ -601,6 +713,122 @@ mod tests {
             std::fs::read_dir(dir.path()).unwrap().count(),
             1,
             "no leftovers"
+        );
+    }
+
+    #[tokio::test]
+    async fn write_iso_cancellation_and_errors_leave_zero_leftovers_and_use_private_stage() {
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let iso = dir.path().join("seed.iso");
+
+        // Create a tiny helper script that touches the `-o` .part path and waits until killed
+        // when the future is dropped (`kill_on_drop(true)`).
+        let helper_dir = tempfile::tempdir().unwrap();
+        let helper = helper_dir.path().join("fake-xorriso.sh");
+        let (tx, rx) = tokio::sync::oneshot::channel::<(PathBuf, PathBuf)>();
+
+        // 1. Cancellation mid-flight: stage dir (0o700) + secret file (0o600) + .part exist,
+        //    then the future is dropped while the child is still running.
+        let script = "#!/bin/sh\n\
+            out=\"\"\n\
+            while [ $# -gt 0 ]; do\n\
+                if [ \"$1\" = \"-o\" ]; then shift; out=\"$1\"; fi\n\
+                shift\n\
+            done\n\
+            : > \"$out\"\n\
+            exec sleep 60\n";
+        std::fs::write(&helper, script).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let iso_for_task = iso.clone();
+        let helper_str = helper.to_string_lossy().into_owned();
+        let files = [("autounattend.xml", "<secret>pw</secret>".into())];
+        let mut fut = Box::pin(write_iso_with_program(
+            &helper_str,
+            &iso_for_task,
+            "TLSEED",
+            &files,
+            Some(Box::new(move |stage: &Path, tmp: &Path| {
+                // Pre-create `.part` so we verify both `.stage-*` and `.part` are cleaned even
+                // if dropped before the child finishes writing.
+                std::fs::write(tmp, b"partial-iso").unwrap();
+                #[cfg(unix)]
+                {
+                    let stage_mode = std::fs::metadata(stage).unwrap().permissions().mode() & 0o777;
+                    assert_eq!(stage_mode, 0o700, "stage dir must be 0o700");
+                    let file_mode = std::fs::metadata(stage.join("autounattend.xml"))
+                        .unwrap()
+                        .permissions()
+                        .mode()
+                        & 0o777;
+                    assert_eq!(file_mode, 0o600, "staged secret file must be 0o600");
+                }
+                let _ = tx.send((stage.to_path_buf(), tmp.to_path_buf()));
+            })),
+        ));
+
+        let (stage_path, tmp_path) = tokio::select! {
+            res = &mut fut => panic!("expected cancellation before helper exited, got {res:?}"),
+            paths = rx => paths.unwrap(),
+        };
+        assert!(stage_path.exists(), "stage should exist before cancel");
+        assert!(tmp_path.exists(), "part file should exist before cancel");
+        assert!(
+            tmp_path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .ends_with(".part"),
+            "tmp should be unique .part sibling: {}",
+            tmp_path.display()
+        );
+
+        // Drop the future: kills child and synchronously removes .stage-* and .part.
+        drop(fut);
+        assert!(
+            !stage_path.exists(),
+            ".stage-* must be removed on cancellation"
+        );
+        assert!(!tmp_path.exists(), ".part must be removed on cancellation");
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            0,
+            "zero leftovers after cancellation"
+        );
+
+        // 2. Non-zero exit from xorriso also removes .stage-* and .part cleanly.
+        let fail_helper = helper_dir.path().join("fail-xorriso.sh");
+        let fail_script = "#!/bin/sh\n\
+            out=\"\"\n\
+            while [ $# -gt 0 ]; do\n\
+                if [ \"$1\" = \"-o\" ]; then shift; out=\"$1\"; fi\n\
+                shift\n\
+            done\n\
+            echo partial > \"$out\"\n\
+            echo boom >&2\n\
+            exit 1\n";
+        std::fs::write(&fail_helper, fail_script).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&fail_helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let err = write_iso_with_program(
+            &fail_helper.to_string_lossy(),
+            &iso,
+            "TLSEED",
+            &[("autounattend.xml", "<secret/>".into())],
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("boom"), "{err}");
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            0,
+            "zero leftovers after xorriso failure"
         );
     }
 }

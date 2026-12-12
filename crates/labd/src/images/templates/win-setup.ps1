@@ -8,11 +8,20 @@ $log = 'C:\Windows\Temp\testlab-setup.log'
 function Say($m) { Add-Content -Path $log -Value ("{0:u} {1}" -f (Get-Date), $m) }
 function Step($name, [scriptblock]$body) {
     Say "BEGIN $name"
-    try { & $body; Say "OK $name" } catch { Say "FAILED $name : $($_.Exception.Message)" }
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Stop'
+    try {
+        & $body
+        Say "OK $name"
+    } catch {
+        Say "FAILED $name : $($_.Exception.Message)"
+    } finally {
+        $ErrorActionPreference = $prev
+    }
 }
 function Find-Root($rel) {
     foreach ($d in Get-PSDrive -PSProvider FileSystem) {
-        if (Test-Path (Join-Path $d.Root $rel)) { return $d.Root }
+        if (Test-Path (Join-Path $d.Root $rel) -ErrorAction SilentlyContinue) { return $d.Root }
     }
     return $null
 }
@@ -25,19 +34,29 @@ $virtio = Find-Root 'virtio-win-gt-x64.msi'
 Say "virtio-win disc: $virtio"
 
 Step 'trust the virtio driver publisher' {
+    if (-not $virtio) { throw 'virtio-win disc not found' }
     $cat = Get-ChildItem -Path (Join-Path $virtio 'NetKVM\w11\amd64') -Filter *.cat | Select-Object -First 1
+    if (-not $cat) { throw 'no virtio driver catalog (.cat) found on virtio-win disc' }
     $cert = (Get-AuthenticodeSignature $cat.FullName).SignerCertificate
+    if (-not $cert) { throw "no signer certificate found on $($cat.FullName)" }
     $f = 'C:\Windows\Temp\virtio-publisher.cer'
     [IO.File]::WriteAllBytes($f, $cert.Export('Cert'))
-    certutil.exe -f -addstore TrustedPublisher $f | Out-Null
+    & certutil.exe -f -addstore TrustedPublisher $f | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "certutil.exe failed with exit code $LASTEXITCODE" }
 }
 Step 'virtio drivers' {
-    $p = Start-Process msiexec.exe -Wait -PassThru -ArgumentList @('/i', "`"$($virtio)virtio-win-gt-x64.msi`"", '/qn', '/norestart', 'ADDLOCAL=ALL')
+    if (-not $virtio) { throw 'virtio-win disc not found' }
+    $msi = Join-Path $virtio 'virtio-win-gt-x64.msi'
+    $p = Start-Process msiexec.exe -Wait -PassThru -ArgumentList @('/i', "`"$msi`"", '/qn', '/norestart', 'ADDLOCAL=ALL')
     Say "msiexec exit $($p.ExitCode)"
+    if ($p.ExitCode -notin @(0, 3010)) { throw "virtio-win msiexec failed with exit code $($p.ExitCode)" }
 }
 Step 'QEMU guest agent' {
-    $p = Start-Process msiexec.exe -Wait -PassThru -ArgumentList @('/i', "`"$($virtio)guest-agent\qemu-ga-x86_64.msi`"", '/qn', '/norestart')
+    if (-not $virtio) { throw 'virtio-win disc not found' }
+    $msi = Join-Path $virtio 'guest-agent\qemu-ga-x86_64.msi'
+    $p = Start-Process msiexec.exe -Wait -PassThru -ArgumentList @('/i', "`"$msi`"", '/qn', '/norestart')
     Say "msiexec exit $($p.ExitCode)"
+    if ($p.ExitCode -notin @(0, 3010)) { throw "qemu-ga msiexec failed with exit code $($p.ExitCode)" }
     Set-Service -Name QEMU-GA -StartupType Automatic
     Start-Service -Name QEMU-GA
 }
@@ -59,6 +78,7 @@ Step 'no lock screen or Ctrl+Alt+Del prompt' {
 }
 Step 'UTC timezone and hardware clock' {
     & tzutil.exe /s 'UTC'
+    if ($LASTEXITCODE -ne 0) { throw "tzutil.exe failed with exit code $LASTEXITCODE" }
     Ensure-RegKey 'HKLM:\SYSTEM\CurrentControlSet\Control\TimeZoneInformation'
     Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\TimeZoneInformation' -Name RealTimeIsUniversal -Value 1 -Type DWord
 }
@@ -94,8 +114,10 @@ Step 'trailing recovery partition' {
                 Remove-Partition -DiskNumber $rec.DiskNumber -PartitionNumber $rec.PartitionNumber -Confirm:$false -ErrorAction Stop
             } catch {
                 $err = $_
+                $ErrorActionPreference = 'Continue'
                 @("select disk $($rec.DiskNumber)", "select partition $($rec.PartitionNumber)", 'delete partition override', 'exit') | & diskpart.exe *> $null
                 $rc = $LASTEXITCODE
+                $ErrorActionPreference = 'Stop'
                 if ($rc -ne 0) { throw $err }
                 $global:LASTEXITCODE = 0
             }
@@ -177,6 +199,7 @@ $sshMinutes = 30
 Step 'OpenSSH Server' {
     if (-not (Get-Service sshd -ErrorAction SilentlyContinue)) {
         $job = Start-Job -ScriptBlock {
+            $ErrorActionPreference = 'Stop'
             $cap = Get-WindowsCapability -Online | Where-Object Name -like 'OpenSSH.Server*' | Select-Object -First 1
             if (-not $cap) { throw 'Windows offers no OpenSSH Server capability' }
             if ($cap.State -ne 'Installed') { Add-WindowsCapability -Online -Name $cap.Name | Out-Null }

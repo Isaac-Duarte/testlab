@@ -386,6 +386,136 @@ pub async fn delete_image(db: &Db, id: Uuid) -> LabResult<()> {
     Ok(())
 }
 
+/// Outcome of a transactional checked image deletion.
+pub struct DeletedImage {
+    pub image: Image,
+    /// `true` if another remaining `images` row still references the same local `path`.
+    pub path_still_referenced: bool,
+    /// `true` if another remaining `images` row still references the same R2 object key or
+    /// content-addressed `(kind, sha256)`.
+    pub r2_still_referenced: bool,
+    /// Canonical R2 object key for this image, if computable.
+    pub r2_key: Option<String>,
+}
+
+/// Atomically lock the image row (`FOR UPDATE OF i`), verify it is not `Pending` and has zero
+/// dependent machines or non-failed child images, compute remaining shared-path / shared-R2-key
+/// references, run `pre_delete_check`, and `DELETE FROM images WHERE id = $1` inside a single
+/// PostgreSQL transaction.
+pub async fn delete_image_checked(
+    db: &Db,
+    id: Uuid,
+    pre_delete_check: impl FnOnce(&Image, bool) -> LabResult<()>,
+) -> LabResult<DeletedImage> {
+    let mut tx = db.begin().await.map_err(internal)?;
+
+    let row: Option<ImageRow> = sqlx::query_as(select!("WHERE i.id = $1 FOR UPDATE OF i"))
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(internal)?;
+    let img = row
+        .ok_or_else(|| LabError::not_found("That image"))?
+        .into_record()?
+        .image;
+
+    if img.state == ImageState::Pending {
+        return Err(LabError::conflict(
+            format!("{} is still being downloaded, checked or built", img.name),
+            Some("Cancel its job first (`labctl jobs`), or wait for it to finish."),
+        ));
+    }
+
+    let machines = machines_using_on(&mut *tx, id).await?;
+    if !machines.is_empty() {
+        return Err(LabError::conflict(
+            format!(
+                "{} is the base of {} machine(s): {}",
+                img.name,
+                machines.len(),
+                machines.join(", ")
+            ),
+            Some("Machines are linked clones of their base image. Delete those machines first."),
+        ));
+    }
+
+    let goldens = images_built_from_on(&mut *tx, id).await?;
+    if !goldens.is_empty() {
+        return Err(LabError::conflict(
+            format!(
+                "{} was used to build {} base image(s): {}",
+                img.name,
+                goldens.len(),
+                goldens.join(", ")
+            ),
+            Some("Delete those base images first."),
+        ));
+    }
+
+    let r2_key = if crate::artifacts::is_valid_r2_image_key(&img.path) {
+        Some(img.path.clone())
+    } else {
+        img.sha256.as_deref().and_then(|sha| match img.kind {
+            ImageKind::Golden => crate::artifacts::golden_key(sha).ok(),
+            ImageKind::Iso => crate::artifacts::iso_key(sha).ok(),
+        })
+    };
+
+    let path_still_referenced: bool = if img.path.is_empty() {
+        false
+    } else {
+        sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1 FROM images WHERE id != $1 AND path != '' AND path = $2
+            )",
+        )
+        .bind(id)
+        .bind(&img.path)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(internal)?
+    };
+
+    let r2_still_referenced: bool = if r2_key.is_none() && img.sha256.is_none() {
+        false
+    } else {
+        sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1 FROM images
+                WHERE id != $1
+                  AND (
+                      ($2::text IS NOT NULL AND path = $2)
+                      OR ($3::text IS NOT NULL AND kind = $4 AND LOWER(sha256) = LOWER($3))
+                  )
+            )",
+        )
+        .bind(id)
+        .bind(r2_key.as_deref())
+        .bind(img.sha256.as_deref())
+        .bind(enc(&img.kind)?)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(internal)?
+    };
+
+    pre_delete_check(&img, path_still_referenced)?;
+
+    sqlx::query("DELETE FROM images WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal)?;
+
+    tx.commit().await.map_err(internal)?;
+
+    Ok(DeletedImage {
+        image: img,
+        path_still_referenced,
+        r2_still_referenced,
+        r2_key,
+    })
+}
+
 /// After a restart nothing is downloading or building any more.
 pub async fn fail_interrupted_images(db: &Db) -> LabResult<u64> {
     let res = sqlx::query(
@@ -399,20 +529,29 @@ pub async fn fail_interrupted_images(db: &Db) -> LabResult<u64> {
     Ok(res.rows_affected())
 }
 
-/// Names of machines cloned from image `id`.
-pub async fn machines_using(db: &Db, id: Uuid) -> LabResult<Vec<String>> {
+async fn machines_using_on<'e, E>(ex: E, id: Uuid) -> LabResult<Vec<String>>
+where
+    E: sqlx::PgExecutor<'e>,
+{
     sqlx::query_scalar(
         "SELECT m.name FROM machine_guest g JOIN machines m ON m.id = g.machine_id
          WHERE g.image_id = $1 ORDER BY m.name",
     )
     .bind(id)
-    .fetch_all(db)
+    .fetch_all(ex)
     .await
     .map_err(internal)
 }
 
-/// Names of non-failed images built from image `id` (via `built_from` or `image_build_inputs`).
-pub async fn images_built_from(db: &Db, id: Uuid) -> LabResult<Vec<String>> {
+/// Names of machines cloned from image `id`.
+pub async fn machines_using(db: &Db, id: Uuid) -> LabResult<Vec<String>> {
+    machines_using_on(db, id).await
+}
+
+async fn images_built_from_on<'e, E>(ex: E, id: Uuid) -> LabResult<Vec<String>>
+where
+    E: sqlx::PgExecutor<'e>,
+{
     sqlx::query_scalar(
         "SELECT x.name FROM images x
          WHERE x.state != 'failed'
@@ -422,9 +561,14 @@ pub async fn images_built_from(db: &Db, id: Uuid) -> LabResult<Vec<String>> {
          ORDER BY x.name",
     )
     .bind(id)
-    .fetch_all(db)
+    .fetch_all(ex)
     .await
     .map_err(internal)
+}
+
+/// Names of non-failed images built from image `id` (via `built_from` or `image_build_inputs`).
+pub async fn images_built_from(db: &Db, id: Uuid) -> LabResult<Vec<String>> {
+    images_built_from_on(db, id).await
 }
 
 // ---------- machine_guest ----------

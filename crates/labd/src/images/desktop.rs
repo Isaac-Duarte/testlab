@@ -20,14 +20,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lab_core::{
-    CreateSpec, ImageState, LabError, LabResult, MachineState, OsFamily, Provider, ProviderKind,
-    Resources,
+    CreateSpec, ImageState, LabError, LabResult, MachineState, OsFamily, Provider, Resources,
 };
 use uuid::Uuid;
 
 use super::golden::{
-    BuildLog, BuildTimeouts, Steps, build_vm_name_with, finalize_build_vm, image_ref_for_record,
-    remote_flatten_golden, save_golden,
+    BuildLog, BuildTimeouts, Steps, build_vm_name_with, fail_image_before_node, finalize_build_vm,
+    image_ref_for_record, remote_flatten_golden, resolve_build_node, save_golden,
 };
 use super::seed;
 use super::store::{self, ImageRecord};
@@ -70,6 +69,8 @@ pub struct CloudBuild {
     pub base: ImageRecord,
     /// The pending golden image row to fill in.
     pub golden_id: Uuid,
+    /// The compute node admitted by `start_cloud_build`.
+    pub node_id: String,
     pub keep_vm_on_failure: bool,
     pub timeouts: BuildTimeouts,
     pub vm_prefix: String,
@@ -88,16 +89,13 @@ async fn task(st: AppState, ctx: JobCtx, b: CloudBuild) -> LabResult<()> {
     let log = BuildLog::new(images.join("logs").join(format!("{}.log", ctx.id())), &ctx);
     let vm = build_vm_name_with(&b.vm_prefix, &b.entry.id);
     let work = images.join("build").join(&vm);
-    let node = st
-        .nodes
-        .first_for_provider(ProviderKind::Libvirt)
-        .filter(|n| n.is_online())
-        .ok_or_else(|| {
-            LabError::backend(
-                "the libvirt backend isn't available, so images can't be built",
-                Some("Run `labctl doctor` on the host and fix what it reports, then restart labd."),
-            )
-        })?;
+    let node = match resolve_build_node(&st, &b.node_id) {
+        Ok(node) => node,
+        Err(e) => {
+            fail_image_before_node(&st, b.golden_id, &log, &e).await;
+            return Err(e);
+        }
+    };
     let provider = node.provider();
     let _ = crate::db::register_active_build_vm(&st.db, &node.id, &vm, Some(ctx.id())).await;
     log.line(format!(
@@ -406,4 +404,97 @@ async fn build(
         .ctx
         .update(format!("{} golden image is ready", b.entry.name), Some(1.0))
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cloud_build_marks_failed_when_admitted_node_is_offline() {
+        let app = crate::test_support::test_app().await;
+        let (owner, _) = crate::db::upsert_user(&app.state.db, "desk@test.local", "Desk")
+            .await
+            .unwrap();
+        let entry = crate::catalog::Catalog::embedded()
+            .os_entry("ubuntu-24.04-desktop")
+            .unwrap()
+            .clone();
+        let golden_id = Uuid::new_v4();
+        let pending = ImageRecord {
+            image: lab_core::Image {
+                id: golden_id,
+                catalog_id: entry.id.clone(),
+                kind: lab_core::ImageKind::Golden,
+                name: "Ubuntu Desktop 24.04 base image".to_owned(),
+                path: String::new(),
+                state: ImageState::Pending,
+                size_bytes: None,
+                sha256: None,
+                managed: true,
+                used_by: 0,
+                used_by_names: vec![],
+                job_id: None,
+                error: None,
+                created_at: crate::db::now(),
+                custom: None,
+                baked_packs: vec![],
+            },
+            source_url: None,
+            built_from: None,
+        };
+        store::insert_image(&app.state.db, &pending).await.unwrap();
+
+        let build = CloudBuild {
+            entry,
+            base: pending,
+            golden_id,
+            node_id: "missing-node".to_owned(),
+            keep_vm_on_failure: false,
+            timeouts: BuildTimeouts::default(),
+            vm_prefix: super::super::golden::GOLDEN_PREFIX.to_owned(),
+        };
+        let st_for_job = app.state.clone();
+        let job = app
+            .state
+            .jobs
+            .submit_with_steps(
+                lab_core::JobKind::BuildGolden,
+                None,
+                owner.id,
+                "cloud disconnect test",
+                steps_plan(),
+                move |ctx| run(st_for_job, ctx, build),
+            )
+            .await
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let final_job = loop {
+            let j = crate::db::get_job(&app.state.db, job.id)
+                .await
+                .unwrap()
+                .unwrap();
+            if matches!(
+                j.state,
+                lab_core::JobState::Succeeded
+                    | lab_core::JobState::Failed
+                    | lab_core::JobState::Cancelled
+            ) {
+                break j;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "cloud build test timed out: {j:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(final_job.state, lab_core::JobState::Failed);
+
+        let updated = store::get_image(&app.state.db, golden_id)
+            .await
+            .unwrap()
+            .expect("golden row exists");
+        assert_eq!(updated.image.state, ImageState::Failed);
+    }
 }

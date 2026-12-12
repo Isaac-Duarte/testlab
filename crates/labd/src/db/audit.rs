@@ -1,10 +1,11 @@
 //! Audit log persistence (`audit_log` table).
 
-use lab_core::{AuditEntry, AuditPage, LabError, LabResult, User};
+use lab_core::{AuditEntry, AuditPage, LabResult, User};
 use sqlx::FromRow;
 use time::OffsetDateTime;
+use uuid::Uuid;
 
-use super::{Db, DbExt, fmt_ts, now, parse_ts, uuid};
+use super::{Db, DbExt, now};
 
 /// Audit entries deleted per batch by [`delete_audit_before`].
 pub const AUDIT_PRUNE_BATCH: i64 = 500;
@@ -12,13 +13,13 @@ pub const AUDIT_PRUNE_BATCH: i64 = 500;
 #[derive(FromRow)]
 struct AuditRow {
     id: i64,
-    at: String,
-    user_id: Option<String>,
+    at: OffsetDateTime,
+    user_id: Option<Uuid>,
     user_login: String,
     action: String,
     target_kind: String,
     target_id: Option<String>,
-    detail_json: String,
+    detail_json: serde_json::Value,
 }
 
 pub async fn audit(
@@ -33,13 +34,13 @@ pub async fn audit(
         "INSERT INTO audit_log (at, user_id, user_login, action, target_kind, target_id, detail_json)
          VALUES ($1, $2, $3, $4, $5, $6, $7)",
     )
-    .bind(fmt_ts(now()))
-    .bind(user.map(|u| u.id.to_string()))
+    .bind(now())
+    .bind(user.map(|u| u.id))
     .bind(user.map_or("labd", |u| u.login.as_str()))
     .bind(action)
     .bind(target_kind)
     .bind(target_id)
-    .bind(detail.to_string())
+    .bind(detail)
     .execute(db)
     .await
     .db()?;
@@ -58,11 +59,11 @@ pub async fn audit_system(
         "INSERT INTO audit_log (at, user_id, user_login, action, target_kind, target_id, detail_json)
          VALUES ($1, NULL, 'system', $2, $3, $4, $5)",
     )
-    .bind(fmt_ts(now()))
+    .bind(now())
     .bind(action)
     .bind(target_kind)
     .bind(target_id)
-    .bind(detail.to_string())
+    .bind(detail)
     .execute(db)
     .await
     .db()?;
@@ -73,14 +74,13 @@ pub async fn audit_system(
 ///
 /// Deletes in batches of [`AUDIT_PRUNE_BATCH`] to keep transaction duration bounded.
 pub async fn delete_audit_before(db: &Db, cutoff: OffsetDateTime) -> LabResult<u64> {
-    let cutoff = fmt_ts(cutoff);
     let mut total = 0;
     loop {
         let r = sqlx::query(
             "DELETE FROM audit_log WHERE id IN (
                  SELECT id FROM audit_log WHERE at < $1 ORDER BY at LIMIT $2)",
         )
-        .bind(&cutoff)
+        .bind(cutoff)
         .bind(AUDIT_PRUNE_BATCH)
         .execute(db)
         .await
@@ -93,20 +93,18 @@ pub async fn delete_audit_before(db: &Db, cutoff: OffsetDateTime) -> LabResult<u
     }
 }
 
-impl TryFrom<AuditRow> for AuditEntry {
-    type Error = LabError;
-
-    fn try_from(r: AuditRow) -> LabResult<Self> {
-        Ok(Self {
+impl From<AuditRow> for AuditEntry {
+    fn from(r: AuditRow) -> Self {
+        Self {
             id: r.id,
-            at: parse_ts(&r.at)?,
-            user_id: r.user_id.as_deref().map(uuid).transpose()?,
+            at: r.at,
+            user_id: r.user_id,
             user_login: r.user_login,
             action: r.action,
             target_kind: r.target_kind,
             target_id: r.target_id,
-            detail: serde_json::from_str(&r.detail_json).unwrap_or(serde_json::Value::Null),
-        })
+            detail: r.detail_json,
+        }
     }
 }
 
@@ -144,7 +142,7 @@ pub async fn list_audit_offset(
             .await
             .db()?
     };
-    rows.into_iter().map(AuditEntry::try_from).collect()
+    Ok(rows.into_iter().map(AuditEntry::from).collect())
 }
 
 /// One page of audit entries, newest first, optionally filtered to one `target_id`.
@@ -196,10 +194,7 @@ pub async fn list_audit_page(
     };
     tx.commit().await.db()?;
 
-    let items: Vec<AuditEntry> = rows
-        .into_iter()
-        .map(AuditEntry::try_from)
-        .collect::<LabResult<_>>()?;
+    let items: Vec<AuditEntry> = rows.into_iter().map(AuditEntry::from).collect();
     let total = total.max(0) as u64;
     let has_more = u64::from(offset).saturating_add(items.len() as u64) < total;
     Ok(AuditPage {

@@ -14,16 +14,16 @@ use crate::state::AppState;
 pub const WELCOME: &str = "welcome";
 
 pub async fn load(db: &db::Db, user_id: uuid::Uuid) -> lab_core::LabResult<TourState> {
-    let at: Option<String> =
+    let at: Option<time::OffsetDateTime> =
         sqlx::query_scalar("SELECT seen_at FROM user_tours WHERE user_id = $1 AND tour = $2")
-            .bind(user_id.to_string())
+            .bind(user_id)
             .bind(WELCOME)
             .fetch_optional(db)
             .await
             .map_err(internal)?;
     Ok(TourState {
         seen: at.is_some(),
-        seen_at: at,
+        seen_at: at.map(db::fmt_ts),
     })
 }
 
@@ -33,12 +33,12 @@ pub async fn set(db: &db::Db, user_id: uuid::Uuid, seen: bool) -> lab_core::LabR
             "INSERT INTO user_tours (user_id, tour, seen_at) VALUES ($1, $2, $3)
              ON CONFLICT (user_id, tour) DO NOTHING",
         )
-        .bind(user_id.to_string())
+        .bind(user_id)
         .bind(WELCOME)
-        .bind(db::fmt_ts(db::now()))
+        .bind(db::now())
     } else {
         sqlx::query("DELETE FROM user_tours WHERE user_id = $1 AND tour = $2")
-            .bind(user_id.to_string())
+            .bind(user_id)
             .bind(WELCOME)
     };
     q.execute(db).await.map_err(internal)?;

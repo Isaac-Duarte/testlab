@@ -4,14 +4,15 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chacha20poly1305::Key;
 use chacha20poly1305::aead::Generate;
-use lab_core::{ApiToken, LabError, LabResult, TokenScope};
+use lab_core::{ApiToken, LabResult, TokenScope};
 use sha2::{Digest, Sha256};
 use sqlx::FromRow;
+use sqlx::types::Json;
 use time::OffsetDateTime;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use super::{Db, DbExt, fmt_ts, now, parse_ts, uuid};
+use super::{Db, DbExt, now};
 
 /// Default lifetime (days) when `expires_in_days` is omitted on token creation.
 pub const DEFAULT_TOKEN_EXPIRES_DAYS: u32 = 90;
@@ -39,36 +40,34 @@ pub fn hash_token(secret: &str) -> String {
 
 #[derive(FromRow)]
 struct TokenRow {
-    id: String,
-    user_id: String,
+    id: Uuid,
+    user_id: Uuid,
     name: String,
     token_prefix: String,
     token_hash: String,
-    scopes: String,
+    scopes: Json<Vec<TokenScope>>,
     machine_prefix: Option<String>,
-    created_at: String,
-    expires_at: Option<String>,
-    last_used_at: Option<String>,
-    revoked_at: Option<String>,
+    created_at: OffsetDateTime,
+    expires_at: Option<OffsetDateTime>,
+    last_used_at: Option<OffsetDateTime>,
+    revoked_at: Option<OffsetDateTime>,
 }
 
 impl TokenRow {
-    fn into_api_token(self) -> LabResult<(ApiToken, String)> {
-        let scopes: Vec<TokenScope> = serde_json::from_str(&self.scopes)
-            .map_err(|e| LabError::Other(format!("corrupt token scopes: {e}").into()))?;
+    fn into_api_token(self) -> (ApiToken, String) {
         let token = ApiToken {
-            id: uuid(&self.id)?,
-            user_id: uuid(&self.user_id)?,
+            id: self.id,
+            user_id: self.user_id,
             name: self.name,
             token_prefix: self.token_prefix,
-            scopes,
+            scopes: self.scopes.0,
             machine_prefix: self.machine_prefix,
-            created_at: parse_ts(&self.created_at)?,
-            expires_at: self.expires_at.as_deref().map(parse_ts).transpose()?,
-            last_used_at: self.last_used_at.as_deref().map(parse_ts).transpose()?,
-            revoked_at: self.revoked_at.as_deref().map(parse_ts).transpose()?,
+            created_at: self.created_at,
+            expires_at: self.expires_at,
+            last_used_at: self.last_used_at,
+            revoked_at: self.revoked_at,
         };
-        Ok((token, self.token_hash))
+        (token, self.token_hash)
     }
 }
 
@@ -84,25 +83,21 @@ pub async fn create_token(
     let id = Uuid::new_v4();
     let created = now();
     let (prefix, secret, hash) = generate_token_secret();
-    let scopes_json = serde_json::to_string(scopes)
-        .map_err(|e| LabError::Other(format!("encode token scopes: {e}").into()))?;
-    let created_str = fmt_ts(created);
-    let expires_str = expires_at.map(fmt_ts);
 
     sqlx::query(
         "INSERT INTO api_tokens (id, user_id, name, token_prefix, token_hash, scopes,
                                  machine_prefix, created_at, expires_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
     )
-    .bind(id.to_string())
-    .bind(user_id.to_string())
+    .bind(id)
+    .bind(user_id)
     .bind(name)
     .bind(&prefix)
     .bind(&hash)
-    .bind(&scopes_json)
+    .bind(Json(scopes))
     .bind(machine_prefix)
-    .bind(&created_str)
-    .bind(&expires_str)
+    .bind(created)
+    .bind(expires_at)
     .execute(db)
     .await
     .db()?;
@@ -127,30 +122,28 @@ pub async fn list_tokens_for_user(db: &Db, user_id: Uuid) -> LabResult<Vec<ApiTo
     let rows = sqlx::query_as::<_, TokenRow>(
         "SELECT * FROM api_tokens WHERE user_id = $1 ORDER BY created_at DESC",
     )
-    .bind(user_id.to_string())
+    .bind(user_id)
     .fetch_all(db)
     .await
     .db()?;
-    rows.into_iter()
-        .map(|r| r.into_api_token().map(|(t, _)| t))
-        .collect()
+    Ok(rows.into_iter().map(|r| r.into_api_token().0).collect())
 }
 
 /// List every API token in the database together with its owner's login (for CLI admin tooling).
 pub async fn list_all_tokens(db: &Db) -> LabResult<Vec<(ApiToken, String)>> {
     #[derive(FromRow)]
     struct RowWithLogin {
-        id: String,
-        user_id: String,
+        id: Uuid,
+        user_id: Uuid,
         name: String,
         token_prefix: String,
         token_hash: String,
-        scopes: String,
+        scopes: Json<Vec<TokenScope>>,
         machine_prefix: Option<String>,
-        created_at: String,
-        expires_at: Option<String>,
-        last_used_at: Option<String>,
-        revoked_at: Option<String>,
+        created_at: OffsetDateTime,
+        expires_at: Option<OffsetDateTime>,
+        last_used_at: Option<OffsetDateTime>,
+        revoked_at: Option<OffsetDateTime>,
         user_login: String,
     }
 
@@ -164,7 +157,8 @@ pub async fn list_all_tokens(db: &Db) -> LabResult<Vec<(ApiToken, String)>> {
     .await
     .db()?;
 
-    rows.into_iter()
+    Ok(rows
+        .into_iter()
         .map(|r| {
             let login = r.user_login;
             let row = TokenRow {
@@ -180,19 +174,19 @@ pub async fn list_all_tokens(db: &Db) -> LabResult<Vec<(ApiToken, String)>> {
                 last_used_at: r.last_used_at,
                 revoked_at: r.revoked_at,
             };
-            row.into_api_token().map(|(t, _)| (t, login))
+            (row.into_api_token().0, login)
         })
-        .collect()
+        .collect())
 }
 
 /// Fetch one token by UUID.
 pub async fn get_token(db: &Db, id: Uuid) -> LabResult<Option<ApiToken>> {
     let row = sqlx::query_as::<_, TokenRow>("SELECT * FROM api_tokens WHERE id = $1")
-        .bind(id.to_string())
+        .bind(id)
         .fetch_optional(db)
         .await
         .db()?;
-    row.map(|r| r.into_api_token().map(|(t, _)| t)).transpose()
+    Ok(row.map(|r| r.into_api_token().0))
 }
 
 /// Look up a token by its SHA-256 hex digest, returning `(metadata, stored_hash)` for
@@ -203,7 +197,7 @@ pub async fn find_token_by_hash(db: &Db, hash: &str) -> LabResult<Option<(ApiTok
         .fetch_optional(db)
         .await
         .db()?;
-    row.map(TokenRow::into_api_token).transpose()
+    Ok(row.map(TokenRow::into_api_token))
 }
 
 /// Look up a token by full UUID or exact `token_prefix` (e.g. `lab_1a2b3c4d`).
@@ -217,7 +211,7 @@ pub async fn find_token_by_id_or_prefix(db: &Db, query: &str) -> LabResult<Optio
         .fetch_optional(db)
         .await
         .db()?;
-    row.map(|r| r.into_api_token().map(|(t, _)| t)).transpose()
+    Ok(row.map(|r| r.into_api_token().0))
 }
 
 /// Minimum interval (seconds) between `last_used_at` updates for the same token.
@@ -234,9 +228,9 @@ pub async fn touch_token_last_used(db: &Db, id: Uuid) -> LabResult<bool> {
         "UPDATE api_tokens SET last_used_at = $2
          WHERE id = $1 AND (last_used_at IS NULL OR last_used_at < $3)",
     )
-    .bind(id.to_string())
-    .bind(fmt_ts(current))
-    .bind(fmt_ts(cutoff))
+    .bind(id)
+    .bind(current)
+    .bind(cutoff)
     .execute(db)
     .await
     .db()?;
@@ -247,8 +241,8 @@ pub async fn touch_token_last_used(db: &Db, id: Uuid) -> LabResult<bool> {
 pub async fn revoke_token(db: &Db, id: Uuid) -> LabResult<bool> {
     let res =
         sqlx::query("UPDATE api_tokens SET revoked_at = $2 WHERE id = $1 AND revoked_at IS NULL")
-            .bind(id.to_string())
-            .bind(fmt_ts(now()))
+            .bind(id)
+            .bind(now())
             .execute(db)
             .await
             .db()?;

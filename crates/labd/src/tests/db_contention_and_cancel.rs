@@ -364,15 +364,15 @@ async fn writes_stay_fast_while_a_long_job_runs() {
 #[tokio::test]
 async fn audit_prune_deletes_in_batches() {
     let app = test_app().await;
-    let old = db::fmt_ts(db::now() - time::Duration::days(400));
+    let old = db::now() - time::Duration::days(400);
     let n = db::AUDIT_PRUNE_BATCH * 2 + 7;
     for i in 0..n {
         sqlx::query(
             "INSERT INTO audit_log (at, user_id, user_login, action, target_kind, target_id, detail_json)
              VALUES ($1, NULL, 'system', 'old', 'test', NULL, $2)",
         )
-        .bind(&old)
-        .bind(i.to_string())
+        .bind(old)
+        .bind(serde_json::json!(i))
         .execute(&app.state.db)
         .await
         .unwrap();

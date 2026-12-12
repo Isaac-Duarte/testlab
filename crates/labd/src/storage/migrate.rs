@@ -574,13 +574,13 @@ pub async fn rewrite_db(db: &crate::db::Db, from: &Path, to: &Path) -> anyhow::R
     ];
     let mut n = 0;
     for (select, update) in COLUMNS {
-        let rows: Vec<(String, Option<String>)> = sqlx::query_as(select).fetch_all(db).await?;
+        let rows: Vec<(uuid::Uuid, Option<String>)> = sqlx::query_as(select).fetch_all(db).await?;
         for (id, path) in rows {
             let Some(path) = path else { continue };
             if let Some(np) = moved(Path::new(&path), from, to) {
                 sqlx::query(update)
                     .bind(np.to_string_lossy().into_owned())
-                    .bind(&id)
+                    .bind(id)
                     .execute(db)
                     .await?;
                 n += 1;
@@ -1066,7 +1066,7 @@ mod tests {
         )
         .unwrap();
         let cfg = Config::load(&config_path, true).unwrap();
-        sqlx::query("INSERT INTO images (id, kind, catalog_id, name, path, managed, state, created_at) VALUES ('i1', 'iso', 'c', 'n', $1, TRUE, 'ready', '2026-01-01T00:00:00Z')")
+        sqlx::query("INSERT INTO images (id, kind, catalog_id, name, path, managed, state, created_at) VALUES ('00000000-0000-0000-0000-000000000001', 'iso', 'c', 'n', $1, TRUE, 'ready', '2026-01-01T00:00:00Z')")
             .bind(data.join("images/iso/x.iso").to_string_lossy().into_owned())
             .execute(&*tdb)
             .await
@@ -1085,10 +1085,12 @@ mod tests {
         let db = crate::db::open_with_max_connections(&cfg.database_url, 2)
             .await
             .unwrap();
-        let (p,): (String,) = sqlx::query_as("SELECT path FROM images WHERE id = 'i1'")
-            .fetch_one(&db)
-            .await
-            .unwrap();
+        let (p,): (String,) = sqlx::query_as(
+            "SELECT path FROM images WHERE id = '00000000-0000-0000-0000-000000000001'",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
         db.close().await;
         p
     }

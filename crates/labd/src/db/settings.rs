@@ -4,28 +4,29 @@ use lab_core::{LabResult, Quota};
 use serde::{Serialize, de::DeserializeOwned};
 use time::OffsetDateTime;
 
-use super::{Db, DbExt, fmt_ts, now, parse_ts};
+use super::{Db, DbExt, now};
 use crate::error::internal;
 
 pub async fn get_setting<T: DeserializeOwned>(db: &Db, key: &str) -> LabResult<Option<T>> {
-    let v: Option<String> = sqlx::query_scalar("SELECT value_json FROM settings WHERE key = $1")
-        .bind(key)
-        .fetch_optional(db)
-        .await
-        .db()?;
-    v.map(|s| serde_json::from_str(&s).map_err(internal))
+    let v: Option<serde_json::Value> =
+        sqlx::query_scalar("SELECT value_json FROM settings WHERE key = $1")
+            .bind(key)
+            .fetch_optional(db)
+            .await
+            .db()?;
+    v.map(|val| serde_json::from_value(val).map_err(internal))
         .transpose()
 }
 
 pub async fn set_setting<T: Serialize>(db: &Db, key: &str, value: &T) -> LabResult<()> {
-    let json = serde_json::to_string(value).map_err(internal)?;
+    let json = serde_json::to_value(value).map_err(internal)?;
     sqlx::query(
         "INSERT INTO settings (key, value_json, updated_at) VALUES ($1, $2, $3)
          ON CONFLICT (key) DO UPDATE SET value_json = EXCLUDED.value_json, updated_at = EXCLUDED.updated_at",
     )
     .bind(key)
     .bind(json)
-    .bind(fmt_ts(now()))
+    .bind(now())
     .execute(db)
     .await
     .db()?;
@@ -37,20 +38,14 @@ pub async fn get_setting_meta<T: DeserializeOwned>(
     db: &Db,
     key: &str,
 ) -> LabResult<Option<(T, OffsetDateTime, Option<String>)>> {
-    let row: Option<(String, String, Option<String>)> =
+    let row: Option<(serde_json::Value, OffsetDateTime, Option<String>)> =
         sqlx::query_as("SELECT value_json, updated_at, updated_by FROM settings WHERE key = $1")
             .bind(key)
             .fetch_optional(db)
             .await
             .db()?;
-    row.map(|(v, at, by)| {
-        Ok((
-            serde_json::from_str(&v).map_err(internal)?,
-            parse_ts(&at)?,
-            by,
-        ))
-    })
-    .transpose()
+    row.map(|(v, at, by)| Ok((serde_json::from_value(v).map_err(internal)?, at, by)))
+        .transpose()
 }
 
 /// Save a setting and record who changed it.
@@ -60,7 +55,7 @@ pub async fn set_setting_by<T: Serialize>(
     value: &T,
     by: &str,
 ) -> LabResult<()> {
-    let json = serde_json::to_string(value).map_err(internal)?;
+    let json = serde_json::to_value(value).map_err(internal)?;
     sqlx::query(
         "INSERT INTO settings (key, value_json, updated_at, updated_by) VALUES ($1, $2, $3, $4)
          ON CONFLICT (key) DO UPDATE SET value_json = EXCLUDED.value_json,
@@ -68,7 +63,7 @@ pub async fn set_setting_by<T: Serialize>(
     )
     .bind(key)
     .bind(json)
-    .bind(fmt_ts(now()))
+    .bind(now())
     .bind(by)
     .execute(db)
     .await

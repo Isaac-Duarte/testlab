@@ -1,15 +1,12 @@
 //! Persistent resumable upload sessions (`upload_sessions` table, §4.1, §6.4).
 
-use std::str::FromStr as _;
-
 use lab_core::{LabError, LabResult, UploadPurpose};
 use sqlx::FromRow;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::{Db, DbExt, dec, enc, fmt_ts, now, parse_ts};
+use super::{Db, DbExt, dec, enc, now};
 use crate::config::ArtifactBackend;
-use crate::error::internal;
 
 /// Storage target category persisted in `upload_sessions.target_kind`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,10 +93,10 @@ pub struct NewUploadSession<'a> {
 
 #[derive(FromRow)]
 struct UploadSessionRow {
-    id: String,
+    id: Uuid,
     node_id: Option<String>,
-    user_id: Option<String>,
-    job_id: Option<String>,
+    user_id: Option<Uuid>,
+    job_id: Option<Uuid>,
     purpose: String,
     target_kind: String,
     storage_backend: String,
@@ -110,8 +107,8 @@ struct UploadSessionRow {
     max_bytes: i64,
     written_bytes: i64,
     staging_path: Option<String>,
-    expires_at: String,
-    created_at: String,
+    expires_at: OffsetDateTime,
+    created_at: OffsetDateTime,
 }
 
 impl UploadSessionRow {
@@ -126,20 +123,10 @@ impl UploadSessionRow {
             }
         };
         Ok(UploadSessionRecord {
-            id: Uuid::from_str(&self.id).map_err(internal)?,
+            id: self.id,
             node_id: self.node_id,
-            user_id: self
-                .user_id
-                .as_deref()
-                .map(Uuid::from_str)
-                .transpose()
-                .map_err(internal)?,
-            job_id: self
-                .job_id
-                .as_deref()
-                .map(Uuid::from_str)
-                .transpose()
-                .map_err(internal)?,
+            user_id: self.user_id,
+            job_id: self.job_id,
             purpose: dec(&self.purpose)?,
             target_kind: UploadTargetKind::parse(&self.target_kind)?,
             storage_backend,
@@ -150,8 +137,8 @@ impl UploadSessionRow {
             max_bytes: self.max_bytes.max(0) as u64,
             written_bytes: self.written_bytes.max(0) as u64,
             staging_path: self.staging_path,
-            expires_at: parse_ts(&self.expires_at)?,
-            created_at: parse_ts(&self.created_at)?,
+            expires_at: self.expires_at,
+            created_at: self.created_at,
         })
     }
 }
@@ -173,10 +160,10 @@ pub async fn insert_upload_session(
                    object_key, r2_upload_id, part_size_bytes, expected_sha256,
                    max_bytes, written_bytes, staging_path, expires_at, created_at",
     )
-    .bind(input.id.to_string())
+    .bind(input.id)
     .bind(input.node_id)
-    .bind(input.user_id.map(|u| u.to_string()))
-    .bind(input.job_id.map(|j| j.to_string()))
+    .bind(input.user_id)
+    .bind(input.job_id)
     .bind(enc(&input.purpose)?)
     .bind(input.target_kind.as_str())
     .bind(input.storage_backend.as_str())
@@ -186,8 +173,8 @@ pub async fn insert_upload_session(
     .bind(input.expected_sha256)
     .bind(input.max_bytes as i64)
     .bind(input.staging_path)
-    .bind(fmt_ts(input.expires_at))
-    .bind(fmt_ts(created_at))
+    .bind(input.expires_at)
+    .bind(created_at)
     .fetch_one(db)
     .await
     .db()?;
@@ -203,7 +190,7 @@ pub async fn get_upload_session(db: &Db, id: Uuid) -> LabResult<Option<UploadSes
          FROM upload_sessions
          WHERE id = $1",
     )
-    .bind(id.to_string())
+    .bind(id)
     .fetch_optional(db)
     .await
     .db()?;
@@ -226,7 +213,7 @@ pub async fn advance_upload_written_bytes(
          SET written_bytes = $3
          WHERE id = $1 AND written_bytes = $2",
     )
-    .bind(id.to_string())
+    .bind(id)
     .bind(expected_offset as i64)
     .bind(new_offset as i64)
     .execute(db)
@@ -242,8 +229,8 @@ pub async fn set_upload_session_expires_at(
     expires_at: OffsetDateTime,
 ) -> LabResult<bool> {
     let res = sqlx::query("UPDATE upload_sessions SET expires_at = $2 WHERE id = $1")
-        .bind(id.to_string())
-        .bind(fmt_ts(expires_at))
+        .bind(id)
+        .bind(expires_at)
         .execute(db)
         .await
         .db()?;
@@ -259,7 +246,7 @@ pub async fn delete_upload_session(db: &Db, id: Uuid) -> LabResult<Option<Upload
                    object_key, r2_upload_id, part_size_bytes, expected_sha256,
                    max_bytes, written_bytes, staging_path, expires_at, created_at",
     )
-    .bind(id.to_string())
+    .bind(id)
     .fetch_optional(db)
     .await
     .db()?;
@@ -279,7 +266,7 @@ pub async fn list_expired_upload_sessions(
          WHERE expires_at <= $1
          ORDER BY created_at ASC",
     )
-    .bind(fmt_ts(now_ts))
+    .bind(now_ts)
     .fetch_all(db)
     .await
     .db()?;

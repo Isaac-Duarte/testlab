@@ -1,10 +1,10 @@
 //! Machine archive persistence (`machine_archives` table).
 
 use lab_core::{LabResult, MachineState};
+use sqlx::types::Json;
 use uuid::Uuid;
 
-use super::{Db, DbExt, enc, fmt_ts, now};
-use crate::error::internal;
+use super::{Db, DbExt, enc, now};
 
 /// Record that a machine now lives in the archive at `a.path` and mark it archived.
 pub async fn set_archive(db: &Db, id: Uuid, a: &lab_core::MachineArchive) -> LabResult<()> {
@@ -16,11 +16,11 @@ pub async fn set_archive(db: &Db, id: Uuid, a: &lab_core::MachineArchive) -> Lab
              size_bytes = EXCLUDED.size_bytes, archived_at = EXCLUDED.archived_at,
              snapshots_json = EXCLUDED.snapshots_json",
     )
-    .bind(id.to_string())
+    .bind(id)
     .bind(&a.path)
     .bind(a.size_bytes as i64)
-    .bind(fmt_ts(a.archived_at))
-    .bind(serde_json::to_string(&a.snapshots).map_err(internal)?)
+    .bind(a.archived_at)
+    .bind(Json(&a.snapshots))
     .execute(&mut *tx)
     .await
     .db()?;
@@ -30,13 +30,13 @@ pub async fn set_archive(db: &Db, id: Uuid, a: &lab_core::MachineArchive) -> Lab
                              restore_target_node_id = NULL
          WHERE id = $1",
     )
-    .bind(id.to_string())
-    .bind(fmt_ts(now()))
+    .bind(id)
+    .bind(now())
     .execute(&mut *tx)
     .await
     .db()?;
     sqlx::query("DELETE FROM snapshot_meta WHERE machine_id = $1")
-        .bind(id.to_string())
+        .bind(id)
         .execute(&mut *tx)
         .await
         .db()?;
@@ -47,7 +47,7 @@ pub async fn set_archive(db: &Db, id: Uuid, a: &lab_core::MachineArchive) -> Lab
 pub async fn clear_archive(db: &Db, id: Uuid, state: &MachineState) -> LabResult<()> {
     let mut tx = db.begin().await.db()?;
     sqlx::query("DELETE FROM machine_archives WHERE machine_id = $1")
-        .bind(id.to_string())
+        .bind(id)
         .execute(&mut *tx)
         .await
         .db()?;
@@ -56,9 +56,9 @@ pub async fn clear_archive(db: &Db, id: Uuid, state: &MachineState) -> LabResult
                              restore_target_node_id = NULL
          WHERE id = $1",
     )
-    .bind(id.to_string())
+    .bind(id)
     .bind(enc(state)?)
-    .bind(fmt_ts(now()))
+    .bind(now())
     .execute(&mut *tx)
     .await
     .db()?;
@@ -71,7 +71,7 @@ pub async fn list_restoring_archives_for_node(
     db: &Db,
     node_id: &str,
 ) -> LabResult<Vec<(Uuid, String)>> {
-    let rows: Vec<(String, String)> = sqlx::query_as(
+    sqlx::query_as(
         "SELECT m.id, a.path
          FROM machines m
          JOIN machine_archives a ON a.machine_id = m.id
@@ -80,8 +80,5 @@ pub async fn list_restoring_archives_for_node(
     .bind(node_id)
     .fetch_all(db)
     .await
-    .db()?;
-    rows.into_iter()
-        .map(|(id, path)| Ok((Uuid::parse_str(&id).map_err(internal)?, path)))
-        .collect()
+    .db()
 }

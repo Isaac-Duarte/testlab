@@ -33,7 +33,7 @@ pub async fn record(db: &Db, kind: &str, key: &str, seconds: u64) -> LabResult<(
     .bind(kind)
     .bind(key)
     .bind(seconds as i64)
-    .bind(db::fmt_ts(db::now()))
+    .bind(db::now())
     .execute(db)
     .await
     .map_err(internal)?;

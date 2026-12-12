@@ -5,16 +5,16 @@ use sqlx::FromRow;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::{Db, DbExt, dec, enc, fmt_ts, parse_ts, uuid};
+use super::{Db, DbExt, dec, enc};
 
 #[derive(FromRow)]
 struct RecordingRow {
-    id: String,
-    machine_id: String,
+    id: Uuid,
+    machine_id: Uuid,
     machine_name: String,
     started_by: String,
-    started_at: String,
-    ended_at: Option<String>,
+    started_at: OffsetDateTime,
+    ended_at: Option<OffsetDateTime>,
     duration_secs: Option<i64>,
     size_bytes: i64,
     protocol: String,
@@ -25,12 +25,12 @@ struct RecordingRow {
 impl RecordingRow {
     fn into_model_and_path(self) -> LabResult<(ConsoleRecording, String)> {
         let rec = ConsoleRecording {
-            id: uuid(&self.id)?,
-            machine_id: uuid(&self.machine_id)?,
+            id: self.id,
+            machine_id: self.machine_id,
             machine_name: self.machine_name,
             started_by: self.started_by,
-            started_at: parse_ts(&self.started_at)?,
-            ended_at: self.ended_at.as_deref().map(parse_ts).transpose()?,
+            started_at: self.started_at,
+            ended_at: self.ended_at,
             duration_secs: self.duration_secs.map(|d| d.max(0) as u64),
             size_bytes: self.size_bytes.max(0) as u64,
             protocol: dec::<ConsoleProtocol>(&self.protocol)?,
@@ -48,12 +48,12 @@ pub async fn insert_recording(db: &Db, rec: &ConsoleRecording, file_path: &str) 
              duration_secs, size_bytes, protocol, file_path, capped)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
     )
-    .bind(rec.id.to_string())
-    .bind(rec.machine_id.to_string())
+    .bind(rec.id)
+    .bind(rec.machine_id)
     .bind(&rec.machine_name)
     .bind(&rec.started_by)
-    .bind(fmt_ts(rec.started_at))
-    .bind(rec.ended_at.map(fmt_ts))
+    .bind(rec.started_at)
+    .bind(rec.ended_at)
     .bind(rec.duration_secs.map(|d| d as i64))
     .bind(rec.size_bytes as i64)
     .bind(enc(&rec.protocol)?)
@@ -79,11 +79,11 @@ pub async fn finish_recording(
          SET ended_at = $1, duration_secs = $2, size_bytes = $3, capped = $4
          WHERE id = $5",
     )
-    .bind(fmt_ts(ended_at))
+    .bind(ended_at)
     .bind(duration_secs as i64)
     .bind(size_bytes as i64)
     .bind(capped)
-    .bind(id.to_string())
+    .bind(id)
     .execute(db)
     .await
     .db()?;
@@ -102,7 +102,7 @@ pub async fn list_machine_recordings(
          WHERE machine_id = $1
          ORDER BY started_at DESC",
     )
-    .bind(machine_id.to_string())
+    .bind(machine_id)
     .fetch_all(db)
     .await
     .db()?;
@@ -119,7 +119,7 @@ pub async fn get_recording(db: &Db, id: Uuid) -> LabResult<Option<(ConsoleRecord
          FROM console_recordings
          WHERE id = $1",
     )
-    .bind(id.to_string())
+    .bind(id)
     .fetch_optional(db)
     .await
     .db()?;
@@ -130,7 +130,7 @@ pub async fn get_recording(db: &Db, id: Uuid) -> LabResult<Option<(ConsoleRecord
 pub async fn list_machine_recording_paths(db: &Db, machine_id: Uuid) -> LabResult<Vec<String>> {
     let rows: Vec<(String,)> =
         sqlx::query_as("SELECT file_path FROM console_recordings WHERE machine_id = $1")
-            .bind(machine_id.to_string())
+            .bind(machine_id)
             .fetch_all(db)
             .await
             .db()?;
@@ -140,7 +140,7 @@ pub async fn list_machine_recording_paths(db: &Db, machine_id: Uuid) -> LabResul
 /// Delete a recording row by `id`. Returns `true` if a row was deleted.
 pub async fn delete_recording(db: &Db, id: Uuid) -> LabResult<bool> {
     let res = sqlx::query("DELETE FROM console_recordings WHERE id = $1")
-        .bind(id.to_string())
+        .bind(id)
         .execute(db)
         .await
         .db()?;

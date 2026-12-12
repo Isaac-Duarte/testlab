@@ -46,12 +46,16 @@ async fn machine(app: &TestApp, id: Uuid) -> Option<lab_core::Machine> {
     db::get_machine(&app.state.db, id).await.unwrap()
 }
 
+fn parse_rfc3339(s: &str) -> time::OffsetDateTime {
+    time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).unwrap()
+}
+
 /// Pretend `id` has had no activity (and labd has been up) for `ago`.
 async fn backdate(app: &TestApp, id: Uuid, ago: Duration) {
     let at = db::now() - ago;
     sqlx::query("UPDATE machines SET last_activity_at = $2, state_changed_at = $2 WHERE id = $1")
-        .bind(id.to_string())
-        .bind(db::fmt_ts(at))
+        .bind(id)
+        .bind(at)
         .execute(&app.state.db)
         .await
         .unwrap();
@@ -317,7 +321,7 @@ async fn extend_clear_and_keep_running_permissions() {
     let before = db::now();
     let (s, v) = put(&app, &uri, BOB, json!({ "expires_in_days": 7 })).await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    let at = db::parse_ts(v["expires_at"].as_str().unwrap()).unwrap();
+    let at = parse_rfc3339(v["expires_at"].as_str().unwrap());
     let days = (at - before).whole_hours();
     assert!((7 * 24 - 1..=7 * 24).contains(&days), "{days}");
     for bad in [0, 366] {
@@ -480,8 +484,8 @@ async fn idle_stop_after_the_set_hours() {
 
     // The countdown is on the machine.
     let (_, v) = get(&app, &format!("/api/machines/{m}"), ALICE).await;
-    let stop_at = db::parse_ts(v["idle_stop_at"].as_str().unwrap()).unwrap();
-    let since = db::parse_ts(v["last_activity_at"].as_str().unwrap()).unwrap();
+    let stop_at = parse_rfc3339(v["idle_stop_at"].as_str().unwrap());
+    let since = parse_rfc3339(v["last_activity_at"].as_str().unwrap());
     assert_eq!(stop_at - since, time::Duration::hours(4));
 
     let t = app.state.lifecycle.now();
@@ -575,7 +579,7 @@ async fn each_idle_signal_keeps_it_running() {
     wait_idle(&app, m).await;
     // ...and its end counts as activity.
     let (_, v) = get(&app, &format!("/api/machines/{m}"), ALICE).await;
-    let last = db::parse_ts(v["last_activity_at"].as_str().unwrap()).unwrap();
+    let last = parse_rfc3339(v["last_activity_at"].as_str().unwrap());
     assert!(db::now() - last < time::Duration::minutes(1));
     assert!(sweep_now().await.hibernated.is_empty());
 
@@ -646,8 +650,8 @@ async fn restart_does_not_stop_everything_at_once() {
         let at = db::now() - time::Duration::hours(10);
         db::touch_machine(&app.state.db, id, at).await.unwrap();
         sqlx::query("UPDATE machines SET state_changed_at = $2 WHERE id = $1")
-            .bind(id.to_string())
-            .bind(db::fmt_ts(at))
+            .bind(id)
+            .bind(at)
             .execute(&app.state.db)
             .await
             .unwrap();
@@ -659,7 +663,7 @@ async fn restart_does_not_stop_everything_at_once() {
         "idle time starts at labd's start: {r:?}"
     );
     let (_, v) = get(&app, &format!("/api/machines/{a}"), ALICE).await;
-    let at = db::parse_ts(v["idle_stop_at"].as_str().unwrap()).unwrap();
+    let at = parse_rfc3339(v["idle_stop_at"].as_str().unwrap());
     assert_eq!(
         at,
         app.state.lifecycle.idle_floor() + time::Duration::hours(4)
@@ -739,7 +743,7 @@ async fn guest_cpu_activity_delays_idle_stop_and_quiet_guest_stops() {
 
     // busy-vm's idle_stop_at was pushed forward to t1 + 4h; quiet-vm's was not.
     let (_, busy_json) = get(&app, &format!("/api/machines/{busy_id}"), ALICE).await;
-    let busy_stop_at = db::parse_ts(busy_json["idle_stop_at"].as_str().unwrap()).unwrap();
+    let busy_stop_at = parse_rfc3339(busy_json["idle_stop_at"].as_str().unwrap());
     assert_eq!(busy_stop_at, t1.wall + time::Duration::hours(4));
 
     // At t0 + 4h 1m: both are quiet over the last 1h 1m, so quiet-vm hibernates while busy-vm

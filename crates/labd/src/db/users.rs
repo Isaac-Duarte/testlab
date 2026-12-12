@@ -2,14 +2,15 @@
 
 use lab_core::{LabError, LabResult, Quota, Role, User};
 use sqlx::FromRow;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::settings::default_quota;
-use super::{Db, DbExt, dec, enc, fmt_ts, now, parse_ts, uuid};
+use super::{Db, DbExt, dec, enc, now};
 
 #[derive(FromRow)]
 struct UserRow {
-    id: String,
+    id: Uuid,
     login: String,
     display_name: String,
     role: String,
@@ -17,14 +18,14 @@ struct UserRow {
     quota_max_memory_mib: i64,
     quota_max_disk_gib: i64,
     quota_max_running: i64,
-    created_at: String,
+    created_at: OffsetDateTime,
 }
 
 impl TryFrom<UserRow> for User {
     type Error = LabError;
     fn try_from(r: UserRow) -> LabResult<Self> {
         Ok(Self {
-            id: uuid(&r.id)?,
+            id: r.id,
             login: r.login,
             display_name: r.display_name,
             role: dec(&r.role)?,
@@ -34,14 +35,14 @@ impl TryFrom<UserRow> for User {
                 max_disk_gib: r.quota_max_disk_gib as u64,
                 max_running: r.quota_max_running as u32,
             },
-            created_at: parse_ts(&r.created_at)?,
+            created_at: r.created_at,
         })
     }
 }
 
 pub async fn get_user(db: &Db, id: Uuid) -> LabResult<Option<User>> {
     sqlx::query_as::<_, UserRow>("SELECT * FROM users WHERE id = $1")
-        .bind(id.to_string())
+        .bind(id)
         .fetch_optional(db)
         .await
         .db()?
@@ -69,9 +70,9 @@ pub async fn upsert_user(db: &Db, login: &str, display_name: &str) -> LabResult<
     if let Some(u) = get_user_by_login(db, &login).await? {
         if u.display_name != display_name && !display_name.is_empty() {
             sqlx::query("UPDATE users SET display_name = $2, last_seen_at = $3 WHERE id = $1")
-                .bind(u.id.to_string())
+                .bind(u.id)
                 .bind(display_name)
-                .bind(fmt_ts(now()))
+                .bind(now())
                 .execute(db)
                 .await
                 .db()?;
@@ -86,7 +87,7 @@ pub async fn upsert_user(db: &Db, login: &str, display_name: &str) -> LabResult<
         return Ok((u, false));
     }
     let q = default_quota(db).await?;
-    let ts = fmt_ts(now());
+    let ts = now();
     let display = if display_name.is_empty() {
         login.split('@').next().unwrap_or(&login).to_owned()
     } else {
@@ -107,14 +108,14 @@ pub async fn upsert_user(db: &Db, login: &str, display_name: &str) -> LabResult<
                  $4, $5, $6, $7, $8, $8)
          ON CONFLICT (login) DO NOTHING",
     )
-    .bind(Uuid::new_v4().to_string())
+    .bind(Uuid::new_v4())
     .bind(&login)
     .bind(&display)
     .bind(i64::from(q.max_vcpus))
     .bind(q.max_memory_mib as i64)
     .bind(q.max_disk_gib as i64)
     .bind(i64::from(q.max_running))
-    .bind(&ts)
+    .bind(ts)
     .execute(&mut *tx)
     .await
     .db()?;
@@ -145,7 +146,7 @@ pub async fn update_user(db: &Db, id: Uuid, role: &Role, quota: &Quota) -> LabRe
         "UPDATE users SET role = $2, quota_max_vcpus = $3, quota_max_memory_mib = $4,
                           quota_max_disk_gib = $5, quota_max_running = $6 WHERE id = $1",
     )
-    .bind(id.to_string())
+    .bind(id)
     .bind(enc(role)?)
     .bind(i64::from(quota.max_vcpus))
     .bind(quota.max_memory_mib as i64)

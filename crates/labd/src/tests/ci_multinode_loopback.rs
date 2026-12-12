@@ -1547,7 +1547,7 @@ async fn loopback_ws_cold_image_pull_dedupe_r2_302_and_localfs_range_206_and_sco
     .unwrap();
     sqlx::query("UPDATE machines SET restore_target_node_id = $1 WHERE id = $2")
         .bind("node-a")
-        .bind(scoped_id.to_string())
+        .bind(scoped_id)
         .execute(&r2_cluster.app.state.db)
         .await
         .unwrap();

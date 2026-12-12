@@ -16,7 +16,7 @@ use zeroize::Zeroizing;
 
 use super::settings::default_quota;
 use super::tokens::hash_token;
-use super::{Db, DbExt, dec, enc, fmt_ts, is_unique_violation, now, parse_ts, uuid};
+use super::{Db, DbExt, dec, enc, is_unique_violation, now};
 
 /// Minimum interval (seconds) between `user_sessions.last_seen_at` DB writes.
 pub const SESSION_LAST_SEEN_DEBOUNCE_SECS: i64 = 60;
@@ -52,7 +52,7 @@ pub fn generate_random_secret_and_hash() -> (String, String) {
 
 #[derive(FromRow)]
 struct UserAuthRow {
-    id: String,
+    id: Uuid,
     login: String,
     display_name: String,
     role: String,
@@ -63,8 +63,8 @@ struct UserAuthRow {
     password_hash: Option<String>,
     totp_secret_sealed: Option<String>,
     totp_last_step: Option<i64>,
-    disabled_at: Option<String>,
-    created_at: String,
+    disabled_at: Option<OffsetDateTime>,
+    created_at: OffsetDateTime,
 }
 
 impl TryFrom<UserAuthRow> for UserAuthRecord {
@@ -73,7 +73,7 @@ impl TryFrom<UserAuthRow> for UserAuthRecord {
     fn try_from(r: UserAuthRow) -> LabResult<Self> {
         Ok(Self {
             user: User {
-                id: uuid(&r.id)?,
+                id: r.id,
                 login: r.login,
                 display_name: r.display_name,
                 role: dec(&r.role)?,
@@ -83,51 +83,51 @@ impl TryFrom<UserAuthRow> for UserAuthRecord {
                     max_disk_gib: r.quota_max_disk_gib as u64,
                     max_running: r.quota_max_running as u32,
                 },
-                created_at: parse_ts(&r.created_at)?,
+                created_at: r.created_at,
             },
             password_hash: r.password_hash,
             totp_secret_sealed: r.totp_secret_sealed,
             totp_last_step: r.totp_last_step,
-            disabled_at: r.disabled_at.as_deref().map(parse_ts).transpose()?,
+            disabled_at: r.disabled_at,
         })
     }
 }
 
 #[derive(FromRow)]
 struct SessionRow {
-    id: String,
-    user_id: String,
+    id: Uuid,
+    user_id: Uuid,
     token_hash: String,
-    created_at: String,
-    expires_at: String,
-    last_seen_at: String,
-    revoked_at: Option<String>,
+    created_at: OffsetDateTime,
+    expires_at: OffsetDateTime,
+    last_seen_at: OffsetDateTime,
+    revoked_at: Option<OffsetDateTime>,
 }
 
 impl SessionRow {
-    fn into_session(self) -> LabResult<(UserSession, String)> {
+    fn into_session(self) -> (UserSession, String) {
         let session = UserSession {
-            id: uuid(&self.id)?,
-            user_id: uuid(&self.user_id)?,
-            created_at: parse_ts(&self.created_at)?,
-            expires_at: parse_ts(&self.expires_at)?,
-            last_seen_at: parse_ts(&self.last_seen_at)?,
-            revoked_at: self.revoked_at.as_deref().map(parse_ts).transpose()?,
+            id: self.id,
+            user_id: self.user_id,
+            created_at: self.created_at,
+            expires_at: self.expires_at,
+            last_seen_at: self.last_seen_at,
+            revoked_at: self.revoked_at,
         };
-        Ok((session, self.token_hash))
+        (session, self.token_hash)
     }
 }
 
 #[derive(FromRow)]
 struct InviteRow {
-    id: String,
+    id: Uuid,
     email: String,
     role: String,
     purpose: String,
-    created_by: String,
-    expires_at: String,
-    used_at: Option<String>,
-    created_at: String,
+    created_by: Uuid,
+    expires_at: OffsetDateTime,
+    used_at: Option<OffsetDateTime>,
+    created_at: OffsetDateTime,
 }
 
 impl TryFrom<InviteRow> for UserInvite {
@@ -135,14 +135,14 @@ impl TryFrom<InviteRow> for UserInvite {
 
     fn try_from(r: InviteRow) -> LabResult<Self> {
         Ok(Self {
-            id: uuid(&r.id)?,
+            id: r.id,
             email: r.email,
             role: dec(&r.role)?,
             purpose: dec(&r.purpose)?,
-            created_by: uuid(&r.created_by)?,
-            created_at: parse_ts(&r.created_at)?,
-            expires_at: parse_ts(&r.expires_at)?,
-            used_at: r.used_at.as_deref().map(parse_ts).transpose()?,
+            created_by: r.created_by,
+            created_at: r.created_at,
+            expires_at: r.expires_at,
+            used_at: r.used_at,
         })
     }
 }
@@ -173,7 +173,7 @@ pub async fn get_user_auth_record(db: &Db, id: Uuid) -> LabResult<Option<UserAut
                 totp_last_step, disabled_at, created_at
          FROM users WHERE id = $1",
     )
-    .bind(id.to_string())
+    .bind(id)
     .fetch_optional(db)
     .await
     .db()?
@@ -205,7 +205,7 @@ pub async fn get_user_auth_record_by_login(
 pub async fn is_user_disabled(db: &Db, id: Uuid) -> LabResult<bool> {
     let disabled: Option<bool> =
         sqlx::query_scalar("SELECT disabled_at IS NOT NULL FROM users WHERE id = $1")
-            .bind(id.to_string())
+            .bind(id)
             .fetch_optional(db)
             .await
             .db()?;
@@ -232,7 +232,7 @@ pub async fn create_local_user(
     };
     let q = default_quota(db).await?;
     let id = Uuid::new_v4();
-    let ts = fmt_ts(now());
+    let ts = now();
 
     let mut tx = db.begin().await.db()?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext('testlab:users:first_admin'))")
@@ -264,7 +264,7 @@ pub async fn create_local_user(
                             quota_max_disk_gib, quota_max_running, password_hash, created_at, last_seen_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10)",
     )
-    .bind(id.to_string())
+    .bind(id)
     .bind(&login)
     .bind(&display)
     .bind(enc(&eff_role)?)
@@ -273,7 +273,7 @@ pub async fn create_local_user(
     .bind(q.max_disk_gib as i64)
     .bind(i64::from(q.max_running))
     .bind(password_hash)
-    .bind(&ts)
+    .bind(ts)
     .execute(&mut *tx)
     .await;
 
@@ -293,7 +293,7 @@ pub async fn create_local_user(
                 totp_last_step, disabled_at, created_at
          FROM users WHERE id = $1",
     )
-    .bind(id.to_string())
+    .bind(id)
     .fetch_one(&mut *tx)
     .await
     .db()?;
@@ -305,7 +305,7 @@ pub async fn create_local_user(
 /// Update `users.password_hash` for an existing user.
 pub async fn set_user_password_hash(db: &Db, user_id: Uuid, password_hash: &str) -> LabResult<()> {
     sqlx::query("UPDATE users SET password_hash = $2 WHERE id = $1")
-        .bind(user_id.to_string())
+        .bind(user_id)
         .bind(password_hash)
         .execute(db)
         .await
@@ -321,7 +321,7 @@ pub async fn set_user_totp_secret(
     initial_step: i64,
 ) -> LabResult<()> {
     sqlx::query("UPDATE users SET totp_secret_sealed = $2, totp_last_step = $3 WHERE id = $1")
-        .bind(user_id.to_string())
+        .bind(user_id)
         .bind(sealed_secret)
         .bind(initial_step)
         .execute(db)
@@ -334,12 +334,12 @@ pub async fn set_user_totp_secret(
 pub async fn clear_user_totp(db: &Db, user_id: Uuid) -> LabResult<()> {
     let mut tx = db.begin().await.db()?;
     sqlx::query("UPDATE users SET totp_secret_sealed = NULL, totp_last_step = NULL WHERE id = $1")
-        .bind(user_id.to_string())
+        .bind(user_id)
         .execute(&mut *tx)
         .await
         .db()?;
     sqlx::query("DELETE FROM user_totp_recovery_codes WHERE user_id = $1")
-        .bind(user_id.to_string())
+        .bind(user_id)
         .execute(&mut *tx)
         .await
         .db()?;
@@ -354,7 +354,7 @@ pub async fn advance_totp_last_step(db: &Db, user_id: Uuid, step: i64) -> LabRes
         "UPDATE users SET totp_last_step = $2
          WHERE id = $1 AND (totp_last_step IS NULL OR totp_last_step < $2)",
     )
-    .bind(user_id.to_string())
+    .bind(user_id)
     .bind(step)
     .execute(db)
     .await
@@ -369,10 +369,9 @@ pub async fn set_user_disabled(
     disabled: bool,
 ) -> LabResult<Option<OffsetDateTime>> {
     let ts = disabled.then(now);
-    let ts_str = ts.map(fmt_ts);
     sqlx::query("UPDATE users SET disabled_at = $2 WHERE id = $1")
-        .bind(user_id.to_string())
-        .bind(&ts_str)
+        .bind(user_id)
+        .bind(ts)
         .execute(db)
         .await
         .db()?;
@@ -384,8 +383,8 @@ pub async fn revoke_all_api_tokens_for_user(db: &Db, user_id: Uuid) -> LabResult
     let res = sqlx::query(
         "UPDATE api_tokens SET revoked_at = $2 WHERE user_id = $1 AND revoked_at IS NULL",
     )
-    .bind(user_id.to_string())
-    .bind(fmt_ts(now()))
+    .bind(user_id)
+    .bind(now())
     .execute(db)
     .await
     .db()?;
@@ -404,18 +403,16 @@ pub async fn create_session(
     let created_at = now();
     let expires_at = created_at + ttl;
     let (raw_token, token_hash) = generate_random_secret_and_hash();
-    let created_str = fmt_ts(created_at);
-    let expires_str = fmt_ts(expires_at);
 
     sqlx::query(
         "INSERT INTO user_sessions (id, user_id, token_hash, created_at, expires_at, last_seen_at)
          VALUES ($1, $2, $3, $4, $5, $4)",
     )
-    .bind(id.to_string())
-    .bind(user_id.to_string())
+    .bind(id)
+    .bind(user_id)
     .bind(&token_hash)
-    .bind(&created_str)
-    .bind(&expires_str)
+    .bind(created_at)
+    .bind(expires_at)
     .execute(db)
     .await
     .db()?;
@@ -439,7 +436,7 @@ pub async fn find_session_by_hash(db: &Db, hash: &str) -> LabResult<Option<(User
         .fetch_optional(db)
         .await
         .db()?;
-    row.map(SessionRow::into_session).transpose()
+    Ok(row.map(SessionRow::into_session))
 }
 
 /// Debounced update of `user_sessions.last_seen_at` (at most once per 60s).
@@ -450,9 +447,9 @@ pub async fn touch_session_last_seen(db: &Db, session_id: Uuid) -> LabResult<boo
         "UPDATE user_sessions SET last_seen_at = $2
          WHERE id = $1 AND revoked_at IS NULL AND last_seen_at < $3",
     )
-    .bind(session_id.to_string())
-    .bind(fmt_ts(current))
-    .bind(fmt_ts(cutoff))
+    .bind(session_id)
+    .bind(current)
+    .bind(cutoff)
     .execute(db)
     .await
     .db()?;
@@ -466,24 +463,22 @@ pub async fn list_active_sessions_for_user(db: &Db, user_id: Uuid) -> LabResult<
          WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > $2
          ORDER BY created_at DESC",
     )
-    .bind(user_id.to_string())
-    .bind(fmt_ts(now()))
+    .bind(user_id)
+    .bind(now())
     .fetch_all(db)
     .await
     .db()?;
-    rows.into_iter()
-        .map(|r| r.into_session().map(|(s, _)| s))
-        .collect()
+    Ok(rows.into_iter().map(|r| r.into_session().0).collect())
 }
 
 /// Fetch one session by UUID.
 pub async fn get_session(db: &Db, session_id: Uuid) -> LabResult<Option<UserSession>> {
     let row = sqlx::query_as::<_, SessionRow>("SELECT * FROM user_sessions WHERE id = $1")
-        .bind(session_id.to_string())
+        .bind(session_id)
         .fetch_optional(db)
         .await
         .db()?;
-    row.map(|r| r.into_session().map(|(s, _)| s)).transpose()
+    Ok(row.map(|r| r.into_session().0))
 }
 
 /// Revoke a single session by UUID. Returns `true` if a non-revoked row was updated.
@@ -491,8 +486,8 @@ pub async fn revoke_session(db: &Db, session_id: Uuid) -> LabResult<bool> {
     let res = sqlx::query(
         "UPDATE user_sessions SET revoked_at = $2 WHERE id = $1 AND revoked_at IS NULL",
     )
-    .bind(session_id.to_string())
-    .bind(fmt_ts(now()))
+    .bind(session_id)
+    .bind(now())
     .execute(db)
     .await
     .db()?;
@@ -504,8 +499,8 @@ pub async fn revoke_sessions_for_user(db: &Db, user_id: Uuid) -> LabResult<u64> 
     let res = sqlx::query(
         "UPDATE user_sessions SET revoked_at = $2 WHERE user_id = $1 AND revoked_at IS NULL",
     )
-    .bind(user_id.to_string())
-    .bind(fmt_ts(now()))
+    .bind(user_id)
+    .bind(now())
     .execute(db)
     .await
     .db()?;
@@ -525,9 +520,9 @@ pub async fn revoke_other_sessions_for_user(
         "UPDATE user_sessions SET revoked_at = $2
          WHERE user_id = $1 AND id <> $3 AND revoked_at IS NULL",
     )
-    .bind(user_id.to_string())
-    .bind(fmt_ts(now()))
-    .bind(keep.to_string())
+    .bind(user_id)
+    .bind(now())
+    .bind(keep)
     .execute(db)
     .await
     .db()?;
@@ -554,14 +549,14 @@ pub async fn create_invite(
         "INSERT INTO user_invites (id, email, role, purpose, token_hash, created_by, expires_at, created_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
     )
-    .bind(id.to_string())
+    .bind(id)
     .bind(&email)
     .bind(enc(&role)?)
     .bind(enc(&purpose)?)
     .bind(&token_hash)
-    .bind(created_by.to_string())
-    .bind(fmt_ts(expires_at))
-    .bind(fmt_ts(created_at))
+    .bind(created_by)
+    .bind(expires_at)
+    .bind(created_at)
     .execute(db)
     .await
     .db()?;
@@ -594,7 +589,7 @@ pub async fn list_invites(db: &Db) -> LabResult<Vec<UserInvite>> {
 /// Delete/revoke an unused invite by UUID. Returns `true` if a row was deleted.
 pub async fn revoke_invite(db: &Db, invite_id: Uuid) -> LabResult<bool> {
     let res = sqlx::query("DELETE FROM user_invites WHERE id = $1 AND used_at IS NULL")
-        .bind(invite_id.to_string())
+        .bind(invite_id)
         .execute(db)
         .await
         .db()?;
@@ -611,14 +606,14 @@ pub async fn consume_invite(
     expected_purpose: InvitePurpose,
 ) -> LabResult<Option<UserInvite>> {
     let token_hash = hash_token(raw_token.trim());
-    let now_str = fmt_ts(now());
+    let now_ts = now();
     let row = sqlx::query_as::<_, InviteRow>(
         "UPDATE user_invites SET used_at = $2
          WHERE token_hash = $1 AND purpose = $3 AND used_at IS NULL AND expires_at > $2
          RETURNING id, email, role, purpose, created_by, expires_at, used_at, created_at",
     )
     .bind(&token_hash)
-    .bind(&now_str)
+    .bind(now_ts)
     .bind(enc(&expected_purpose)?)
     .fetch_optional(db)
     .await
@@ -636,20 +631,20 @@ pub async fn replace_recovery_codes(
 ) -> LabResult<()> {
     let mut tx = db.begin().await.db()?;
     sqlx::query("DELETE FROM user_totp_recovery_codes WHERE user_id = $1")
-        .bind(user_id.to_string())
+        .bind(user_id)
         .execute(&mut *tx)
         .await
         .db()?;
-    let ts = fmt_ts(now());
+    let ts = now();
     for hash in code_hashes {
         sqlx::query(
             "INSERT INTO user_totp_recovery_codes (id, user_id, code_hash, created_at)
              VALUES ($1, $2, $3, $4)",
         )
-        .bind(Uuid::new_v4().to_string())
-        .bind(user_id.to_string())
+        .bind(Uuid::new_v4())
+        .bind(user_id)
         .bind(hash)
-        .bind(&ts)
+        .bind(ts)
         .execute(&mut *tx)
         .await
         .db()?;
@@ -665,9 +660,9 @@ pub async fn consume_recovery_code(db: &Db, user_id: Uuid, code_hash: &str) -> L
         "UPDATE user_totp_recovery_codes SET used_at = $3
          WHERE user_id = $1 AND code_hash = $2 AND used_at IS NULL",
     )
-    .bind(user_id.to_string())
+    .bind(user_id)
     .bind(code_hash)
-    .bind(fmt_ts(now()))
+    .bind(now())
     .execute(db)
     .await
     .db()?;
@@ -679,7 +674,7 @@ pub async fn count_remaining_recovery_codes(db: &Db, user_id: Uuid) -> LabResult
     let n: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM user_totp_recovery_codes WHERE user_id = $1 AND used_at IS NULL",
     )
-    .bind(user_id.to_string())
+    .bind(user_id)
     .fetch_one(db)
     .await
     .db()?;

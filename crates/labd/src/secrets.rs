@@ -292,7 +292,7 @@ pub fn guest_password_purpose(machine_id: &str) -> String {
 /// Seal any legacy guest passwords still stored in plain text (migration 0004 added the
 /// `password_sealed` flag). Runs at every start and returns how many rows were sealed.
 pub async fn seal_plaintext_guest_passwords(db: &Db, sb: &SecretBox) -> LabResult<u64> {
-    let rows: Vec<(String, String)> = sqlx::query_as(
+    let rows: Vec<(uuid::Uuid, String)> = sqlx::query_as(
         "SELECT machine_id, password FROM machine_guest WHERE password_sealed = FALSE",
     )
     .fetch_all(db)
@@ -300,12 +300,12 @@ pub async fn seal_plaintext_guest_passwords(db: &Db, sb: &SecretBox) -> LabResul
     .map_err(internal)?;
     let mut n = 0;
     for (id, pw) in rows {
-        let sealed = sb.seal(&guest_password_purpose(&id), &pw)?;
+        let sealed = sb.seal(&guest_password_purpose(&id.to_string()), &pw)?;
         sqlx::query(
             "UPDATE machine_guest SET password = $2, password_sealed = TRUE
              WHERE machine_id = $1 AND password_sealed = FALSE",
         )
-        .bind(&id)
+        .bind(id)
         .bind(sealed)
         .execute(db)
         .await

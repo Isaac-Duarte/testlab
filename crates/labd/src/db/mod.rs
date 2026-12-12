@@ -47,6 +47,7 @@ use sqlx::{Connection as _, Either, PgConnection, PgPool};
 use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
+#[cfg(any(test, feature = "test-support"))]
 use uuid::Uuid;
 
 use crate::error::internal;
@@ -537,11 +538,7 @@ pub(crate) fn dec<T: DeserializeOwned>(s: &str) -> LabResult<T> {
         .map_err(|e| LabError::Other(format!("bad enum value {s:?} in database: {e}").into()))
 }
 
-pub(crate) fn uuid(s: &str) -> LabResult<Uuid> {
-    Uuid::from_str(s).map_err(internal)
-}
-
-/// Fixed-width UTC timestamp (microseconds) that sorts lexicographically.
+/// Fixed-width UTC RFC 3339 timestamp (microseconds) for display, audit metadata, and filenames.
 pub fn fmt_ts(t: OffsetDateTime) -> String {
     let t = t.to_offset(time::UtcOffset::UTC);
     format!(
@@ -554,11 +551,6 @@ pub fn fmt_ts(t: OffsetDateTime) -> String {
         t.second(),
         t.microsecond()
     )
-}
-
-/// Parse an RFC 3339 timestamp stored by [`fmt_ts`].
-pub fn parse_ts(s: &str) -> LabResult<OffsetDateTime> {
-    OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).map_err(internal)
 }
 
 /// Current UTC time truncated to microseconds so stored values round-trip identically.
@@ -620,7 +612,10 @@ mod tests {
     #[test]
     fn timestamps_round_trip_and_sort() {
         let t = now();
-        assert_eq!(parse_ts(&fmt_ts(t)).unwrap(), t);
+        let parsed =
+            OffsetDateTime::parse(&fmt_ts(t), &time::format_description::well_known::Rfc3339)
+                .unwrap();
+        assert_eq!(parsed, t);
         let a = fmt_ts(t);
         let b = fmt_ts(t + time::Duration::milliseconds(1));
         assert_eq!(a.len(), b.len());
@@ -838,5 +833,686 @@ mod tests {
             tpl_count, 1,
             "shared hash-keyed template database {tpl_name} should exist"
         );
+    }
+
+    #[tokio::test]
+    async fn migration_0003_converts_pre_0003_rows_losslessly_to_native_pg_types() {
+        use std::borrow::Cow;
+
+        use lab_core::{
+            ConsoleProtocol, HealthState, ImageKind, ImageState, InvitePurpose, NetworkMode,
+            PackManifest, TokenScope, UploadPurpose,
+        };
+        use sqlx::AssertSqlSafe;
+        use sqlx::migrate::Migrator;
+
+        struct RawDbGuard {
+            base_url: String,
+            db_name: String,
+        }
+        impl Drop for RawDbGuard {
+            fn drop(&mut self) {
+                test_db_runtime::drop_sync(self.base_url.clone(), self.db_name.clone());
+            }
+        }
+
+        let base_url = test_database_url();
+        let db_name = format!(
+            "tl_mig3_{}",
+            Uuid::new_v4().simple().to_string().get(..16).unwrap_or("0")
+        );
+        let _guard = RawDbGuard {
+            base_url: base_url.clone(),
+            db_name: db_name.clone(),
+        };
+
+        let mut admin = PgConnection::connect_with(&connect_options(&base_url).unwrap())
+            .await
+            .unwrap();
+        sqlx::query(AssertSqlSafe(format!("CREATE DATABASE \"{db_name}\"")))
+            .execute(&mut admin)
+            .await
+            .unwrap();
+        admin.close().await.unwrap();
+
+        let url = replace_database_in_url(&base_url, &db_name);
+        let pool = PgPoolOptions::new()
+            .max_connections(2)
+            .acquire_timeout(ACQUIRE_TIMEOUT)
+            .connect_with(connect_options(&url).unwrap())
+            .await
+            .unwrap();
+
+        // 1. Apply ONLY pre-0003 migrations (0001 + 0002) using sqlx's real migrator.
+        let pre_0003 = Migrator {
+            migrations: Cow::Owned(MIGRATOR.iter().filter(|m| m.version < 3).cloned().collect()),
+            ignore_missing: MIGRATOR.ignore_missing,
+            locking: MIGRATOR.locking,
+            no_tx: MIGRATOR.no_tx,
+            create_schemas: MIGRATOR.create_schemas.clone(),
+            table_name: MIGRATOR.table_name.clone(),
+        };
+        assert_eq!(pre_0003.migrations.len(), 2);
+        pre_0003.run(&pool).await.unwrap();
+
+        // 2. Seed pre-0003 TEXT rows across every table (including nullable + empty-string edge cases).
+        let t0 = now();
+        let t1 = t0 + time::Duration::hours(1);
+        let t2 = t0 + time::Duration::hours(24);
+        let t0_s = fmt_ts(t0);
+        let t1_s = fmt_ts(t1);
+        let t2_s = fmt_ts(t2);
+
+        let user_id = Uuid::new_v4();
+        let session_id = Uuid::new_v4();
+        let invite_id = Uuid::new_v4();
+        let recovery_id = Uuid::new_v4();
+        let token_id = Uuid::new_v4();
+        let join_token_id = Uuid::new_v4();
+        let machine_id = Uuid::new_v4();
+        let parent_machine_id = Uuid::new_v4();
+        let recording_id = Uuid::new_v4();
+        let job_id = Uuid::new_v4();
+        let instance_uuid = Uuid::new_v4();
+        let iso_image_id = Uuid::new_v4();
+        let golden_image_id = Uuid::new_v4();
+        let upload_id = Uuid::new_v4();
+        let pack_id = Uuid::new_v4();
+        let profile_id = Uuid::new_v4();
+        let artifact_id = Uuid::new_v4();
+        let runbook_id = Uuid::new_v4();
+
+        let sb = crate::secrets::SecretBox::ephemeral();
+        let guest_pw_sealed = sb
+            .seal(
+                &crate::secrets::guest_password_purpose(&machine_id.to_string()),
+                "s3cr3t-guest-pw",
+            )
+            .unwrap();
+        let pack_manifest = PackManifest::from_toml(include_str!(
+            "../../../../docs/examples/endpoint-agent.pack.toml"
+        ))
+        .unwrap();
+        let pack_manifest_json = serde_json::to_string(&pack_manifest).unwrap();
+        let runbook_manifest_json = serde_json::json!({
+            "schema_version": 1,
+            "slug": "diag-check",
+            "name": "Diagnostics"
+        })
+        .to_string();
+
+        sqlx::query(
+            "INSERT INTO users (id, login, display_name, role, quota_max_vcpus, quota_max_memory_mib,
+                                quota_max_disk_gib, quota_max_running, disabled_at, created_at, last_seen_at)
+             VALUES ($1, 'alice@example.com', 'Alice', 'admin', 16, 32768, 400, 3, '', $2, $3)",
+        )
+        .bind(user_id.to_string())
+        .bind(&t0_s)
+        .bind(&t1_s)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO user_sessions (id, user_id, token_hash, created_at, expires_at, last_seen_at, revoked_at)
+             VALUES ($1, $2, 'sess_hash_1', $3, $4, $3, NULL)",
+        )
+        .bind(session_id.to_string())
+        .bind(user_id.to_string())
+        .bind(&t0_s)
+        .bind(&t2_s)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO user_invites (id, email, role, purpose, token_hash, created_by, expires_at, used_at, created_at)
+             VALUES ($1, 'bob@example.com', 'member', 'invite', 'inv_hash_1', $2, $3, NULL, $4)",
+        )
+        .bind(invite_id.to_string())
+        .bind(user_id.to_string())
+        .bind(&t2_s)
+        .bind(&t0_s)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO user_totp_recovery_codes (id, user_id, code_hash, used_at, created_at)
+             VALUES ($1, $2, 'rec_hash_1', NULL, $3)",
+        )
+        .bind(recovery_id.to_string())
+        .bind(user_id.to_string())
+        .bind(&t0_s)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO api_tokens (id, user_id, name, token_prefix, token_hash, scopes, created_at, expires_at, last_used_at, revoked_at)
+             VALUES ($1, $2, 'ci-token', 'lab_12345678', 'tok_hash_1', '[\"lab:read\",\"lab:vm\"]', $3, $4, $5, NULL)",
+        )
+        .bind(token_id.to_string())
+        .bind(user_id.to_string())
+        .bind(&t0_s)
+        .bind(&t2_s)
+        .bind(&t1_s)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query("INSERT INTO user_tours (user_id, tour, seen_at) VALUES ($1, 'welcome', $2)")
+            .bind(user_id.to_string())
+            .bind(&t1_s)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        sqlx::query(
+            "INSERT INTO nodes (id, name, provider, arch, token_prefix, token_hash, labels_json, capabilities_json, last_seen_at, created_at)
+             VALUES ('kvm-1', 'KVM One', 'libvirt', 'x86_64', 'labnode_11223344', 'node_hash_1',
+                     '[\"gpu\",\"nvme\"]', '{\"live_snapshots\":true,\"hibernate\":true}', $1, $2)",
+        )
+        .bind(&t1_s)
+        .bind(&t0_s)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO node_join_tokens (id, token_prefix, token_hash, created_by, created_at, expires_at, used_at, used_by_node_id)
+             VALUES ($1, 'labjoin_aabbccdd', 'join_hash_1', $2, $3, $4, $5, 'kvm-1')",
+        )
+        .bind(join_token_id.to_string())
+        .bind(user_id.to_string())
+        .bind(&t0_s)
+        .bind(&t2_s)
+        .bind(&t1_s)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO machines (id, name, owner_id, os, os_variant, provider, node_id, backend_ref,
+                                   state, vcpus, memory_mib, disk_gib, created_at, expires_at,
+                                   state_changed_at, last_activity_at, expires_set_at, expiry_warned_at,
+                                   network_condition, forked_from_machine_id)
+             VALUES ($1, 'win-lab', $2, 'windows', 'win11-24h2', 'libvirt', 'kvm-1', 'tl-win-lab',
+                     'running', 4, 8192, 80, $3, $4, $5, $5, $3, NULL, '{\"mode\":\"offline\"}', $6)",
+        )
+        .bind(machine_id.to_string())
+        .bind(user_id.to_string())
+        .bind(&t0_s)
+        .bind(&t2_s)
+        .bind(&t1_s)
+        .bind(parent_machine_id.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO images (id, catalog_id, kind, name, path, managed, state, created_at, baked_packs_json)
+             VALUES ($1, 'win11-24h2', 'iso', 'Win11 ISO', '/var/lib/labd/iso/win11.iso', TRUE, 'ready', $2, '[]'::jsonb)",
+        )
+        .bind(iso_image_id.to_string())
+        .bind(&t0_s)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO images (id, catalog_id, kind, name, path, managed, state, built_from, job_id, created_at, created_by, source_machine_id, baked_packs_json)
+             VALUES ($1, 'win11-24h2', 'golden', 'Win11 Golden', '/var/lib/labd/golden/win11.qcow2', TRUE, 'ready', $2, $3, $4, $5, '', '[]'::jsonb)",
+        )
+        .bind(golden_image_id.to_string())
+        .bind(iso_image_id.to_string())
+        .bind(job_id.to_string())
+        .bind(&t1_s)
+        .bind(user_id.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query("INSERT INTO image_build_inputs (image_id, source_image_id) VALUES ($1, $2)")
+            .bind(golden_image_id.to_string())
+            .bind(iso_image_id.to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        sqlx::query(
+            "INSERT INTO machine_guest (machine_id, image_id, hostname, username, password, password_sealed, seed_path, created_at)
+             VALUES ($1, $2, 'TL-WINLAB', 'lab', $3, TRUE, '/var/lib/labd/seeds/tl-win-lab.iso', $4)",
+        )
+        .bind(machine_id.to_string())
+        .bind(golden_image_id.to_string())
+        .bind(&guest_pw_sealed)
+        .bind(&t0_s)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO snapshot_meta (machine_id, name, created_by, created_at, running, packs_snapshot_json)
+             VALUES ($1, 'clean', 'alice@example.com', $2, TRUE, '[]'::jsonb)",
+        )
+        .bind(machine_id.to_string())
+        .bind(&t1_s)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO machine_archives (machine_id, path, size_bytes, archived_at, snapshots_json)
+             VALUES ($1, '/archive/win-lab.tar.zst', 1048576, $2, '[\"clean\",\"before-agent\"]')",
+        )
+        .bind(machine_id.to_string())
+        .bind(&t1_s)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO console_recordings (id, machine_id, machine_name, started_by, started_at, ended_at, duration_secs, size_bytes, protocol, file_path, capped)
+             VALUES ($1, $2, 'win-lab', 'alice@example.com', $3, $4, 3600, 4096, 'rdp', '/rec/1.guac', FALSE)",
+        )
+        .bind(recording_id.to_string())
+        .bind(machine_id.to_string())
+        .bind(&t0_s)
+        .bind(&t1_s)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO jobs (id, kind, state, machine_id, user_id, message, error_json, created_at, updated_at, steps_json, step_index)
+             VALUES ($1, 'create_machine', 'failed', $2, $3, 'boom',
+                     '{\"code\":\"backend\",\"message\":\"boom\",\"hint\":null,\"field\":null}',
+                     $4, $5, '[\"Clone\",\"Boot\"]', 1)",
+        )
+        .bind(job_id.to_string())
+        .bind(machine_id.to_string())
+        .bind(user_id.to_string())
+        .bind(&t0_s)
+        .bind(&t1_s)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query("INSERT INTO job_log (job_id, at, message) VALUES ($1, $2, 'started')")
+            .bind(job_id.to_string())
+            .bind(&t0_s)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        sqlx::query(
+            "INSERT INTO job_timings (kind, key, seconds, finished_at) VALUES ('create', 'win11-24h2', 120, $1)",
+        )
+        .bind(&t1_s)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO audit_log (at, user_id, user_login, action, target_kind, target_id, detail_json)
+             VALUES ($1, $2, 'alice@example.com', 'machine.create', 'machine', $3, '{\"name\":\"win-lab\"}'),
+                    ($4, NULL, 'system', 'machine.stop', 'machine', $3, '{}')",
+        )
+        .bind(&t0_s)
+        .bind(user_id.to_string())
+        .bind(machine_id.to_string())
+        .bind(&t1_s)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO settings (key, value_json, updated_at, updated_by)
+             VALUES ('migration_test_flag', '{\"enabled\":true}', $1, 'alice@example.com')",
+        )
+        .bind(&t1_s)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query("INSERT INTO labd_instance (id, instance_id, created_at) VALUES (1, $1, $2)")
+            .bind(instance_uuid.to_string())
+            .bind(&t0_s)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        sqlx::query(
+            "INSERT INTO active_build_vms (node_id, vm_name, job_id, created_at) VALUES ('kvm-1', 'tl-build-1', $1, $2)",
+        )
+        .bind(job_id.to_string())
+        .bind(&t0_s)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO upload_sessions (id, node_id, user_id, job_id, purpose, target_kind, storage_backend,
+                                          object_key, part_size_bytes, max_bytes, written_bytes, expires_at, created_at)
+             VALUES ($1, 'kvm-1', $2, $3, 'golden', 'data', 'local_fs', 'golden/win11.qcow2', 67108864, 1073741824, 1024, $4, $5)",
+        )
+        .bind(upload_id.to_string())
+        .bind(user_id.to_string())
+        .bind(job_id.to_string())
+        .bind(&t2_s)
+        .bind(&t0_s)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO software_packs (id, slug, name, description, version, category, source, manifest_json, created_at, updated_at)
+             VALUES ($1, 'endpoint-agent', 'Acme Endpoint Agent', 'Agent', '1.0.0', 'endpoint-agent', 'ui', $2::jsonb, $3, $4)",
+        )
+        .bind(pack_id.to_string())
+        .bind(&pack_manifest_json)
+        .bind(&t0_s)
+        .bind(&t1_s)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO pack_profiles (id, pack_id, name, params_json, help_overrides_json, os_overrides_json, created_at, updated_at)
+             VALUES ($1, $2, 'Prod', '{\"tenant\":\"acme\"}'::jsonb, '{}'::jsonb, '{}'::jsonb, $3, $4)",
+        )
+        .bind(profile_id.to_string())
+        .bind(pack_id.to_string())
+        .bind(&t0_s)
+        .bind(&t1_s)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO pack_artifacts (id, pack_id, profile_id, os, source, file_name, sha256, size_bytes, fetched_at, created_at)
+             VALUES ($1, $2, $3, 'windows', 'upload', 'agent.msi', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 2048, $4, $5)",
+        )
+        .bind(artifact_id.to_string())
+        .bind(pack_id.to_string())
+        .bind(profile_id.to_string())
+        .bind(&t1_s)
+        .bind(&t0_s)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO pack_profile_secrets (profile_id, param_key, ciphertext, updated_at)
+             VALUES ($1, 'reg_code', 'v1:placeholder', $2)",
+        )
+        .bind(profile_id.to_string())
+        .bind(&t1_s)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO machine_packs (machine_id, pack_id, profile_id, state, healthy, installed_at, checked_at, logs_job_id, logs_collected_at, logs_size_bytes, updated_at)
+             VALUES ($1, $2, $3, 'installed', TRUE, $4, $5, $6, $5, 512, $5)",
+        )
+        .bind(machine_id.to_string())
+        .bind(pack_id.to_string())
+        .bind(profile_id.to_string())
+        .bind(&t0_s)
+        .bind(&t1_s)
+        .bind(job_id.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO machine_pack_steps (machine_id, pack_id, step_index, done_by, done_at)
+             VALUES ($1, $2, 0, $3, $4)",
+        )
+        .bind(machine_id.to_string())
+        .bind(pack_id.to_string())
+        .bind(user_id.to_string())
+        .bind(&t1_s)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO runbook_scripts (id, slug, name, description, category, source, manifest_json, created_at, updated_at)
+             VALUES ($1, 'diag-check', 'Diagnostics', '', 'general', 'ui', $2::jsonb, $3, $4)",
+        )
+        .bind(runbook_id.to_string())
+        .bind(&runbook_manifest_json)
+        .bind(&t0_s)
+        .bind(&t1_s)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO runbook_secrets (script_id, param_key, ciphertext, updated_at)
+             VALUES ($1, 'api_key', 'v1:placeholder', $2)",
+        )
+        .bind(runbook_id.to_string())
+        .bind(&t1_s)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // 3. Run full MIGRATOR (validates 0001+0002 checksums and applies 0003).
+        MIGRATOR.run(&pool).await.unwrap();
+
+        // 4. Verify native PostgreSQL column types in information_schema.
+        let expected_types: &[(&str, &str, &str)] = &[
+            ("users", "id", "uuid"),
+            ("users", "created_at", "timestamp with time zone"),
+            ("users", "disabled_at", "timestamp with time zone"),
+            ("api_tokens", "id", "uuid"),
+            ("api_tokens", "scopes", "jsonb"),
+            ("nodes", "labels_json", "jsonb"),
+            ("nodes", "capabilities_json", "jsonb"),
+            ("nodes", "created_at", "timestamp with time zone"),
+            ("machines", "id", "uuid"),
+            ("machines", "network_condition", "jsonb"),
+            ("machines", "forked_from_machine_id", "uuid"),
+            ("machine_guest", "machine_id", "uuid"),
+            ("machine_guest", "seed_path", "text"),
+            ("machine_archives", "snapshots_json", "jsonb"),
+            ("jobs", "error_json", "jsonb"),
+            ("jobs", "steps_json", "jsonb"),
+            ("audit_log", "at", "timestamp with time zone"),
+            ("audit_log", "user_id", "uuid"),
+            ("audit_log", "detail_json", "jsonb"),
+            ("settings", "value_json", "jsonb"),
+            ("labd_instance", "instance_id", "uuid"),
+            ("images", "id", "uuid"),
+            ("image_build_inputs", "image_id", "uuid"),
+            ("image_build_inputs", "source_image_id", "uuid"),
+            ("upload_sessions", "id", "uuid"),
+            ("software_packs", "id", "uuid"),
+            ("machine_packs", "logs_job_id", "uuid"),
+            ("runbook_scripts", "id", "uuid"),
+        ];
+        for (table, col, want) in expected_types {
+            let got: String = sqlx::query_scalar(
+                "SELECT data_type FROM information_schema.columns
+                 WHERE table_schema = 'public' AND table_name = $1 AND column_name = $2",
+            )
+            .bind(table)
+            .bind(col)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(got, *want, "{table}.{col} data_type");
+        }
+
+        // 5. Verify all pre-0003 rows read back losslessly via Rust DB accessors.
+        let u_auth = get_user_auth_record(&pool, user_id).await.unwrap().unwrap();
+        assert_eq!(u_auth.user.id, user_id);
+        assert_eq!(u_auth.user.created_at, t0);
+        assert_eq!(u_auth.disabled_at, None, "empty string becomes NULL");
+
+        let sess = get_session(&pool, session_id).await.unwrap().unwrap();
+        assert_eq!(sess.user_id, user_id);
+        assert_eq!(sess.expires_at, t2);
+
+        let invites = list_invites(&pool).await.unwrap();
+        assert_eq!(invites.len(), 1);
+        assert_eq!(invites[0].id, invite_id);
+        assert_eq!(invites[0].purpose, InvitePurpose::Invite);
+
+        assert_eq!(
+            count_remaining_recovery_codes(&pool, user_id)
+                .await
+                .unwrap(),
+            1
+        );
+
+        let tok = get_token(&pool, token_id).await.unwrap().unwrap();
+        assert_eq!(tok.scopes, vec![TokenScope::Read, TokenScope::Vm]);
+        assert_eq!(tok.last_used_at, Some(t1));
+
+        let tour = crate::api::tour::load(&pool, user_id).await.unwrap();
+        assert!(tour.seen);
+        assert_eq!(tour.seen_at.as_deref(), Some(t1_s.as_str()));
+
+        let node = get_node(&pool, "kvm-1").await.unwrap().unwrap();
+        assert_eq!(node.labels, vec!["gpu", "nvme"]);
+        assert!(node.capabilities.live_snapshots);
+        assert_eq!(node.last_seen_at, Some(t1));
+
+        let jtokens = list_join_tokens(&pool).await.unwrap();
+        assert_eq!(jtokens[0].id, join_token_id);
+        assert_eq!(jtokens[0].used_at, Some(t1));
+
+        let m = get_machine(&pool, machine_id).await.unwrap().unwrap();
+        assert_eq!(m.owner_id, user_id);
+        assert_eq!(m.network_condition.mode, NetworkMode::Offline);
+        assert_eq!(m.forked_from_machine_id, Some(parent_machine_id));
+        let arch = m.archive.as_ref().unwrap();
+        assert_eq!(arch.archived_at, t1);
+        assert_eq!(arch.snapshots, vec!["clean", "before-agent"]);
+
+        let guest = crate::images::store::get_guest(&pool, &sb, machine_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(guest.image_id, Some(golden_image_id));
+        assert_eq!(guest.password, "s3cr3t-guest-pw");
+        assert_eq!(
+            guest.seed_path.as_deref(),
+            Some("/var/lib/labd/seeds/tl-win-lab.iso")
+        );
+
+        assert_eq!(
+            snapshot_packs(&pool, machine_id, "clean").await.unwrap(),
+            Some(Vec::new())
+        );
+
+        let (rec, rec_path) = get_recording(&pool, recording_id).await.unwrap().unwrap();
+        assert_eq!(rec.protocol, ConsoleProtocol::Rdp);
+        assert_eq!(rec.ended_at, Some(t1));
+        assert_eq!(rec_path, "/rec/1.guac");
+
+        let job = get_job(&pool, job_id).await.unwrap().unwrap();
+        assert_eq!(job.steps, vec!["Clone", "Boot"]);
+        assert_eq!(job.error.as_ref().unwrap().code, "backend");
+        let logs = job_log(&pool, job_id, 10).await.unwrap();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].at, t0);
+
+        let audits = list_audit(&pool, None, 10).await.unwrap();
+        assert_eq!(audits.len(), 2);
+        assert_eq!(audits[0].user_id, None);
+        assert_eq!(audits[1].user_id, Some(user_id));
+        assert_eq!(audits[1].detail, serde_json::json!({"name": "win-lab"}));
+
+        let flag: serde_json::Value = get_setting(&pool, "migration_test_flag")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(flag, serde_json::json!({"enabled": true}));
+        assert_eq!(default_quota(&pool).await.unwrap().max_vcpus, 16);
+
+        assert_eq!(instance_id(&pool).await.unwrap(), instance_uuid.to_string());
+
+        let img = crate::images::store::get_image(&pool, golden_image_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(img.image.kind, ImageKind::Golden);
+        assert_eq!(img.image.state, ImageState::Ready);
+        assert_eq!(img.built_from, Some(iso_image_id));
+        assert_eq!(
+            crate::images::store::list_image_build_inputs(&pool, golden_image_id)
+                .await
+                .unwrap(),
+            vec![iso_image_id]
+        );
+
+        assert_eq!(
+            list_active_build_vms(&pool, "kvm-1").await.unwrap(),
+            vec![("tl-build-1".to_owned(), Some(job_id))]
+        );
+
+        let up = get_upload_session(&pool, upload_id).await.unwrap().unwrap();
+        assert_eq!(up.purpose, UploadPurpose::Golden);
+        assert_eq!(up.user_id, Some(user_id));
+        assert_eq!(up.job_id, Some(job_id));
+
+        let pack = crate::packs::store::get_pack(&pool, pack_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pack.slug, "endpoint-agent");
+        let prof = crate::packs::store::get_profile(&pool, profile_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(prof.secret_keys_set, vec!["reg_code"]);
+        let art = crate::packs::store::get_artifact_by_id(&pool, artifact_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(art.profile_id, Some(profile_id));
+        let mp = crate::packs::store::get_machine_pack(&pool, machine_id, pack_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(mp.state, HealthState::Installed);
+        assert_eq!(mp.logs.as_ref().unwrap().job_id, job_id);
+        assert_eq!(
+            crate::packs::store::count_guided_steps_done(&pool, machine_id, pack_id)
+                .await
+                .unwrap(),
+            1
+        );
+        let rb = crate::packs::store::get_runbook(&pool, runbook_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rb.slug, "diag-check");
+        assert_eq!(rb.secret_keys_set, vec!["api_key"]);
+
+        // 6. Verify recreated FK constraints are actively enforced on native UUID columns.
+        let fk_err = sqlx::query(
+            "INSERT INTO user_sessions (id, user_id, token_hash, created_at, expires_at, last_seen_at)
+             VALUES ($1, $2, 'orphan_hash', $3, $4, $3)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(Uuid::new_v4())
+        .bind(t0)
+        .bind(t2)
+        .execute(&pool)
+        .await
+        .unwrap_err();
+        assert!(
+            is_foreign_key_violation(&fk_err),
+            "expected FK violation after 0003 migration, got {fk_err:?}"
+        );
+
+        pool.close().await;
     }
 }

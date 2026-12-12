@@ -1063,13 +1063,14 @@ async fn seed(
             )
             .await?;
         }
+        let mid: Uuid = id.parse()?;
         if let Some(minutes) = m.idle_for_minutes {
             let since = db::now() - time::Duration::minutes(minutes as i64);
             sqlx::query(
                 "UPDATE machines SET last_activity_at = $2, state_changed_at = $2 WHERE id = $1",
             )
-            .bind(&id)
-            .bind(db::fmt_ts(since))
+            .bind(mid)
+            .bind(since)
             .execute(&st.db)
             .await?;
             let floor = since - time::Duration::days(1);
@@ -1081,11 +1082,10 @@ async fn seed(
             sqlx::query(
                 "UPDATE machines SET imported = TRUE, os_variant = 'imported' WHERE id = $1",
             )
-            .bind(&id)
+            .bind(mid)
             .execute(&st.db)
             .await?;
         }
-        let mid: Uuid = id.parse()?;
         for rec in &m.recordings {
             let rec_id = Uuid::new_v4();
             let path = crate::api::recordings::recording_file_path(st, rec_id);

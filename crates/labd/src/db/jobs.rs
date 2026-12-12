@@ -2,29 +2,29 @@
 
 use lab_core::{ApiError, Job, JobLogLine, JobsPage, LabError, LabResult};
 use sqlx::FromRow;
+use sqlx::types::Json;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::{Db, DbExt, dec, enc, fmt_ts, now, parse_ts, uuid};
-use crate::error::internal;
+use super::{Db, DbExt, dec, enc, now};
 
 /// Maximum log lines retained per job; older lines are trimmed on insert.
 pub const JOB_LOG_CAP: i64 = 500;
 
 #[derive(FromRow)]
 struct JobRow {
-    id: String,
+    id: Uuid,
     kind: String,
     state: String,
-    machine_id: Option<String>,
-    user_id: String,
+    machine_id: Option<Uuid>,
+    user_id: Uuid,
     message: String,
     progress: Option<f64>,
     eta_seconds: Option<i64>,
-    error_json: Option<String>,
-    created_at: String,
-    updated_at: String,
-    steps_json: String,
+    error_json: Option<Json<ApiError>>,
+    created_at: OffsetDateTime,
+    updated_at: OffsetDateTime,
+    steps_json: Json<Vec<String>>,
     step_index: Option<i64>,
     step_label: Option<String>,
 }
@@ -32,13 +32,13 @@ struct JobRow {
 impl TryFrom<JobRow> for Job {
     type Error = LabError;
     fn try_from(r: JobRow) -> LabResult<Self> {
-        let steps: Vec<String> = serde_json::from_str(&r.steps_json).unwrap_or_default();
+        let steps = r.steps_json.0;
         Ok(Self {
-            id: uuid(&r.id)?,
+            id: r.id,
             kind: dec(&r.kind)?,
             state: dec(&r.state)?,
-            machine_id: r.machine_id.as_deref().map(uuid).transpose()?,
-            user_id: uuid(&r.user_id)?,
+            machine_id: r.machine_id,
+            user_id: r.user_id,
             message: r.message,
             progress: r.progress.map(|p| p as f32),
             eta_seconds: r.eta_seconds.map(|e| e as u64),
@@ -46,14 +46,9 @@ impl TryFrom<JobRow> for Job {
             steps,
             step_index: r.step_index.map(|i| i as u32),
             step_label: r.step_label,
-            error: r
-                .error_json
-                .as_deref()
-                .map(serde_json::from_str::<ApiError>)
-                .transpose()
-                .map_err(internal)?,
-            created_at: parse_ts(&r.created_at)?,
-            updated_at: parse_ts(&r.updated_at)?,
+            error: r.error_json.map(|e| e.0),
+            created_at: r.created_at,
+            updated_at: r.updated_at,
         })
     }
 }
@@ -64,24 +59,18 @@ pub async fn insert_job(db: &Db, job: &Job) -> LabResult<()> {
                            error_json, created_at, updated_at, steps_json, step_index, step_label)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
     )
-    .bind(job.id.to_string())
+    .bind(job.id)
     .bind(enc(&job.kind)?)
     .bind(enc(&job.state)?)
-    .bind(job.machine_id.map(|u| u.to_string()))
-    .bind(job.user_id.to_string())
+    .bind(job.machine_id)
+    .bind(job.user_id)
     .bind(&job.message)
     .bind(job.progress.map(f64::from))
     .bind(job.eta_seconds.map(|e| e as i64))
-    .bind(
-        job.error
-            .as_ref()
-            .map(serde_json::to_string)
-            .transpose()
-            .map_err(internal)?,
-    )
-    .bind(fmt_ts(job.created_at))
-    .bind(fmt_ts(job.updated_at))
-    .bind(serde_json::to_string(&job.steps).map_err(internal)?)
+    .bind(job.error.as_ref().map(Json))
+    .bind(job.created_at)
+    .bind(job.updated_at)
+    .bind(Json(&job.steps))
     .bind(job.step_index.map(i64::from))
     .bind(&job.step_label)
     .execute(db)
@@ -104,20 +93,14 @@ pub async fn update_job_logged(db: &Db, job: &Job, line: Option<&str>) -> LabRes
                          error_json = $6, updated_at = $7, steps_json = $8, step_index = $9,
                          step_label = $10 WHERE id = $1",
     )
-    .bind(job.id.to_string())
+    .bind(job.id)
     .bind(enc(&job.state)?)
     .bind(&job.message)
     .bind(job.progress.map(f64::from))
     .bind(job.eta_seconds.map(|e| e as i64))
-    .bind(
-        job.error
-            .as_ref()
-            .map(serde_json::to_string)
-            .transpose()
-            .map_err(internal)?,
-    )
-    .bind(fmt_ts(job.updated_at))
-    .bind(serde_json::to_string(&job.steps).map_err(internal)?)
+    .bind(job.error.as_ref().map(Json))
+    .bind(job.updated_at)
+    .bind(Json(&job.steps))
     .bind(job.step_index.map(i64::from))
     .bind(&job.step_label)
     .execute(&mut *tx)
@@ -146,10 +129,9 @@ async fn add_job_log_line(
     at: OffsetDateTime,
     message: &str,
 ) -> LabResult<()> {
-    let id = job_id.to_string();
     sqlx::query("INSERT INTO job_log (job_id, at, message) VALUES ($1, $2, $3)")
-        .bind(&id)
-        .bind(fmt_ts(at))
+        .bind(job_id)
+        .bind(at)
         .bind(message)
         .execute(&mut *conn)
         .await
@@ -158,7 +140,7 @@ async fn add_job_log_line(
         "DELETE FROM job_log WHERE job_id = $1 AND id <= (
              SELECT id FROM job_log WHERE job_id = $1 ORDER BY id DESC LIMIT 1 OFFSET $2)",
     )
-    .bind(&id)
+    .bind(job_id)
     .bind(JOB_LOG_CAP)
     .execute(&mut *conn)
     .await
@@ -168,29 +150,25 @@ async fn add_job_log_line(
 
 /// The last `limit` lines of a job's log, oldest first.
 pub async fn job_log(db: &Db, job_id: Uuid, limit: u32) -> LabResult<Vec<JobLogLine>> {
-    let rows: Vec<(String, String)> = sqlx::query_as(
+    let rows: Vec<(OffsetDateTime, String)> = sqlx::query_as(
         "SELECT at, message FROM (
              SELECT id, at, message FROM job_log WHERE job_id = $1 ORDER BY id DESC LIMIT $2
          ) AS sub ORDER BY id",
     )
-    .bind(job_id.to_string())
+    .bind(job_id)
     .bind(i64::from(limit))
     .fetch_all(db)
     .await
     .db()?;
-    rows.into_iter()
-        .map(|(at, message)| {
-            Ok(JobLogLine {
-                at: parse_ts(&at)?,
-                message,
-            })
-        })
-        .collect()
+    Ok(rows
+        .into_iter()
+        .map(|(at, message)| JobLogLine { at, message })
+        .collect())
 }
 
 pub async fn get_job(db: &Db, id: Uuid) -> LabResult<Option<Job>> {
     sqlx::query_as::<_, JobRow>("SELECT * FROM jobs WHERE id = $1")
-        .bind(id.to_string())
+        .bind(id)
         .fetch_optional(db)
         .await
         .db()?
@@ -211,10 +189,10 @@ pub async fn list_jobs_offset(
     offset: u32,
 ) -> LabResult<Vec<Job>> {
     sqlx::query_as::<_, JobRow>(
-        "SELECT * FROM jobs WHERE ($1::text IS NULL OR machine_id = $1)
+        "SELECT * FROM jobs WHERE ($1::uuid IS NULL OR machine_id = $1)
          ORDER BY created_at DESC, id DESC LIMIT $2 OFFSET $3",
     )
-    .bind(machine_id.map(|u| u.to_string()))
+    .bind(machine_id)
     .bind(i64::from(limit))
     .bind(i64::from(offset))
     .fetch_all(db)
@@ -246,12 +224,12 @@ pub async fn list_jobs_visible_offset(
 ) -> LabResult<Vec<Job>> {
     sqlx::query_as::<_, JobRow>(
         "SELECT * FROM jobs
-         WHERE ($1::text IS NULL OR machine_id = $1)
+         WHERE ($1::uuid IS NULL OR machine_id = $1)
            AND (user_id = $2 OR machine_id IS NOT NULL)
          ORDER BY created_at DESC, id DESC LIMIT $3 OFFSET $4",
     )
-    .bind(machine_id.map(|u| u.to_string()))
-    .bind(user.to_string())
+    .bind(machine_id)
+    .bind(user)
     .bind(i64::from(limit))
     .bind(i64::from(offset))
     .fetch_all(db)
@@ -273,14 +251,13 @@ pub async fn list_machine_jobs_page(
     limit: u32,
     offset: u32,
 ) -> LabResult<JobsPage> {
-    let mid = machine_id.to_string();
     let mut tx = db.begin().await.db()?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .execute(&mut *tx)
         .await
         .db()?;
     let (total,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM jobs WHERE machine_id = $1")
-        .bind(&mid)
+        .bind(machine_id)
         .fetch_one(&mut *tx)
         .await
         .db()?;
@@ -288,7 +265,7 @@ pub async fn list_machine_jobs_page(
         "SELECT * FROM jobs WHERE machine_id = $1
          ORDER BY created_at DESC, id DESC LIMIT $2 OFFSET $3",
     )
-    .bind(&mid)
+    .bind(machine_id)
     .bind(i64::from(limit))
     .bind(i64::from(offset))
     .fetch_all(&mut *tx)
@@ -324,8 +301,8 @@ pub async fn fail_interrupted_jobs(db: &Db) -> LabResult<u64> {
                          message = 'Interrupted by a labd restart'
          WHERE state IN ('running', 'queued')",
     )
-    .bind(serde_json::to_string(&err).map_err(internal)?)
-    .bind(fmt_ts(now()))
+    .bind(Json(&err))
+    .bind(now())
     .execute(db)
     .await
     .db()?;
@@ -348,9 +325,9 @@ pub async fn fail_orphaned_job(db: &Db, id: Uuid) -> LabResult<Option<Job>> {
                          message = 'Stopped unexpectedly'
          WHERE id = $1 AND state IN ('running', 'queued')",
     )
-    .bind(id.to_string())
-    .bind(serde_json::to_string(&err).map_err(internal)?)
-    .bind(fmt_ts(now()))
+    .bind(id)
+    .bind(Json(&err))
+    .bind(now())
     .execute(db)
     .await
     .db()?;

@@ -235,9 +235,9 @@ async fn catalog_minimum_sizes_are_enforced_and_listed() {
 async fn audit_at(app: &TestApp, action: &str, days_ago: i64) {
     sqlx::query(
         "INSERT INTO audit_log (at, user_id, user_login, action, target_kind, target_id, detail_json)
-         VALUES ($1, NULL, 'labd', $2, 'machine', NULL, '{}')",
+         VALUES ($1, NULL, 'labd', $2, 'machine', NULL, '{}'::jsonb)",
     )
-    .bind(db::fmt_ts(db::now() - time::Duration::days(days_ago)))
+    .bind(db::now() - time::Duration::days(days_ago))
     .bind(action)
     .execute(&app.state.db)
     .await

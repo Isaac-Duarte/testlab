@@ -1,25 +1,21 @@
 //! PostgreSQL access for the image library (`images`) and per-machine guest details
-//! (`machine_guest`). Kept apart from `db.rs`; same conventions (enum names, fixed-width UTC).
-
-use std::str::FromStr;
+//! (`machine_guest`).
 
 use lab_core::{
     BakedPackInfo, CustomImageInfo, Image, ImageKind, ImageState, LabError, LabResult, OsFamily,
 };
 use sqlx::FromRow;
+use sqlx::types::Json;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::db::{Db, enc, fmt_ts, now, parse_ts};
+use crate::db::{Db, enc, now};
 use crate::error::internal;
 use crate::secrets::{SecretBox, guest_password_purpose};
 
 fn dec<T: serde::de::DeserializeOwned>(s: &str) -> LabResult<T> {
     serde_json::from_value(serde_json::Value::String(s.to_owned()))
         .map_err(|e| LabError::Other(format!("bad enum value {s:?} in database: {e}").into()))
-}
-
-fn uuid(s: &str) -> LabResult<Uuid> {
-    Uuid::from_str(s).map_err(internal)
 }
 
 /// An image row plus columns the API type doesn't expose.
@@ -32,7 +28,7 @@ pub struct ImageRecord {
 
 #[derive(FromRow)]
 struct ImageRow {
-    id: String,
+    id: Uuid,
     catalog_id: String,
     kind: String,
     name: String,
@@ -42,20 +38,20 @@ struct ImageRow {
     size_bytes: Option<i64>,
     sha256: Option<String>,
     source_url: Option<String>,
-    built_from: Option<String>,
-    job_id: Option<String>,
+    built_from: Option<Uuid>,
+    job_id: Option<Uuid>,
     error: Option<String>,
-    created_at: String,
+    created_at: OffsetDateTime,
     used_by: i64,
     custom: bool,
     description: Option<String>,
     os: Option<String>,
-    created_by: Option<String>,
+    created_by: Option<Uuid>,
     created_by_login: Option<String>,
-    source_machine_id: Option<String>,
+    source_machine_id: Option<Uuid>,
     source_machine_name: Option<String>,
     disk_gib: Option<i64>,
-    baked_packs_json: String,
+    baked_packs_json: Json<Vec<BakedPackInfo>>,
     #[sqlx(default)]
     used_by_machines: Option<String>,
     #[sqlx(default)]
@@ -70,7 +66,7 @@ macro_rules! select {
                 i.size_bytes, i.sha256, i.source_url, i.built_from, i.job_id, i.error,
                 i.created_at, i.custom, i.description, i.os, i.created_by,
                 i.source_machine_id, i.source_machine_name, i.disk_gib,
-                i.baked_packs_json::text AS baked_packs_json,
+                i.baked_packs_json,
                 (SELECT u.login FROM users u WHERE u.id = i.created_by) AS created_by_login,
                 (SELECT COUNT(*) FROM machine_guest g WHERE g.image_id = i.id)
               + (SELECT COUNT(*) FROM images x
@@ -105,19 +101,9 @@ impl ImageRow {
                 .map(dec)
                 .transpose()?
                 .unwrap_or(OsFamily::Windows),
-            created_by: self
-                .created_by
-                .as_deref()
-                .map(uuid)
-                .transpose()?
-                .unwrap_or_default(),
+            created_by: self.created_by.unwrap_or_default(),
             created_by_login: self.created_by_login.clone().unwrap_or_default(),
-            source_machine_id: self
-                .source_machine_id
-                .as_deref()
-                .map(uuid)
-                .transpose()?
-                .unwrap_or_default(),
+            source_machine_id: self.source_machine_id.unwrap_or_default(),
             source_machine_name: self.source_machine_name.clone().unwrap_or_default(),
             disk_gib: self.disk_gib.unwrap_or(0).max(0) as u64,
         }))
@@ -125,11 +111,9 @@ impl ImageRow {
 
     fn into_record(self) -> LabResult<ImageRecord> {
         let custom = self.custom_info()?;
-        let baked_packs: Vec<BakedPackInfo> =
-            serde_json::from_str(&self.baked_packs_json).unwrap_or_default();
         Ok(ImageRecord {
             image: Image {
-                id: uuid(&self.id)?,
+                id: self.id,
                 catalog_id: self.catalog_id,
                 kind: dec(&self.kind)?,
                 name: self.name,
@@ -148,14 +132,14 @@ impl ImageRow {
                     v.sort();
                     v
                 },
-                job_id: self.job_id.as_deref().map(uuid).transpose()?,
+                job_id: self.job_id,
                 error: self.error,
-                created_at: parse_ts(&self.created_at)?,
+                created_at: self.created_at,
                 custom,
-                baked_packs,
+                baked_packs: self.baked_packs_json.0,
             },
             source_url: self.source_url,
-            built_from: self.built_from.as_deref().map(uuid).transpose()?,
+            built_from: self.built_from,
         })
     }
 }
@@ -173,7 +157,6 @@ pub async fn insert_image_with_inputs(
 ) -> LabResult<()> {
     let i = &r.image;
     let c = i.custom.as_ref();
-    let baked_packs_json = serde_json::to_string(&i.baked_packs).map_err(internal)?;
     let mut tx = db.begin().await.map_err(internal)?;
     sqlx::query(
         "INSERT INTO images (id, catalog_id, kind, name, path, managed, state, size_bytes, sha256,
@@ -181,9 +164,9 @@ pub async fn insert_image_with_inputs(
                              custom, description, os, created_by, source_machine_id,
                              source_machine_name, disk_gib, baked_packs_json)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
-                 $15, $16, $17, $18, $19, $20, $21, $22::jsonb)",
+                 $15, $16, $17, $18, $19, $20, $21, $22)",
     )
-    .bind(i.id.to_string())
+    .bind(i.id)
     .bind(&i.catalog_id)
     .bind(enc(&i.kind)?)
     .bind(&i.name)
@@ -193,18 +176,18 @@ pub async fn insert_image_with_inputs(
     .bind(i.size_bytes.map(|s| s as i64))
     .bind(&i.sha256)
     .bind(&r.source_url)
-    .bind(r.built_from.map(|b| b.to_string()))
-    .bind(i.job_id.map(|j| j.to_string()))
+    .bind(r.built_from)
+    .bind(i.job_id)
     .bind(&i.error)
-    .bind(fmt_ts(i.created_at))
+    .bind(i.created_at)
     .bind(c.is_some())
     .bind(c.map(|c| c.description.clone()))
     .bind(c.map(|c| enc(&c.os)).transpose()?)
-    .bind(c.map(|c| c.created_by.to_string()))
-    .bind(c.map(|c| c.source_machine_id.to_string()))
+    .bind(c.map(|c| c.created_by))
+    .bind(c.map(|c| c.source_machine_id))
     .bind(c.map(|c| c.source_machine_name.clone()))
     .bind(c.map(|c| c.disk_gib as i64))
-    .bind(baked_packs_json)
+    .bind(Json(&i.baked_packs))
     .execute(&mut *tx)
     .await
     .map_err(internal)?;
@@ -219,15 +202,14 @@ pub async fn insert_image_with_inputs(
             inputs.push(src);
         }
     }
-    let image_id_str = i.id.to_string();
     for src in inputs {
         sqlx::query(
             "INSERT INTO image_build_inputs (image_id, source_image_id)
              VALUES ($1, $2)
              ON CONFLICT DO NOTHING",
         )
-        .bind(&image_id_str)
-        .bind(src.to_string())
+        .bind(i.id)
+        .bind(src)
         .execute(&mut *tx)
         .await
         .map_err(internal)?;
@@ -239,17 +221,16 @@ pub async fn insert_image_with_inputs(
 /// All source image IDs recorded for `image_id` in `image_build_inputs` or `images.built_from`,
 /// deduplicated and sorted.
 pub async fn list_image_build_inputs(db: &Db, image_id: Uuid) -> LabResult<Vec<Uuid>> {
-    let rows: Vec<String> = sqlx::query_scalar(
+    sqlx::query_scalar(
         "SELECT source_image_id FROM image_build_inputs WHERE image_id = $1
          UNION
          SELECT built_from FROM images WHERE id = $1 AND built_from IS NOT NULL
          ORDER BY 1",
     )
-    .bind(image_id.to_string())
+    .bind(image_id)
     .fetch_all(db)
     .await
-    .map_err(internal)?;
-    rows.into_iter().map(|s| uuid(&s)).collect()
+    .map_err(internal)
 }
 
 /// Persist the `baked_packs_json` captured during `MakeImage`.
@@ -258,10 +239,9 @@ pub async fn set_image_baked_packs(
     id: Uuid,
     baked_packs: &[BakedPackInfo],
 ) -> LabResult<()> {
-    let encoded = serde_json::to_string(baked_packs).map_err(internal)?;
-    sqlx::query("UPDATE images SET baked_packs_json = $2::jsonb WHERE id = $1")
-        .bind(id.to_string())
-        .bind(encoded)
+    sqlx::query("UPDATE images SET baked_packs_json = $2 WHERE id = $1")
+        .bind(id)
+        .bind(Json(baked_packs))
         .execute(db)
         .await
         .map_err(internal)?;
@@ -279,7 +259,7 @@ pub async fn update_custom_image(
         "UPDATE images SET name = COALESCE($2, name), description = COALESCE($3, description)
          WHERE id = $1 AND custom = TRUE",
     )
-    .bind(id.to_string())
+    .bind(id)
     .bind(name)
     .bind(description)
     .execute(db)
@@ -291,10 +271,11 @@ pub async fn update_custom_image(
 /// A custom image (any state) with this name, case-insensitively, other than `except`.
 pub async fn custom_name_taken(db: &Db, name: &str, except: Option<Uuid>) -> LabResult<bool> {
     let n: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM images WHERE custom = TRUE AND LOWER(name) = LOWER($1) AND id != $2",
+        "SELECT COUNT(*) FROM images
+         WHERE custom = TRUE AND LOWER(name) = LOWER($1) AND ($2::uuid IS NULL OR id != $2)",
     )
     .bind(name)
-    .bind(except.map(|e| e.to_string()).unwrap_or_default())
+    .bind(except)
     .fetch_one(db)
     .await
     .map_err(internal)?;
@@ -311,7 +292,7 @@ pub async fn list_images(db: &Db) -> LabResult<Vec<ImageRecord>> {
 
 pub async fn get_image(db: &Db, id: Uuid) -> LabResult<Option<ImageRecord>> {
     let row: Option<ImageRow> = sqlx::query_as(select!("WHERE i.id = $1"))
-        .bind(id.to_string())
+        .bind(id)
         .fetch_optional(db)
         .await
         .map_err(internal)?;
@@ -365,7 +346,7 @@ pub async fn set_image_result(
                            sha256 = COALESCE($4, sha256), error = $5
          WHERE id = $1",
     )
-    .bind(id.to_string())
+    .bind(id)
     .bind(enc(&state)?)
     .bind(size_bytes.map(|s| s as i64))
     .bind(sha256)
@@ -378,7 +359,7 @@ pub async fn set_image_result(
 
 pub async fn set_image_path(db: &Db, id: Uuid, path: &str) -> LabResult<()> {
     sqlx::query("UPDATE images SET path = $2 WHERE id = $1")
-        .bind(id.to_string())
+        .bind(id)
         .bind(path)
         .execute(db)
         .await
@@ -388,8 +369,8 @@ pub async fn set_image_path(db: &Db, id: Uuid, path: &str) -> LabResult<()> {
 
 pub async fn set_image_job(db: &Db, id: Uuid, job: Uuid) -> LabResult<()> {
     sqlx::query("UPDATE images SET job_id = $2 WHERE id = $1")
-        .bind(id.to_string())
-        .bind(job.to_string())
+        .bind(id)
+        .bind(job)
         .execute(db)
         .await
         .map_err(internal)?;
@@ -398,7 +379,7 @@ pub async fn set_image_job(db: &Db, id: Uuid, job: Uuid) -> LabResult<()> {
 
 pub async fn delete_image(db: &Db, id: Uuid) -> LabResult<()> {
     sqlx::query("DELETE FROM images WHERE id = $1")
-        .bind(id.to_string())
+        .bind(id)
         .execute(db)
         .await
         .map_err(internal)?;
@@ -424,7 +405,7 @@ pub async fn machines_using(db: &Db, id: Uuid) -> LabResult<Vec<String>> {
         "SELECT m.name FROM machine_guest g JOIN machines m ON m.id = g.machine_id
          WHERE g.image_id = $1 ORDER BY m.name",
     )
-    .bind(id.to_string())
+    .bind(id)
     .fetch_all(db)
     .await
     .map_err(internal)
@@ -440,7 +421,7 @@ pub async fn images_built_from(db: &Db, id: Uuid) -> LabResult<Vec<String>> {
                            WHERE b.image_id = x.id AND b.source_image_id = $1))
          ORDER BY x.name",
     )
-    .bind(id.to_string())
+    .bind(id)
     .fetch_all(db)
     .await
     .map_err(internal)
@@ -457,6 +438,9 @@ pub struct GuestRecord {
     pub hostname: String,
     pub username: String,
     pub password: String,
+    /// Controller-local seed ISO path written by local/test providers (`ImageLibrary::prepare_clone`)
+    /// so `ImageLibrary::release` and storage migration can clean up or relocate it. `None` for
+    /// remote Protocol v2 workers which stage in-memory `SeedSpec` payloads on the node.
     pub seed_path: Option<String>,
 }
 
@@ -475,8 +459,8 @@ impl std::fmt::Debug for GuestRecord {
 
 #[derive(FromRow)]
 struct GuestRow {
-    machine_id: String,
-    image_id: Option<String>,
+    machine_id: Uuid,
+    image_id: Option<Uuid>,
     hostname: String,
     username: String,
     password: String,
@@ -498,13 +482,13 @@ pub async fn insert_guest(db: &Db, sb: &SecretBox, g: &GuestRecord) -> LabResult
             password = EXCLUDED.password, seed_path = EXCLUDED.seed_path,
             password_sealed = TRUE",
     )
-    .bind(g.machine_id.to_string())
-    .bind(g.image_id.map(|i| i.to_string()))
+    .bind(g.machine_id)
+    .bind(g.image_id)
     .bind(&g.hostname)
     .bind(&g.username)
     .bind(sealed)
     .bind(&g.seed_path)
-    .bind(fmt_ts(now()))
+    .bind(now())
     .execute(db)
     .await
     .map_err(internal)?;
@@ -517,36 +501,36 @@ pub async fn get_guest(
     machine_id: Uuid,
 ) -> LabResult<Option<GuestRecord>> {
     let row: Option<GuestRow> = sqlx::query_as("SELECT * FROM machine_guest WHERE machine_id = $1")
-        .bind(machine_id.to_string())
+        .bind(machine_id)
         .fetch_optional(db)
         .await
         .map_err(internal)?;
-    row.map(|r| {
-        Ok(GuestRecord {
-            machine_id: uuid(&r.machine_id)?,
-            image_id: r.image_id.as_deref().map(uuid).transpose()?,
-            hostname: r.hostname,
-            username: r.username,
-            password: if r.password_sealed {
-                sb.open(&guest_password_purpose(&r.machine_id), &r.password)
-                    .unwrap_or_else(|e| {
-                        tracing::warn!(machine = %r.machine_id, "can't decrypt the guest password: {e}");
-                        String::new()
-                    })
-            } else {
-                r.password
-            },
-            seed_path: r.seed_path,
-        })
-    })
-    .transpose()
+    Ok(row.map(|r| GuestRecord {
+        machine_id: r.machine_id,
+        image_id: r.image_id,
+        hostname: r.hostname,
+        username: r.username,
+        password: if r.password_sealed {
+            sb.open(
+                &guest_password_purpose(&r.machine_id.to_string()),
+                &r.password,
+            )
+            .unwrap_or_else(|e| {
+                tracing::warn!(machine = %r.machine_id, "can't decrypt the guest password: {e}");
+                String::new()
+            })
+        } else {
+            r.password
+        },
+        seed_path: r.seed_path,
+    }))
 }
 
 /// A machine's guest row exactly as stored (the password still sealed with labd's key),
 /// for archive manifests: they carry the login the way the database does.
 pub async fn get_guest_raw(db: &Db, machine_id: Uuid) -> LabResult<Option<serde_json::Value>> {
     let row: Option<GuestRow> = sqlx::query_as("SELECT * FROM machine_guest WHERE machine_id = $1")
-        .bind(machine_id.to_string())
+        .bind(machine_id)
         .fetch_optional(db)
         .await
         .map_err(internal)?;

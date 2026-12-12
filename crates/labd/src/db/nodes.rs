@@ -7,12 +7,13 @@ use chacha20poly1305::Key;
 use chacha20poly1305::aead::Generate as _;
 use lab_core::{LabError, LabResult, NodeCapabilities, ProviderKind};
 use sqlx::FromRow;
+use sqlx::types::Json;
 use subtle::ConstantTimeEq as _;
 use time::OffsetDateTime;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use super::{Db, DbExt, dec, enc, fmt_ts, hash_token, is_unique_violation, now, parse_ts, uuid};
+use super::{Db, DbExt, dec, enc, hash_token, is_unique_violation, now};
 use crate::error::internal;
 
 /// Default node id seeded for a co-located/local provider during Phase 1.
@@ -53,11 +54,11 @@ struct NodeRow {
     schedulable: bool,
     memory_reserve_mib: i64,
     max_vms: Option<i32>,
-    labels_json: String,
-    capabilities_json: String,
+    labels_json: Json<Vec<String>>,
+    capabilities_json: Json<NodeCapabilities>,
     version: Option<String>,
-    last_seen_at: Option<String>,
-    created_at: String,
+    last_seen_at: Option<OffsetDateTime>,
+    created_at: OffsetDateTime,
 }
 
 impl TryFrom<NodeRow> for NodeRecord {
@@ -75,11 +76,11 @@ impl TryFrom<NodeRow> for NodeRecord {
             schedulable: r.schedulable,
             memory_reserve_mib: r.memory_reserve_mib.max(0) as u64,
             max_vms: r.max_vms.map(|v| v.max(0) as u32),
-            labels: serde_json::from_str(&r.labels_json).unwrap_or_default(),
-            capabilities: serde_json::from_str(&r.capabilities_json).unwrap_or_default(),
+            labels: r.labels_json.0,
+            capabilities: r.capabilities_json.0,
             version: r.version,
-            last_seen_at: r.last_seen_at.as_deref().map(parse_ts).transpose()?,
-            created_at: parse_ts(&r.created_at)?,
+            last_seen_at: r.last_seen_at,
+            created_at: r.created_at,
         })
     }
 }
@@ -101,15 +102,15 @@ pub struct NodeJoinTokenRecord {
 
 #[derive(FromRow)]
 struct JoinTokenRow {
-    id: String,
+    id: Uuid,
     token_prefix: String,
     token_hash: String,
     suggested_name: Option<String>,
     expected_provider: Option<String>,
-    created_by: String,
-    created_at: String,
-    expires_at: String,
-    used_at: Option<String>,
+    created_by: Uuid,
+    created_at: OffsetDateTime,
+    expires_at: OffsetDateTime,
+    used_at: Option<OffsetDateTime>,
     used_by_node_id: Option<String>,
 }
 
@@ -118,15 +119,15 @@ impl TryFrom<JoinTokenRow> for NodeJoinTokenRecord {
 
     fn try_from(r: JoinTokenRow) -> LabResult<Self> {
         Ok(Self {
-            id: uuid(&r.id)?,
+            id: r.id,
             token_prefix: r.token_prefix,
             token_hash: r.token_hash,
             suggested_name: r.suggested_name,
             expected_provider: r.expected_provider.as_deref().map(dec).transpose()?,
-            created_by: uuid(&r.created_by)?,
-            created_at: parse_ts(&r.created_at)?,
-            expires_at: parse_ts(&r.expires_at)?,
-            used_at: r.used_at.as_deref().map(parse_ts).transpose()?,
+            created_by: r.created_by,
+            created_at: r.created_at,
+            expires_at: r.expires_at,
+            used_at: r.used_at,
             used_by_node_id: r.used_by_node_id,
         })
     }
@@ -177,11 +178,11 @@ pub async fn insert_node(db: &Db, n: &NodeRecord) -> LabResult<()> {
     .bind(n.schedulable)
     .bind(n.memory_reserve_mib as i64)
     .bind(n.max_vms.map(|v| v as i32))
-    .bind(serde_json::to_string(&n.labels).map_err(internal)?)
-    .bind(serde_json::to_string(&n.capabilities).map_err(internal)?)
+    .bind(Json(&n.labels))
+    .bind(Json(&n.capabilities))
     .bind(&n.version)
-    .bind(n.last_seen_at.map(fmt_ts))
-    .bind(fmt_ts(n.created_at))
+    .bind(n.last_seen_at)
+    .bind(n.created_at)
     .execute(db)
     .await;
     match res {
@@ -201,9 +202,9 @@ pub async fn ensure_local_node(
     provider: ProviderKind,
     memory_reserve_mib: u64,
 ) -> LabResult<NodeRecord> {
-    let ts = fmt_ts(now());
+    let ts = now();
     let arch = std::env::consts::ARCH;
-    let caps = serde_json::to_string(&NodeCapabilities {
+    let caps = NodeCapabilities {
         live_snapshots: true,
         hibernate: true,
         send_key: true,
@@ -214,13 +215,12 @@ pub async fn ensure_local_node(
         flatten_disk: true,
         archive_export: true,
         domain_stats: true,
-    })
-    .map_err(internal)?;
+    };
     sqlx::query(
         "INSERT INTO nodes (id, name, provider, arch, token_prefix, token_hash, draining,
                             schedulable, memory_reserve_mib, max_vms, labels_json,
                             capabilities_json, version, last_seen_at, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6, FALSE, TRUE, $7, NULL, '[]', $8, $9, $10, $10)
+         VALUES ($1, $2, $3, $4, $5, $6, FALSE, TRUE, $7, NULL, '[]'::jsonb, $8, $9, $10, $10)
          ON CONFLICT (id) DO NOTHING",
     )
     .bind(LOCAL_NODE_ID)
@@ -231,9 +231,9 @@ pub async fn ensure_local_node(
     .bind(format!("local_builtin_{LOCAL_NODE_ID}"))
     .bind("0".repeat(64))
     .bind(memory_reserve_mib as i64)
-    .bind(caps)
+    .bind(Json(&caps))
     .bind(env!("CARGO_PKG_VERSION"))
-    .bind(&ts)
+    .bind(ts)
     .execute(db)
     .await
     .db()?;
@@ -253,13 +253,13 @@ pub async fn ensure_static_node(
     max_vms: Option<u32>,
     memory_reserve_mib: u64,
 ) -> LabResult<NodeRecord> {
-    let ts = fmt_ts(now());
+    let ts = now();
     let prefix = format!("static_{id}");
     sqlx::query(
         "INSERT INTO nodes (id, name, provider, arch, token_prefix, token_hash, draining,
                             schedulable, memory_reserve_mib, max_vms, labels_json,
                             capabilities_json, version, last_seen_at, created_at)
-         VALUES ($1, $2, $3, '', $4, $5, FALSE, TRUE, $6, $7, '[]', '{}', NULL, NULL, $8)
+         VALUES ($1, $2, $3, '', $4, $5, FALSE, TRUE, $6, $7, '[]'::jsonb, '{}'::jsonb, NULL, NULL, $8)
          ON CONFLICT (id) DO UPDATE SET
              name = EXCLUDED.name,
              provider = EXCLUDED.provider,
@@ -274,7 +274,7 @@ pub async fn ensure_static_node(
     .bind(token_hash)
     .bind(memory_reserve_mib as i64)
     .bind(max_vms.map(|v| v as i32))
-    .bind(&ts)
+    .bind(ts)
     .execute(db)
     .await
     .db()?;
@@ -336,7 +336,6 @@ pub async fn update_node_runtime(
     capabilities: &NodeCapabilities,
     last_seen_at: OffsetDateTime,
 ) -> LabResult<()> {
-    let caps = serde_json::to_string(capabilities).map_err(internal)?;
     sqlx::query(
         "UPDATE nodes
          SET name = COALESCE($2, name),
@@ -350,8 +349,8 @@ pub async fn update_node_runtime(
     .bind(name.filter(|s| !s.trim().is_empty()))
     .bind(arch)
     .bind(version)
-    .bind(caps)
-    .bind(fmt_ts(last_seen_at))
+    .bind(Json(capabilities))
+    .bind(last_seen_at)
     .execute(db)
     .await
     .db()?;
@@ -362,7 +361,7 @@ pub async fn update_node_runtime(
 pub async fn touch_node_last_seen(db: &Db, id: &str, at: OffsetDateTime) -> LabResult<()> {
     sqlx::query("UPDATE nodes SET last_seen_at = $2 WHERE id = $1")
         .bind(id)
-        .bind(fmt_ts(at))
+        .bind(at)
         .execute(db)
         .await
         .db()?;
@@ -384,9 +383,6 @@ pub async fn update_node_settings(
     max_vms: Option<Option<u32>>,
     labels: Option<&[String]>,
 ) -> LabResult<Option<NodeRecord>> {
-    let labels_json = labels
-        .map(|l| serde_json::to_string(l).map_err(internal))
-        .transpose()?;
     sqlx::query(
         "UPDATE nodes
          SET name = COALESCE($2, name),
@@ -404,7 +400,7 @@ pub async fn update_node_settings(
     .bind(memory_reserve_mib.map(|m| m as i64))
     .bind(max_vms.is_some())
     .bind(max_vms.flatten().map(|v| v as i32))
-    .bind(labels_json)
+    .bind(labels.map(Json))
     .execute(db)
     .await
     .db()?;
@@ -468,16 +464,16 @@ pub async fn list_join_tokens_with_creator(
 ) -> LabResult<Vec<(NodeJoinTokenRecord, Option<String>)>> {
     #[derive(FromRow)]
     struct JoinTokenWithCreatorRow {
-        id: String,
+        id: Uuid,
         token_prefix: String,
         token_hash: String,
         suggested_name: Option<String>,
         expected_provider: Option<String>,
-        created_by: String,
+        created_by: Uuid,
         created_by_login: Option<String>,
-        created_at: String,
-        expires_at: String,
-        used_at: Option<String>,
+        created_at: OffsetDateTime,
+        expires_at: OffsetDateTime,
+        used_at: Option<OffsetDateTime>,
         used_by_node_id: Option<String>,
     }
     let rows = sqlx::query_as::<_, JoinTokenWithCreatorRow>(
@@ -531,14 +527,14 @@ pub async fn create_join_token(
               created_by, created_at, expires_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
     )
-    .bind(id.to_string())
+    .bind(id)
     .bind(&prefix)
     .bind(&hash)
     .bind(suggested_name)
     .bind(&provider_str)
-    .bind(created_by.to_string())
-    .bind(fmt_ts(created))
-    .bind(fmt_ts(expires))
+    .bind(created_by)
+    .bind(created)
+    .bind(expires)
     .execute(db)
     .await
     .db()?;
@@ -572,7 +568,7 @@ pub async fn list_join_tokens(db: &Db) -> LabResult<Vec<NodeJoinTokenRecord>> {
 /// Delete an unused join token by id.
 pub async fn delete_join_token(db: &Db, id: Uuid) -> LabResult<bool> {
     let res = sqlx::query("DELETE FROM node_join_tokens WHERE id = $1 AND used_at IS NULL")
-        .bind(id.to_string())
+        .bind(id)
         .execute(db)
         .await
         .db()?;
@@ -620,9 +616,6 @@ pub fn slugify_node_id(raw: &str) -> String {
 
 /// Atomically claim a one-time `labjoin_...` token, insert the enrolled `nodes` row with a fresh
 /// persistent `labnode_...` credential, and record `used_by_node_id` in FK-safe order (§7.3).
-///
-/// Uses an explicit RFC 3339 UTC `$now` binding (never `NOW()`, avoiding `TEXT > TIMESTAMPTZ`
-/// type errors in PostgreSQL).
 pub async fn enroll_node_with_join_token(
     db: &Db,
     p: &JoinEnrollParams<'_>,
@@ -632,11 +625,10 @@ pub async fn enroll_node_with_join_token(
     };
     let candidate_hash = hash_token(p.raw_join_token.trim());
     let now_ts = now();
-    let now_str = fmt_ts(now_ts);
 
     let mut tx = db.begin().await.db()?;
 
-    // Step 1: Atomically claim the token row inside the transaction (using RFC 3339 TEXT `$now`).
+    // Step 1: Atomically claim the token row inside the transaction.
     let claimed: Option<JoinTokenRow> = sqlx::query_as(
         "UPDATE node_join_tokens
          SET used_at = $2
@@ -646,7 +638,7 @@ pub async fn enroll_node_with_join_token(
          RETURNING *",
     )
     .bind(&prefix)
-    .bind(&now_str)
+    .bind(now_ts)
     .fetch_optional(&mut *tx)
     .await
     .db()?;
@@ -715,8 +707,6 @@ pub async fn enroll_node_with_join_token(
     let (node_secret, node_hash) = crate::api::nodes::generate_node_token();
     let node_prefix = extract_token_prefix(&node_secret, crate::api::nodes::NODE_TOKEN_PREFIX)
         .ok_or_else(|| LabError::Other("generated node token missing prefix".into()))?;
-    let labels_json = serde_json::to_string(p.labels).map_err(internal)?;
-    let caps_json = serde_json::to_string(p.capabilities).map_err(internal)?;
     let version = (!p.node_version.trim().is_empty()).then(|| p.node_version.trim().to_owned());
 
     let insert_res = sqlx::query(
@@ -733,10 +723,10 @@ pub async fn enroll_node_with_join_token(
     .bind(&node_hash)
     .bind(p.memory_reserve_mib as i64)
     .bind(p.max_vms.map(|v| v as i32))
-    .bind(&labels_json)
-    .bind(&caps_json)
+    .bind(Json(p.labels))
+    .bind(Json(p.capabilities))
     .bind(&version)
-    .bind(&now_str)
+    .bind(now_ts)
     .execute(&mut *tx)
     .await;
 
@@ -752,7 +742,7 @@ pub async fn enroll_node_with_join_token(
 
     // Step 6: Link `used_by_node_id` now that `nodes(id)` exists (FK-safe order).
     sqlx::query("UPDATE node_join_tokens SET used_by_node_id = $2 WHERE id = $1")
-        .bind(token.id.to_string())
+        .bind(token.id)
         .bind(&node_id)
         .execute(&mut *tx)
         .await
@@ -800,11 +790,10 @@ pub async fn claim_join_token_and_register_node(
     };
     let candidate_hash = hash_token(raw_join_token.trim());
     let now_ts = now();
-    let now_str = fmt_ts(now_ts);
 
     let mut tx = db.begin().await.db()?;
 
-    // Step 1: Atomically claim the token row inside the transaction (using RFC 3339 TEXT `$now`).
+    // Step 1: Atomically claim the token row inside the transaction.
     let claimed: Option<JoinTokenRow> = sqlx::query_as(
         "UPDATE node_join_tokens
          SET used_at = $2
@@ -814,7 +803,7 @@ pub async fn claim_join_token_and_register_node(
          RETURNING *",
     )
     .bind(&prefix)
-    .bind(&now_str)
+    .bind(now_ts)
     .fetch_optional(&mut *tx)
     .await
     .db()?;
@@ -860,7 +849,7 @@ pub async fn claim_join_token_and_register_node(
         "INSERT INTO nodes (id, name, provider, arch, token_prefix, token_hash, draining,
                             schedulable, memory_reserve_mib, max_vms, labels_json,
                             capabilities_json, version, last_seen_at, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6, FALSE, TRUE, $7, $8, '[]', '{}', NULL, NULL, $9)",
+         VALUES ($1, $2, $3, $4, $5, $6, FALSE, TRUE, $7, $8, '[]'::jsonb, '{}'::jsonb, NULL, NULL, $9)",
     )
     .bind(node_id)
     .bind(&effective_name)
@@ -870,7 +859,7 @@ pub async fn claim_join_token_and_register_node(
     .bind(&node_hash)
     .bind(memory_reserve_mib as i64)
     .bind(max_vms.map(|v| v as i32))
-    .bind(&now_str)
+    .bind(now_ts)
     .execute(&mut *tx)
     .await;
 
@@ -886,7 +875,7 @@ pub async fn claim_join_token_and_register_node(
 
     // Step 5: Link `used_by_node_id` now that `nodes(id)` exists (FK-safe order).
     sqlx::query("UPDATE node_join_tokens SET used_by_node_id = $2 WHERE id = $1")
-        .bind(token.id.to_string())
+        .bind(token.id)
         .bind(node_id)
         .execute(&mut *tx)
         .await
@@ -932,8 +921,8 @@ pub async fn register_active_build_vm(
     )
     .bind(node_id)
     .bind(vm_name)
-    .bind(job_id.map(|j| j.to_string()))
-    .bind(fmt_ts(now()))
+    .bind(job_id)
+    .bind(now())
     .execute(db)
     .await
     .db()?;
@@ -956,14 +945,11 @@ pub async fn list_active_build_vms(
     db: &Db,
     node_id: &str,
 ) -> LabResult<Vec<(String, Option<Uuid>)>> {
-    let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+    sqlx::query_as(
         "SELECT vm_name, job_id FROM active_build_vms WHERE node_id = $1 ORDER BY created_at",
     )
     .bind(node_id)
     .fetch_all(db)
     .await
-    .db()?;
-    rows.into_iter()
-        .map(|(vm, jid)| Ok((vm, jid.as_deref().map(uuid).transpose()?)))
-        .collect()
+    .db()
 }

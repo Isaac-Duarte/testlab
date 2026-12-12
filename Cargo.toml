@@ -31,7 +31,7 @@ time = { version = "0.3", features = ["serde", "formatting", "parsing"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 axum = { version = "0.8", features = ["macros", "ws"] }
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres", "tls-rustls-aws-lc-rs", "macros", "migrate"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres", "tls-rustls-aws-lc-rs", "macros", "migrate", "uuid", "time", "json"] }
 utoipa = { version = "6", features = ["axum_extras", "uuid", "time"] }
 ts-rs = { version = "12", features = ["uuid-impl", "serde-json-impl"] }
 clap = { version = "4", features = ["derive"] }

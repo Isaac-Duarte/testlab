@@ -37,6 +37,13 @@ pub fn recording_file_path(st: &AppState, recording_id: Uuid) -> PathBuf {
         .join(format!("{recording_id}.guac"))
 }
 
+/// Deterministic JSONL trajectory sidecar path paired with `recording_id` inside `<data_dir>/recordings/`.
+pub fn trajectory_file_path(st: &AppState, recording_id: Uuid) -> PathBuf {
+    st.config
+        .recordings_dir()
+        .join(format!("{recording_id}.jsonl"))
+}
+
 /// Resolve and verify that a stored recording file path stays strictly inside
 /// `<data_dir>/recordings/` (defending against path traversal or tampered DB paths).
 fn verified_recording_path(st: &AppState, recording_id: Uuid) -> LabResult<PathBuf> {
@@ -295,6 +302,7 @@ pub async fn delete_recording(
 
     let path = verified_recording_path(&st, rec.id)?;
     remove_file_if_present(&path).await;
+    remove_file_if_present(&trajectory_file_path(&st, rec.id)).await;
     db::delete_recording(&st.db, rec.id).await?;
 
     if let Err(e) = audit(
@@ -325,6 +333,10 @@ pub async fn cleanup_machine_recordings(st: &AppState, machine_id: Uuid) {
                 let p = PathBuf::from(&raw);
                 if p.parent() == Some(dir.as_path()) {
                     remove_file_if_present(&p).await;
+                    let jsonl = p.with_extension("jsonl");
+                    if jsonl.parent() == Some(dir.as_path()) {
+                        remove_file_if_present(&jsonl).await;
+                    }
                 }
             }
         }

@@ -6,6 +6,9 @@
 
 pub mod archive;
 pub mod guest;
+pub mod hitl;
 pub mod machines;
 pub mod packs;
 pub mod runbooks;
+pub mod secret_input;
+pub mod trajectory;

@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use lab_core::{ActiveConsoleSession, ConsoleEndpoint, ConsoleProtocol};
-use lab_guac::ClientInfo;
+use lab_guac::{ClientInfo, RecordingControl};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -159,27 +159,117 @@ impl LiveConsoleEntry {
     }
 }
 
-/// Tracks active console sessions per machine in memory.
+/// Internal entry combining a live browser console session with its optional recording control.
+#[derive(Debug, Clone)]
+struct StoredConsoleEntry {
+    entry: LiveConsoleEntry,
+    recording_control: Option<RecordingControl>,
+}
+
+/// Active background headless `.guac` recording tracked for pause/resume and `elapsed_ms` lookup.
+#[derive(Debug, Clone)]
+struct HeadlessRecordingEntry {
+    recording_id: Uuid,
+    control: RecordingControl,
+}
+
+#[derive(Default)]
+struct ActiveConsolesInner {
+    by_machine: HashMap<Uuid, Vec<StoredConsoleEntry>>,
+    headless_recordings: HashMap<Uuid, Vec<HeadlessRecordingEntry>>,
+    /// Reference count of active [`MachineRecordingPauseGuard`]s per machine so nested or
+    /// concurrent secret injections keep recordings paused until the last guard drops.
+    pause_counts: HashMap<Uuid, usize>,
+}
+
+impl ActiveConsolesInner {
+    fn is_paused(&self, machine_id: Uuid) -> bool {
+        self.pause_counts.get(&machine_id).copied().unwrap_or(0) > 0
+    }
+
+    fn set_all_paused(&self, machine_id: Uuid, paused: bool) {
+        if let Some(list) = self.by_machine.get(&machine_id) {
+            for item in list {
+                if let Some(ctrl) = &item.recording_control {
+                    ctrl.set_paused(paused);
+                }
+            }
+        }
+        if let Some(list) = self.headless_recordings.get(&machine_id) {
+            for item in list {
+                item.control.set_paused(paused);
+            }
+        }
+    }
+}
+
+/// Tracks active console sessions and background headless recordings per machine in memory.
 #[derive(Clone, Default)]
 pub struct ActiveConsoles {
-    by_machine: Arc<Mutex<HashMap<Uuid, Vec<LiveConsoleEntry>>>>,
+    inner: Arc<Mutex<ActiveConsolesInner>>,
 }
 
 /// RAII guard that removes a console session from [`ActiveConsoles`] on drop.
 pub struct ActiveConsoleGuard {
-    by_machine: Arc<Mutex<HashMap<Uuid, Vec<LiveConsoleEntry>>>>,
+    inner: Arc<Mutex<ActiveConsolesInner>>,
     machine_id: Uuid,
     session_id: Uuid,
 }
 
 impl Drop for ActiveConsoleGuard {
     fn drop(&mut self) {
-        let mut map = crate::lock_unpoison(&self.by_machine);
-        if let Some(list) = map.get_mut(&self.machine_id) {
-            list.retain(|e| e.session_id != self.session_id);
+        let mut inner = crate::lock_unpoison(&self.inner);
+        if let Some(list) = inner.by_machine.get_mut(&self.machine_id) {
+            list.retain(|e| e.entry.session_id != self.session_id);
             if list.is_empty() {
-                map.remove(&self.machine_id);
+                inner.by_machine.remove(&self.machine_id);
             }
+        }
+    }
+}
+
+/// RAII guard that unregisters a headless background `.guac` recording on drop.
+pub struct ActiveHeadlessRecordingGuard {
+    inner: Arc<Mutex<ActiveConsolesInner>>,
+    machine_id: Uuid,
+    recording_id: Uuid,
+}
+
+impl Drop for ActiveHeadlessRecordingGuard {
+    fn drop(&mut self) {
+        let mut inner = crate::lock_unpoison(&self.inner);
+        if let Some(list) = inner.headless_recordings.get_mut(&self.machine_id) {
+            list.retain(|e| e.recording_id != self.recording_id);
+            if list.is_empty() {
+                inner.headless_recordings.remove(&self.machine_id);
+            }
+        }
+    }
+}
+
+/// RAII guard that pauses every active browser and headless `.guac` recording on a machine
+/// (including any recording started while the guard is held) and resumes them on drop.
+pub struct MachineRecordingPauseGuard {
+    inner: Arc<Mutex<ActiveConsolesInner>>,
+    machine_id: Uuid,
+}
+
+impl Drop for MachineRecordingPauseGuard {
+    fn drop(&mut self) {
+        let mut inner = crate::lock_unpoison(&self.inner);
+        let remaining = match inner.pause_counts.get_mut(&self.machine_id) {
+            Some(count) if *count > 1 => {
+                *count -= 1;
+                *count
+            }
+            Some(_) => {
+                inner.pause_counts.remove(&self.machine_id);
+                0
+            }
+            None => 0,
+        };
+        if remaining == 0 {
+            inner.set_all_paused(self.machine_id, false);
         }
     }
 }
@@ -187,15 +277,112 @@ impl Drop for ActiveConsoleGuard {
 impl ActiveConsoles {
     /// Register an active console session; removed automatically when the returned guard drops.
     pub fn register(&self, entry: LiveConsoleEntry) -> ActiveConsoleGuard {
+        self.register_with_recording_control(entry, None)
+    }
+
+    /// Register an active console session together with its optional [`RecordingControl`] handle
+    /// so secret injection can atomically blank active recordings on the same machine.
+    pub fn register_with_recording_control(
+        &self,
+        entry: LiveConsoleEntry,
+        recording_control: Option<RecordingControl>,
+    ) -> ActiveConsoleGuard {
         let machine_id = entry.machine_id;
         let session_id = entry.session_id;
-        let mut map = crate::lock_unpoison(&self.by_machine);
-        map.entry(machine_id).or_default().push(entry);
+        let mut inner = crate::lock_unpoison(&self.inner);
+        if inner.is_paused(machine_id)
+            && let Some(ctrl) = &recording_control
+        {
+            ctrl.pause();
+        }
+        inner
+            .by_machine
+            .entry(machine_id)
+            .or_default()
+            .push(StoredConsoleEntry {
+                entry,
+                recording_control,
+            });
         ActiveConsoleGuard {
-            by_machine: self.by_machine.clone(),
+            inner: self.inner.clone(),
             machine_id,
             session_id,
         }
+    }
+
+    /// Register a headless background `.guac` recording for `machine_id` so it participates in
+    /// secret-typing pause blanking, deletion protection, and trajectory `guac_offset_ms` sync.
+    pub fn register_headless_recording(
+        &self,
+        machine_id: Uuid,
+        recording_id: Uuid,
+        control: RecordingControl,
+    ) -> ActiveHeadlessRecordingGuard {
+        let mut inner = crate::lock_unpoison(&self.inner);
+        if inner.is_paused(machine_id) {
+            control.pause();
+        }
+        inner
+            .headless_recordings
+            .entry(machine_id)
+            .or_default()
+            .push(HeadlessRecordingEntry {
+                recording_id,
+                control,
+            });
+        ActiveHeadlessRecordingGuard {
+            inner: self.inner.clone(),
+            machine_id,
+            recording_id,
+        }
+    }
+
+    /// Atomically pause every active browser and headless `.guac` recording on `machine_id`
+    /// until the returned [`MachineRecordingPauseGuard`] is dropped.
+    ///
+    /// Nested or concurrent guards are reference-counted so recordings remain paused until the
+    /// final guard drops. Any new recording registered while a guard is held starts paused.
+    #[must_use]
+    pub fn pause_recordings(&self, machine_id: Uuid) -> MachineRecordingPauseGuard {
+        let mut inner = crate::lock_unpoison(&self.inner);
+        let count = inner.pause_counts.entry(machine_id).or_insert(0);
+        *count += 1;
+        inner.set_all_paused(machine_id, true);
+        MachineRecordingPauseGuard {
+            inner: self.inner.clone(),
+            machine_id,
+        }
+    }
+
+    /// Whether recordings on `machine_id` are currently paused by a [`MachineRecordingPauseGuard`].
+    #[must_use]
+    pub fn is_recording_paused(&self, machine_id: Uuid) -> bool {
+        let inner = crate::lock_unpoison(&self.inner);
+        inner.is_paused(machine_id)
+    }
+
+    /// Return `(recording_id, elapsed_ms)` for an active recording on `machine_id`, preferring an
+    /// active headless recording and falling back to a recorded browser console session.
+    #[must_use]
+    pub fn active_recording_for(&self, machine_id: Uuid) -> Option<(Uuid, u64)> {
+        let inner = crate::lock_unpoison(&self.inner);
+        if let Some(headless) = inner
+            .headless_recordings
+            .get(&machine_id)
+            .and_then(|list| list.last())
+        {
+            return Some((headless.recording_id, headless.control.elapsed_ms()));
+        }
+        inner.by_machine.get(&machine_id).and_then(|list| {
+            list.iter().rev().find_map(|item| {
+                let rec_id = item.entry.recording_id?;
+                let elapsed = item
+                    .recording_control
+                    .as_ref()
+                    .map_or(0, RecordingControl::elapsed_ms);
+                Some((rec_id, elapsed))
+            })
+        })
     }
 
     /// Find an active `guacd` connection id on `target_id` (machine id or build job id)
@@ -209,38 +396,49 @@ impl ActiveConsoles {
         target_id: Uuid,
         requested: Option<ConsoleProtocol>,
     ) -> Option<(String, ConsoleProtocol)> {
-        let map = crate::lock_unpoison(&self.by_machine);
-        let list = map.get(&target_id)?;
-        let matches_proto = |e: &&LiveConsoleEntry| {
-            !e.guacd_connection_id.is_empty() && requested.is_none_or(|want| e.protocol == want)
+        let inner = crate::lock_unpoison(&self.inner);
+        let list = inner.by_machine.get(&target_id)?;
+        let matches_proto = |e: &&StoredConsoleEntry| {
+            !e.entry.guacd_connection_id.is_empty()
+                && requested.is_none_or(|want| e.entry.protocol == want)
         };
         list.iter()
             .filter(matches_proto)
-            .find(|e| !e.read_only)
+            .find(|e| !e.entry.read_only)
             .or_else(|| list.iter().find(matches_proto))
-            .map(|e| (e.guacd_connection_id.clone(), e.protocol))
+            .map(|e| (e.entry.guacd_connection_id.clone(), e.entry.protocol))
     }
 
     /// Snapshot of all active console sessions on `machine_id`, for `Machine::active_consoles`.
     pub fn sessions_for(&self, machine_id: Uuid) -> Vec<ActiveConsoleSession> {
-        let map = crate::lock_unpoison(&self.by_machine);
-        map.get(&machine_id)
-            .map(|list| list.iter().map(LiveConsoleEntry::to_api).collect())
+        let inner = crate::lock_unpoison(&self.inner);
+        inner
+            .by_machine
+            .get(&machine_id)
+            .map(|list| list.iter().map(|s| s.entry.to_api()).collect())
             .unwrap_or_default()
     }
 
     /// Total active viewers (interactive + read-only) on `machine_id`.
     pub fn viewer_count(&self, machine_id: Uuid) -> usize {
-        let map = crate::lock_unpoison(&self.by_machine);
-        map.get(&machine_id).map_or(0, Vec::len)
+        let inner = crate::lock_unpoison(&self.inner);
+        inner.by_machine.get(&machine_id).map_or(0, Vec::len)
     }
 
-    /// Whether `recording_id` is currently being written by an active console session.
+    /// Whether `recording_id` is currently being written by an active browser or headless session.
     pub fn is_recording_active(&self, recording_id: Uuid) -> bool {
-        let map = crate::lock_unpoison(&self.by_machine);
-        map.values()
+        let inner = crate::lock_unpoison(&self.inner);
+        let in_browser = inner
+            .by_machine
+            .values()
             .flatten()
-            .any(|e| e.recording_id == Some(recording_id))
+            .any(|e| e.entry.recording_id == Some(recording_id));
+        let in_headless = inner
+            .headless_recordings
+            .values()
+            .flatten()
+            .any(|e| e.recording_id == recording_id);
+        in_browser || in_headless
     }
 }
 
@@ -360,5 +558,77 @@ mod tests {
         drop(g1);
         assert_eq!(active.viewer_count(mid), 0);
         assert!(active.sessions_for(mid).is_empty());
+    }
+
+    #[test]
+    fn pause_recordings_blanks_browser_and_headless_and_is_ref_counted() {
+        let active = ActiveConsoles::default();
+        let mid = Uuid::new_v4();
+        let other_mid = Uuid::new_v4();
+
+        let browser_rec_id = Uuid::new_v4();
+        let browser_ctrl = RecordingControl::new();
+        let _browser_guard = active.register_with_recording_control(
+            LiveConsoleEntry {
+                session_id: Uuid::new_v4(),
+                machine_id: mid,
+                user_login: "alice@example.com".into(),
+                guacd_connection_id: "$b".into(),
+                protocol: ConsoleProtocol::Vnc,
+                read_only: false,
+                recording_id: Some(browser_rec_id),
+                started_at: crate::db::now(),
+            },
+            Some(browser_ctrl.clone()),
+        );
+
+        let headless_rec_id = Uuid::new_v4();
+        let headless_ctrl = RecordingControl::new();
+        let headless_guard =
+            active.register_headless_recording(mid, headless_rec_id, headless_ctrl.clone());
+
+        let other_ctrl = RecordingControl::new();
+        let _other_guard =
+            active.register_headless_recording(other_mid, Uuid::new_v4(), other_ctrl.clone());
+
+        assert!(active.is_recording_active(browser_rec_id));
+        assert!(active.is_recording_active(headless_rec_id));
+        // Prefers headless recording for active_recording_for.
+        assert_eq!(
+            active.active_recording_for(mid).map(|(id, _)| id),
+            Some(headless_rec_id)
+        );
+        assert!(!browser_ctrl.is_paused());
+        assert!(!headless_ctrl.is_paused());
+
+        // First pause guard blanks both browser & headless recordings on `mid` only.
+        let p1 = active.pause_recordings(mid);
+        assert!(active.is_recording_paused(mid));
+        assert!(browser_ctrl.is_paused());
+        assert!(headless_ctrl.is_paused());
+        assert!(!other_ctrl.is_paused());
+
+        // A recording registered while paused starts paused immediately.
+        let late_ctrl = RecordingControl::new();
+        let _late_guard =
+            active.register_headless_recording(mid, Uuid::new_v4(), late_ctrl.clone());
+        assert!(late_ctrl.is_paused());
+
+        // Nested pause guard keeps recordings paused until both guards drop.
+        let p2 = active.pause_recordings(mid);
+        drop(p1);
+        assert!(active.is_recording_paused(mid));
+        assert!(browser_ctrl.is_paused());
+        assert!(headless_ctrl.is_paused());
+        assert!(late_ctrl.is_paused());
+
+        drop(p2);
+        assert!(!active.is_recording_paused(mid));
+        assert!(!browser_ctrl.is_paused());
+        assert!(!headless_ctrl.is_paused());
+        assert!(!late_ctrl.is_paused());
+
+        drop(headless_guard);
+        assert!(!active.is_recording_active(headless_rec_id));
     }
 }

@@ -366,6 +366,7 @@ pub(super) async fn clone_machine<T: ApiTransport + ?Sized>(
         start: Some(args.start),
         notes: args.notes,
         expires_at: None,
+        ..Default::default()
     };
     let created = match client.clone_machine(source.id, &req).await {
         Ok(v) => v,

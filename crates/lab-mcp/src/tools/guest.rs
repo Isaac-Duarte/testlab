@@ -368,6 +368,7 @@ pub(super) async fn guest_send_keys<T: ApiTransport + ?Sized>(
         keys: args.keys,
         text: args.text,
         delay_ms: args.delay_ms,
+        ..Default::default()
     };
     match client.guest_send_keys(m.id, &req).await {
         Ok(resp) => CallToolResult::json(&resp),
@@ -411,6 +412,7 @@ pub(super) async fn guest_mouse<T: ApiTransport + ?Sized>(
         scroll_delta: args.scroll_delta,
         screen_width: args.screen_width,
         screen_height: args.screen_height,
+        ..Default::default()
     };
     match client.guest_mouse(m.id, &req).await {
         Ok(resp) => CallToolResult::json(&resp),
@@ -444,6 +446,7 @@ pub(super) async fn guest_ui_tree<T: ApiTransport + ?Sized>(
         window: args.window,
         max_depth: args.max_depth,
         max_elements: args.max_elements,
+        ..Default::default()
     };
     match client.guest_ui_tree(m.id, &req).await {
         Ok(resp) => CallToolResult::json(&resp),

@@ -173,6 +173,35 @@ pub(super) async fn dispatch_rpc(
             .await
             .map(|()| NodeRpcResult::Unit)
             .map_err(RpcError::from),
+        NodeRpcOp::SendKeySequence {
+            backend_ref,
+            steps,
+            default_delay_ms,
+        } => provider
+            .send_key_sequence(&backend_ref, &steps, default_delay_ms)
+            .await
+            .map(|()| NodeRpcResult::Unit)
+            .map_err(RpcError::from),
+        NodeRpcOp::SendMouseSequence { backend_ref, steps } => provider
+            .send_mouse_sequence(&backend_ref, &steps)
+            .await
+            .map(|()| NodeRpcResult::Unit)
+            .map_err(RpcError::from),
+        NodeRpcOp::DisplayGeometry { backend_ref } => provider
+            .display_geometry(&backend_ref)
+            .await
+            .map(NodeRpcResult::DisplayGeometry)
+            .map_err(RpcError::from),
+        NodeRpcOp::ReleaseAllInputs { backend_ref } => provider
+            .release_all_inputs(&backend_ref)
+            .await
+            .map(|()| NodeRpcResult::Unit)
+            .map_err(RpcError::from),
+        NodeRpcOp::ExecuteGuestAct { backend_ref, req } => provider
+            .execute_guest_act(&backend_ref, &req)
+            .await
+            .map(NodeRpcResult::GuestAct)
+            .map_err(RpcError::from),
 
         NodeRpcOp::Consoles { backend_ref } => provider
             .consoles(&backend_ref)

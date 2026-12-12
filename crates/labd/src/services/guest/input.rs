@@ -277,6 +277,38 @@ pub(crate) async fn mouse(
             pause_ms(MOUSE_DOUBLE_CLICK_GAP_MS).await;
             mouse_click_once(provider.as_ref(), &m.backend_ref, MouseButton::Left).await?;
         }
+        MouseAction::TripleClick => {
+            pause_ms(MOUSE_MOVE_SETTLE_MS).await;
+            mouse_click_once(provider.as_ref(), &m.backend_ref, MouseButton::Left).await?;
+            pause_ms(MOUSE_DOUBLE_CLICK_GAP_MS).await;
+            mouse_click_once(provider.as_ref(), &m.backend_ref, MouseButton::Left).await?;
+            pause_ms(MOUSE_DOUBLE_CLICK_GAP_MS).await;
+            mouse_click_once(provider.as_ref(), &m.backend_ref, MouseButton::Left).await?;
+        }
+        MouseAction::MouseDown => {
+            pause_ms(MOUSE_MOVE_SETTLE_MS).await;
+            provider
+                .send_mouse(
+                    &m.backend_ref,
+                    &[MouseInputEvent::Button {
+                        button: MouseButton::Left,
+                        down: true,
+                    }],
+                )
+                .await?;
+        }
+        MouseAction::MouseUp => {
+            pause_ms(MOUSE_MOVE_SETTLE_MS).await;
+            provider
+                .send_mouse(
+                    &m.backend_ref,
+                    &[MouseInputEvent::Button {
+                        button: MouseButton::Left,
+                        down: false,
+                    }],
+                )
+                .await?;
+        }
         MouseAction::Drag => {
             const STEPS: u32 = 4;
             let (t2x, t2y) = drag_target.unwrap_or((tx, ty));

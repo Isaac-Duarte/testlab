@@ -9,8 +9,16 @@ use utoipa::IntoParams;
 use uuid::Uuid;
 
 use crate::{
-    ConsoleProtocol, Job, LabError, LabResult, Machine, OsFamily, Quota, Resources, Role,
-    SizePreset,
+    ConsoleProtocol, Job, KeyAction, LabError, LabResult, Machine, OsFamily, Quota, Resources,
+    Role, SizePreset, UnicodeMode,
+};
+
+pub use crate::cua::{
+    CropRegion, DisplayGeometry, FocusWindowRequest, GuestActRequest, GuestActResponse,
+    GuestActStep, GuestTypeSecretRequest, GuestWaitCondition, GuestWaitForRequest,
+    GuestWaitForResponse, HitlApproval, HitlRequest, HitlStatus, McpProfile, ScreenshotFormat,
+    ScreenshotMeta, ScreenshotQuery, SettleOptions, SettleReport, TrajectoryEvent, UiElement,
+    UiTreeFormat, UiTreeRequest, UiTreeResponse, UiWindow,
 };
 
 api_type! {
@@ -136,6 +144,7 @@ api_type! {
 
     /// `POST /api/machines/{id}/clone`: fork a machine (or one of its snapshots) into a new
     /// independent machine.
+    #[derive(Default)]
     #[serde(deny_unknown_fields)]
     pub struct CloneMachineRequest {
         /// Letters, digits, `.`, `_`, `-` (max 48); unique among your machines.
@@ -157,6 +166,14 @@ api_type! {
         #[schema(value_type = Option<String>)]
         #[serde(default, with = "time::serde::rfc3339::option")]
         pub expires_at: Option<OffsetDateTime>,
+        /// When `true`, clone a warm/hibernated checkpoint (including saved RAM state when supported).
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        pub warm_checkpoint: bool,
+        /// Alias for `snapshot` used by checkpoint-oriented CUA callers (`snapshot` takes precedence if both are set).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub from_snapshot: Option<String>,
     }
 
     /// `POST /api/machines/{id}/snapshots`
@@ -616,14 +633,14 @@ api_type! {
         pub detail: String,
     }
 
-    /// `POST /api/machines/{id}/keys`: send keyboard chords and/or ASCII text to a running guest's console.
+    /// `POST /api/machines/{id}/keys`: send keyboard chords and/or text to a running guest's console.
     #[derive(Default)]
     pub struct SendKeysRequest {
         /// Named keys or `+`-joined chords (e.g. `"Enter"`, `"Ctrl+Alt+Delete"`, `"Win+R"`). At most 64.
         #[serde(default)]
         #[ts(as = "Option<Vec<String>>", optional)]
         pub keys: Vec<String>,
-        /// Printable ASCII text to type after `keys` (at most 256 characters; US QWERTY layout).
+        /// Text to type after `keys` (US QWERTY evdev by default; set `unicode_mode` for non-ASCII).
         #[serde(default)]
         #[ts(optional)]
         pub text: Option<String>,
@@ -631,6 +648,26 @@ api_type! {
         #[serde(default)]
         #[ts(optional)]
         pub delay_ms: Option<u32>,
+        /// Optional key action (`press`, `down`, `up`, or `hold`); defaults to atomic `press`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub action: Option<KeyAction>,
+        /// Optional hold duration in milliseconds when holding keys (clamped by server policy).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub hold_ms: Option<u32>,
+        /// Optional strategy for typing `text` (`ascii`, `clipboard`, or `auto`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub unicode_mode: Option<UnicodeMode>,
+        /// When `true`, release all currently held keys/modifiers/buttons before (or instead of) sending keys.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub release_all: Option<bool>,
+        /// Optional intent narrative recorded in trajectory logs (never includes keystroke text).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub intent: Option<String>,
     }
 
     /// Response of `POST /api/machines/{id}/keys`.
@@ -640,26 +677,33 @@ api_type! {
     }
 
     /// Pointer operation performed by `POST /api/machines/{id}/mouse`.
-    #[derive(Copy, Eq, Hash)]
+    #[derive(Copy, Eq, Hash, Default)]
     #[serde(rename_all = "snake_case")]
     pub enum MouseAction {
+        #[default]
         Click,
         DoubleClick,
+        TripleClick,
         RightClick,
         MiddleClick,
         Move,
+        MouseDown,
+        MouseUp,
         Drag,
         Scroll,
     }
 
     /// `POST /api/machines/{id}/mouse`: send pointer actions in framebuffer pixel coordinates to a
     /// running guest's virtual USB tablet.
+    #[derive(Default)]
     pub struct MouseRequest {
-        /// Pointer action to perform at `(x, y)`.
+        /// Pointer action to perform at `(x, y)` (or `target_ref`).
         pub action: MouseAction,
         /// Target X coordinate in framebuffer pixels (`0..screen_width`).
+        #[serde(default)]
         pub x: u32,
         /// Target Y coordinate in framebuffer pixels (`0..screen_height`).
+        #[serde(default)]
         pub y: u32,
         /// Destination X coordinate in pixels (required when `action` is `drag`).
         #[serde(default)]
@@ -669,15 +713,35 @@ api_type! {
         #[serde(default)]
         #[ts(optional)]
         pub to_y: Option<u32>,
-        /// Scroll wheel ticks (positive = up, negative = down; non-zero in `-20..=20`, required when `action` is `scroll`).
+        /// Vertical scroll wheel ticks (positive = up, negative = down; in `-20..=20`).
         #[serde(default)]
         #[ts(optional)]
         pub scroll_delta: Option<i32>,
-        /// Optional framebuffer width in pixels (paired with `screen_height`; omitted = auto-detect from live screenshot).
+        /// Horizontal scroll wheel ticks (positive = right, negative = left; in `-20..=20`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub scroll_dx: Option<i32>,
+        /// Optional modifier keys held during the pointer action (e.g. `["Ctrl"]`, `["Shift"]`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(as = "Option<Vec<String>>", optional)]
+        pub modifiers: Vec<String>,
+        /// Optional epoch-scoped UI element reference from `guest_ui_tree` (e.g. `"e5"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub target_ref: Option<String>,
+        /// UI tree snapshot epoch paired with `target_ref` for staleness detection.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub epoch: Option<u64>,
+        /// Optional intent narrative recorded in trajectory logs.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub intent: Option<String>,
+        /// Optional framebuffer width in pixels (paired with `screen_height`; omitted = auto-detect).
         #[serde(default)]
         #[ts(optional)]
         pub screen_width: Option<u32>,
-        /// Optional framebuffer height in pixels (paired with `screen_width`; omitted = auto-detect from live screenshot).
+        /// Optional framebuffer height in pixels (paired with `screen_width`; omitted = auto-detect).
         #[serde(default)]
         #[ts(optional)]
         pub screen_height: Option<u32>,
@@ -695,87 +759,6 @@ api_type! {
         pub screen_width: u32,
         /// Framebuffer height used to scale coordinates.
         pub screen_height: u32,
-    }
-
-    /// `POST /api/machines/{id}/ui-tree`: inspect visible desktop windows and interactive UI elements.
-    #[derive(Default)]
-    pub struct UiTreeRequest {
-        /// Optional case-insensitive window title substring filter.
-        #[serde(default)]
-        #[ts(optional)]
-        pub window: Option<String>,
-        /// Maximum UI tree traversal depth (default 3, clamped to 1..=6).
-        #[serde(default)]
-        #[ts(optional)]
-        pub max_depth: Option<u32>,
-        /// Maximum interactive UI elements to return (default 150, clamped to 1..=500).
-        #[serde(default)]
-        #[ts(optional)]
-        pub max_elements: Option<u32>,
-    }
-
-    /// Visible top-level desktop window reported by `POST /api/machines/{id}/ui-tree`.
-    pub struct UiWindow {
-        /// Window title text.
-        pub title: String,
-        /// Platform window class name when available.
-        #[serde(default)]
-        #[ts(optional)]
-        pub class_name: Option<String>,
-        /// Owning process name when available.
-        #[serde(default)]
-        #[ts(optional)]
-        pub process_name: Option<String>,
-        /// Left edge in framebuffer pixels.
-        pub x: i32,
-        /// Top edge in framebuffer pixels.
-        pub y: i32,
-        /// Window width in pixels.
-        pub width: i32,
-        /// Window height in pixels.
-        pub height: i32,
-        /// Horizontal center coordinate in framebuffer pixels (ready for `guest_mouse`).
-        pub center_x: i32,
-        /// Vertical center coordinate in framebuffer pixels (ready for `guest_mouse`).
-        pub center_y: i32,
-        /// `true` if this window currently holds desktop focus.
-        pub active: bool,
-    }
-
-    /// Interactive UI element reported by `POST /api/machines/{id}/ui-tree`.
-    pub struct UiElement {
-        /// Accessible label or display text.
-        pub name: String,
-        /// Control role/type (e.g. `"Button"`, `"Edit"`, `"MenuItem"`, `"CheckBox"`).
-        pub control_type: String,
-        /// Platform automation identifier when available.
-        #[serde(default)]
-        #[ts(optional)]
-        pub automation_id: Option<String>,
-        /// Left edge in framebuffer pixels.
-        pub x: i32,
-        /// Top edge in framebuffer pixels.
-        pub y: i32,
-        /// Element width in pixels.
-        pub width: i32,
-        /// Element height in pixels.
-        pub height: i32,
-        /// Horizontal center coordinate in framebuffer pixels (ready for `guest_mouse`).
-        pub center_x: i32,
-        /// Vertical center coordinate in framebuffer pixels (ready for `guest_mouse`).
-        pub center_y: i32,
-        /// `true` if the control is currently enabled for user input.
-        pub enabled: bool,
-    }
-
-    /// Response of `POST /api/machines/{id}/ui-tree`.
-    pub struct UiTreeResponse {
-        /// Visible top-level desktop windows.
-        pub windows: Vec<UiWindow>,
-        /// Interactive descendant UI elements (up to `max_elements`).
-        pub elements: Vec<UiElement>,
-        /// `true` if elements were capped at `max_elements`.
-        pub truncated: bool,
     }
 
     /// Clipboard operation performed by `POST /api/machines/{id}/clipboard`.

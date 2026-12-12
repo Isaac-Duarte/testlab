@@ -189,6 +189,7 @@ struct FakeVm {
     last_keys: Vec<u32>,
     last_mouse: Vec<MouseInputEvent>,
     last_network: NetworkPlan,
+    screenshot_bytes: Vec<u8>,
 }
 
 struct FakeProvider {
@@ -217,6 +218,7 @@ impl FakeProvider {
                 last_keys: Vec::new(),
                 last_mouse: Vec::new(),
                 last_network: NetworkPlan::normal(),
+                screenshot_bytes: vec![0x89, b'P', b'N', b'G'],
             },
         );
         Self {
@@ -296,6 +298,7 @@ impl Provider for FakeProvider {
                 last_keys: Vec::new(),
                 last_mouse: Vec::new(),
                 last_network: NetworkPlan::normal(),
+                screenshot_bytes: vec![0x89, b'P', b'N', b'G'],
             },
         );
         Ok(spec.backend_name.clone())
@@ -505,10 +508,11 @@ impl Provider for FakeProvider {
     }
 
     async fn screenshot(&self, backend_ref: &str) -> LabResult<Vec<u8>> {
-        if !self.vms.lock().unwrap().contains_key(backend_ref) {
-            return Err(LabError::not_found(backend_ref));
-        }
-        Ok(vec![0x89, b'P', b'N', b'G'])
+        let map = self.vms.lock().unwrap();
+        let vm = map
+            .get(backend_ref)
+            .ok_or_else(|| LabError::not_found(backend_ref))?;
+        Ok(vm.screenshot_bytes.clone())
     }
 
     async fn send_key(&self, backend_ref: &str, keycodes: &[u32]) -> LabResult<()> {
@@ -1689,4 +1693,126 @@ async fn provider_console_dialer_rejects_non_loopback_host_loopback_ssrf() {
         .await
         .unwrap_err();
     assert!(err.message.contains("non-loopback"), "got {err:?}");
+}
+
+#[tokio::test]
+async fn binary_screenshot_stream_and_cua_rpcs_round_trip_over_ws() {
+    // Use a 16 KiB credit window to stream a ~200 KiB screenshot across multiple 64 KiB/16 KiB
+    // WsFrame::Binary chunks, proving credit flow control and zero-corruption binary transport.
+    let credit_window = 16 * 1024;
+    let cfg = NodeSessionConfig::new("kvm-cua", "KVM CUA", "inst-cua")
+        .with_stream_credit_window(credit_window);
+    let (_session, remote, fake, _hooks, shutdown, _tmp) =
+        spawn_loopback_ws_pair(cfg, credit_window).await;
+
+    // Install a valid-IHDR 200 KiB synthetic PNG payload on tl-vm-1.
+    let mut big_png = Vec::with_capacity(200 * 1024);
+    big_png.extend_from_slice(lab_core::png::PNG_MAGIC);
+    big_png.extend_from_slice(&13u32.to_be_bytes());
+    big_png.extend_from_slice(b"IHDR");
+    big_png.extend_from_slice(&1920u32.to_be_bytes());
+    big_png.extend_from_slice(&1080u32.to_be_bytes());
+    for i in 0..(200 * 1024 - 24) {
+        big_png.push((i % 251) as u8);
+    }
+    fake.vms
+        .lock()
+        .unwrap()
+        .get_mut("tl-vm-1")
+        .unwrap()
+        .screenshot_bytes = big_png.clone();
+
+    // 1. Binary WSS screenshot streaming (multi-chunk, byte-exact).
+    let captured = remote.screenshot("tl-vm-1").await.unwrap();
+    assert_eq!(captured.len(), big_png.len());
+    assert_eq!(captured, big_png);
+
+    // Missing VM propagates LabError::NotFound cleanly over StreamClose.
+    let missing_err = remote.screenshot("tl-does-not-exist").await.unwrap_err();
+    assert_eq!(missing_err.code(), "not_found");
+
+    // 2. DisplayGeometry RPC (defaults to parsing IHDR from provider).
+    let geom = remote.display_geometry("tl-vm-1").await.unwrap();
+    assert_eq!(geom, lab_core::DisplayGeometry::from_physical(1920, 1080));
+
+    // 3. Batched SendKeySequence + SendMouseSequence + ReleaseAllInputs RPCs.
+    remote
+        .send_key_sequence(
+            "tl-vm-1",
+            &[
+                lab_core::KeyChordStep::press(vec![30]),
+                lab_core::KeyChordStep::press(vec![28]),
+            ],
+            20,
+        )
+        .await
+        .unwrap();
+    remote
+        .send_mouse_sequence(
+            "tl-vm-1",
+            &[
+                lab_core::MouseStep::new(
+                    vec![MouseInputEvent::AbsMove {
+                        x: 16_384,
+                        y: 8_192,
+                    }],
+                    Some(10),
+                ),
+                lab_core::MouseStep::new(
+                    vec![MouseInputEvent::Button {
+                        button: MouseButton::Left,
+                        down: true,
+                    }],
+                    None,
+                ),
+            ],
+        )
+        .await
+        .unwrap();
+    remote.release_all_inputs("tl-vm-1").await.unwrap();
+
+    {
+        let map = fake.vms.lock().unwrap();
+        let vm = map.get("tl-vm-1").unwrap();
+        assert_eq!(vm.last_keys, vec![28]);
+        assert_eq!(
+            vm.last_mouse,
+            vec![MouseInputEvent::Button {
+                button: MouseButton::Left,
+                down: true,
+            }]
+        );
+    }
+
+    // 4. ExecuteGuestAct RPC end-to-end (sequential execution + screenshot attachment).
+    let act_resp = remote
+        .execute_guest_act(
+            "tl-vm-1",
+            &lab_core::GuestActRequest {
+                steps: vec![
+                    lab_core::GuestActStep::Click {
+                        x: Some(960),
+                        y: Some(540),
+                        target_ref: None,
+                        epoch: None,
+                        modifiers: vec![],
+                    },
+                    lab_core::GuestActStep::Key {
+                        keys: vec!["Enter".into()],
+                        delay_ms: None,
+                    },
+                ],
+                include_screenshot: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(act_resp.steps_executed, 2);
+    assert_eq!(act_resp.failed_step, None);
+    assert!(act_resp.screenshot_base64.is_some());
+    let meta = act_resp.screenshot_meta.unwrap();
+    assert_eq!((meta.width, meta.height), (1920, 1080));
+
+    shutdown.cancel();
 }

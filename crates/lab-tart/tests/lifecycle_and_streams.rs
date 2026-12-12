@@ -104,15 +104,33 @@ async fn full_lifecycle_snapshots_and_capacity_over_ws_tunnel() {
     assert!(exec_out.stdout.contains("sw_vers"));
     p.reboot(&vm1).await.unwrap();
 
-    // Unsupported provider methods return clean LabError::Unsupported.
-    assert!(matches!(
-        p.send_key(&vm1, &[28]).await,
-        Err(LabError::Unsupported { .. })
-    ));
-    assert!(matches!(
-        p.screenshot(&vm1).await,
-        Err(LabError::Unsupported { .. })
-    ));
+    // Loopback RFB 3.8 screenshot, keyboard, and mouse injection work over the WSS tunnel.
+    let caps = harness.hub.node_info().capabilities;
+    assert!(caps.send_key, "Tart node must advertise send_key");
+    assert!(caps.send_mouse, "Tart node must advertise send_mouse");
+
+    let png = p.screenshot(&vm1).await.unwrap();
+    assert_eq!(lab_core::mouse::png_dimensions(&png), Some((4, 2)));
+    p.send_key(&vm1, &[28]).await.unwrap();
+    p.send_mouse(
+        &vm1,
+        &[
+            lab_core::MouseInputEvent::AbsMove {
+                x: 16_384,
+                y: 16_384,
+            },
+            lab_core::MouseInputEvent::Button {
+                button: lab_core::MouseButton::Left,
+                down: true,
+            },
+            lab_core::MouseInputEvent::Button {
+                button: lab_core::MouseButton::Left,
+                down: false,
+            },
+        ],
+    )
+    .await
+    .unwrap();
 
     // Resize rejected while running, succeeds once stopped.
     assert!(

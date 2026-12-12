@@ -313,6 +313,7 @@ case "$cmd" in
                 --memory) echo "$2" > "$dir/mem"; shift 2 ;;
                 --disk-size) echo "$2" > "$dir/disk"; shift 2 ;;
                 --display) shift 2 ;;
+                --random-mac) seq_num="$(wc -l < "$LOG" | tr -d ' ')"; printf '02:aa:bb:00:%02x:%02x\n' "$((seq_num % 256))" "$(($$ % 256))" > "$dir/mac"; shift ;;
                 *) shift ;;
             esac
         done
@@ -386,6 +387,9 @@ esac
         tokio::fs::write(dir.join("cpu"), "4").await.unwrap();
         tokio::fs::write(dir.join("mem"), "8192").await.unwrap();
         tokio::fs::write(dir.join("disk"), "50").await.unwrap();
+        tokio::fs::write(dir.join("mac"), "02:00:00:00:00:01\n")
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -630,5 +634,145 @@ esac
             .stop("tl-alice-hib", true, 5)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn real_runner_checkpoint_clone_hygiene_random_mac_isolation_and_two_vm_cap() {
+        let tmp = TempDir::new().unwrap();
+        let tart_home = tmp.path().join("tart-home");
+        let log_path = tmp.path().join("tart-hygiene.log");
+        let fake_tart = write_fake_tart(tmp.path(), &tart_home, &log_path).await;
+        seed_vm(&tart_home, "tl-golden").await;
+
+        let mut cfg = common::test_node_config(2);
+        cfg.tart_bin = fake_tart.display().to_string();
+        cfg.data_dir = tmp.path().join("data");
+        cfg.suspendable = true;
+        let runner = RealTartRunner::new(&cfg).with_tart_home(tart_home.clone());
+
+        // Seed ownership metadata for golden VM under inst-1.
+        tokio::fs::create_dir_all(cfg.data_dir.join("meta"))
+            .await
+            .unwrap();
+        tokio::fs::write(
+            cfg.data_dir.join("meta/tl-golden.json"),
+            r#"{"instance_id":"inst-1","oci_image":"ghcr.io/cirruslabs/macos-tahoe-base:latest","created_at":"2026-01-01T00:00:00Z"}"#,
+        )
+        .await
+        .unwrap();
+
+        // Take an immutable offline auth/golden checkpoint snapshot; duplicate name is rejected.
+        runner
+            .snapshot("tl-golden", "auth-ready", "signed in")
+            .await
+            .unwrap();
+        let dup = runner
+            .snapshot("tl-golden", "auth-ready", "duplicate")
+            .await
+            .unwrap_err();
+        assert_eq!(dup.code, RpcErrorCode::Conflict);
+
+        // ADR-0003 isolation: another labd instance must NOT clone inst-1's VM.
+        let cross_tenant = runner
+            .clone_machine(
+                &CloneSpec {
+                    source_backend_ref: "tl-golden".into(),
+                    target_backend_name: "tl-stolen".into(),
+                    snapshot: Some("auth-ready".into()),
+                    resources: None,
+                    network: None,
+                },
+                "inst-other",
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(cross_tenant.code, RpcErrorCode::Invalid);
+
+        // Reserved `--snap--` names are rejected in clone targets.
+        let bad_target = runner
+            .clone_machine(
+                &CloneSpec {
+                    source_backend_ref: "tl-golden".into(),
+                    target_backend_name: "tl-a--snap--b".into(),
+                    snapshot: Some("auth-ready".into()),
+                    resources: None,
+                    network: None,
+                },
+                "inst-1",
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(bad_target.code, RpcErrorCode::Invalid);
+
+        // Fork two clones from the auth checkpoint; verify --random-mac + isolated metadata.
+        for name in ["tl-clone-a", "tl-clone-b"] {
+            runner
+                .clone_machine(
+                    &CloneSpec {
+                        source_backend_ref: "tl-golden".into(),
+                        target_backend_name: name.into(),
+                        snapshot: Some("auth-ready".into()),
+                        resources: None,
+                        network: None,
+                    },
+                    "inst-1",
+                )
+                .await
+                .unwrap();
+            let meta = tokio::fs::read_to_string(cfg.data_dir.join(format!("meta/{name}.json")))
+                .await
+                .unwrap();
+            assert!(meta.contains("\"instance_id\": \"inst-1\""), "{meta}");
+            assert!(meta.contains("\"cloned_from\": \"tl-golden\""), "{meta}");
+            assert!(
+                meta.contains("\"cloned_from_snapshot\": \"auth-ready\""),
+                "{meta}"
+            );
+            let mac = tokio::fs::read_to_string(tart_home.join(format!("vms/{name}/mac")))
+                .await
+                .unwrap();
+            assert_ne!(
+                mac.trim(),
+                "02:00:00:00:00:01",
+                "clone must receive a randomized MAC"
+            );
+        }
+
+        let log = tokio::fs::read_to_string(&log_path).await.unwrap();
+        assert!(
+            log.lines()
+                .any(|l| l.starts_with("set tl-clone-a ") && l.contains("--random-mac")),
+            "expected `tart set tl-clone-a --random-mac`, got:\n{log}"
+        );
+
+        // Apple 2-VM cap: start both clones (2 running). Cloning a 3rd stopped VM still succeeds!
+        runner.start("tl-clone-a", 2).await.unwrap();
+        runner.start("tl-clone-b", 2).await.unwrap();
+        runner
+            .clone_machine(
+                &CloneSpec {
+                    source_backend_ref: "tl-golden".into(),
+                    target_backend_name: "tl-clone-c".into(),
+                    snapshot: Some("auth-ready".into()),
+                    resources: None,
+                    network: None,
+                },
+                "inst-1",
+            )
+            .await
+            .unwrap();
+
+        // Starting the 3rd VM hits Apple's 2-VM cap even if caller passes max_vms=99.
+        let cap_err = runner.start("tl-clone-c", 99).await.unwrap_err();
+        assert_eq!(cap_err.code, RpcErrorCode::Capacity);
+        assert!(cap_err.message.contains('2'), "{}", cap_err.message);
+
+        // Hibernating one running VM frees a Virtualization.framework slot so clone-c can start.
+        runner.hibernate("tl-clone-a").await.unwrap();
+        runner.start("tl-clone-c", 2).await.unwrap();
+
+        runner.stop("tl-clone-b", true, 5).await.unwrap();
+        runner.stop("tl-clone-c", true, 5).await.unwrap();
+        runner.stop("tl-clone-a", true, 5).await.unwrap();
     }
 }

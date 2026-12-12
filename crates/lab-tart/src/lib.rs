@@ -11,6 +11,7 @@
 
 pub mod local_provider;
 pub mod node;
+pub mod rfb;
 
 /// Apple Silicon Virtualization.framework hard cap on concurrent running macOS guests.
 pub const MAX_MACOS_CONCURRENT_VMS: u32 = 2;

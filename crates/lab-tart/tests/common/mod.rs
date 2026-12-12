@@ -188,16 +188,137 @@ async fn spawn_mock_vnc_server() -> SocketAddr {
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
             tokio::spawn(async move {
-                // Send an RFB banner then echo back any client bytes.
-                if stream.write_all(b"RFB 003.008\n").await.is_err() {
+                // Send an RFB 3.8 banner. If the peer replies with an RFB client banner
+                // ("RFB 003."), run a real loopback RFB 3.8 server (VNC DES auth, 4x2 BGRA
+                // framebuffer, KeyEvent & PointerEvent sink); otherwise fall back to raw echo
+                // mode for the TcpBridge relay test.
+                if stream
+                    .write_all(lab_tart::rfb::RFB_VERSION_3_8)
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let mut first = [0u8; 4096];
+                let Ok(n) = stream.read(&mut first).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                if n >= 12 && first.starts_with(b"RFB 003.") {
+                    // Security Type 2 (VNC DES auth with "mock-vnc-passphrase").
+                    if stream.write_all(&[1, 2]).await.is_err() {
+                        return;
+                    }
+                    let Ok(chosen) = stream.read_u8().await else {
+                        return;
+                    };
+                    if chosen != 2 {
+                        return;
+                    }
+                    let challenge = [0x5au8; 16];
+                    if stream.write_all(&challenge).await.is_err() {
+                        return;
+                    }
+                    let mut resp = [0u8; 16];
+                    if stream.read_exact(&mut resp).await.is_err() {
+                        return;
+                    }
+                    let expected = lab_tart::rfb::vnc_des_encrypt_challenge(
+                        b"mock-vnc-passphrase",
+                        &challenge,
+                    );
+                    if resp != expected {
+                        let _ = stream.write_all(&1u32.to_be_bytes()).await;
+                        return;
+                    }
+                    if stream.write_all(&0u32.to_be_bytes()).await.is_err() {
+                        return;
+                    }
+                    // ClientInit
+                    if stream.read_u8().await.is_err() {
+                        return;
+                    }
+                    // ServerInit (4x2 framebuffer)
+                    let mut init = Vec::new();
+                    init.extend_from_slice(&4u16.to_be_bytes());
+                    init.extend_from_slice(&2u16.to_be_bytes());
+                    init.extend_from_slice(&lab_tart::rfb::PixelFormat::bgra32_le().to_wire());
+                    init.extend_from_slice(&9u32.to_be_bytes());
+                    init.extend_from_slice(b"mock-tart");
+                    if stream.write_all(&init).await.is_err() {
+                        return;
+                    }
+                    // Handle RFB client messages
+                    while let Ok(msg) = stream.read_u8().await {
+                        match msg {
+                            0 => {
+                                let mut b = [0u8; 19];
+                                if stream.read_exact(&mut b).await.is_err() {
+                                    break;
+                                }
+                            }
+                            2 => {
+                                let _ = stream.read_u8().await;
+                                let Ok(cnt) = stream.read_u16().await else {
+                                    break;
+                                };
+                                let mut b = vec![0u8; usize::from(cnt) * 4];
+                                if stream.read_exact(&mut b).await.is_err() {
+                                    break;
+                                }
+                            }
+                            3 => {
+                                let mut req = [0u8; 9];
+                                if stream.read_exact(&mut req).await.is_err() {
+                                    break;
+                                }
+                                let mut out = Vec::new();
+                                out.push(0);
+                                out.push(0);
+                                out.extend_from_slice(&1u16.to_be_bytes());
+                                out.extend_from_slice(&0u16.to_be_bytes());
+                                out.extend_from_slice(&0u16.to_be_bytes());
+                                out.extend_from_slice(&4u16.to_be_bytes());
+                                out.extend_from_slice(&2u16.to_be_bytes());
+                                out.extend_from_slice(&0i32.to_be_bytes());
+                                // 8 BGRA pixels (B=0x10, G=0x20, R=0x30, X=0xff)
+                                for _ in 0..8 {
+                                    out.extend_from_slice(&[0x10, 0x20, 0x30, 0xff]);
+                                }
+                                if stream.write_all(&out).await.is_err() {
+                                    break;
+                                }
+                            }
+                            4 => {
+                                let mut b = [0u8; 7];
+                                if stream.read_exact(&mut b).await.is_err() {
+                                    break;
+                                }
+                            }
+                            5 => {
+                                let mut b = [0u8; 5];
+                                if stream.read_exact(&mut b).await.is_err() {
+                                    break;
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                    return;
+                }
+
+                // Echo mode for raw TcpBridge relay tests.
+                if stream.write_all(&first[..n]).await.is_err() {
                     return;
                 }
                 let mut buf = [0u8; 4096];
-                while let Ok(n) = stream.read(&mut buf).await {
-                    if n == 0 {
+                while let Ok(m) = stream.read(&mut buf).await {
+                    if m == 0 {
                         break;
                     }
-                    if stream.write_all(&buf[..n]).await.is_err() {
+                    if stream.write_all(&buf[..m]).await.is_err() {
                         break;
                     }
                 }

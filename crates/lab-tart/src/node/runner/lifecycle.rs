@@ -7,7 +7,7 @@ use lab_core::{CloneSpec, CreateSpec, MachineState};
 use time::OffsetDateTime;
 use tokio::process::Command;
 
-use super::parse::{map_tart_state, snap_vm_name, validate_safe_ident};
+use super::parse::{is_snapshot_clone, map_tart_state, snap_vm_name, validate_safe_ident};
 use super::process::VmMetadata;
 use super::{RealTartRunner, TartRunner as _};
 use crate::{RpcError, RpcErrorCode, lock_unpoison};
@@ -22,6 +22,15 @@ impl RealTartRunner {
         labd_instance_id: &str,
     ) -> Result<String, RpcError> {
         validate_safe_ident(&spec.backend_name, "backend_name")?;
+        if is_snapshot_clone(&spec.backend_name) {
+            return Err(RpcError::invalid(
+                format!(
+                    "VM name '{}' must not contain reserved snapshot separator",
+                    spec.backend_name
+                ),
+                None,
+            ));
+        }
         let base_image = spec.base_image.as_deref().ok_or_else(|| {
             RpcError::invalid(
                 "Tart machine creation requires a base OCI image reference",
@@ -96,12 +105,27 @@ impl RealTartRunner {
             &VmMetadata {
                 instance_id: labd_instance_id.to_owned(),
                 oci_image: Some(base_image.to_owned()),
+                cloned_from: None,
+                cloned_from_snapshot: None,
                 created_at: OffsetDateTime::now_utc(),
             },
         )?;
         Ok(spec.backend_name.clone())
     }
 
+    /// Fork an independent APFS copy-on-write clone from a stopped golden/auth VM or an immutable
+    /// offline snapshot (`<source>--snap--<name>`).
+    ///
+    /// Hygiene & invariants:
+    /// - Enforces ADR-0003 instance isolation: refuses cloning a source VM owned by a different
+    ///   `labd_instance_id` and rejects reserved `--snap--` identifiers.
+    /// - Creates a **stopped** APFS copy-on-write clone (does not consume an Apple `Virtualization.framework`
+    ///   running-VM slot; the host-wide cap of `MAX_MACOS_CONCURRENT_VMS = 2` concurrent running
+    ///   macOS guests is enforced on `start()`).
+    /// - Strips any stale `state.vzvmsave` file and randomizes the clone's MAC address via
+    ///   `tart set <target> --random-mac` so parallel clones never collide on DHCP/ARP.
+    /// - Writes an isolated atomic ownership sidecar at `<data_dir>/meta/<target>.json` without
+    ///   sharing snapshot metadata (`snapshots/<ref>/`) or VirtioFS staging (`xfer/<ref>/`).
     pub(super) async fn clone_machine_impl(
         &self,
         spec: &CloneSpec,
@@ -109,8 +133,37 @@ impl RealTartRunner {
     ) -> Result<String, RpcError> {
         validate_safe_ident(&spec.source_backend_ref, "source VM name")?;
         validate_safe_ident(&spec.target_backend_name, "target VM name")?;
+        if is_snapshot_clone(&spec.source_backend_ref)
+            || is_snapshot_clone(&spec.target_backend_name)
+        {
+            return Err(RpcError::invalid(
+                "Clone source and target VM names must not contain reserved snapshot separator",
+                None,
+            ));
+        }
         if let Some(snap) = spec.snapshot.as_deref() {
             validate_safe_ident(snap, "snapshot name")?;
+            if is_snapshot_clone(snap) {
+                return Err(RpcError::invalid(
+                    "Snapshot name must not contain reserved snapshot separator",
+                    None,
+                ));
+            }
+        }
+
+        // ADR-0003 isolation: never clone a VM owned by another labd instance.
+        if let Some(src_meta) = self.read_meta(&spec.source_backend_ref)
+            && src_meta.instance_id != labd_instance_id
+        {
+            return Err(RpcError::invalid(
+                format!(
+                    "'{}' is owned by another Testlab instance and cannot be cloned",
+                    spec.source_backend_ref
+                ),
+                Some(
+                    "Only VMs owned by this controller instance or unmanaged local VMs may be cloned.",
+                ),
+            ));
         }
 
         let clone_source = if let Some(snap) = spec.snapshot.as_deref() {
@@ -176,40 +229,60 @@ impl RealTartRunner {
             ));
         }
 
+        // Ensure the cloned target starts cleanly as Stopped with no inherited saved memory state.
+        let _ = self
+            .discard_saved_state_impl(&spec.target_backend_name)
+            .await;
+
+        // Always randomize the clone's MAC address (preventing DHCP/ARP collisions across
+        // concurrent checkpoint clones) and apply any requested resource overrides.
+        let mut set_args = vec![
+            "set".to_owned(),
+            spec.target_backend_name.clone(),
+            "--random-mac".to_owned(),
+        ];
         if let Some(res) = &spec.resources {
             let current_disk_gb = self
                 .tart_get(&spec.target_backend_name)
                 .await
                 .map_or(0, |info| info.disk_gb);
-            let mut set_args = vec![
-                "set".to_owned(),
-                spec.target_backend_name.clone(),
-                "--cpu".to_owned(),
-                res.vcpus.to_string(),
-                "--memory".to_owned(),
-                res.memory_mib.to_string(),
-            ];
+            set_args.push("--cpu".to_owned());
+            set_args.push(res.vcpus.to_string());
+            set_args.push("--memory".to_owned());
+            set_args.push(res.memory_mib.to_string());
             if res.disk_gib > current_disk_gb {
                 set_args.push("--disk-size".to_owned());
                 set_args.push(res.disk_gib.to_string());
             }
-            let set_out = self.run_tart(&set_args, Duration::from_secs(60)).await?;
-            if set_out.exit_code != 0 {
-                let _ = self
-                    .run_tart(
-                        &["delete".into(), spec.target_backend_name.clone()],
-                        Duration::from_secs(30),
-                    )
-                    .await;
-                return Err(RpcError::backend(
-                    format!(
-                        "`tart set {}` failed: {}",
-                        spec.target_backend_name,
-                        set_out.stderr.trim()
-                    ),
-                    None,
-                ));
+        }
+        let mut set_out = self.run_tart(&set_args, Duration::from_secs(60)).await?;
+        if set_out.exit_code != 0 && is_unknown_random_mac_flag(&set_out.stderr) {
+            tracing::warn!(
+                vm = %spec.target_backend_name,
+                "installed tart CLI does not support `--random-mac`; continuing without explicit MAC randomization"
+            );
+            set_args.retain(|arg| arg != "--random-mac");
+            if set_args.len() > 2 {
+                set_out = self.run_tart(&set_args, Duration::from_secs(60)).await?;
+            } else {
+                set_out.exit_code = 0;
             }
+        }
+        if set_out.exit_code != 0 {
+            let _ = self
+                .run_tart(
+                    &["delete".into(), spec.target_backend_name.clone()],
+                    Duration::from_secs(30),
+                )
+                .await;
+            return Err(RpcError::backend(
+                format!(
+                    "`tart set {}` failed: {}",
+                    spec.target_backend_name,
+                    set_out.stderr.trim()
+                ),
+                None,
+            ));
         }
 
         let inherited_oci = self
@@ -220,6 +293,8 @@ impl RealTartRunner {
             &VmMetadata {
                 instance_id: labd_instance_id.to_owned(),
                 oci_image: inherited_oci,
+                cloned_from: Some(spec.source_backend_ref.clone()),
+                cloned_from_snapshot: spec.snapshot.clone(),
                 created_at: OffsetDateTime::now_utc(),
             },
         ) {
@@ -379,4 +454,12 @@ impl RealTartRunner {
             )),
         }
     }
+}
+
+fn is_unknown_random_mac_flag(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("--random-mac")
+        && (lower.contains("unknown option")
+            || lower.contains("unexpected argument")
+            || lower.contains("unrecognized option"))
 }

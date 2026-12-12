@@ -1,0 +1,206 @@
+//! Race-free LRU cache eviction for golden/ISO and software pack artifact caches.
+
+use std::collections::HashSet;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use lab_core::{LabError, LabResult};
+
+use super::NodeArtifactCache;
+use super::local::normalize_sha256;
+
+/// Summary returned by [`NodeArtifactCache::evict_lru`] and [`NodeArtifactCache::evict_pack_cache_lru`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EvictionReport {
+    pub evicted_files: Vec<PathBuf>,
+    pub freed_bytes: u64,
+    pub skipped_referenced: usize,
+    pub skipped_busy: usize,
+    pub remaining_bytes: u64,
+}
+
+impl NodeArtifactCache {
+    /// Race-free LRU eviction over `<data_dir>/cache/sha256/` (§6.2).
+    ///
+    /// Evicts oldest cache entries until total cached size is `<= max_bytes`, while:
+    /// 1. Acquiring the per-`sha256` single-flight lock (non-blocking) so actively pulling or
+    ///    creating images are never evicted.
+    /// 2. Skipping every entry referenced by `active_backing_paths` or `active_backing_sha256s`
+    ///    (populated via `qemu-img info` on KVM hosts).
+    pub async fn evict_lru<F>(
+        &self,
+        max_bytes: u64,
+        scan_active_backing: F,
+    ) -> LabResult<EvictionReport>
+    where
+        F: Fn() -> LabResult<(HashSet<PathBuf>, HashSet<String>)> + Send + Sync,
+    {
+        let mut entries = list_cache_entries(&self.cache_dir)?;
+        let mut total: u64 = entries.iter().map(|e| e.size_bytes).sum();
+        if total <= max_bytes {
+            return Ok(EvictionReport {
+                remaining_bytes: total,
+                ..EvictionReport::default()
+            });
+        }
+
+        // Oldest mtime first.
+        entries.sort_by_key(|e| e.modified);
+
+        let (initial_paths, initial_shas) = scan_active_backing()?;
+        let mut report = EvictionReport::default();
+
+        for entry in entries {
+            if total <= max_bytes {
+                break;
+            }
+            let Some(_guard) = self.locks.try_lock(&entry.sha256) else {
+                report.skipped_busy += 1;
+                continue;
+            };
+
+            if is_referenced(&entry, &initial_paths, &initial_shas) {
+                report.skipped_referenced += 1;
+                continue;
+            }
+
+            // Re-scan active backing files under the per-sha256 lock to close any TOCTOU window
+            // with a VM create that started right after the initial scan.
+            let (fresh_paths, fresh_shas) = scan_active_backing()?;
+            if is_referenced(&entry, &fresh_paths, &fresh_shas) {
+                report.skipped_referenced += 1;
+                continue;
+            }
+
+            match tokio::fs::remove_file(&entry.path).await {
+                Ok(()) => {
+                    total = total.saturating_sub(entry.size_bytes);
+                    report.freed_bytes = report.freed_bytes.saturating_add(entry.size_bytes);
+                    report.evicted_files.push(entry.path);
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    total = total.saturating_sub(entry.size_bytes);
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        path = %entry.path.display(),
+                        error = %e,
+                        "failed to evict cached artifact"
+                    );
+                }
+            }
+        }
+
+        report.remaining_bytes = total;
+        Ok(report)
+    }
+
+    /// Evict oldest entries from `<data_dir>/cache/packs/sha256/` until total size `<= max_bytes`.
+    pub async fn evict_pack_cache_lru(&self, max_bytes: u64) -> LabResult<EvictionReport> {
+        let mut entries = list_cache_entries(&self.pack_cache_dir)?;
+        let mut total: u64 = entries.iter().map(|e| e.size_bytes).sum();
+        if total <= max_bytes {
+            return Ok(EvictionReport {
+                remaining_bytes: total,
+                ..EvictionReport::default()
+            });
+        }
+        entries.sort_by_key(|e| e.modified);
+
+        let mut report = EvictionReport::default();
+        for entry in entries {
+            if total <= max_bytes {
+                break;
+            }
+            let lock_key = format!("pack:{}", entry.sha256);
+            let Some(_guard) = self.locks.try_lock(&lock_key) else {
+                report.skipped_busy += 1;
+                continue;
+            };
+            match tokio::fs::remove_file(&entry.path).await {
+                Ok(()) => {
+                    total = total.saturating_sub(entry.size_bytes);
+                    report.freed_bytes = report.freed_bytes.saturating_add(entry.size_bytes);
+                    report.evicted_files.push(entry.path);
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    total = total.saturating_sub(entry.size_bytes);
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        path = %entry.path.display(),
+                        error = %e,
+                        "failed to evict cached pack artifact"
+                    );
+                }
+            }
+        }
+        report.remaining_bytes = total;
+        Ok(report)
+    }
+}
+
+struct CacheEntry {
+    path: PathBuf,
+    sha256: String,
+    size_bytes: u64,
+    modified: SystemTime,
+}
+
+fn list_cache_entries(dir: &Path) -> LabResult<Vec<CacheEntry>> {
+    let rd = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(LabError::backend(
+                format!("Couldn't read cache dir {}: {e}", dir.display()),
+                None,
+            ));
+        }
+    };
+    let mut out = Vec::new();
+    for item in rd.flatten() {
+        let Ok(meta) = std::fs::symlink_metadata(item.path()) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let path = item.path();
+        if matches!(
+            path.extension().and_then(|e| e.to_str()),
+            Some("part" | "tmp")
+        ) {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Ok(sha256) = normalize_sha256(stem) else {
+            continue;
+        };
+        let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        out.push(CacheEntry {
+            path,
+            sha256,
+            size_bytes: meta.len(),
+            modified,
+        });
+    }
+    Ok(out)
+}
+
+fn is_referenced(
+    entry: &CacheEntry,
+    active_paths: &HashSet<PathBuf>,
+    active_shas: &HashSet<String>,
+) -> bool {
+    if active_shas.contains(&entry.sha256) || active_paths.contains(&entry.path) {
+        return true;
+    }
+    entry
+        .path
+        .canonicalize()
+        .is_ok_and(|c| active_paths.contains(&c))
+}

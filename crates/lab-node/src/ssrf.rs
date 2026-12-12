@@ -60,7 +60,6 @@ fn is_disallowed_guest_ipv6(ip: Ipv6Addr) -> bool {
     if let Some(v4) = ip.to_ipv4_mapped() {
         return is_disallowed_guest_ipv4(v4);
     }
-    #[allow(deprecated)]
     if let Some(v4) = ip.to_ipv4() {
         return is_disallowed_guest_ipv4(v4);
     }
@@ -96,7 +95,6 @@ fn is_forbidden_ipv6(ip: Ipv6Addr) -> bool {
     if let Some(v4) = ip.to_ipv4_mapped() {
         return is_forbidden_ipv4(v4);
     }
-    #[allow(deprecated)]
     if let Some(v4) = ip.to_ipv4() {
         return is_forbidden_ipv4(v4);
     }

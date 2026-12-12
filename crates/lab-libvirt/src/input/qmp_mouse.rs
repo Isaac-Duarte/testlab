@@ -371,21 +371,6 @@ pub(crate) fn send_qmp_cmd_blocking(
     check_qmp_reply(&reply)
 }
 
-/// Deliver one atomic batch of pointer events to a running, Testlab-owned domain via QMP.
-pub(crate) fn send_mouse_blocking(
-    inner: &Inner,
-    conn: &Connect,
-    name: &str,
-    events: &[MouseInputEvent],
-) -> LabResult<()> {
-    if events.is_empty() {
-        let _ = verify_running_ours_blocking(inner, conn, name)?;
-        return Ok(());
-    }
-    let cmd = qmp_input_send_event(events);
-    send_qmp_cmd_blocking(inner, conn, name, &cmd)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -62,7 +62,10 @@ impl Drop for TempFileCleanup {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "stream router forwards stream id, channels, flow-control budgets, provider, dialer, staging dir, and cancellation"
+)]
 pub(super) async fn handle_stream(
     stream_id: u32,
     target: StreamTarget,
@@ -206,7 +209,10 @@ async fn replenish_rx_credits(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "console stream handler keeps bidirectional channels, credit budgets, dialer, and cancellation explicit"
+)]
 async fn handle_console_stream(
     stream_id: u32,
     backend_ref: &str,
@@ -344,7 +350,10 @@ async fn handle_console_stream(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "file push stream keeps target metadata, channels, flow-control budgets, provider, staging dir, and cancellation explicit"
+)]
 async fn handle_push_file_stream(
     stream_id: u32,
     backend_ref: &str,
@@ -459,10 +468,13 @@ async fn handle_push_file_stream(
     }
     drop(file);
 
-    let res = provider
-        .push_file(backend_ref, &tmp_path, guest_path)
-        .await
-        .map_err(RpcError::from);
+    let res = match provider.require_guest() {
+        Ok(guest) => guest
+            .push_file(backend_ref, &tmp_path, guest_path)
+            .await
+            .map_err(RpcError::from),
+        Err(err) => Err(RpcError::from(err)),
+    };
     let _ = tokio::fs::remove_file(&tmp_path).await;
     tmp_cleanup.disarm();
 
@@ -476,7 +488,10 @@ async fn handle_push_file_stream(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "file pull stream keeps target metadata, size limit, channels, flow-control budgets, provider, staging dir, and cancellation explicit"
+)]
 async fn handle_pull_file_stream(
     stream_id: u32,
     backend_ref: &str,
@@ -505,11 +520,13 @@ async fn handle_pull_file_stream(
     drop(staged_handle);
     let mut tmp_cleanup = TempFileCleanup::new(tmp_path.clone());
 
-    let total = match provider
-        .pull_file(backend_ref, guest_path, &tmp_path)
-        .await
-        .map_err(RpcError::from)
-    {
+    let total = match match provider.require_guest() {
+        Ok(guest) => guest
+            .pull_file(backend_ref, guest_path, &tmp_path)
+            .await
+            .map_err(RpcError::from),
+        Err(err) => Err(RpcError::from(err)),
+    } {
         Ok(n) => n,
         Err(err) => {
             let _ = tokio::fs::remove_file(&tmp_path).await;
@@ -631,7 +648,10 @@ async fn handle_pull_file_stream(
     tmp_cleanup.disarm();
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "screenshot stream keeps stream id, channels, flow-control budgets, provider, and cancellation explicit"
+)]
 async fn handle_screenshot_stream(
     stream_id: u32,
     backend_ref: &str,
@@ -642,11 +662,10 @@ async fn handle_screenshot_stream(
     provider: &dyn Provider,
     cancel: CancellationToken,
 ) {
-    let bytes = match provider
-        .screenshot(backend_ref)
-        .await
-        .map_err(RpcError::from)
-    {
+    let bytes = match match provider.require_cua() {
+        Ok(cua) => cua.screenshot(backend_ref).await.map_err(RpcError::from),
+        Err(err) => Err(RpcError::from(err)),
+    } {
         Ok(b) => b,
         Err(err) => {
             let _ = send_stream_close(&outbound.control, stream_id, None, Some(err)).await;

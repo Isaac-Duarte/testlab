@@ -7,9 +7,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use lab_core::{
-    CloneSpec, ConsoleEndpoint, ConsoleProtocol, ConsoleScope, CreateSpec, DiscoveredMachine,
-    DomainSample, ExecOutput, LabError, LabResult, MachineState, OsFamily, Ownership, Provider,
-    ProviderKind, Resources, Snapshot,
+    ArchiveProvider, CloneSpec, ConsoleEndpoint, ConsoleProtocol, ConsoleScope, CreateSpec,
+    CuaProvider, DiscoveredMachine, DomainSample, ExecOutput, GuestProvider, LabError, LabResult,
+    MachineOpsProvider, MachineState, NetworkProvider, OsFamily, Ownership, Provider, ProviderKind,
+    Resources, Snapshot, SnapshotProvider,
 };
 
 use crate::lock_unpoison;
@@ -123,7 +124,6 @@ pub const MUTATING_METHODS: &[&str] = &[
     "start",
     "stop",
     "hibernate",
-    "discard_saved_state",
     "sync_time",
     "reboot",
     "delete",
@@ -452,35 +452,6 @@ impl Provider for FakeProvider {
         })
     }
 
-    async fn hibernate(&self, backend_ref: &str) -> LabResult<()> {
-        self.mutate("hibernate", backend_ref)?;
-        self.pause().await;
-        self.with_vm(backend_ref, |vm| {
-            if vm.state == MachineState::Hibernated {
-                return Ok(());
-            }
-            if vm.state != MachineState::Running {
-                return Err(LabError::invalid(
-                    format!("'{backend_ref}' is not running"),
-                    Some("Start the machine first."),
-                ));
-            }
-            vm.state = MachineState::Hibernated;
-            Ok(())
-        })
-    }
-
-    async fn discard_saved_state(&self, backend_ref: &str) -> LabResult<()> {
-        self.mutate("discard_saved_state", backend_ref)?;
-        self.pause().await;
-        self.with_vm(backend_ref, |vm| {
-            if vm.state == MachineState::Hibernated {
-                vm.state = MachineState::Stopped;
-            }
-            Ok(())
-        })
-    }
-
     async fn reboot(&self, backend_ref: &str) -> LabResult<()> {
         self.mutate("reboot", backend_ref)?;
         self.pause().await;
@@ -501,6 +472,90 @@ impl Provider for FakeProvider {
             .ok_or_else(|| LabError::not_found(format!("VM {backend_ref}")))
     }
 
+    async fn consoles(&self, backend_ref: &str) -> LabResult<Vec<ConsoleEndpoint>> {
+        self.record("consoles", backend_ref);
+        let set = lock_unpoison(&self.consoles).clone();
+        self.with_vm(backend_ref, |_| {
+            if let Some(list) = set {
+                return Ok(list);
+            }
+            Ok(vec![ConsoleEndpoint {
+                protocol: ConsoleProtocol::Vnc,
+                scope: ConsoleScope::HostLoopback,
+                host: "127.0.0.1".into(),
+                port: 5900,
+                password: None,
+                username: None,
+            }])
+        })
+    }
+
+    async fn ip_address(&self, backend_ref: &str) -> LabResult<Option<String>> {
+        self.record("ip_address", backend_ref);
+        self.with_vm(backend_ref, |vm| {
+            let no_ip = self.no_ip.load(std::sync::atomic::Ordering::SeqCst);
+            Ok((vm.state == MachineState::Running && !no_ip).then(|| Self::fake_ip(backend_ref)))
+        })
+    }
+
+    async fn claim(&self, backend_ref: &str) -> LabResult<()> {
+        self.record("claim", backend_ref);
+        self.check_access(backend_ref, false)?;
+        self.with_vm(backend_ref, |vm| match vm.ownership {
+            Ownership::Ours => Ok(()),
+            Ownership::Legacy => {
+                vm.ownership = Ownership::Ours;
+                Ok(())
+            }
+            Ownership::Unmanaged => Err(LabError::invalid(
+                format!("'{backend_ref}' was not created by Testlab, so it can't be claimed"),
+                None,
+            )),
+        })
+    }
+
+    async fn domain_stats(&self) -> LabResult<HashMap<String, DomainSample>> {
+        self.record("domain_stats", "");
+        let vms = lock_unpoison(&self.vms);
+        let samples = lock_unpoison(&self.domain_samples);
+        let mut out = HashMap::new();
+        for (backend_ref, sample) in samples.iter() {
+            if vms.get(backend_ref).is_some_and(|vm| {
+                !vm.foreign && vm.ownership == Ownership::Ours && vm.state == MachineState::Running
+            }) {
+                out.insert(backend_ref.clone(), *sample);
+            }
+        }
+        Ok(out)
+    }
+
+    fn as_snapshots(&self) -> Option<&dyn SnapshotProvider> {
+        Some(self)
+    }
+
+    fn as_machine_ops(&self) -> Option<&dyn MachineOpsProvider> {
+        Some(self)
+    }
+
+    fn as_guest(&self) -> Option<&dyn GuestProvider> {
+        Some(self)
+    }
+
+    fn as_cua(&self) -> Option<&dyn CuaProvider> {
+        Some(self)
+    }
+
+    fn as_archive(&self) -> Option<&dyn ArchiveProvider> {
+        Some(self)
+    }
+
+    fn as_network(&self) -> Option<&dyn NetworkProvider> {
+        Some(self)
+    }
+}
+
+#[async_trait]
+impl SnapshotProvider for FakeProvider {
     async fn snapshots(&self, backend_ref: &str) -> LabResult<Vec<Snapshot>> {
         self.record("snapshots", backend_ref);
         self.with_vm(backend_ref, |vm| Ok(vm.snapshots.clone()))
@@ -574,33 +629,128 @@ impl Provider for FakeProvider {
             Ok(())
         })
     }
+}
 
-    async fn consoles(&self, backend_ref: &str) -> LabResult<Vec<ConsoleEndpoint>> {
-        self.record("consoles", backend_ref);
-        let set = lock_unpoison(&self.consoles).clone();
-        self.with_vm(backend_ref, |_| {
-            if let Some(list) = set {
-                return Ok(list);
-            }
-            Ok(vec![ConsoleEndpoint {
-                protocol: ConsoleProtocol::Vnc,
-                scope: ConsoleScope::HostLoopback,
-                host: "127.0.0.1".into(),
-                port: 5900,
-                password: None,
-                username: None,
-            }])
-        })
-    }
-
-    async fn ip_address(&self, backend_ref: &str) -> LabResult<Option<String>> {
-        self.record("ip_address", backend_ref);
+#[async_trait]
+impl MachineOpsProvider for FakeProvider {
+    async fn hibernate(&self, backend_ref: &str) -> LabResult<()> {
+        self.mutate("hibernate", backend_ref)?;
+        self.pause().await;
         self.with_vm(backend_ref, |vm| {
-            let no_ip = self.no_ip.load(std::sync::atomic::Ordering::SeqCst);
-            Ok((vm.state == MachineState::Running && !no_ip).then(|| Self::fake_ip(backend_ref)))
+            if vm.state == MachineState::Hibernated {
+                return Ok(());
+            }
+            if vm.state != MachineState::Running {
+                return Err(LabError::invalid(
+                    format!("'{backend_ref}' is not running"),
+                    Some("Start the machine first."),
+                ));
+            }
+            vm.state = MachineState::Hibernated;
+            Ok(())
         })
     }
 
+    async fn resize(&self, backend_ref: &str, resources: &Resources) -> LabResult<()> {
+        self.mutate("resize", backend_ref)?;
+        self.pause().await;
+        self.with_vm(backend_ref, |vm| {
+            if vm.ownership != Ownership::Ours {
+                return Err(LabError::forbidden(
+                    format!(
+                        "'{backend_ref}' wasn't created by this Testlab, so it can't be resized"
+                    ),
+                    None,
+                ));
+            }
+            if vm.state == MachineState::Hibernated {
+                return Err(LabError::conflict(
+                    format!("'{backend_ref}' is hibernated"),
+                    Some("Resume and stop it, or use Force stop to discard its saved state before resizing."),
+                ));
+            }
+            if vm.state != MachineState::Stopped {
+                return Err(LabError::conflict(
+                    format!("'{backend_ref}' is running"),
+                    Some("Stop the machine before resizing it, or choose Stop, resize & start."),
+                ));
+            }
+            if resources.disk_gib < vm.resources.disk_gib {
+                return Err(LabError::invalid(
+                    format!(
+                        "Disk size can only grow (currently {} GiB, asked for {} GiB)",
+                        vm.resources.disk_gib, resources.disk_gib
+                    ),
+                    Some("Keep the disk at its current size or make it larger."),
+                )
+                .on_field("disk_gib"));
+            }
+            vm.resources = resources.clone();
+            Ok(())
+        })
+    }
+
+    async fn clone_machine(
+        &self,
+        spec: &CloneSpec,
+        progress: lab_core::ProgressFn<'_>,
+    ) -> LabResult<String> {
+        self.mutate("clone_machine", &spec.target_backend_name)?;
+        self.check_access(&spec.source_backend_ref, false)?;
+        self.pause().await;
+        let (src_resources, src_os) = {
+            let vms = lock_unpoison(&self.vms);
+            if vms.contains_key(&spec.target_backend_name) {
+                return Err(LabError::conflict(
+                    format!(
+                        "a machine called '{}' already exists",
+                        spec.target_backend_name
+                    ),
+                    Some("Pick another name."),
+                ));
+            }
+            let src = vms
+                .get(&spec.source_backend_ref)
+                .ok_or_else(|| LabError::not_found(format!("VM {}", spec.source_backend_ref)))?;
+            if src.state == MachineState::Hibernated {
+                return Err(LabError::conflict(
+                    format!("'{}' is hibernated", spec.source_backend_ref),
+                    Some("Resume it or use Force stop to discard its saved state before cloning."),
+                ));
+            }
+            if let Some(ref snap) = spec.snapshot
+                && !src.snapshots.iter().any(|s| s.name == *snap)
+            {
+                return Err(LabError::not_found(format!(
+                    "snapshot '{snap}' of '{}'",
+                    spec.source_backend_ref
+                )));
+            }
+            (src.resources.clone(), src.os)
+        };
+        progress(0.5);
+        let resources = spec.resources.clone().unwrap_or(src_resources);
+        lock_unpoison(&self.vms).insert(
+            spec.target_backend_name.clone(),
+            FakeVm {
+                state: MachineState::Stopped,
+                resources,
+                os: src_os,
+                snapshots: vec![],
+                running_snapshots: vec![],
+                ownership: Ownership::Ours,
+                foreign: false,
+                net: lab_core::NetworkPlan::normal(),
+                boots: 0,
+            },
+        );
+        progress(1.0);
+        Ok(spec.target_backend_name.clone())
+    }
+}
+
+#[async_trait]
+impl GuestProvider for FakeProvider {
     async fn guest_ping(&self, backend_ref: &str) -> LabResult<bool> {
         self.record("guest_ping", backend_ref);
         self.check_access(backend_ref, false)?;
@@ -737,7 +887,10 @@ impl Provider for FakeProvider {
         std::fs::write(local, &data).map_err(crate::error::internal)?;
         Ok(data.len() as u64)
     }
+}
 
+#[async_trait]
+impl CuaProvider for FakeProvider {
     async fn screenshot(&self, backend_ref: &str) -> LabResult<Vec<u8>> {
         self.record("screenshot", backend_ref);
         let ours_and_running = self.with_vm(backend_ref, |vm| {
@@ -794,33 +947,41 @@ impl Provider for FakeProvider {
         Ok(())
     }
 
-    async fn send_mouse(
+    async fn send_mouse_sequence(
         &self,
         backend_ref: &str,
-        events: &[lab_core::MouseInputEvent],
+        steps: &[lab_core::MouseStep],
     ) -> LabResult<()> {
-        self.mutate("send_mouse", backend_ref)?;
-        self.with_vm(backend_ref, |vm| {
-            if vm.ownership != Ownership::Ours {
-                return Err(LabError::forbidden(
-                    format!(
-                        "'{backend_ref}' wasn't created by this Testlab, so mouse input can't be sent to it"
-                    ),
-                    None,
-                ));
+        for step in steps {
+            if step.events.is_empty() {
+                continue;
             }
-            if vm.state != MachineState::Running {
-                return Err(LabError::invalid(
-                    format!("'{backend_ref}' is not running"),
-                    Some("Start the machine first."),
-                ));
-            }
-            Ok(())
-        })?;
-        lock_unpoison(&self.sent_mouse).push((backend_ref.to_owned(), events.to_vec()));
+            self.mutate("send_mouse", backend_ref)?;
+            self.with_vm(backend_ref, |vm| {
+                if vm.ownership != Ownership::Ours {
+                    return Err(LabError::forbidden(
+                        format!(
+                            "'{backend_ref}' wasn't created by this Testlab, so mouse input can't be sent to it"
+                        ),
+                        None,
+                    ));
+                }
+                if vm.state != MachineState::Running {
+                    return Err(LabError::invalid(
+                        format!("'{backend_ref}' is not running"),
+                        Some("Start the machine first."),
+                    ));
+                }
+                Ok(())
+            })?;
+            lock_unpoison(&self.sent_mouse).push((backend_ref.to_owned(), step.events.clone()));
+        }
         Ok(())
     }
+}
 
+#[async_trait]
+impl NetworkProvider for FakeProvider {
     async fn nic(&self, backend_ref: &str) -> LabResult<lab_core::NicInfo> {
         self.record("nic", backend_ref);
         self.with_vm(backend_ref, |vm| {
@@ -852,23 +1013,10 @@ impl Provider for FakeProvider {
         })?;
         self.nic(backend_ref).await
     }
+}
 
-    async fn claim(&self, backend_ref: &str) -> LabResult<()> {
-        self.record("claim", backend_ref);
-        self.check_access(backend_ref, false)?;
-        self.with_vm(backend_ref, |vm| match vm.ownership {
-            Ownership::Ours => Ok(()),
-            Ownership::Legacy => {
-                vm.ownership = Ownership::Ours;
-                Ok(())
-            }
-            Ownership::Unmanaged => Err(LabError::invalid(
-                format!("'{backend_ref}' was not created by Testlab, so it can't be claimed"),
-                None,
-            )),
-        })
-    }
-
+#[async_trait]
+impl ArchiveProvider for FakeProvider {
     async fn export_size(&self, backend_ref: &str) -> LabResult<u64> {
         self.record("export_size", backend_ref);
         self.with_vm(backend_ref, |vm| Ok(vm.resources.disk_gib * (1 << 30) / 5))
@@ -1012,117 +1160,5 @@ impl Provider for FakeProvider {
     async fn discard_export(&self, export: &lab_core::MachineExport) -> LabResult<()> {
         self.record("discard_export", &export.backend_ref);
         Ok(())
-    }
-
-    async fn domain_stats(&self) -> LabResult<HashMap<String, DomainSample>> {
-        self.record("domain_stats", "");
-        let vms = lock_unpoison(&self.vms);
-        let samples = lock_unpoison(&self.domain_samples);
-        let mut out = HashMap::new();
-        for (backend_ref, sample) in samples.iter() {
-            if vms.get(backend_ref).is_some_and(|vm| {
-                !vm.foreign && vm.ownership == Ownership::Ours && vm.state == MachineState::Running
-            }) {
-                out.insert(backend_ref.clone(), *sample);
-            }
-        }
-        Ok(out)
-    }
-
-    async fn resize(&self, backend_ref: &str, resources: &Resources) -> LabResult<()> {
-        self.mutate("resize", backend_ref)?;
-        self.pause().await;
-        self.with_vm(backend_ref, |vm| {
-            if vm.ownership != Ownership::Ours {
-                return Err(LabError::forbidden(
-                    format!(
-                        "'{backend_ref}' wasn't created by this Testlab, so it can't be resized"
-                    ),
-                    None,
-                ));
-            }
-            if vm.state == MachineState::Hibernated {
-                return Err(LabError::conflict(
-                    format!("'{backend_ref}' is hibernated"),
-                    Some("Resume and stop it, or use Force stop to discard its saved state before resizing."),
-                ));
-            }
-            if vm.state != MachineState::Stopped {
-                return Err(LabError::conflict(
-                    format!("'{backend_ref}' is running"),
-                    Some("Stop the machine before resizing it, or choose Stop, resize & start."),
-                ));
-            }
-            if resources.disk_gib < vm.resources.disk_gib {
-                return Err(LabError::invalid(
-                    format!(
-                        "Disk size can only grow (currently {} GiB, asked for {} GiB)",
-                        vm.resources.disk_gib, resources.disk_gib
-                    ),
-                    Some("Keep the disk at its current size or make it larger."),
-                )
-                .on_field("disk_gib"));
-            }
-            vm.resources = resources.clone();
-            Ok(())
-        })
-    }
-
-    async fn clone_machine(
-        &self,
-        spec: &CloneSpec,
-        progress: lab_core::ProgressFn<'_>,
-    ) -> LabResult<String> {
-        self.mutate("clone_machine", &spec.target_backend_name)?;
-        self.check_access(&spec.source_backend_ref, false)?;
-        self.pause().await;
-        let (src_resources, src_os) = {
-            let vms = lock_unpoison(&self.vms);
-            if vms.contains_key(&spec.target_backend_name) {
-                return Err(LabError::conflict(
-                    format!(
-                        "a machine called '{}' already exists",
-                        spec.target_backend_name
-                    ),
-                    Some("Pick another name."),
-                ));
-            }
-            let src = vms
-                .get(&spec.source_backend_ref)
-                .ok_or_else(|| LabError::not_found(format!("VM {}", spec.source_backend_ref)))?;
-            if src.state == MachineState::Hibernated {
-                return Err(LabError::conflict(
-                    format!("'{}' is hibernated", spec.source_backend_ref),
-                    Some("Resume it or use Force stop to discard its saved state before cloning."),
-                ));
-            }
-            if let Some(ref snap) = spec.snapshot
-                && !src.snapshots.iter().any(|s| s.name == *snap)
-            {
-                return Err(LabError::not_found(format!(
-                    "snapshot '{snap}' of '{}'",
-                    spec.source_backend_ref
-                )));
-            }
-            (src.resources.clone(), src.os)
-        };
-        progress(0.5);
-        let resources = spec.resources.clone().unwrap_or(src_resources);
-        lock_unpoison(&self.vms).insert(
-            spec.target_backend_name.clone(),
-            FakeVm {
-                state: MachineState::Stopped,
-                resources,
-                os: src_os,
-                snapshots: vec![],
-                running_snapshots: vec![],
-                ownership: Ownership::Ours,
-                foreign: false,
-                net: lab_core::NetworkPlan::normal(),
-                boots: 0,
-            },
-        );
-        progress(1.0);
-        Ok(spec.target_backend_name.clone())
     }
 }

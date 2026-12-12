@@ -151,7 +151,8 @@ async fn take_safety_snapshot_if_missing(
     description: &str,
     audit_extra: serde_json::Value,
 ) -> LabResult<()> {
-    let existing = provider
+    let snaps = provider.require_snapshots()?;
+    let existing = snaps
         .snapshots(&machine.backend_ref)
         .await
         .unwrap_or_default();
@@ -162,7 +163,7 @@ async fn take_safety_snapshot_if_missing(
         .await?;
         return Ok(());
     }
-    match provider
+    match snaps
         .snapshot(&machine.backend_ref, snap_name, description)
         .await
     {

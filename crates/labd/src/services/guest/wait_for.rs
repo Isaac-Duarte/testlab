@@ -334,7 +334,8 @@ async fn wait_screen_change(
     let deadline = started + Duration::from_millis(u64::from(timeout_ms));
     let poll = Duration::from_millis(u64::from(poll_ms));
 
-    let base_png = provider.screenshot(backend_ref).await?;
+    let cua = provider.require_cua()?;
+    let base_png = cua.screenshot(backend_ref).await?;
     let (bw, bh, base_rgb) = tokio::task::spawn_blocking(move || decode_png_to_rgb8(&base_png))
         .await
         .map_err(crate::error::internal)??;
@@ -365,7 +366,7 @@ async fn wait_screen_change(
         }
         tokio::time::sleep(poll.min(deadline.saturating_duration_since(now))).await;
 
-        let cur_png = provider.screenshot(backend_ref).await?;
+        let cur_png = cua.screenshot(backend_ref).await?;
         let base_ref = base_rgb.clone();
         last_diff = tokio::task::spawn_blocking(move || -> LabResult<RgbDiff> {
             let (cw, ch, cur_rgb) = decode_png_to_rgb8(&cur_png)?;
@@ -412,7 +413,8 @@ async fn wait_screen_settle(
         include_screenshot: false,
         ..GuestActRequest::default()
     };
-    if let Ok(act_resp) = provider.execute_guest_act(backend_ref, &probe_req).await
+    let cua = provider.require_cua()?;
+    if let Ok(act_resp) = cua.execute_guest_act(backend_ref, &probe_req).await
         && let Some(report) = act_resp.settle
     {
         let elapsed_ms = started.elapsed().as_millis() as u64;
@@ -442,7 +444,7 @@ async fn wait_screen_settle(
     let threshold = opts.effective_threshold().clamp(0.0, 1.0);
     let deadline = started + cap;
 
-    let initial_png = provider.screenshot(backend_ref).await?;
+    let initial_png = cua.screenshot(backend_ref).await?;
     let (iw, ih, initial_rgb) =
         tokio::task::spawn_blocking(move || decode_png_to_rgb8(&initial_png))
             .await
@@ -459,7 +461,7 @@ async fn wait_screen_settle(
     let mut stable_since: Option<tokio::time::Instant> = None;
 
     loop {
-        let cur_png = provider.screenshot(backend_ref).await?;
+        let cur_png = cua.screenshot(backend_ref).await?;
         let prev_for_diff = (prev.0, prev.1, prev.2.clone());
         let (cur_w, cur_h, cur_rgb, step_diff) = tokio::task::spawn_blocking(
             move || -> LabResult<(u32, u32, std::sync::Arc<Vec<u8>>, RgbDiff)> {

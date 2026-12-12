@@ -3,18 +3,18 @@
 use crate::keymap::{MAX_CHORD_KEYS, parse_key_chord, text_to_keycodes};
 use crate::mouse::{png_dimensions, scale_to_tablet};
 use crate::{
-    DisplayGeometry, KeyAction, KeyChordStep, LabError, LabResult, MouseButton, MouseInputEvent,
-    MouseStep, Provider, UnicodeMode,
+    CuaProvider, DisplayGeometry, KeyAction, KeyChordStep, LabError, LabResult, MouseButton,
+    MouseInputEvent, MouseStep, UnicodeMode,
 };
 
 use super::act::{GuestActRequest, GuestActResponse, GuestActStep};
 use super::screenshot::{ScreenshotFormat, ScreenshotMeta};
 
-/// Default sequential fallback implementation for [`Provider::execute_guest_act`].
+/// Default sequential fallback implementation for [`CuaProvider::execute_guest_act`].
 ///
 /// Executes steps strictly in order, failing fast on the first error, releasing held inputs on
 /// failure, and optionally capturing a final screenshot when `req.include_screenshot` is `true`.
-pub async fn execute_guest_act_default<P: Provider + ?Sized>(
+pub async fn execute_guest_act_default<P: CuaProvider + ?Sized>(
     provider: &P,
     backend_ref: &str,
     req: &GuestActRequest,
@@ -93,7 +93,7 @@ pub async fn execute_guest_act_default<P: Provider + ?Sized>(
     })
 }
 
-async fn resolve_geometry<P: Provider + ?Sized>(
+async fn resolve_geometry<P: CuaProvider + ?Sized>(
     provider: &P,
     backend_ref: &str,
     cached: &mut Option<DisplayGeometry>,
@@ -127,7 +127,7 @@ fn require_xy(x: Option<u32>, y: Option<u32>, target_ref: Option<&str>) -> LabRe
     }
 }
 
-async fn run_with_modifiers<P: Provider + ?Sized, F>(
+async fn run_with_modifiers<P: CuaProvider + ?Sized, F>(
     provider: &P,
     backend_ref: &str,
     modifiers: &[String],
@@ -196,13 +196,13 @@ impl<'a> PointerTarget<'a> {
     }
 }
 
-struct StepCtx<'a, P: Provider + ?Sized> {
+struct StepCtx<'a, P: CuaProvider + ?Sized> {
     provider: &'a P,
     backend_ref: &'a str,
     cached_geom: &'a mut Option<DisplayGeometry>,
 }
 
-impl<P: Provider + ?Sized> StepCtx<'_, P> {
+impl<P: CuaProvider + ?Sized> StepCtx<'_, P> {
     async fn click(
         &mut self,
         target: PointerTarget<'_>,
@@ -257,7 +257,7 @@ impl<P: Provider + ?Sized> StepCtx<'_, P> {
     }
 }
 
-async fn execute_single_step<P: Provider + ?Sized>(
+async fn execute_single_step<P: CuaProvider + ?Sized>(
     provider: &P,
     backend_ref: &str,
     step: &GuestActStep,

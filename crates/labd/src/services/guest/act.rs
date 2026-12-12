@@ -125,10 +125,11 @@ pub(crate) async fn act(
 
     let step_kinds: Vec<&'static str> = req.steps.iter().map(act_step_kind).collect();
 
-    let mut resp = match provider
-        .execute_guest_act(&m.backend_ref, &worker_req)
-        .await
-    {
+    let act_res = match provider.require_cua() {
+        Ok(cua) => cua.execute_guest_act(&m.backend_ref, &worker_req).await,
+        Err(err) => Err(err),
+    };
+    let mut resp = match act_res {
         Ok(resp) => resp,
         Err(err) => {
             emit_trajectory(

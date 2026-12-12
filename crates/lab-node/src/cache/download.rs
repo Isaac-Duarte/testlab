@@ -22,7 +22,10 @@ impl NodeArtifactCache {
     /// Download an artifact from `endpoint_path` on `clients` into `dest_path` using the dual
     /// SSRF-hardened client boundary, `Range` resume via `.part`, `backon` jittered retries,
     /// full-object SHA-256 verification, optional `chmod 0444`, and atomic rename.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "artifact downloader keeps HTTP client boundary, integrity metadata, destination path, progress observer, and cancellation explicit"
+    )]
     pub async fn download_artifact_to_path(
         &self,
         clients: &ArtifactHttpClients,

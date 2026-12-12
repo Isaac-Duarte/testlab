@@ -287,7 +287,10 @@ async fn sync_guest_clock(
     provider: &Arc<dyn lab_core::Provider>,
     m: &Machine,
 ) {
-    match provider.sync_time(&m.backend_ref).await {
+    let Some(guest) = provider.as_guest() else {
+        return;
+    };
+    match guest.sync_time(&m.backend_ref).await {
         Ok(()) => {
             let _ = ctx.log("Synced guest clock").await;
         }

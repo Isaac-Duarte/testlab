@@ -105,6 +105,7 @@ async fn probe_windows_session(
         script,
     ];
     let out = provider
+        .as_guest()?
         .exec(
             backend_ref,
             crate::images::golden::POWERSHELL,
@@ -171,6 +172,7 @@ done; \
 printf 'UNLOCKED=%s;LOCKED=%s;GREETER=%s\\n' \"$unlocked\" \"$locked\" \"$greeter\"";
     let args = vec!["-lc".into(), script.into()];
     let out = provider
+        .as_guest()?
         .exec(backend_ref, "/bin/sh", &args, Some(Duration::from_secs(15)))
         .await
         .ok()?;
@@ -228,6 +230,7 @@ if [ \"$locked\" = \"1\" ]; then unlocked=0; fi; \
 printf 'MACOS_UNLOCKED=%s;MACOS_LOCKED=%s\\n' \"$unlocked\" \"$locked\"";
     let args = vec!["-lc".into(), script.into()];
     let out = provider
+        .as_guest()?
         .exec(backend_ref, "/bin/sh", &args, Some(Duration::from_secs(15)))
         .await
         .ok()?;
@@ -271,7 +274,10 @@ pub(crate) async fn reattach_windows_console(
         return false;
     };
     let args = vec![sid.to_owned(), "/dest:console".into()];
-    match provider
+    let Some(guest) = provider.as_guest() else {
+        return false;
+    };
+    match guest
         .exec(
             &m.backend_ref,
             r"C:\Windows\System32\tscon.exe",
@@ -331,9 +337,9 @@ async fn wake_linux_virtual_display(provider: &dyn Provider, backend_ref: &str) 
         events: vec![MouseInputEvent::AbsMove { x: 16384, y: 16384 }],
         dwell_ms: None,
     };
-    let _ = provider
-        .send_mouse_sequence(backend_ref, &[wake_step])
-        .await;
+    if let Some(cua) = provider.as_cua() {
+        let _ = cua.send_mouse_sequence(backend_ref, &[wake_step]).await;
+    }
 }
 
 async fn unlock_windows(
@@ -363,14 +369,15 @@ async fn unlock_windows(
         .and_then(|s| s.disconnected_session_id.as_deref())
     {
         let args = vec![sid.to_owned(), "/dest:console".into()];
-        if let Ok(out) = provider
-            .exec(
-                &m.backend_ref,
-                r"C:\Windows\System32\tscon.exe",
-                &args,
-                Some(Duration::from_secs(15)),
-            )
-            .await
+        if let Some(guest) = provider.as_guest()
+            && let Ok(out) = guest
+                .exec(
+                    &m.backend_ref,
+                    r"C:\Windows\System32\tscon.exe",
+                    &args,
+                    Some(Duration::from_secs(15)),
+                )
+                .await
             && out.exit_code == 0
         {
             tokio::time::sleep(Duration::from_millis(UNLOCK_CURTAIN_SETTLE_MS)).await;
@@ -406,40 +413,38 @@ async fn unlock_windows(
     {
         let _recording_pause = st.active_consoles.pause_recordings(m.id);
 
+        let cua = provider.require_cua()?;
         // Dismiss Windows Server Secure Attention Sequence (Ctrl+Alt+Del) or Win10/11 lock curtain.
-        provider
-            .send_key_sequence(
-                &m.backend_ref,
-                &[KeyChordStep::press(vec![
-                    keycode::LEFTCTRL,
-                    keycode::LEFTALT,
-                    keycode::DELETE,
-                ])],
-                0,
-            )
-            .await?;
+        cua.send_key_sequence(
+            &m.backend_ref,
+            &[KeyChordStep::press(vec![
+                keycode::LEFTCTRL,
+                keycode::LEFTALT,
+                keycode::DELETE,
+            ])],
+            0,
+        )
+        .await?;
         tokio::time::sleep(Duration::from_millis(UNLOCK_CURTAIN_SETTLE_MS)).await;
 
-        provider
-            .send_key_sequence(
-                &m.backend_ref,
-                &[KeyChordStep::press(vec![keycode::SPACE])],
-                0,
-            )
-            .await?;
+        cua.send_key_sequence(
+            &m.backend_ref,
+            &[KeyChordStep::press(vec![keycode::SPACE])],
+            0,
+        )
+        .await?;
         tokio::time::sleep(Duration::from_millis(UNLOCK_SHORT_SETTLE_MS)).await;
 
         // Clear any stray characters in the password box before typing the password.
-        provider
-            .send_key_sequence(
-                &m.backend_ref,
-                &[
-                    KeyChordStep::press(vec![keycode::LEFTCTRL, keycode::A]),
-                    KeyChordStep::press(vec![keycode::BACKSPACE]),
-                ],
-                0,
-            )
-            .await?;
+        cua.send_key_sequence(
+            &m.backend_ref,
+            &[
+                KeyChordStep::press(vec![keycode::LEFTCTRL, keycode::A]),
+                KeyChordStep::press(vec![keycode::BACKSPACE]),
+            ],
+            0,
+        )
+        .await?;
         tokio::time::sleep(Duration::from_millis(UNLOCK_SHORT_SETTLE_MS)).await;
 
         let mut submit_chords = password_chords;
@@ -493,14 +498,15 @@ async fn unlock_linux(
 
     // 2. Try loginctl unlock-sessions (plus X11 DPMS wake) for an existing locked session.
     let unlock_args = vec!["-lc".into(), LINUX_LOGINCTL_UNLOCK_AND_WAKE.into()];
-    if let Ok(out) = provider
-        .exec(
-            &m.backend_ref,
-            "/bin/sh",
-            &unlock_args,
-            Some(Duration::from_secs(15)),
-        )
-        .await
+    if let Some(guest) = provider.as_guest()
+        && let Ok(out) = guest
+            .exec(
+                &m.backend_ref,
+                "/bin/sh",
+                &unlock_args,
+                Some(Duration::from_secs(15)),
+            )
+            .await
         && out.exit_code == 0
     {
         wake_linux_virtual_display(provider, &m.backend_ref).await;
@@ -534,25 +540,24 @@ async fn unlock_linux(
     {
         let _recording_pause = st.active_consoles.pause_recordings(m.id);
 
-        provider
-            .send_key_sequence(
-                &m.backend_ref,
-                &[KeyChordStep::press(vec![keycode::ENTER])],
-                0,
-            )
-            .await?;
+        let cua = provider.require_cua()?;
+        cua.send_key_sequence(
+            &m.backend_ref,
+            &[KeyChordStep::press(vec![keycode::ENTER])],
+            0,
+        )
+        .await?;
         tokio::time::sleep(Duration::from_millis(UNLOCK_CURTAIN_SETTLE_MS)).await;
 
-        provider
-            .send_key_sequence(
-                &m.backend_ref,
-                &[
-                    KeyChordStep::press(vec![keycode::LEFTCTRL, keycode::A]),
-                    KeyChordStep::press(vec![keycode::BACKSPACE]),
-                ],
-                0,
-            )
-            .await?;
+        cua.send_key_sequence(
+            &m.backend_ref,
+            &[
+                KeyChordStep::press(vec![keycode::LEFTCTRL, keycode::A]),
+                KeyChordStep::press(vec![keycode::BACKSPACE]),
+            ],
+            0,
+        )
+        .await?;
         tokio::time::sleep(Duration::from_millis(UNLOCK_SHORT_SETTLE_MS)).await;
 
         send_chord_sequence(provider, &m.backend_ref, &submit_chords, UNLOCK_KEY_PACE_MS).await?;
@@ -615,27 +620,26 @@ async fn unlock_macos(
     {
         let _recording_pause = st.active_consoles.pause_recordings(m.id);
 
+        let cua = provider.require_cua()?;
         // Wake display / dismiss screen saver, clear any stray characters with Cmd+A + Backspace,
         // then type the server-decrypted password and press Enter in a single batched RPC.
-        provider
-            .send_key_sequence(
-                &m.backend_ref,
-                &[KeyChordStep::press(vec![keycode::SPACE])],
-                0,
-            )
-            .await?;
+        cua.send_key_sequence(
+            &m.backend_ref,
+            &[KeyChordStep::press(vec![keycode::SPACE])],
+            0,
+        )
+        .await?;
         tokio::time::sleep(Duration::from_millis(UNLOCK_CURTAIN_SETTLE_MS)).await;
 
-        provider
-            .send_key_sequence(
-                &m.backend_ref,
-                &[
-                    KeyChordStep::press(vec![keycode::LEFTMETA, keycode::A]),
-                    KeyChordStep::press(vec![keycode::BACKSPACE]),
-                ],
-                0,
-            )
-            .await?;
+        cua.send_key_sequence(
+            &m.backend_ref,
+            &[
+                KeyChordStep::press(vec![keycode::LEFTMETA, keycode::A]),
+                KeyChordStep::press(vec![keycode::BACKSPACE]),
+            ],
+            0,
+        )
+        .await?;
         tokio::time::sleep(Duration::from_millis(UNLOCK_SHORT_SETTLE_MS)).await;
 
         send_chord_sequence(provider, &m.backend_ref, &submit_chords, UNLOCK_KEY_PACE_MS).await?;

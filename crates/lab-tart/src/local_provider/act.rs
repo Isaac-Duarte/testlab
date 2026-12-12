@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use lab_core::{
-    DisplayGeometry, GuestActRequest, GuestActResponse, GuestActStep, LabError, LabResult,
-    Provider, ScreenshotFormat, ScreenshotMeta, execute_guest_act_default,
+    CuaProvider, DisplayGeometry, GuestActRequest, GuestActResponse, GuestActStep, LabError,
+    LabResult, ScreenshotFormat, ScreenshotMeta, execute_guest_act_default,
 };
 use lab_rfb::RfbError;
 

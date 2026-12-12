@@ -15,6 +15,7 @@
     clippy::print_stderr,
     reason = "live integration tests log step progress to stderr"
 )]
+#![expect(clippy::unwrap_used, reason = "integration test helpers")]
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;

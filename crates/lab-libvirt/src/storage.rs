@@ -8,7 +8,7 @@
 //! * [`Host`]: a plain libvirt connection for `labd migrate-storage`, which runs while labd
 //!   is stopped: list domains, read a definition (with its snapshots), and define it again
 //!   with new paths.
-//! * Archive export/import for [`crate::LibvirtProvider`] (see [`lab_core::Provider::export`]).
+//! * Archive export/import for [`crate::LibvirtProvider`] (see [`lab_core::ArchiveProvider::export`]).
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
@@ -1200,7 +1200,7 @@ pub(crate) fn system_disk(xml: &str, machine_dir: &Path) -> LabResult<PathBuf> {
 }
 
 /// Flatten a stopped domain's system disk (and backing chain) into one uncompressed qcow2
-/// at `dest`. Implements [`lab_core::Provider::flatten_disk`] for [`crate::LibvirtProvider`].
+/// at `dest`. Implements [`lab_core::ArchiveProvider::flatten_disk`] for [`crate::LibvirtProvider`].
 pub(crate) fn flatten_disk_blocking(
     inner: &Inner,
     conn: &Connect,

@@ -452,14 +452,6 @@ fn handle_rpc(
                 )),
             }
         }
-        NodeRpcOp::DiscardSavedState { backend_ref } => {
-            if let Some(entry) = s.vms.get_mut(&backend_ref)
-                && entry.0 == MachineState::Hibernated
-            {
-                entry.0 = MachineState::Stopped;
-            }
-            Ok(NodeRpcResult::Unit)
-        }
         NodeRpcOp::Delete { backend_ref } => {
             s.vms.remove(&backend_ref);
             s.snapshots.remove(&backend_ref);

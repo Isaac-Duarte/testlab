@@ -300,9 +300,13 @@ pub async fn type_secret(
     // RAII guard pauses all active browser + headless `.guac` recordings on `m.id` and resumes
     // them automatically even on error or task cancellation.
     let pause_guard = st.active_consoles.pause_recordings(m.id);
-    let send_res = provider
-        .send_key_sequence(&m.backend_ref, &steps, SECRET_KEY_DELAY_MS)
-        .await;
+    let send_res = match provider.require_cua() {
+        Ok(cua) => {
+            cua.send_key_sequence(&m.backend_ref, &steps, SECRET_KEY_DELAY_MS)
+                .await
+        }
+        Err(e) => Err(e),
+    };
     if !POST_TYPE_PAUSE_SETTLE.is_zero() {
         tokio::time::sleep(POST_TYPE_PAUSE_SETTLE).await;
     }

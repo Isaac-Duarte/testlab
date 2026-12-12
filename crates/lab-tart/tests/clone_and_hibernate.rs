@@ -1,7 +1,10 @@
+#![expect(clippy::unwrap_used, reason = "integration test helpers")]
+
 mod common;
 
 use lab_core::{
-    CloneSpec, CreateSpec, LabError, MachineState, OsFamily, Ownership, Provider, Resources,
+    CloneSpec, CreateSpec, LabError, MachineOpsProvider, MachineState, OsFamily, Ownership,
+    Provider, Resources, SnapshotProvider,
 };
 
 use common::{spawn_connected_pair, spawn_connected_pair_with_suspendable};
@@ -173,7 +176,7 @@ async fn hibernate_resume_discard_and_disabled_over_ws_tunnel() {
         "expected VNC console after resume, got {consoles:?}"
     );
 
-    // Hibernate again, verify non-force stop returns Conflict, then discard_saved_state -> Stopped.
+    // Hibernate again, verify non-force stop returns Conflict, then force stop discards saved state -> Stopped.
     p.hibernate(&vm).await.unwrap();
     assert_eq!(p.state(&vm).await.unwrap(), MachineState::Hibernated);
     let stop_err = p.stop(&vm, false).await.unwrap_err();
@@ -181,12 +184,6 @@ async fn hibernate_resume_discard_and_disabled_over_ws_tunnel() {
         matches!(stop_err, LabError::Conflict { .. }),
         "expected Conflict for non-force stop on hibernated VM, got {stop_err:?}"
     );
-    p.discard_saved_state(&vm).await.unwrap();
-    assert_eq!(p.state(&vm).await.unwrap(), MachineState::Stopped);
-
-    // Also verify stop(force=true) transitions Hibernated -> Stopped.
-    p.start(&vm).await.unwrap();
-    p.hibernate(&vm).await.unwrap();
     p.stop(&vm, true).await.unwrap();
     assert_eq!(p.state(&vm).await.unwrap(), MachineState::Stopped);
 

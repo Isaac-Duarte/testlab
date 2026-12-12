@@ -364,10 +364,11 @@ async fn run_create(
             } else {
                 CLEAN_DESCRIPTION
             };
-            done = match provider
-                .snapshot(&backend_ref, CLEAN_SNAPSHOT, description)
-                .await
-            {
+            let snap_res = match provider.require_snapshots() {
+                Ok(snaps) => snaps.snapshot(&backend_ref, CLEAN_SNAPSHOT, description).await,
+                Err(e) => Err(e),
+            };
+            done = match snap_res {
                 Ok(()) => {
                     db::record_snapshot(&st.db, id, CLEAN_SNAPSHOT, &by.login).await?;
                     if let Some(m) = db::get_machine(&st.db, id).await? {
@@ -519,18 +520,24 @@ async fn wait_ready(
                     }
                 }
                 ReadyCheck::MacOsGuest { desired_hostname } => {
-                    if provider.guest_ping(backend_ref).await.unwrap_or(false) {
+                    let ping_ok = match provider.as_guest() {
+                        Some(guest) => guest.guest_ping(backend_ref).await.unwrap_or(false),
+                        None => false,
+                    };
+                    if ping_ok {
                         if ctx.cancellation().is_cancelled() {
                             return Ok(WaitReady::Cancelled);
                         }
-                        if let Some(host) = desired_hostname {
+                        if let Some(host) = desired_hostname
+                            && let Some(guest) = provider.as_guest()
+                        {
                             let args = vec![
                                 "scutil".to_owned(),
                                 "--set".to_owned(),
                                 "LocalHostName".to_owned(),
                                 host.clone(),
                             ];
-                            if let Err(e) = provider
+                            if let Err(e) = guest
                                 .exec(
                                     backend_ref,
                                     "/usr/bin/sudo",
@@ -606,7 +613,10 @@ async fn guest_hostname_is(
         OsFamily::Windows => r"C:\Windows\System32\hostname.exe",
         _ => "hostname",
     };
-    match provider
+    let Some(guest) = provider.as_guest() else {
+        return false;
+    };
+    match guest
         .exec(backend_ref, prog, &[], Some(Duration::from_secs(10)))
         .await
     {
@@ -668,7 +678,10 @@ pub(crate) async fn run_hibernate(
 ) -> LabResult<()> {
     ctx.update(format!("Hibernating {}", m.name), Some(0.2))
         .await?;
-    let result = provider.hibernate(&m.backend_ref).await;
+    let result = match provider.require_machine_ops() {
+        Ok(ops) => ops.hibernate(&m.backend_ref).await,
+        Err(e) => Err(e),
+    };
     refresh_state(&st, &provider, &m, MachineState::Unknown).await?;
     st.ui_epochs.invalidate(m.id);
     st.display_geometry_cache.invalidate(m.id);

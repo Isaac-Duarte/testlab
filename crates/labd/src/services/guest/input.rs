@@ -167,7 +167,10 @@ pub(crate) async fn resolve_display_geometry(
     {
         return Ok(cached);
     }
-    let geom = provider.display_geometry(&m.backend_ref).await?;
+    let geom = provider
+        .require_cua()?
+        .display_geometry(&m.backend_ref)
+        .await?;
     st.display_geometry_cache.put(m.id, geom);
     Ok(geom)
 }
@@ -216,6 +219,7 @@ pub(super) async fn send_chord_sequence(
     let steps: Vec<KeyChordStep> = chords.iter().cloned().map(KeyChordStep::press).collect();
     let default_delay_ms = u32::try_from(delay_ms).unwrap_or(MAX_KEY_DELAY_MS);
     provider
+        .require_cua()?
         .send_key_sequence(backend_ref, &steps, default_delay_ms)
         .await
 }
@@ -248,9 +252,13 @@ async fn paste_text_via_clipboard(
     clipboard::set_clipboard_raw(st, m, provider, text).await?;
     pause_ms(CLIPBOARD_PASTE_SETTLE_MS).await;
     let paste_step = KeyChordStep::press(clipboard::paste_chord(m.os));
-    let paste_res = provider
-        .send_key_sequence(&m.backend_ref, &[paste_step], 0)
-        .await;
+    let paste_res = match provider.require_cua() {
+        Ok(cua) => {
+            cua.send_key_sequence(&m.backend_ref, &[paste_step], 0)
+                .await
+        }
+        Err(e) => Err(e),
+    };
     if let Some(prev) = saved {
         pause_ms(CLIPBOARD_PASTE_SETTLE_MS).await;
         let _ = clipboard::set_clipboard_raw(st, m, provider, &prev).await;
@@ -344,15 +352,14 @@ pub(crate) async fn send_keys(
     });
 
     let send_res: LabResult<u32> = async {
+        let cua = provider.require_cua()?;
         if release_all {
-            provider.release_all_inputs(&m.backend_ref).await?;
+            cua.release_all_inputs(&m.backend_ref).await?;
         }
 
         let pace = if cfg!(test) { 0 } else { delay_ms };
         if !steps.is_empty() {
-            provider
-                .send_key_sequence(&m.backend_ref, &steps, pace)
-                .await?;
+            cua.send_key_sequence(&m.backend_ref, &steps, pace).await?;
         }
 
         let mut events_sent = steps.len() as u32;
@@ -457,7 +464,11 @@ pub(crate) async fn release_inputs(st: &AppState, user: &CurrentUser, id: Uuid) 
     let m = load_running_guest(st, user, id).await?;
     require_hitl_unpaused(st, m.id).await?;
     let provider = node_for_machine(st, &m).await?.provider();
-    if let Err(err) = provider.release_all_inputs(&m.backend_ref).await {
+    let release_res = match provider.require_cua() {
+        Ok(cua) => cua.release_all_inputs(&m.backend_ref).await,
+        Err(err) => Err(err),
+    };
+    if let Err(err) = release_res {
         emit_trajectory(
             st,
             user,
@@ -677,7 +688,9 @@ impl Drop for ModifierReleaseGuard {
             let backend_ref = self.backend_ref.clone();
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn(async move {
-                    let _ = provider.release_all_inputs(&backend_ref).await;
+                    if let Some(cua) = provider.as_cua() {
+                        let _ = cua.release_all_inputs(&backend_ref).await;
+                    }
                 });
             }
         }
@@ -709,7 +722,8 @@ where
         action: KeyAction::Up,
         delay_ms: None,
     };
-    provider.send_key_sequence(backend_ref, &[down], 0).await?;
+    let cua = provider.require_cua()?;
+    cua.send_key_sequence(backend_ref, &[down], 0).await?;
     let mut guard = ModifierReleaseGuard {
         provider: provider.clone(),
         backend_ref: backend_ref.to_owned(),
@@ -718,12 +732,12 @@ where
     let res = op.await;
     if let Err(err) = res {
         guard.armed = false;
-        let _ = provider.release_all_inputs(backend_ref).await;
+        let _ = cua.release_all_inputs(backend_ref).await;
         return Err(err);
     }
     guard.armed = false;
-    if let Err(err) = provider.send_key_sequence(backend_ref, &[up], 0).await {
-        let _ = provider.release_all_inputs(backend_ref).await;
+    if let Err(err) = cua.send_key_sequence(backend_ref, &[up], 0).await {
+        let _ = cua.release_all_inputs(backend_ref).await;
         return Err(err);
     }
     Ok(())
@@ -904,7 +918,10 @@ pub(crate) async fn mouse(
     });
 
     if let Err(err) = with_modifiers(&provider, &m.backend_ref, &modifier_codes, async {
-        provider.send_mouse_sequence(&m.backend_ref, &steps).await
+        provider
+            .require_cua()?
+            .send_mouse_sequence(&m.backend_ref, &steps)
+            .await
     })
     .await
     {

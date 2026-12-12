@@ -266,7 +266,10 @@ pub async fn archive_machine(st: &AppState, user: &CurrentUser, id: Uuid) -> Lab
     let provider = node.provider();
     let admin = user.is_admin();
     let root = st.storage.require_as(StorageKind::Archive, admin)?;
-    let need = provider.export_size(&m.backend_ref).await?;
+    let need = provider
+        .require_archive()?
+        .export_size(&m.backend_ref)
+        .await?;
     if st.artifacts.backend() == crate::config::ArtifactBackend::LocalFs {
         st.storage.require_space_as(
             StorageKind::Archive,
@@ -347,7 +350,10 @@ async fn run_archive(
             ));
         }
     }
-    let snapshots = provider.snapshots(&m.backend_ref).await.unwrap_or_default();
+    let snapshots = match provider.as_snapshots() {
+        Some(snaps) => snaps.snapshots(&m.backend_ref).await.unwrap_or_default(),
+        None => Vec::new(),
+    };
 
     ctx.step(1, None).await?;
     let part = dir.with_extension("part");
@@ -398,7 +404,10 @@ async fn run_archive(
         )
     } else {
         let (report, reporting) = reporter(&ctx, 1, ARCHIVE_STEPS.len());
-        let exported = provider.export(&m.backend_ref, &part, &report).await;
+        let exported = match provider.require_archive() {
+            Ok(arch) => arch.export(&m.backend_ref, &part, &report).await,
+            Err(e) => Err(e),
+        };
         reporting.finish().await;
         let export = match exported {
             Ok(e) => e,
@@ -449,7 +458,11 @@ async fn run_archive(
     }
 
     ctx.step(3, None).await?;
-    match provider.remove_exported(&m.backend_ref).await {
+    let remove_res = match provider.require_archive() {
+        Ok(arch) => arch.remove_exported(&m.backend_ref).await,
+        Err(e) => Err(e),
+    };
+    match remove_res {
         Ok(()) | Err(LabError::NotFound { .. }) => {}
         Err(e) => {
             // The archive files and manifest.json are already durably written at `dir`.
@@ -717,9 +730,13 @@ async fn run_restore(st: AppState, ctx: JobCtx, job: RestoreJob) -> LabResult<()
         res
     } else {
         let (report, reporting) = reporter(&ctx, 0, step_count);
-        let res = provider
-            .import_export(&dir, &manifest.export, golden.as_deref(), &report)
-            .await;
+        let res = match provider.require_archive() {
+            Ok(arch) => {
+                arch.import_export(&dir, &manifest.export, golden.as_deref(), &report)
+                    .await
+            }
+            Err(e) => Err(e),
+        };
         reporting.finish().await;
         res
     };
@@ -786,7 +803,9 @@ pub async fn discard_archive(
     let Some(a) = &m.archive else { return Ok(()) };
     let dir = PathBuf::from(&a.path);
     if let Ok(man) = read_manifest(&dir).await {
-        if let Err(e) = provider.discard_export(&man.export).await {
+        if let Some(arch) = provider.as_archive()
+            && let Err(e) = arch.discard_export(&man.export).await
+        {
             tracing::warn!(machine = %m.name, error = %e, "couldn't clean up the archived machine's TPM state");
         }
         if let Some(ref key) = man.archive_object_key

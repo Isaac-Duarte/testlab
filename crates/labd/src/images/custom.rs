@@ -187,6 +187,7 @@ pub async fn start(
     }
     let provider = node_for_machine(st, &m).await?.provider();
     if provider
+        .require_snapshots()?
         .snapshots(&m.backend_ref)
         .await?
         .iter()
@@ -203,7 +204,10 @@ pub async fn start(
         ));
     }
     // Room for the flattened image, plus the machine's memory in the safety snapshot.
-    let image_bytes = provider.export_size(&m.backend_ref).await?;
+    let image_bytes = provider
+        .require_archive()?
+        .export_size(&m.backend_ref)
+        .await?;
     let memory = if was_running {
         m.resources.memory_mib << 20
     } else {
@@ -453,6 +457,7 @@ async fn make(
     // 1. Safety snapshot.
     ctx.step(1, None).await?;
     provider
+        .require_snapshots()?
         .snapshot(vm, SAFETY_SNAPSHOT, SAFETY_DESCRIPTION)
         .await?;
     prog.snapshot = true;
@@ -501,7 +506,10 @@ async fn make(
         let part = part_path(&p.dest);
         let _ = tokio::fs::remove_file(&part).await;
         let (report, reporting) = crate::services::archive::reporter(ctx, 4, MAKE_STEPS.len());
-        let flattened = provider.flatten_disk(vm, &part, &report).await;
+        let flattened = match provider.require_archive() {
+            Ok(arch) => arch.flatten_disk(vm, &part, &report).await,
+            Err(e) => Err(e),
+        };
         reporting.finish().await;
         let size = flattened?;
         tokio::fs::rename(&part, &p.dest).await.map_err(|e| {
@@ -554,8 +562,9 @@ async fn put_back(
     if provider.state(vm).await.ok() == Some(MachineState::Running) {
         let _ = provider.stop(vm, true).await;
     }
-    provider.revert(vm, SAFETY_SNAPSHOT).await?;
-    provider.delete_snapshot(vm, SAFETY_SNAPSHOT).await?;
+    let snaps = provider.require_snapshots()?;
+    snaps.revert(vm, SAFETY_SNAPSHOT).await?;
+    snaps.delete_snapshot(vm, SAFETY_SNAPSHOT).await?;
     db::forget_snapshot(&st.db, p.m.id, SAFETY_SNAPSHOT).await?;
     let m = refresh_state(st, provider, &p.m, MachineState::Unknown).await?;
     // The safety snapshot's definition carries the network it was taken with; reapply.
@@ -567,12 +576,14 @@ async fn put_back(
             db::enc(&m.state)?
         ))
         .await;
-    if m.state == MachineState::Running {
+    if m.state == MachineState::Running
+        && let Some(guest) = provider.as_guest()
+    {
         // Its clock stood still while it was away.
         match p.m.os {
             OsFamily::Windows => {
                 let args = ["/resync".to_owned(), "/nowait".to_owned()];
-                let _ = provider
+                let _ = guest
                     .exec(
                         vm,
                         r"C:\Windows\System32\w32tm.exe",
@@ -587,7 +598,7 @@ async fn put_back(
                     "hwclock --hctosys 2>/dev/null || systemctl try-restart systemd-timesyncd 2>/dev/null || true"
                         .to_owned(),
                 ];
-                let _ = provider
+                let _ = guest
                     .exec(vm, "/bin/sh", &args, Some(Duration::from_secs(20)))
                     .await;
             }
@@ -614,6 +625,7 @@ async fn wait_windows_ready(
                 .to_owned(),
         ];
         let answer = provider
+            .require_guest()?
             .exec(
                 vm,
                 r"C:\Windows\System32\cmd.exe",
@@ -653,6 +665,7 @@ async fn wait_linux_ready(
         // Ready once the guest agent answers and cloud-init is no longer running first-boot
         // setup.
         let answer = provider
+            .require_guest()?
             .exec(vm, "/bin/sh", &args, Some(Duration::from_secs(20)))
             .await;
         if answer.is_ok_and(|out| out.exit_code == 0 && linux_setup_finished(&out.stdout)) {
@@ -723,6 +736,7 @@ async fn generalize_windows(
                 r#"tasklist /NH /FI "IMAGENAME eq sysprep.exe""#.to_owned(),
             ];
             match provider
+                .require_guest()?
                 .exec(
                     vm,
                     r"C:\Windows\System32\cmd.exe",
@@ -788,6 +802,7 @@ async fn generalize_linux(
 ) -> LabResult<()> {
     let script = linux_generalize_script();
     let out = provider
+        .require_guest()?
         .exec(
             vm,
             "/bin/sh",
@@ -857,6 +872,7 @@ async fn sysprep_failure(provider: &Arc<dyn Provider>, vm: &str) -> Option<Strin
         r"type C:\Windows\System32\Sysprep\Panther\setupact.log".to_owned(),
     ];
     let o = provider
+        .as_guest()?
         .exec(
             vm,
             r"C:\Windows\System32\cmd.exe",
@@ -886,12 +902,15 @@ fn sysprep_failure_in(log: &str) -> Option<String> {
 }
 
 async fn log_sysprep_errors(ctx: &JobCtx, provider: &Arc<dyn Provider>, vm: &str) {
+    let Some(guest) = provider.as_guest() else {
+        return;
+    };
     for f in [
         r"C:\Windows\System32\Sysprep\Panther\setuperr.log",
         r"C:\Windows\System32\Sysprep\Panther\setupact.log",
     ] {
         let args = ["/c".to_owned(), "type".to_owned(), f.to_owned()];
-        if let Ok(o) = provider
+        if let Ok(o) = guest
             .exec(
                 vm,
                 r"C:\Windows\System32\cmd.exe",

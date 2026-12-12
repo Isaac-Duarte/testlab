@@ -16,8 +16,8 @@ use bytes::{BufMut as _, Bytes, BytesMut};
 use lab_core::{
     CloneSpec, ConsoleEndpoint, ConsoleProtocol, CreateSpec, DiscoveredMachine, DisplayGeometry,
     DomainSample, ExecOutput, GuestActRequest, GuestActResponse, KeyChordStep, LabError,
-    MachineExport, MachineState, MouseInputEvent, MouseStep, NetworkPlan, NicInfo, NodeCapacity,
-    OsFamily, ProviderKind, Resources, Snapshot,
+    MachineExport, MachineState, MouseStep, NetworkPlan, NicInfo, NodeCapacity, OsFamily,
+    ProviderKind, Resources, Snapshot,
 };
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -424,9 +424,6 @@ pub enum NodeRpcOp {
     Hibernate {
         backend_ref: String,
     },
-    DiscardSavedState {
-        backend_ref: String,
-    },
     Reboot {
         backend_ref: String,
     },
@@ -478,10 +475,6 @@ pub enum NodeRpcOp {
     SendKey {
         backend_ref: String,
         keycodes: Vec<u32>,
-    },
-    SendMouse {
-        backend_ref: String,
-        events: Vec<MouseInputEvent>,
     },
     SendKeySequence {
         backend_ref: String,
@@ -560,7 +553,6 @@ impl NodeRpcOp {
             Self::Start { .. } => "start",
             Self::Stop { .. } => "stop",
             Self::Hibernate { .. } => "hibernate",
-            Self::DiscardSavedState { .. } => "discard_saved_state",
             Self::Reboot { .. } => "reboot",
             Self::Delete { .. } => "delete",
             Self::Resize { .. } => "resize",
@@ -574,7 +566,6 @@ impl NodeRpcOp {
             Self::Exec { .. } => "exec",
             Self::Screenshot { .. } => "screenshot",
             Self::SendKey { .. } => "send_key",
-            Self::SendMouse { .. } => "send_mouse",
             Self::SendKeySequence { .. } => "send_key_sequence",
             Self::SendMouseSequence { .. } => "send_mouse_sequence",
             Self::DisplayGeometry { .. } => "display_geometry",
@@ -601,7 +592,6 @@ impl NodeRpcOp {
             | Self::Start { backend_ref }
             | Self::Stop { backend_ref, .. }
             | Self::Hibernate { backend_ref }
-            | Self::DiscardSavedState { backend_ref }
             | Self::Reboot { backend_ref }
             | Self::Delete { backend_ref }
             | Self::Resize { backend_ref, .. }
@@ -615,7 +605,6 @@ impl NodeRpcOp {
             | Self::Exec { backend_ref, .. }
             | Self::Screenshot { backend_ref }
             | Self::SendKey { backend_ref, .. }
-            | Self::SendMouse { backend_ref, .. }
             | Self::SendKeySequence { backend_ref, .. }
             | Self::SendMouseSequence { backend_ref, .. }
             | Self::DisplayGeometry { backend_ref }
@@ -862,7 +851,7 @@ pub fn decode_stream_frame(frame: &Bytes) -> Option<(u32, Bytes)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lab_core::MouseButton;
+    use lab_core::{MouseButton, MouseInputEvent};
 
     #[test]
     fn binary_frame_round_trip_is_zero_copy_slice() {
@@ -1018,15 +1007,18 @@ mod tests {
             NodeMessage::RpcRequest {
                 id: 6,
                 timeout_ms: 30_000,
-                op: NodeRpcOp::SendMouse {
+                op: NodeRpcOp::SendMouseSequence {
                     backend_ref: "vm1".into(),
-                    events: vec![
-                        MouseInputEvent::AbsMove { x: 100, y: 200 },
-                        MouseInputEvent::Button {
-                            button: MouseButton::Left,
-                            down: true,
-                        },
-                    ],
+                    steps: vec![MouseStep::new(
+                        vec![
+                            MouseInputEvent::AbsMove { x: 100, y: 200 },
+                            MouseInputEvent::Button {
+                                button: MouseButton::Left,
+                                down: true,
+                            },
+                        ],
+                        None,
+                    )],
                 },
             },
             NodeMessage::RpcRequest {

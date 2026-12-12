@@ -683,7 +683,7 @@ async fn clone_locks_source_machine_against_concurrent_mutations() {
 
 #[tokio::test]
 async fn clone_rejects_hibernated_source_machine() {
-    use lab_core::{CloneSpec, Provider as _};
+    use lab_core::CloneSpec;
 
     let app = test_app().await;
     let src = create_ready(&app, ALICE, "hib-src").await;
@@ -739,20 +739,19 @@ async fn clone_rejects_hibernated_source_machine() {
     assert_api_error(&v, "conflict");
 
     // Provider-level guard (FakeProvider::clone_machine) also rejects hibernated source.
-    let err = app
-        .provider
-        .clone_machine(
-            &CloneSpec {
-                source_backend_ref: backend_ref.to_owned(),
-                target_backend_name: "tl-direct-hib-fork".into(),
-                snapshot: None,
-                resources: None,
-                network: None,
-            },
-            &|_| {},
-        )
-        .await
-        .unwrap_err();
+    let err = lab_core::MachineOpsProvider::clone_machine(
+        &*app.provider,
+        &CloneSpec {
+            source_backend_ref: backend_ref.to_owned(),
+            target_backend_name: "tl-direct-hib-fork".into(),
+            snapshot: None,
+            resources: None,
+            network: None,
+        },
+        &|_| {},
+    )
+    .await
+    .unwrap_err();
     assert!(
         matches!(err, lab_core::LabError::Conflict { .. }),
         "expected Conflict from FakeProvider::clone_machine, got {err:?}"

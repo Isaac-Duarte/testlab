@@ -26,7 +26,6 @@ pub struct MacOsFacts {
 }
 
 /// Collect live macOS host facts asynchronously.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub async fn probe(data_dir: &Path) -> MacOsFacts {
     let tart_bin = which::which("tart").ok().or_else(|| {
         let hb = PathBuf::from("/opt/homebrew/bin/tart");

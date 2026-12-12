@@ -196,11 +196,12 @@ pub(crate) async fn wait_guest(
     let deadline = started + Duration::from_secs(u64::from(timeout_secs));
     let poll = Duration::from_millis(WAIT_GUEST_POLL_MS);
 
+    let guest = provider.require_guest()?;
     if req.wait_for_reboot {
         let drop_deadline =
             deadline.min(started + Duration::from_millis(WAIT_GUEST_REBOOT_DROP_MS));
         loop {
-            if !provider.guest_ping(&m.backend_ref).await? {
+            if !guest.guest_ping(&m.backend_ref).await? {
                 break;
             }
             let now = tokio::time::Instant::now();
@@ -212,7 +213,7 @@ pub(crate) async fn wait_guest(
     }
 
     loop {
-        if provider.guest_ping(&m.backend_ref).await? {
+        if guest.guest_ping(&m.backend_ref).await? {
             return Ok(WaitGuestResponse {
                 ready: true,
                 elapsed_ms: started.elapsed().as_millis() as u64,

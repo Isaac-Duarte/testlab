@@ -1,10 +1,16 @@
-//! Backend [`Provider`] abstraction and transfer records for machine lifecycle operations.
+//! Backend [`Provider`] abstraction, optional capability sub-traits, and transfer records.
 //!
-//! Each virtualization backend (libvirt, containers, Tart) implements [`Provider`].
-//! Implementations must be safe to share behind `Arc<dyn Provider>` and handle concurrent
-//! calls. Optional capabilities (archiving, disk flattening, network conditions, and instance
-//! ownership claiming) provide sensible defaults that return [`crate::LabError::Unsupported`]
-//! or no-op where a backend does not implement them.
+//! Every virtualization backend (libvirt, Tart) implements the slim core [`Provider`] trait
+//! (identity, inventory, lifecycle, consoles, and IP discovery). Optional capabilities live in
+//! cohesive, object-safe sub-traits exposed via `as_*` accessors on [`Provider`]:
+//! - [`SnapshotProvider`] (`as_snapshots`)
+//! - [`MachineOpsProvider`] (`as_machine_ops` — hibernate, resize, clone)
+//! - [`GuestProvider`] (`as_guest` — guest-agent ping, clock sync, exec, file transfer)
+//! - [`CuaProvider`] (`as_cua` — screenshots, keyboard/mouse input, display geometry, macro execution)
+//! - [`ArchiveProvider`] (`as_archive` — export, import, disk flattening)
+//! - [`NetworkProvider`] (`as_network` — NIC inspection and traffic conditioning)
+//!
+//! Implementations must be safe to share behind `Arc<dyn Provider>` and handle concurrent calls.
 
 use std::collections::HashMap;
 
@@ -102,9 +108,11 @@ pub struct DomainSample {
     pub memory_total_mib: u64,
 }
 
-/// A machine backend. Implementations must be cheap to clone/share (`Arc<dyn Provider>`)
-/// and safe to call concurrently. Long operations should still return promptly where the
-/// backend allows; labd wraps every call in a Job for progress reporting.
+/// Core machine backend contract.
+///
+/// Implementations must be cheap to share behind `Arc<dyn Provider>` and safe to call
+/// concurrently. Optional subsystems are exposed via the `as_*` capability accessors; backends
+/// that do not support a subsystem return `None` rather than implementing stub methods.
 #[async_trait]
 pub trait Provider: Send + Sync {
     fn kind(&self) -> ProviderKind;
@@ -118,34 +126,93 @@ pub trait Provider: Send + Sync {
     async fn start(&self, backend_ref: &str) -> LabResult<()>;
     /// Graceful shutdown; `force` = power off (or discard saved state on a hibernated machine).
     async fn stop(&self, backend_ref: &str, force: bool) -> LabResult<()>;
-    /// Save a running machine's memory state to disk and power it off (`managedSave`).
-    async fn hibernate(&self, backend_ref: &str) -> LabResult<()> {
-        let _ = backend_ref;
-        Err(crate::LabError::unsupported("Hibernating a machine"))
-    }
-    /// Discard saved hibernation state on a hibernated machine so it returns to `Stopped`.
-    async fn discard_saved_state(&self, backend_ref: &str) -> LabResult<()> {
-        let _ = backend_ref;
-        Ok(())
-    }
     async fn reboot(&self, backend_ref: &str) -> LabResult<()>;
     /// Remove the machine and its own disks (never base images).
     async fn delete(&self, backend_ref: &str) -> LabResult<()>;
 
+    async fn consoles(&self, backend_ref: &str) -> LabResult<Vec<ConsoleEndpoint>>;
+    async fn ip_address(&self, backend_ref: &str) -> LabResult<Option<String>>;
+
+    /// Make an [`Ownership::Legacy`] machine this labd's own (e.g. stamp the labd instance id
+    /// into its metadata). Called by the reconciler only for legacy machines that labd's
+    /// database already has. Backends without instance ownership have nothing to do.
+    async fn claim(&self, _backend_ref: &str) -> LabResult<()> {
+        Ok(())
+    }
+
+    /// Live CPU and memory counters for running [`Ownership::Ours`] machines, keyed by
+    /// `backend_ref`. Backends that do not collect guest stats return an empty map.
+    async fn domain_stats(&self) -> LabResult<HashMap<String, DomainSample>> {
+        Ok(HashMap::new())
+    }
+
+    // ---- Optional capability sub-traits ----
+
+    /// Snapshot management capability ([`SnapshotProvider`]).
+    fn as_snapshots(&self) -> Option<&dyn SnapshotProvider> {
+        None
+    }
+
+    /// Advanced machine lifecycle capability ([`MachineOpsProvider`]: hibernate, resize, clone).
+    fn as_machine_ops(&self) -> Option<&dyn MachineOpsProvider> {
+        None
+    }
+
+    /// Guest-agent execution and file transfer capability ([`GuestProvider`]).
+    fn as_guest(&self) -> Option<&dyn GuestProvider> {
+        None
+    }
+
+    /// Graphical display and HID input capability ([`CuaProvider`]).
+    fn as_cua(&self) -> Option<&dyn CuaProvider> {
+        None
+    }
+
+    /// Machine archiving and base-image disk flattening capability ([`ArchiveProvider`]).
+    fn as_archive(&self) -> Option<&dyn ArchiveProvider> {
+        None
+    }
+
+    /// Host-side NIC inspection and network conditioning capability ([`NetworkProvider`]).
+    fn as_network(&self) -> Option<&dyn NetworkProvider> {
+        None
+    }
+}
+
+/// Optional snapshot management capability for a [`Provider`].
+#[async_trait]
+pub trait SnapshotProvider: Send + Sync {
     async fn snapshots(&self, backend_ref: &str) -> LabResult<Vec<Snapshot>>;
     async fn snapshot(&self, backend_ref: &str, name: &str, description: &str) -> LabResult<()>;
     async fn revert(&self, backend_ref: &str, name: &str) -> LabResult<()>;
     async fn delete_snapshot(&self, backend_ref: &str, name: &str) -> LabResult<()>;
+}
 
-    async fn consoles(&self, backend_ref: &str) -> LabResult<Vec<ConsoleEndpoint>>;
-    async fn ip_address(&self, backend_ref: &str) -> LabResult<Option<String>>;
+/// Optional advanced machine lifecycle mutations (hibernate, resize, clone) for a [`Provider`].
+#[async_trait]
+pub trait MachineOpsProvider: Send + Sync {
+    /// Save a running machine's memory state to disk and power it off (`managedSave`).
+    async fn hibernate(&self, backend_ref: &str) -> LabResult<()>;
 
+    /// Update a **stopped** machine's vCPU, memory, and (grow-only) virtual disk size.
+    async fn resize(&self, backend_ref: &str, resources: &Resources) -> LabResult<()>;
+
+    /// Fork/clone an existing machine (or one of its snapshots) into an independent new machine,
+    /// returning its `backend_ref`.
+    ///
+    /// Parent and child MUST be completely independent after this call: mutating, snapshotting,
+    /// or deleting the parent must never corrupt or break the child.
+    async fn clone_machine(&self, spec: &CloneSpec, progress: ProgressFn<'_>) -> LabResult<String>;
+}
+
+/// Optional guest-agent capability (ping, clock sync, command execution, file transfer).
+#[async_trait]
+pub trait GuestProvider: Send + Sync {
     /// Lightweight guest-agent readiness probe (QGA `guest-ping`).
     ///
     /// Returns `Ok(true)` if the guest agent responded, or `Ok(false)` if the machine is still
     /// booting or its guest agent is not answering yet.
-    async fn guest_ping(&self, backend_ref: &str) -> LabResult<bool> {
-        let _ = backend_ref;
+    async fn guest_ping(&self, _backend_ref: &str) -> LabResult<bool> {
         Ok(true)
     }
 
@@ -153,13 +220,12 @@ pub trait Provider: Send + Sync {
     /// hibernation so TLS, auth tokens, and agents don't experience clock skew).
     ///
     /// Backends without a guest-time API no-op and return `Ok(())`.
-    async fn sync_time(&self, backend_ref: &str) -> LabResult<()> {
-        let _ = backend_ref;
+    async fn sync_time(&self, _backend_ref: &str) -> LabResult<()> {
         Ok(())
     }
 
-    /// Run a command in the guest (guest agent / docker exec / tart exec).
-    /// `timeout`: how long to wait for it to finish (None = the provider's default).
+    /// Run a command in the guest (guest agent / tart exec).
+    /// `timeout`: how long to wait for it to finish (`None` = the provider's default).
     async fn exec(
         &self,
         backend_ref: &str,
@@ -167,42 +233,38 @@ pub trait Provider: Send + Sync {
         args: &[String],
         timeout: Option<std::time::Duration>,
     ) -> LabResult<ExecOutput>;
+
     async fn push_file(
         &self,
         backend_ref: &str,
         local: &std::path::Path,
         guest_path: &str,
     ) -> LabResult<u64>;
+
     async fn pull_file(
         &self,
         backend_ref: &str,
         guest_path: &str,
         local: &std::path::Path,
     ) -> LabResult<u64>;
+}
 
+/// Optional graphical display and HID input (CUA) capability for a [`Provider`].
+#[async_trait]
+pub trait CuaProvider: Send + Sync {
     /// Capture the machine's graphical display as raw PNG bytes.
-    async fn screenshot(&self, backend_ref: &str) -> LabResult<Vec<u8>> {
-        let _ = backend_ref;
-        Err(crate::LabError::unsupported("Screenshots"))
-    }
+    async fn screenshot(&self, backend_ref: &str) -> LabResult<Vec<u8>>;
 
     /// Press simultaneous Linux evdev keycodes (`VIR_KEYCODE_SET_LINUX`) on a running machine's
     /// virtual keyboard.
-    async fn send_key(&self, backend_ref: &str, keycodes: &[u32]) -> LabResult<()> {
-        let _ = (backend_ref, keycodes);
-        Err(crate::LabError::unsupported("Sending keyboard input"))
-    }
+    async fn send_key(&self, backend_ref: &str, keycodes: &[u32]) -> LabResult<()>;
 
-    /// Deliver one atomic batch of virtual pointer events (`0..=32767` tablet coordinates and
-    /// mouse buttons / wheel ticks) to a running machine.
-    async fn send_mouse(
+    /// Deliver a batched sequence of pointer steps (with optional per-step dwell) in one call.
+    async fn send_mouse_sequence(
         &self,
         backend_ref: &str,
-        events: &[crate::MouseInputEvent],
-    ) -> LabResult<()> {
-        let _ = (backend_ref, events);
-        Err(crate::LabError::unsupported("Sending mouse input"))
-    }
+        steps: &[crate::MouseStep],
+    ) -> LabResult<()>;
 
     /// Deliver a batched sequence of keyboard chord steps on the worker node in a single call.
     ///
@@ -213,9 +275,8 @@ pub trait Provider: Send + Sync {
         &self,
         backend_ref: &str,
         steps: &[crate::KeyChordStep],
-        default_delay_ms: u32,
+        _default_delay_ms: u32,
     ) -> LabResult<()> {
-        let _ = default_delay_ms;
         for step in steps {
             match step.action {
                 crate::KeyAction::Press | crate::KeyAction::Hold { .. } => {
@@ -226,22 +287,6 @@ pub trait Provider: Send + Sync {
                 crate::KeyAction::Down | crate::KeyAction::Up => {
                     return Err(crate::LabError::unsupported("Split key down/up events"));
                 }
-            }
-        }
-        Ok(())
-    }
-
-    /// Deliver a batched sequence of pointer steps (with optional per-step dwell) in one call.
-    ///
-    /// Default fallback delegates each step's events to [`Self::send_mouse`].
-    async fn send_mouse_sequence(
-        &self,
-        backend_ref: &str,
-        steps: &[crate::MouseStep],
-    ) -> LabResult<()> {
-        for step in steps {
-            if !step.events.is_empty() {
-                self.send_mouse(backend_ref, &step.events).await?;
             }
         }
         Ok(())
@@ -265,8 +310,7 @@ pub trait Provider: Send + Sync {
     /// Release any currently held virtual keys, modifiers, or mouse buttons on a running machine.
     ///
     /// Backends that do not track held state default to a no-op `Ok(())`.
-    async fn release_all_inputs(&self, backend_ref: &str) -> LabResult<()> {
-        let _ = backend_ref;
+    async fn release_all_inputs(&self, _backend_ref: &str) -> LabResult<()> {
         Ok(())
     }
 
@@ -281,33 +325,37 @@ pub trait Provider: Send + Sync {
     ) -> LabResult<crate::GuestActResponse> {
         crate::execute_guest_act_default(self, backend_ref, req).await
     }
+}
 
-    // ---- archiving. Defaults: not supported by this backend. ----
-
+/// Optional archiving and disk-flattening capability for a [`Provider`].
+///
+/// The three host-local filesystem methods (`export`, `import_export`, `flatten_disk`) default to
+/// [`crate::LabError::Unsupported`] so remote Protocol v2 providers (which stream archives via
+/// presigned artifact grants) only implement the metadata/cleanup RPCs.
+#[async_trait]
+pub trait ArchiveProvider: Send + Sync {
     /// Bytes a flattened copy of this (stopped) machine's disks needs at most, before
     /// compression: what [`export`](Self::export) may write.
-    async fn export_size(&self, backend_ref: &str) -> LabResult<u64> {
-        let _ = backend_ref;
-        Err(crate::LabError::unsupported("Archiving"))
-    }
-
-    /// Write a self-contained copy of a **stopped** machine into the empty folder `dest`:
-    /// its disks flattened (no base image needed) and compressed, plus its definition.
-    /// Doesn't change the machine. Reports progress (0..=1) through `progress`.
-    async fn export(
-        &self,
-        backend_ref: &str,
-        dest: &std::path::Path,
-        progress: ProgressFn<'_>,
-    ) -> LabResult<MachineExport> {
-        let _ = (backend_ref, dest, progress);
-        Err(crate::LabError::unsupported("Archiving"))
-    }
+    async fn export_size(&self, backend_ref: &str) -> LabResult<u64>;
 
     /// Remove a machine that was just exported, keeping host-side state its export needs
     /// to come back exactly (libvirt: the TPM state). Never touches base images.
-    async fn remove_exported(&self, backend_ref: &str) -> LabResult<()> {
-        self.delete(backend_ref).await
+    async fn remove_exported(&self, backend_ref: &str) -> LabResult<()>;
+
+    /// Forget host-side state kept by [`remove_exported`](Self::remove_exported) for an
+    /// export that will never be restored (the archive is being deleted). Best effort.
+    async fn discard_export(&self, export: &MachineExport) -> LabResult<()>;
+
+    /// Write a self-contained copy of a **stopped** machine into the empty folder `dest`:
+    /// its disks flattened (no base image needed) and compressed, plus its definition.
+    /// Doesn't change the machine. Reports progress (`0..=1`) through `progress`.
+    async fn export(
+        &self,
+        _backend_ref: &str,
+        _dest: &std::path::Path,
+        _progress: ProgressFn<'_>,
+    ) -> LabResult<MachineExport> {
+        Err(crate::LabError::unsupported("Archiving"))
     }
 
     /// Re-create a machine from an export in `src` (files are copied, `src` is unchanged).
@@ -315,93 +363,100 @@ pub trait Provider: Send + Sync {
     /// Returns the `backend_ref` (normally `export`'s original name).
     async fn import_export(
         &self,
-        src: &std::path::Path,
-        export: &MachineExport,
-        base_image: Option<&str>,
-        progress: ProgressFn<'_>,
+        _src: &std::path::Path,
+        _export: &MachineExport,
+        _base_image: Option<&str>,
+        _progress: ProgressFn<'_>,
     ) -> LabResult<String> {
-        let _ = (src, export, base_image, progress);
         Err(crate::LabError::unsupported("Restoring an archive"))
     }
-
-    /// Forget host-side state kept by [`remove_exported`](Self::remove_exported) for an
-    /// export that will never be restored (the archive is being deleted). Best effort.
-    async fn discard_export(&self, export: &MachineExport) -> LabResult<()> {
-        let _ = export;
-        Ok(())
-    }
-
-    // ---- base images from machines. Default: not supported by this backend. ----
 
     /// Write a **stopped** machine's system disk to `dest` (which must not exist) as one
     /// self-contained qcow2: the backing chain flattened, uncompressed, no snapshots.
     /// Doesn't change the machine. Returns the bytes `dest` takes.
     async fn flatten_disk(
         &self,
-        backend_ref: &str,
-        dest: &std::path::Path,
-        progress: ProgressFn<'_>,
+        _backend_ref: &str,
+        _dest: &std::path::Path,
+        _progress: ProgressFn<'_>,
     ) -> LabResult<u64> {
-        let _ = (backend_ref, dest, progress);
         Err(crate::LabError::unsupported(
             "Making a base image from a machine",
         ))
     }
+}
 
-    // ---- network conditions. Default: not supported by this backend. ----
-
+/// Optional host-side NIC inspection and network conditioning capability for a [`Provider`].
+#[async_trait]
+pub trait NetworkProvider: Send + Sync {
     /// The machine's network card: MAC address and, while it runs, the host-side device.
-    async fn nic(&self, backend_ref: &str) -> LabResult<NicInfo> {
-        let _ = backend_ref;
-        Err(crate::LabError::unsupported("Network conditions"))
-    }
+    async fn nic(&self, backend_ref: &str) -> LabResult<NicInfo>;
 
     /// Make the machine's network behave as `plan` says, replacing whatever was applied
     /// before (idempotent). Stopped machines keep the link and filter settings for their
     /// next start; shaping only applies while running. Returns the NIC it applied to.
-    async fn apply_network(&self, backend_ref: &str, plan: &NetworkPlan) -> LabResult<NicInfo> {
-        let _ = backend_ref;
-        if plan.is_normal() {
-            return Ok(NicInfo::default());
+    async fn apply_network(&self, backend_ref: &str, plan: &NetworkPlan) -> LabResult<NicInfo>;
+}
+
+impl dyn Provider + '_ {
+    /// Require snapshot support on this provider or return [`crate::LabError::Unsupported`].
+    pub fn require_snapshots(&self) -> LabResult<&dyn SnapshotProvider> {
+        self.as_snapshots()
+            .ok_or_else(|| crate::LabError::unsupported("Snapshots"))
+    }
+
+    /// Require advanced machine operations (hibernate/resize/clone) or return
+    /// [`crate::LabError::Unsupported`].
+    pub fn require_machine_ops(&self) -> LabResult<&dyn MachineOpsProvider> {
+        self.as_machine_ops()
+            .ok_or_else(|| crate::LabError::unsupported("Advanced machine operations"))
+    }
+
+    /// Require guest-agent support on this provider or return [`crate::LabError::Unsupported`].
+    pub fn require_guest(&self) -> LabResult<&dyn GuestProvider> {
+        self.as_guest()
+            .ok_or_else(|| crate::LabError::unsupported("Guest agent operations"))
+    }
+
+    /// Require graphical display/input (CUA) support or return [`crate::LabError::Unsupported`].
+    pub fn require_cua(&self) -> LabResult<&dyn CuaProvider> {
+        self.as_cua()
+            .ok_or_else(|| crate::LabError::unsupported("Graphical display and input"))
+    }
+
+    /// Require archive/export support or return [`crate::LabError::Unsupported`].
+    pub fn require_archive(&self) -> LabResult<&dyn ArchiveProvider> {
+        self.as_archive()
+            .ok_or_else(|| crate::LabError::unsupported("Archiving"))
+    }
+
+    /// Require network conditioning support or return [`crate::LabError::Unsupported`].
+    pub fn require_network(&self) -> LabResult<&dyn NetworkProvider> {
+        self.as_network()
+            .ok_or_else(|| crate::LabError::unsupported("Network conditions"))
+    }
+
+    /// Apply `plan` when the backend implements [`NetworkProvider`], or treat a
+    /// [`NetworkPlan::normal`] plan as a no-op returning default [`NicInfo`] on backends without
+    /// network conditioning.
+    pub async fn apply_network_or_normal(
+        &self,
+        backend_ref: &str,
+        plan: &NetworkPlan,
+    ) -> LabResult<NicInfo> {
+        match self.as_network() {
+            Some(net) => net.apply_network(backend_ref, plan).await,
+            None if plan.is_normal() => Ok(NicInfo::default()),
+            None => Err(crate::LabError::unsupported("Network conditions")),
         }
-        Err(crate::LabError::unsupported("Network conditions"))
-    }
-
-    /// Make a [`Ownership::Legacy`] machine this labd's own (e.g. stamp the labd instance id
-    /// into its metadata). Called by the reconciler only for legacy machines that labd's
-    /// database already has. Backends without instance ownership have nothing to do.
-    async fn claim(&self, _backend_ref: &str) -> LabResult<()> {
-        Ok(())
-    }
-
-    /// Live CPU and memory counters for running [`Ownership::Ours`] machines, keyed by
-    /// `backend_ref`. Backends that do not collect guest stats return an empty map.
-    async fn domain_stats(&self) -> LabResult<HashMap<String, DomainSample>> {
-        Ok(HashMap::new())
-    }
-
-    /// Update a **stopped** machine's vCPU, memory, and (grow-only) virtual disk size.
-    async fn resize(&self, backend_ref: &str, resources: &Resources) -> LabResult<()> {
-        let _ = (backend_ref, resources);
-        Err(crate::LabError::unsupported("Resizing a machine"))
-    }
-
-    /// Fork/clone an existing machine (or one of its snapshots) into an independent new machine,
-    /// returning its `backend_ref`.
-    ///
-    /// Parent and child MUST be completely independent after this call: mutating, snapshotting,
-    /// or deleting the parent must never corrupt or break the child.
-    async fn clone_machine(&self, spec: &CloneSpec, progress: ProgressFn<'_>) -> LabResult<String> {
-        let _ = (spec, progress);
-        Err(crate::LabError::unsupported("Cloning a machine"))
     }
 }
 
 /// Progress callback (0.0..=1.0) for long provider operations.
 pub type ProgressFn<'a> = &'a (dyn Fn(f32) + Send + Sync);
 
-/// What [`Provider::export`] wrote; kept in the archive's manifest so
-/// [`Provider::import_export`] can re-create the machine.
+/// What [`ArchiveProvider::export`] wrote; kept in the archive's manifest so
+/// [`ArchiveProvider::import_export`] can re-create the machine.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MachineExport {
     /// The backend's name for the machine (libvirt domain name).
@@ -453,7 +508,7 @@ pub struct DiscoveredMachine {
     pub disk_used_bytes: Option<u64>,
 }
 
-/// What [`Provider::apply_network`] should make of a machine's network (labd computes it
+/// What [`NetworkProvider::apply_network`] should make of a machine's network (labd computes it
 /// from the machine's [`crate::NetworkCondition`]).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct NetworkPlan {
@@ -492,11 +547,9 @@ pub struct NicInfo {
 #[cfg(test)]
 mod default_cua_tests {
     use std::future::Future;
-    use std::path::Path;
     use std::pin::pin;
     use std::sync::Mutex;
     use std::task::{Context, Poll, Waker};
-    use std::time::Duration;
 
     use super::*;
     use crate::{
@@ -524,22 +577,44 @@ mod default_cua_tests {
         png
     }
 
-    struct StubProvider {
+    struct StubCuaProvider {
         keys: Mutex<Vec<Vec<u32>>>,
         mouse: Mutex<Vec<Vec<MouseInputEvent>>>,
         png: Vec<u8>,
     }
 
     #[async_trait]
-    impl Provider for StubProvider {
+    impl CuaProvider for StubCuaProvider {
+        async fn screenshot(&self, _: &str) -> LabResult<Vec<u8>> {
+            Ok(self.png.clone())
+        }
+        async fn send_key(&self, _: &str, keycodes: &[u32]) -> LabResult<()> {
+            self.keys.lock().unwrap().push(keycodes.to_vec());
+            Ok(())
+        }
+        async fn send_mouse_sequence(&self, _: &str, steps: &[MouseStep]) -> LabResult<()> {
+            let mut log = self.mouse.lock().unwrap();
+            for step in steps {
+                if !step.events.is_empty() {
+                    log.push(step.events.clone());
+                }
+            }
+            Ok(())
+        }
+    }
+
+    struct MinimalCoreProvider;
+
+    #[async_trait]
+    impl Provider for MinimalCoreProvider {
         fn kind(&self) -> ProviderKind {
-            ProviderKind::Libvirt
+            ProviderKind::Tart
         }
         async fn list(&self) -> LabResult<Vec<DiscoveredMachine>> {
             Ok(Vec::new())
         }
         async fn state(&self, _: &str) -> LabResult<MachineState> {
-            Ok(MachineState::Running)
+            Ok(MachineState::Stopped)
         }
         async fn create(&self, _: &CreateSpec) -> LabResult<String> {
             Ok(String::new())
@@ -556,59 +631,50 @@ mod default_cua_tests {
         async fn delete(&self, _: &str) -> LabResult<()> {
             Ok(())
         }
-        async fn snapshots(&self, _: &str) -> LabResult<Vec<Snapshot>> {
-            Ok(Vec::new())
-        }
-        async fn snapshot(&self, _: &str, _: &str, _: &str) -> LabResult<()> {
-            Ok(())
-        }
-        async fn revert(&self, _: &str, _: &str) -> LabResult<()> {
-            Ok(())
-        }
-        async fn delete_snapshot(&self, _: &str, _: &str) -> LabResult<()> {
-            Ok(())
-        }
         async fn consoles(&self, _: &str) -> LabResult<Vec<ConsoleEndpoint>> {
             Ok(Vec::new())
         }
         async fn ip_address(&self, _: &str) -> LabResult<Option<String>> {
             Ok(None)
         }
-        async fn exec(
-            &self,
-            _: &str,
-            _: &str,
-            _: &[String],
-            _: Option<Duration>,
-        ) -> LabResult<ExecOutput> {
-            Ok(ExecOutput {
-                exit_code: 0,
-                stdout: String::new(),
-                stderr: String::new(),
-            })
-        }
-        async fn push_file(&self, _: &str, _: &Path, _: &str) -> LabResult<u64> {
-            Ok(0)
-        }
-        async fn pull_file(&self, _: &str, _: &str, _: &Path) -> LabResult<u64> {
-            Ok(0)
-        }
-        async fn screenshot(&self, _: &str) -> LabResult<Vec<u8>> {
-            Ok(self.png.clone())
-        }
-        async fn send_key(&self, _: &str, keycodes: &[u32]) -> LabResult<()> {
-            self.keys.lock().unwrap().push(keycodes.to_vec());
-            Ok(())
-        }
-        async fn send_mouse(&self, _: &str, events: &[MouseInputEvent]) -> LabResult<()> {
-            self.mouse.lock().unwrap().push(events.to_vec());
-            Ok(())
-        }
+    }
+
+    #[test]
+    fn capability_accessors_default_to_none_and_return_unsupported() {
+        let p: &dyn Provider = &MinimalCoreProvider;
+        assert!(p.as_snapshots().is_none());
+        assert!(p.as_machine_ops().is_none());
+        assert!(p.as_guest().is_none());
+        assert!(p.as_cua().is_none());
+        assert!(p.as_archive().is_none());
+        assert!(p.as_network().is_none());
+
+        assert_eq!(p.require_snapshots().err().unwrap().code(), "unsupported");
+        assert_eq!(p.require_machine_ops().err().unwrap().code(), "unsupported");
+        assert_eq!(p.require_guest().err().unwrap().code(), "unsupported");
+        assert_eq!(p.require_cua().err().unwrap().code(), "unsupported");
+        assert_eq!(p.require_archive().err().unwrap().code(), "unsupported");
+        assert_eq!(p.require_network().err().unwrap().code(), "unsupported");
+
+        assert_eq!(
+            block_on_ready(p.apply_network_or_normal("vm1", &NetworkPlan::normal())).unwrap(),
+            NicInfo::default()
+        );
+        let offline = NetworkPlan {
+            link_up: false,
+            ..NetworkPlan::normal()
+        };
+        assert_eq!(
+            block_on_ready(p.apply_network_or_normal("vm1", &offline))
+                .unwrap_err()
+                .code(),
+            "unsupported"
+        );
     }
 
     #[test]
     fn default_provider_cua_fallbacks_work_and_fail_fast() {
-        let p = StubProvider {
+        let p = StubCuaProvider {
             keys: Mutex::new(Vec::new()),
             mouse: Mutex::new(Vec::new()),
             png: minimal_png_header(1280, 800),
@@ -753,7 +819,7 @@ mod default_cua_tests {
 
     #[test]
     fn execute_guest_act_default_enforces_sleep_chord_wheel_and_png_guards() {
-        let p = StubProvider {
+        let p = StubCuaProvider {
             keys: Mutex::new(Vec::new()),
             mouse: Mutex::new(Vec::new()),
             png: minimal_png_header(1280, 800),
@@ -843,7 +909,7 @@ mod default_cua_tests {
         assert_eq!(hint_err.code(), "invalid");
 
         // Corrupt PNG bytes return a backend error instead of fabricating 0x0 metadata.
-        let bad_p = StubProvider {
+        let bad_p = StubCuaProvider {
             keys: Mutex::new(Vec::new()),
             mouse: Mutex::new(Vec::new()),
             png: b"not a valid png".to_vec(),

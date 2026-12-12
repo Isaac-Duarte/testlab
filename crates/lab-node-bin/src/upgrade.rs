@@ -152,7 +152,10 @@ pub fn parse_trusted_comment(trusted_comment: &str) -> HashMap<String, String> {
 
 /// Verify a downloaded `lab-node` binary against its `.minisig` signature, embedded public key,
 /// signed trusted comment bindings (`version`, `target`, `file`), and `semver` anti-downgrade rule.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "signature verification keeps key, signature bytes, payload, expected metadata bindings, and current version explicit"
+)]
 pub fn verify_signed_release(
     public_key_b64: &str,
     current_version: &Version,

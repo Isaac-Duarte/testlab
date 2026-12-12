@@ -96,7 +96,11 @@ pub(crate) async fn push_file(
         .await
         .map_err(crate::error::internal)?;
 
-    let written = match provider.push_file(&m.backend_ref, &local, &req.path).await {
+    let push_res = match provider.require_guest() {
+        Ok(guest) => guest.push_file(&m.backend_ref, &local, &req.path).await,
+        Err(e) => Err(e),
+    };
+    let written = match push_res {
         Ok(n) => n,
         Err(e) => return Err(crate::guest::explain_no_agent(st, &m, e).await),
     };
@@ -123,6 +127,7 @@ async fn preflight_guest_file_size(
     provider: &dyn Provider,
     guest_path: &str,
 ) -> Option<u64> {
+    let guest = provider.as_guest()?;
     let out = match m.os {
         OsFamily::Windows => {
             let b64 = B64.encode(guest_path.as_bytes());
@@ -138,7 +143,7 @@ async fn preflight_guest_file_size(
                 "-Command".into(),
                 script,
             ];
-            provider
+            guest
                 .exec(
                     &m.backend_ref,
                     crate::images::golden::POWERSHELL,
@@ -158,7 +163,7 @@ async fn preflight_guest_file_size(
                  fi"
             );
             let args = vec!["-lc".into(), script];
-            provider
+            guest
                 .exec(
                     &m.backend_ref,
                     "/bin/sh",
@@ -217,7 +222,11 @@ pub(crate) async fn pull_file(
 
     let dir = tempfile::tempdir().map_err(crate::error::internal)?;
     let local = dir.path().join("pulled");
-    if let Err(e) = provider.pull_file(&m.backend_ref, &req.path, &local).await {
+    let pull_res = match provider.require_guest() {
+        Ok(guest) => guest.pull_file(&m.backend_ref, &req.path, &local).await,
+        Err(e) => Err(e),
+    };
+    if let Err(e) = pull_res {
         return Err(crate::guest::explain_no_agent(st, &m, e).await);
     }
 

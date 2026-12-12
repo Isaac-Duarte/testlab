@@ -232,11 +232,10 @@ impl<'a> GuestScriptRunner<'a> {
                 && let Ok(tmp) = tempfile::tempdir()
             {
                 let local = tmp.path().join("output.log");
-                if tokio::fs::write(&local, combined.as_bytes()).await.is_ok() {
-                    let _ = self
-                        .provider
-                        .push_file(&spec.backend_ref, &local, &log_file)
-                        .await;
+                if tokio::fs::write(&local, combined.as_bytes()).await.is_ok()
+                    && let Some(guest) = self.provider.as_guest()
+                {
+                    let _ = guest.push_file(&spec.backend_ref, &local, &log_file).await;
                 }
             }
         }
@@ -315,21 +314,22 @@ impl<'a> GuestScriptRunner<'a> {
         write_private_file(&script_local, spec.script.as_bytes())?;
 
         // Push ephemeral files into the already-locked guest run directory.
-        self.provider
+        let guest = self.provider.require_guest().map_err(|e| scrub.err(e))?;
+        guest
             .push_file(&spec.backend_ref, &params_local, params_json_path)
             .await
             .map_err(|e| scrub.err(e))?;
-        self.provider
+        guest
             .push_file(&spec.backend_ref, &env_local, env_path)
             .await
             .map_err(|e| scrub.err(e))?;
-        self.provider
+        guest
             .push_file(&spec.backend_ref, &script_local, script_path)
             .await
             .map_err(|e| scrub.err(e))?;
 
         if let (Some(art), Some(guest_art)) = (&spec.artifact, artifact_guest_path) {
-            self.provider
+            guest
                 .push_file(&spec.backend_ref, &art.local_path, guest_art)
                 .await
                 .map_err(|e| scrub.err(e))?;
@@ -343,8 +343,7 @@ impl<'a> GuestScriptRunner<'a> {
                 sh_quote(env_path),
                 sh_quote(script_path),
             );
-            let out = self
-                .provider
+            let out = guest
                 .exec(
                     &spec.backend_ref,
                     "/bin/sh",
@@ -438,6 +437,7 @@ impl<'a> GuestScriptRunner<'a> {
                 let cmd = format!("umask 077 && mkdir -p {joined} && chmod 0700 {joined}");
                 let out = self
                     .provider
+                    .require_guest()?
                     .exec(
                         backend_ref,
                         "/bin/sh",
@@ -512,6 +512,7 @@ impl<'a> GuestScriptRunner<'a> {
                     encode_utf16le_b64(&wrapper),
                 ];
                 self.provider
+                    .require_guest()?
                     .exec(&spec.backend_ref, prog, &args, Some(spec.timeout))
                     .await
             }
@@ -532,6 +533,7 @@ impl<'a> GuestScriptRunner<'a> {
                     sh_quote(script_path),
                 );
                 self.provider
+                    .require_guest()?
                     .exec(
                         &spec.backend_ref,
                         "/bin/sh",
@@ -555,14 +557,23 @@ impl<'a> GuestScriptRunner<'a> {
             }
             OsFamily::Linux | OsFamily::MacOs => {
                 let cmd = format!("rm -rf {}", sh_quote(dir));
-                self.provider
-                    .exec(
-                        backend_ref,
-                        "/bin/sh",
-                        &["-c".to_owned(), cmd],
-                        Some(CLEANUP_TIMEOUT),
-                    )
-                    .await
+                match self.provider.as_guest() {
+                    Some(guest) => {
+                        guest
+                            .exec(
+                                backend_ref,
+                                "/bin/sh",
+                                &["-c".to_owned(), cmd],
+                                Some(CLEANUP_TIMEOUT),
+                            )
+                            .await
+                    }
+                    None => Ok(lab_core::ExecOutput {
+                        exit_code: 0,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                    }),
+                }
             }
         };
     }
@@ -572,6 +583,7 @@ impl<'a> GuestScriptRunner<'a> {
         let local = tmp.path().join("result.json");
         let bytes = self
             .provider
+            .as_guest()?
             .pull_file(backend_ref, guest_path, &local)
             .await
             .ok()?;
@@ -602,6 +614,7 @@ pub async fn exec_ps(
         encode_utf16le_b64(script),
     ];
     provider
+        .require_guest()?
         .exec(
             backend_ref,
             r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",

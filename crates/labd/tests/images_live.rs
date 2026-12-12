@@ -16,6 +16,7 @@
     clippy::print_stderr,
     reason = "live integration tests log step progress to stderr"
 )]
+#![expect(clippy::unwrap_used, reason = "integration test helpers")]
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -247,7 +248,12 @@ async fn agent_exec(l: &Live, vm: &str, prog: &str, args: &[&str], limit: Durati
     let start = Instant::now();
     let args: Vec<String> = args.iter().map(std::string::ToString::to_string).collect();
     loop {
-        match p.exec(vm, prog, &args, Some(Duration::from_secs(30))).await {
+        match p
+            .require_guest()
+            .unwrap()
+            .exec(vm, prog, &args, Some(Duration::from_secs(30)))
+            .await
+        {
             Ok(o) if o.exit_code == 0 => {
                 eprintln!("guest agent answered after {}s", start.elapsed().as_secs());
                 return o.stdout;

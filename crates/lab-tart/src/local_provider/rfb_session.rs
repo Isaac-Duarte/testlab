@@ -6,8 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use lab_core::{
-    DisplayGeometry, KeyChordStep, LabError, LabResult, MouseInputEvent, MouseStep, SettleOptions,
-    SettleReport,
+    DisplayGeometry, KeyChordStep, LabError, LabResult, MouseStep, SettleOptions, SettleReport,
 };
 use lab_rfb::{
     DEFAULT_RFB_IO_TIMEOUT, RfbClient, RfbError, RgbFrame, chord_to_keysyms,
@@ -42,7 +41,6 @@ pub(super) enum RfbCommand<'a> {
         default_hold: Duration,
         default_delay: Duration,
     },
-    MouseEvents(&'a [MouseInputEvent]),
     MouseSteps(&'a [MouseStep]),
     WaitSettle {
         baseline: Option<&'a RgbFrame>,
@@ -81,10 +79,6 @@ impl RfbCommand<'_> {
                 default_delay,
             } => client
                 .send_key_chord_steps(steps, default_hold, default_delay)
-                .await
-                .map(|()| RfbCommandOutput::Unit),
-            Self::MouseEvents(events) => client
-                .send_mouse_events(events)
                 .await
                 .map(|()| RfbCommandOutput::Unit),
             Self::MouseSteps(steps) => client
@@ -289,21 +283,6 @@ impl LocalTartProvider {
                     hold: DEFAULT_KEY_HOLD,
                 },
             )
-            .await?;
-        Ok(())
-    }
-
-    pub(super) async fn rfb_send_mouse(
-        &self,
-        backend_ref: &str,
-        events: &[MouseInputEvent],
-    ) -> LabResult<()> {
-        if events.is_empty() {
-            self.verify_instance_ownership(backend_ref).await?;
-            return Ok(());
-        }
-        let _ = self
-            .run_rfb(backend_ref, RfbCommand::MouseEvents(events))
             .await?;
         Ok(())
     }

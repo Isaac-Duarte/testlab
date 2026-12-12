@@ -19,6 +19,7 @@
     clippy::print_stderr,
     reason = "live integration tests log step progress to stderr"
 )]
+#![expect(clippy::unwrap_used, reason = "integration test helpers")]
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -277,6 +278,8 @@ fn provider(l: &Live) -> Arc<dyn Provider> {
 async fn sh_once(l: &Live, vm: &str, script: &str) -> (i32, String) {
     let args = vec!["-c".to_owned(), script.to_owned()];
     match provider(l)
+        .require_guest()
+        .unwrap()
         .exec(vm, "/bin/sh", &args, Some(Duration::from_secs(90)))
         .await
     {
@@ -291,6 +294,8 @@ async fn sh_until_ok(l: &Live, vm: &str, script: &str, limit: Duration) -> Strin
     let args = vec!["-c".to_owned(), script.to_owned()];
     loop {
         if let Ok(o) = provider(l)
+            .require_guest()
+            .unwrap()
             .exec(vm, "/bin/sh", &args, Some(Duration::from_secs(90)))
             .await
             && o.exit_code == 0

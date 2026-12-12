@@ -210,7 +210,11 @@ async fn run_resize(
 ) -> LabResult<()> {
     if !restart {
         ctx.step(0, Some(0.2)).await?;
-        if let Err(e) = provider.resize(&m.backend_ref, &target).await {
+        let res = match provider.require_machine_ops() {
+            Ok(ops) => ops.resize(&m.backend_ref, &target).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = res {
             let _ = refresh_state(&st, &provider, &m, m.state).await;
             return Err(e);
         }
@@ -252,7 +256,11 @@ async fn run_resize(
 
     // Step 1: apply new resources on the stopped VM and persist them.
     ctx.step(1, None).await?;
-    if let Err(e) = provider.resize(&m.backend_ref, &target).await {
+    let res = match provider.require_machine_ops() {
+        Ok(ops) => ops.resize(&m.backend_ref, &target).await,
+        Err(e) => Err(e),
+    };
+    if let Err(e) = res {
         let _ = refresh_state(&st, &provider, &m, MachineState::Stopped).await;
         return Err(e);
     }

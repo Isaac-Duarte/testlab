@@ -23,10 +23,12 @@ use std::time::Duration;
 use async_trait::async_trait;
 use lab_core::procfs::parse_meminfo;
 use lab_core::{
-    CloneSpec, ConsoleEndpoint, ConsoleProtocol, CreateSpec, DiscoveredMachine, DisplayGeometry,
-    DomainSample, ExecOutput, GuestActRequest, GuestActResponse, KeyChordStep, LabError, LabResult,
-    MachineExport, MachineState, MouseInputEvent, MouseStep, NetworkPlan, NicInfo,
+    ArchiveProvider, CloneSpec, ConsoleEndpoint, ConsoleProtocol, CreateSpec, CuaProvider,
+    DiscoveredMachine, DisplayGeometry, DomainSample, ExecOutput, GuestActRequest,
+    GuestActResponse, GuestProvider, KeyChordStep, LabError, LabResult, MachineExport,
+    MachineOpsProvider, MachineState, MouseStep, NetworkPlan, NetworkProvider, NicInfo,
     NodeCapabilities, NodeCapacity, ProgressFn, Provider, ProviderKind, Resources, Snapshot,
+    SnapshotProvider,
 };
 use lab_node::client::{ConsoleDialer, NodeHooks, NodeMetricsProbe, WelcomeInfo};
 use lab_node::protocol::RpcError;
@@ -314,6 +316,25 @@ impl GatedLibvirtProvider {
     }
 }
 
+/// Generates an `#[async_trait]` forwarding implementation for [`GatedLibvirtProvider`]
+/// where every async method checks `self.require_ready()?` before delegating to [`LibvirtProvider`].
+macro_rules! gate_async_impl {
+    (
+        impl $trait:ident for GatedLibvirtProvider {
+            $( fn $name:ident ( &self $(, $arg:ident : $ty:ty )* $(,)? ) -> $ret:ty ; )*
+        }
+    ) => {
+        #[async_trait]
+        impl $trait for GatedLibvirtProvider {
+            $(
+                async fn $name(&self $(, $arg: $ty )*) -> $ret {
+                    self.require_ready()?.$name($($arg),*).await
+                }
+            )*
+        }
+    };
+}
+
 #[async_trait]
 impl Provider for GatedLibvirtProvider {
     fn kind(&self) -> ProviderKind {
@@ -340,40 +361,12 @@ impl Provider for GatedLibvirtProvider {
         self.require_ready()?.stop(backend_ref, force).await
     }
 
-    async fn hibernate(&self, backend_ref: &str) -> LabResult<()> {
-        self.require_ready()?.hibernate(backend_ref).await
-    }
-
-    async fn discard_saved_state(&self, backend_ref: &str) -> LabResult<()> {
-        self.require_ready()?.discard_saved_state(backend_ref).await
-    }
-
     async fn reboot(&self, backend_ref: &str) -> LabResult<()> {
         self.require_ready()?.reboot(backend_ref).await
     }
 
     async fn delete(&self, backend_ref: &str) -> LabResult<()> {
         self.require_ready()?.delete(backend_ref).await
-    }
-
-    async fn snapshots(&self, backend_ref: &str) -> LabResult<Vec<Snapshot>> {
-        self.require_ready()?.snapshots(backend_ref).await
-    }
-
-    async fn snapshot(&self, backend_ref: &str, name: &str, description: &str) -> LabResult<()> {
-        self.require_ready()?
-            .snapshot(backend_ref, name, description)
-            .await
-    }
-
-    async fn revert(&self, backend_ref: &str, name: &str) -> LabResult<()> {
-        self.require_ready()?.revert(backend_ref, name).await
-    }
-
-    async fn delete_snapshot(&self, backend_ref: &str, name: &str) -> LabResult<()> {
-        self.require_ready()?
-            .delete_snapshot(backend_ref, name)
-            .await
     }
 
     async fn consoles(&self, backend_ref: &str) -> LabResult<Vec<ConsoleEndpoint>> {
@@ -384,139 +377,6 @@ impl Provider for GatedLibvirtProvider {
         self.require_ready()?.ip_address(backend_ref).await
     }
 
-    async fn guest_ping(&self, backend_ref: &str) -> LabResult<bool> {
-        self.require_ready()?.guest_ping(backend_ref).await
-    }
-
-    async fn sync_time(&self, backend_ref: &str) -> LabResult<()> {
-        self.require_ready()?.sync_time(backend_ref).await
-    }
-
-    async fn exec(
-        &self,
-        backend_ref: &str,
-        program: &str,
-        args: &[String],
-        timeout: Option<Duration>,
-    ) -> LabResult<ExecOutput> {
-        self.require_ready()?
-            .exec(backend_ref, program, args, timeout)
-            .await
-    }
-
-    async fn push_file(&self, backend_ref: &str, local: &Path, guest_path: &str) -> LabResult<u64> {
-        self.require_ready()?
-            .push_file(backend_ref, local, guest_path)
-            .await
-    }
-
-    async fn pull_file(&self, backend_ref: &str, guest_path: &str, local: &Path) -> LabResult<u64> {
-        self.require_ready()?
-            .pull_file(backend_ref, guest_path, local)
-            .await
-    }
-
-    async fn screenshot(&self, backend_ref: &str) -> LabResult<Vec<u8>> {
-        self.require_ready()?.screenshot(backend_ref).await
-    }
-
-    async fn send_key(&self, backend_ref: &str, keycodes: &[u32]) -> LabResult<()> {
-        self.require_ready()?.send_key(backend_ref, keycodes).await
-    }
-
-    async fn send_mouse(&self, backend_ref: &str, events: &[MouseInputEvent]) -> LabResult<()> {
-        self.require_ready()?.send_mouse(backend_ref, events).await
-    }
-
-    async fn send_key_sequence(
-        &self,
-        backend_ref: &str,
-        steps: &[KeyChordStep],
-        default_delay_ms: u32,
-    ) -> LabResult<()> {
-        self.require_ready()?
-            .send_key_sequence(backend_ref, steps, default_delay_ms)
-            .await
-    }
-
-    async fn send_mouse_sequence(&self, backend_ref: &str, steps: &[MouseStep]) -> LabResult<()> {
-        self.require_ready()?
-            .send_mouse_sequence(backend_ref, steps)
-            .await
-    }
-
-    async fn display_geometry(&self, backend_ref: &str) -> LabResult<DisplayGeometry> {
-        self.require_ready()?.display_geometry(backend_ref).await
-    }
-
-    async fn release_all_inputs(&self, backend_ref: &str) -> LabResult<()> {
-        self.require_ready()?.release_all_inputs(backend_ref).await
-    }
-
-    async fn execute_guest_act(
-        &self,
-        backend_ref: &str,
-        req: &GuestActRequest,
-    ) -> LabResult<GuestActResponse> {
-        self.require_ready()?
-            .execute_guest_act(backend_ref, req)
-            .await
-    }
-
-    async fn export_size(&self, backend_ref: &str) -> LabResult<u64> {
-        self.require_ready()?.export_size(backend_ref).await
-    }
-
-    async fn export(
-        &self,
-        backend_ref: &str,
-        dest: &Path,
-        progress: ProgressFn<'_>,
-    ) -> LabResult<MachineExport> {
-        self.require_ready()?
-            .export(backend_ref, dest, progress)
-            .await
-    }
-
-    async fn remove_exported(&self, backend_ref: &str) -> LabResult<()> {
-        self.require_ready()?.remove_exported(backend_ref).await
-    }
-
-    async fn import_export(
-        &self,
-        src: &Path,
-        export: &MachineExport,
-        base_image: Option<&str>,
-        progress: ProgressFn<'_>,
-    ) -> LabResult<String> {
-        self.require_ready()?
-            .import_export(src, export, base_image, progress)
-            .await
-    }
-
-    async fn discard_export(&self, export: &MachineExport) -> LabResult<()> {
-        self.require_ready()?.discard_export(export).await
-    }
-
-    async fn flatten_disk(
-        &self,
-        backend_ref: &str,
-        dest: &Path,
-        progress: ProgressFn<'_>,
-    ) -> LabResult<u64> {
-        self.require_ready()?
-            .flatten_disk(backend_ref, dest, progress)
-            .await
-    }
-
-    async fn nic(&self, backend_ref: &str) -> LabResult<NicInfo> {
-        self.require_ready()?.nic(backend_ref).await
-    }
-
-    async fn apply_network(&self, backend_ref: &str, plan: &NetworkPlan) -> LabResult<NicInfo> {
-        self.require_ready()?.apply_network(backend_ref, plan).await
-    }
-
     async fn claim(&self, backend_ref: &str) -> LabResult<()> {
         self.require_ready()?.claim(backend_ref).await
     }
@@ -525,12 +385,85 @@ impl Provider for GatedLibvirtProvider {
         self.require_ready()?.domain_stats().await
     }
 
-    async fn resize(&self, backend_ref: &str, resources: &Resources) -> LabResult<()> {
-        self.require_ready()?.resize(backend_ref, resources).await
+    fn as_snapshots(&self) -> Option<&dyn SnapshotProvider> {
+        Some(self)
     }
 
-    async fn clone_machine(&self, spec: &CloneSpec, progress: ProgressFn<'_>) -> LabResult<String> {
-        self.require_ready()?.clone_machine(spec, progress).await
+    fn as_machine_ops(&self) -> Option<&dyn MachineOpsProvider> {
+        Some(self)
+    }
+
+    fn as_guest(&self) -> Option<&dyn GuestProvider> {
+        Some(self)
+    }
+
+    fn as_cua(&self) -> Option<&dyn CuaProvider> {
+        Some(self)
+    }
+
+    fn as_archive(&self) -> Option<&dyn ArchiveProvider> {
+        Some(self)
+    }
+
+    fn as_network(&self) -> Option<&dyn NetworkProvider> {
+        Some(self)
+    }
+}
+
+gate_async_impl! {
+    impl SnapshotProvider for GatedLibvirtProvider {
+        fn snapshots(&self, backend_ref: &str) -> LabResult<Vec<Snapshot>>;
+        fn snapshot(&self, backend_ref: &str, name: &str, description: &str) -> LabResult<()>;
+        fn revert(&self, backend_ref: &str, name: &str) -> LabResult<()>;
+        fn delete_snapshot(&self, backend_ref: &str, name: &str) -> LabResult<()>;
+    }
+}
+
+gate_async_impl! {
+    impl MachineOpsProvider for GatedLibvirtProvider {
+        fn hibernate(&self, backend_ref: &str) -> LabResult<()>;
+        fn resize(&self, backend_ref: &str, resources: &Resources) -> LabResult<()>;
+        fn clone_machine(&self, spec: &CloneSpec, progress: ProgressFn<'_>) -> LabResult<String>;
+    }
+}
+
+gate_async_impl! {
+    impl GuestProvider for GatedLibvirtProvider {
+        fn guest_ping(&self, backend_ref: &str) -> LabResult<bool>;
+        fn sync_time(&self, backend_ref: &str) -> LabResult<()>;
+        fn exec(&self, backend_ref: &str, program: &str, args: &[String], timeout: Option<Duration>) -> LabResult<ExecOutput>;
+        fn push_file(&self, backend_ref: &str, local: &Path, guest_path: &str) -> LabResult<u64>;
+        fn pull_file(&self, backend_ref: &str, guest_path: &str, local: &Path) -> LabResult<u64>;
+    }
+}
+
+gate_async_impl! {
+    impl CuaProvider for GatedLibvirtProvider {
+        fn screenshot(&self, backend_ref: &str) -> LabResult<Vec<u8>>;
+        fn send_key(&self, backend_ref: &str, keycodes: &[u32]) -> LabResult<()>;
+        fn send_key_sequence(&self, backend_ref: &str, steps: &[KeyChordStep], default_delay_ms: u32) -> LabResult<()>;
+        fn send_mouse_sequence(&self, backend_ref: &str, steps: &[MouseStep]) -> LabResult<()>;
+        fn display_geometry(&self, backend_ref: &str) -> LabResult<DisplayGeometry>;
+        fn release_all_inputs(&self, backend_ref: &str) -> LabResult<()>;
+        fn execute_guest_act(&self, backend_ref: &str, req: &GuestActRequest) -> LabResult<GuestActResponse>;
+    }
+}
+
+gate_async_impl! {
+    impl ArchiveProvider for GatedLibvirtProvider {
+        fn export_size(&self, backend_ref: &str) -> LabResult<u64>;
+        fn export(&self, backend_ref: &str, dest: &Path, progress: ProgressFn<'_>) -> LabResult<MachineExport>;
+        fn remove_exported(&self, backend_ref: &str) -> LabResult<()>;
+        fn import_export(&self, src: &Path, export: &MachineExport, base_image: Option<&str>, progress: ProgressFn<'_>) -> LabResult<String>;
+        fn discard_export(&self, export: &MachineExport) -> LabResult<()>;
+        fn flatten_disk(&self, backend_ref: &str, dest: &Path, progress: ProgressFn<'_>) -> LabResult<u64>;
+    }
+}
+
+gate_async_impl! {
+    impl NetworkProvider for GatedLibvirtProvider {
+        fn nic(&self, backend_ref: &str) -> LabResult<NicInfo>;
+        fn apply_network(&self, backend_ref: &str, plan: &NetworkPlan) -> LabResult<NicInfo>;
     }
 }
 

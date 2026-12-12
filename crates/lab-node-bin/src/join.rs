@@ -333,7 +333,10 @@ pub async fn run_join(
 
 /// Open a one-shot Protocol v2 WebSocket connection, complete `Hello` -> `Welcome` within
 /// [`HANDSHAKE_TIMEOUT`], and return `Welcome.labd_instance_id`.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "handshake probe keeps transport URL, TLS config, node identity, capabilities, and capacity explicit"
+)]
 pub async fn verify_live_ws_handshake(
     ws_url: &str,
     node_id: &str,

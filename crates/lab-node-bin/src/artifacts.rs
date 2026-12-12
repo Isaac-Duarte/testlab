@@ -45,7 +45,10 @@ pub struct ArtifactNodeHooks {
 
 impl ArtifactNodeHooks {
     /// Construct a new [`ArtifactNodeHooks`] with default [`XorrisoIsoBuilder`].
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "artifact hooks constructor wires provider, cache, clients, dirs, and eviction scanner explicitly"
+    )]
     pub fn new(
         inner: Arc<dyn NodeHooks>,
         provider: Arc<dyn Provider>,
@@ -386,6 +389,8 @@ impl NodeHooks for ArtifactNodeHooks {
         let flatten_obs = observer.scaled(0.0, 0.5);
         let progress_cb = move |p: f32| flatten_obs.progress(p);
         self.provider
+            .require_archive()
+            .map_err(RpcError::from)?
             .flatten_disk(backend_ref, &staged, &progress_cb)
             .await
             .map_err(RpcError::from)?;
@@ -478,6 +483,8 @@ impl NodeHooks for ArtifactNodeHooks {
         let progress_cb = move |p: f32| export_obs.progress(p);
         let machine_export = self
             .provider
+            .require_archive()
+            .map_err(RpcError::from)?
             .export(backend_ref, &export_dir, &progress_cb)
             .await
             .map_err(RpcError::from)?;
@@ -604,6 +611,8 @@ impl NodeHooks for ArtifactNodeHooks {
         let progress_cb = move |p: f32| import_obs.progress(p);
         let backend_ref = self
             .provider
+            .require_archive()
+            .map_err(RpcError::from)?
             .import_export(&unpack_dir, export, resolved_base.as_deref(), &progress_cb)
             .await
             .map_err(RpcError::from)?;
@@ -669,8 +678,8 @@ mod tests {
         CompleteUploadRequest, StartUploadRequest, StartUploadResponse, UploadMode,
     };
     use lab_core::{
-        ConsoleEndpoint, DiscoveredMachine, ExecOutput, LabError, MachineState, OsFamily,
-        ProgressFn, ProviderKind, Resources, Snapshot,
+        ArchiveProvider, ConsoleEndpoint, DiscoveredMachine, MachineState, OsFamily, ProgressFn,
+        ProviderKind, Resources,
     };
     use lab_node::cache::{ArtifactCacheConfig, ArtifactClientConfig};
     use lab_node::client::{
@@ -740,38 +749,27 @@ mod tests {
         async fn delete(&self, _backend_ref: &str) -> LabResult<()> {
             Ok(())
         }
-        async fn snapshots(&self, _backend_ref: &str) -> LabResult<Vec<Snapshot>> {
-            Ok(vec![])
-        }
-        async fn snapshot(&self, _: &str, _: &str, _: &str) -> LabResult<()> {
-            Ok(())
-        }
-        async fn revert(&self, _: &str, _: &str) -> LabResult<()> {
-            Ok(())
-        }
-        async fn delete_snapshot(&self, _: &str, _: &str) -> LabResult<()> {
-            Ok(())
-        }
         async fn consoles(&self, _: &str) -> LabResult<Vec<ConsoleEndpoint>> {
             Ok(vec![])
         }
         async fn ip_address(&self, _: &str) -> LabResult<Option<String>> {
             Ok(None)
         }
-        async fn exec(
-            &self,
-            _: &str,
-            _: &str,
-            _: &[String],
-            _: Option<Duration>,
-        ) -> LabResult<ExecOutput> {
-            Err(LabError::unsupported("exec"))
+        fn as_archive(&self) -> Option<&dyn ArchiveProvider> {
+            Some(self)
         }
-        async fn push_file(&self, _: &str, _: &Path, _: &str) -> LabResult<u64> {
-            Ok(0)
+    }
+
+    #[async_trait]
+    impl ArchiveProvider for FakeProvider {
+        async fn export_size(&self, _backend_ref: &str) -> LabResult<u64> {
+            Ok(20)
         }
-        async fn pull_file(&self, _: &str, _: &str, _: &Path) -> LabResult<u64> {
-            Ok(0)
+        async fn remove_exported(&self, _backend_ref: &str) -> LabResult<()> {
+            Ok(())
+        }
+        async fn discard_export(&self, _export: &MachineExport) -> LabResult<()> {
+            Ok(())
         }
         async fn flatten_disk(
             &self,

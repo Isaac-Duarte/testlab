@@ -1,6 +1,8 @@
 //! labctl against a real labd router (labd's `test-support`: `FakeProvider`, temp SQLite),
 //! served on a random loopback port. Commands run end to end through `labctl::cli::run`.
 
+#![expect(clippy::unwrap_used, reason = "integration test helpers")]
+
 use axum::extract::Request;
 use axum::http::HeaderValue;
 use axum::middleware::{self, Next};

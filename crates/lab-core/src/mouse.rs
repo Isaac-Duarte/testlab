@@ -12,7 +12,7 @@ use crate::{LabError, LabResult};
 /// Maximum absolute coordinate accepted by QEMU's virtual USB tablet (`0x7fff`).
 pub const TABLET_MAX: u32 = 32_767;
 
-/// Low-level pointer button or scroll wheel event for [`crate::Provider::send_mouse`].
+/// Low-level pointer button or scroll wheel event for [`crate::CuaProvider::send_mouse_sequence`].
 #[derive(
     Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, ts_rs::TS, utoipa::ToSchema,
 )]

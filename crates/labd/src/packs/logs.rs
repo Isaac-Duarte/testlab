@@ -143,6 +143,7 @@ async fn collect_pack_logs_inner(
         OsFamily::Linux => {
             let script = build_linux_stage_script(&rules, &log_spec, stage_dir);
             provider
+                .require_guest()?
                 .exec(
                     &machine.backend_ref,
                     "/bin/sh",
@@ -154,6 +155,7 @@ async fn collect_pack_logs_inner(
         OsFamily::MacOs => {
             let script = build_macos_stage_script(&rules, &log_spec, stage_dir);
             provider
+                .require_guest()?
                 .exec(
                     &machine.backend_ref,
                     "/bin/sh",
@@ -277,6 +279,7 @@ async fn collect_pack_logs_inner(
         }
         let local = tmp.join(format!("{idx:04}.bin"));
         match provider
+            .require_guest()?
             .pull_file(&machine.backend_ref, &f.staged, &local)
             .await
         {
@@ -401,6 +404,7 @@ pub async fn collect_runbook_bundle(
         }
         let local = tmp.path().join(format!("{idx:04}.bin"));
         match provider
+            .require_guest()?
             .pull_file(&machine.backend_ref, &f.staged, &local)
             .await
         {
@@ -592,14 +596,19 @@ PY\n\
                  fi",
                 sh_quote(bundle_dir)
             );
-            provider
-                .exec(
-                    backend_ref,
-                    "/bin/sh",
-                    &["-c".to_owned(), script],
-                    Some(Duration::from_secs(60)),
-                )
-                .await
+            match provider.require_guest() {
+                Ok(guest) => {
+                    guest
+                        .exec(
+                            backend_ref,
+                            "/bin/sh",
+                            &["-c".to_owned(), script],
+                            Some(Duration::from_secs(60)),
+                        )
+                        .await
+                }
+                Err(e) => Err(e),
+            }
         }
     };
     out.ok()

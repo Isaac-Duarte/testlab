@@ -186,6 +186,7 @@ pub(crate) async fn clipboard(
                 pause_ms(CLIPBOARD_PASTE_SETTLE_MS).await;
                 let step = KeyChordStep::press(paste_chord(m.os));
                 provider
+                    .require_cua()?
                     .send_key_sequence(&m.backend_ref, &[step], 0)
                     .await?;
             }

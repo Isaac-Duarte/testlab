@@ -107,7 +107,7 @@ impl DisplayGeometry {
     }
 }
 
-/// One step in a batched node-side keyboard input sequence ([`crate::Provider::send_key_sequence`]).
+/// One step in a batched node-side keyboard input sequence ([`crate::CuaProvider::send_key_sequence`]).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct KeyChordStep {
     /// Simultaneous Linux evdev keycodes (`VIR_KEYCODE_SET_LINUX`) for this step.
@@ -132,7 +132,7 @@ impl KeyChordStep {
     }
 }
 
-/// One step in a batched node-side pointer input sequence ([`crate::Provider::send_mouse_sequence`]).
+/// One step in a batched node-side pointer input sequence ([`crate::CuaProvider::send_mouse_sequence`]).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MouseStep {
     /// Atomic batch of virtual pointer events emitted in this step.

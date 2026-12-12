@@ -1,6 +1,8 @@
 //! End-to-end integration tests for `labctl mcp` over `tokio::io::duplex` against a real
 //! in-process `labd` router backed by `FakeProvider`.
 
+#![expect(clippy::unwrap_used, reason = "integration test helpers")]
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 

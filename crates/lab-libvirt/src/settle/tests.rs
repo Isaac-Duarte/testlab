@@ -1,15 +1,12 @@
 use std::net::SocketAddr;
-use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use async_trait::async_trait;
 use base64::Engine as _;
 use lab_core::{
-    CloneSpec, ConsoleEndpoint, CreateSpec, CropRegion, DiscoveredMachine, DisplayGeometry,
-    ExecOutput, GuestActRequest, GuestActStep, KeyChordStep, LabError, LabResult, MachineState,
-    MouseInputEvent, MouseStep, Provider, ProviderKind, ScreenshotFormat, SettleOptions, Snapshot,
+    CropRegion, CuaProvider, DisplayGeometry, GuestActRequest, GuestActStep, KeyChordStep,
+    LabError, LabResult, MouseStep, ScreenshotFormat, SettleOptions,
 };
 use lab_rfb::{PixelFormat, RFB_VERSION_3_8, RgbFrame, vnc_des_encrypt_challenge};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -171,76 +168,12 @@ impl MockProvider {
 }
 
 #[async_trait]
-impl Provider for MockProvider {
-    fn kind(&self) -> ProviderKind {
-        ProviderKind::Libvirt
-    }
-    async fn list(&self) -> LabResult<Vec<DiscoveredMachine>> {
-        Ok(Vec::new())
-    }
-    async fn state(&self, _: &str) -> LabResult<MachineState> {
-        Ok(MachineState::Running)
-    }
-    async fn create(&self, _: &CreateSpec) -> LabResult<String> {
-        Ok(String::new())
-    }
-    async fn start(&self, _: &str) -> LabResult<()> {
-        Ok(())
-    }
-    async fn stop(&self, _: &str, _: bool) -> LabResult<()> {
-        Ok(())
-    }
-    async fn reboot(&self, _: &str) -> LabResult<()> {
-        Ok(())
-    }
-    async fn delete(&self, _: &str) -> LabResult<()> {
-        Ok(())
-    }
-    async fn snapshots(&self, _: &str) -> LabResult<Vec<Snapshot>> {
-        Ok(Vec::new())
-    }
-    async fn snapshot(&self, _: &str, _: &str, _: &str) -> LabResult<()> {
-        Ok(())
-    }
-    async fn revert(&self, _: &str, _: &str) -> LabResult<()> {
-        Ok(())
-    }
-    async fn delete_snapshot(&self, _: &str, _: &str) -> LabResult<()> {
-        Ok(())
-    }
-    async fn consoles(&self, _: &str) -> LabResult<Vec<ConsoleEndpoint>> {
-        Ok(Vec::new())
-    }
-    async fn ip_address(&self, _: &str) -> LabResult<Option<String>> {
-        Ok(None)
-    }
-    async fn exec(
-        &self,
-        _: &str,
-        _: &str,
-        _: &[String],
-        _: Option<Duration>,
-    ) -> LabResult<ExecOutput> {
-        Ok(ExecOutput {
-            exit_code: 0,
-            stdout: String::new(),
-            stderr: String::new(),
-        })
-    }
-    async fn push_file(&self, _: &str, _: &Path, _: &str) -> LabResult<u64> {
-        Ok(0)
-    }
-    async fn pull_file(&self, _: &str, _: &str, _: &Path) -> LabResult<u64> {
-        Ok(0)
-    }
+impl CuaProvider for MockProvider {
     async fn screenshot(&self, _: &str) -> LabResult<Vec<u8>> {
         self.screenshot_calls.fetch_add(1, Ordering::SeqCst);
         Ok(self.fallback_png.clone())
     }
     async fn send_key(&self, _: &str, _: &[u32]) -> LabResult<()> {
-        Ok(())
-    }
-    async fn send_mouse(&self, _: &str, _: &[MouseInputEvent]) -> LabResult<()> {
         Ok(())
     }
     async fn send_key_sequence(&self, _: &str, steps: &[KeyChordStep], _: u32) -> LabResult<()> {
@@ -258,9 +191,6 @@ impl Provider for MockProvider {
     async fn release_all_inputs(&self, _: &str) -> LabResult<()> {
         self.release_calls.fetch_add(1, Ordering::SeqCst);
         Ok(())
-    }
-    async fn clone_machine(&self, _: &CloneSpec, _: lab_core::ProgressFn<'_>) -> LabResult<String> {
-        Ok(String::new())
     }
 }
 

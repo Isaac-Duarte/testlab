@@ -34,9 +34,12 @@ pub fn is_linux_desktop(os: OsFamily, os_variant: &str) -> bool {
 
 /// Probe whether the Linux graphical desktop session is up inside the guest.
 pub async fn desktop_ready(provider: &Arc<dyn Provider>, backend_ref: &str) -> bool {
+    let Some(guest) = provider.as_guest() else {
+        return false;
+    };
     let args = vec!["-c".to_owned(), DESKTOP_READY_CMD.to_owned()];
     matches!(
-        provider
+        guest
             .exec(backend_ref, "/bin/sh", &args, Some(Duration::from_secs(10)))
             .await,
         Ok(out) if out.exit_code == 0
@@ -146,8 +149,9 @@ pub fn uptime_command(os: OsFamily) -> (&'static str, Vec<String>) {
 
 /// Seconds since the guest booted, through the guest agent; None if it doesn't answer.
 pub async fn uptime(provider: &Arc<dyn Provider>, backend_ref: &str, os: OsFamily) -> Option<u64> {
+    let guest = provider.as_guest()?;
     let (prog, args) = uptime_command(os);
-    let out = provider
+    let out = guest
         .exec(backend_ref, prog, &args, Some(Duration::from_secs(20)))
         .await
         .ok()?;
@@ -477,10 +481,15 @@ pub async fn expand_disk(
     };
     ctx.log("Expanding the guest partition and filesystem")
         .await?;
-    match provider
-        .exec(&m.backend_ref, prog, &args, Some(Duration::from_secs(120)))
-        .await
-    {
+    let exec_res = match provider.require_guest() {
+        Ok(guest) => {
+            guest
+                .exec(&m.backend_ref, prog, &args, Some(Duration::from_secs(120)))
+                .await
+        }
+        Err(e) => Err(e),
+    };
+    match exec_res {
         Ok(out) if out.exit_code == 0 => {
             let detail = out.stdout.trim();
             if detail.is_empty() {

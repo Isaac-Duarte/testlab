@@ -300,7 +300,10 @@ async fn complete_upload_session(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "multipart upload keeps client, grant, file metadata, observer, and cancellation explicit"
+)]
 async fn upload_presigned_multipart(
     clients: &ArtifactHttpClients,
     file_path: &Path,

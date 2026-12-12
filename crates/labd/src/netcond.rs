@@ -224,7 +224,8 @@ async fn peers(st: &AppState, m: &Machine) -> LabResult<Vec<String>> {
         {
             continue;
         }
-        match provider.nic(&other.backend_ref).await {
+        let net = provider.require_network()?;
+        match net.nic(&other.backend_ref).await {
             Ok(n) => macs.extend(n.mac),
             // A member whose VM isn't there (yet): it gets the list when it starts.
             Err(e) => {
@@ -278,7 +279,9 @@ pub async fn apply(st: &AppState, id: Uuid) -> LabResult<()> {
     let provider = node_for_machine(st, &m).await?.provider();
     let result = async {
         let plan = plan_for(st, &m).await?;
-        let nic = provider.apply_network(&m.backend_ref, &plan).await?;
+        let nic = provider
+            .apply_network_or_normal(&m.backend_ref, &plan)
+            .await?;
         Ok::<_, LabError>((plan, nic))
     }
     .await;
@@ -474,7 +477,10 @@ pub async fn reapply_drifted(st: &AppState) -> LabResult<usize> {
             continue;
         };
         let provider = node.provider();
-        let Ok(nic) = provider.nic(&m.backend_ref).await else {
+        let Some(net) = provider.as_network() else {
+            continue;
+        };
+        let Ok(nic) = net.nic(&m.backend_ref).await else {
             continue;
         };
         let last = crate::lock_unpoison(&st.net.applied).get(&m.id).cloned();

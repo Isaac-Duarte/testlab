@@ -17,8 +17,8 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use lab_core::{
-    DisplayGeometry, GuestActRequest, GuestActResponse, GuestActStep, LabError, LabResult,
-    Provider, ScreenshotFormat, ScreenshotMeta, execute_guest_act_default,
+    CuaProvider, DisplayGeometry, GuestActRequest, GuestActResponse, GuestActStep, LabError,
+    LabResult, ScreenshotFormat, ScreenshotMeta, execute_guest_act_default,
 };
 use lab_rfb::{RfbClient, RfbError, wait_for_visual_settle_from};
 
@@ -32,7 +32,7 @@ pub const RFB_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Resolve [`DisplayGeometry`] using the per-VM cache first, then a fast loopback RFB handshake,
 /// and finally falling back to `provider.screenshot` (`virDomainScreenshot`) PNG IHDR parsing.
-pub async fn display_geometry_with_rfb<P: Provider + ?Sized>(
+pub async fn display_geometry_with_rfb<P: CuaProvider + ?Sized>(
     provider: &P,
     backend_ref: &str,
     vnc_target: Option<LoopbackVncTarget>,
@@ -83,7 +83,7 @@ pub async fn display_geometry_with_rfb<P: Provider + ?Sized>(
 /// Execute a batched [`GuestActRequest`] sequentially via `provider` (QMP on KVM), with
 /// zero-stall loopback RFB visual-settle polling ([`wait_for_visual_settle_from`]) and automatic
 /// fallback to [`execute_guest_act_default`] when VNC is unavailable.
-pub async fn execute_guest_act_with_rfb<P: Provider + ?Sized>(
+pub async fn execute_guest_act_with_rfb<P: CuaProvider + ?Sized>(
     provider: &P,
     backend_ref: &str,
     req: &GuestActRequest,
@@ -213,7 +213,7 @@ pub async fn execute_guest_act_with_rfb<P: Provider + ?Sized>(
     })
 }
 
-async fn execute_guest_act_fallback<P: Provider + ?Sized>(
+async fn execute_guest_act_fallback<P: CuaProvider + ?Sized>(
     provider: &P,
     backend_ref: &str,
     req: &GuestActRequest,
@@ -266,7 +266,7 @@ async fn execute_guest_act_fallback<P: Provider + ?Sized>(
     })
 }
 
-async fn execute_steps_sequentially<P: Provider + ?Sized>(
+async fn execute_steps_sequentially<P: CuaProvider + ?Sized>(
     provider: &P,
     backend_ref: &str,
     steps: &[GuestActStep],

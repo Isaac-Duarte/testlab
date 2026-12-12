@@ -321,6 +321,7 @@ pub(crate) async fn ps(
     timeout: Duration,
 ) -> LabResult<lab_core::ExecOutput> {
     provider
+        .require_guest()?
         .exec(
             vm,
             POWERSHELL,
@@ -338,6 +339,7 @@ pub(crate) async fn ps(
 
 async fn guest_file(provider: &Arc<dyn Provider>, vm: &str, path: &str) -> Option<String> {
     let out = provider
+        .as_guest()?
         .exec(
             vm,
             CMD,
@@ -547,13 +549,12 @@ pub(crate) async fn remote_flatten_golden(
     let session = node
         .v2_session()
         .ok_or_else(|| LabError::backend("Node is not a Protocol v2 remote worker", None))?;
-    let max_bytes = node
-        .provider()
-        .export_size(vm)
-        .await
-        .unwrap_or(64 << 30)
-        .saturating_mul(2)
-        .max(32 << 30);
+    let max_bytes = match node.provider().as_archive() {
+        Some(arch) => arch.export_size(vm).await.unwrap_or(64 << 30),
+        None => 64 << 30,
+    }
+    .saturating_mul(2)
+    .max(32 << 30);
     let grant = st.uploads.issue_node_grant(
         &node.id,
         Some(ctx.id()),
@@ -707,7 +708,8 @@ async fn build_steps(
         }
         let ver = ["/c".to_owned(), "ver".to_owned()];
         if state == MachineState::Running
-            && provider
+            && let Some(guest) = provider.as_guest()
+            && guest
                 .exec(vm, CMD, &ver, Some(Duration::from_secs(20)))
                 .await
                 .is_ok()
@@ -929,8 +931,14 @@ async fn send_boot_prompt_keys(
 ) -> Option<String> {
     let mut succeeded = 0usize;
     let mut last_error: Option<String> = None;
+    let Some(cua) = provider.as_cua() else {
+        return Some(
+            "No keyboard access: if the VM waits at 'Press any key', press a key in its console"
+                .to_owned(),
+        );
+    };
     for attempt in 0..BOOT_PROMPT_PRESSES {
-        match provider.send_key(vm, &[BOOT_PROMPT_KEY]).await {
+        match cua.send_key(vm, &[BOOT_PROMPT_KEY]).await {
             Ok(()) => {
                 succeeded += 1;
             }

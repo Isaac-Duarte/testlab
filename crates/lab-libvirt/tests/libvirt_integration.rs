@@ -12,13 +12,14 @@
     clippy::print_stderr,
     reason = "live libvirt integration tests log step progress to stderr"
 )]
+#![expect(clippy::unwrap_used, reason = "integration test helpers")]
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use lab_core::{
-    ConsoleProtocol, ConsoleScope, CreateSpec, LabError, MachineState, OsFamily, Provider,
-    Resources,
+    ConsoleProtocol, ConsoleScope, CreateSpec, GuestProvider, LabError, MachineState,
+    NetworkProvider, OsFamily, Provider, Resources, SnapshotProvider,
 };
 use lab_libvirt::{LibvirtConfig, LibvirtProvider};
 

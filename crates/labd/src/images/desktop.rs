@@ -142,6 +142,7 @@ async fn task(st: AppState, ctx: JobCtx, b: CloudBuild) -> LabResult<()> {
 /// A file's contents in the guest (`None` until the guest agent answers or if it's missing).
 async fn guest_file(provider: &Arc<dyn Provider>, vm: &str, path: &str) -> Option<String> {
     let out = provider
+        .as_guest()?
         .exec(vm, CAT, &[path.to_owned()], Some(Duration::from_secs(30)))
         .await
         .ok()?;
@@ -150,6 +151,7 @@ async fn guest_file(provider: &Arc<dyn Provider>, vm: &str, path: &str) -> Optio
 
 async fn setup_log_tail(provider: &Arc<dyn Provider>, vm: &str) -> Option<String> {
     let out = provider
+        .as_guest()?
         .exec(
             vm,
             "/usr/bin/tail",
@@ -318,6 +320,7 @@ async fn build(
     // 4. A clean identity for clones; the script powers the VM off.
     steps.begin("Preparing the image for clones").await?;
     let out = provider
+        .require_guest()?
         .exec(
             vm,
             SH,

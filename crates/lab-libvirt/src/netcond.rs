@@ -439,7 +439,7 @@ fn ensure_isolated_filter(conn: &Connect) -> LabResult<()> {
 }
 
 /// Apply `plan` (link state, isolation filter, and host-side `tc` shaping) to a domain
-/// owned by this instance. See [`lab_core::Provider::apply_network`].
+/// owned by this instance. See [`lab_core::NetworkProvider::apply_network`].
 pub(crate) fn apply_network_blocking(
     inner: &Inner,
     conn: &Connect,

@@ -85,7 +85,6 @@ pub mod guard;
 pub mod input;
 pub mod inspect;
 mod lifecycle;
-pub mod mouse;
 pub mod netcond;
 pub mod node_probe;
 pub mod plan;

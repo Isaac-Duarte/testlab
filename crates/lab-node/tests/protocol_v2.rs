@@ -5,6 +5,8 @@
 //! `sample_capacity()`, bidirectional liveness watchdogs, atomic session replacement, and
 //! `--ca-cert` PEM loading via `rustls-pki-types`.
 
+#![expect(clippy::unwrap_used, reason = "integration test helpers")]
+
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::Path;
@@ -18,10 +20,11 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::{Sink, SinkExt as _, Stream, StreamExt as _};
 use lab_core::{
-    CloneSpec, ConsoleEndpoint, ConsoleProtocol, ConsoleScope, CreateSpec, DiscoveredMachine,
-    DomainSample, ExecOutput, LabError, LabResult, MachineExport, MachineState, MouseButton,
-    MouseInputEvent, NetworkPlan, NicInfo, NodeCapacity, NodeStatus, OsFamily, Ownership,
-    ProgressFn, Provider, ProviderKind, Resources, Snapshot,
+    ArchiveProvider, CloneSpec, ConsoleEndpoint, ConsoleProtocol, ConsoleScope, CreateSpec,
+    CuaProvider, DiscoveredMachine, DomainSample, ExecOutput, GuestProvider, LabError, LabResult,
+    MachineExport, MachineOpsProvider, MachineState, MouseButton, MouseInputEvent, NetworkPlan,
+    NetworkProvider, NicInfo, NodeCapacity, NodeStatus, OsFamily, Ownership, ProgressFn, Provider,
+    ProviderKind, Resources, Snapshot, SnapshotProvider,
 };
 use lab_node::client::adapt_tungstenite;
 use lab_node::{
@@ -325,26 +328,6 @@ impl Provider for FakeProvider {
         Ok(())
     }
 
-    async fn hibernate(&self, backend_ref: &str) -> LabResult<()> {
-        let mut map = self.vms.lock().unwrap();
-        let vm = map
-            .get_mut(backend_ref)
-            .ok_or_else(|| LabError::not_found(backend_ref))?;
-        vm.state = MachineState::Hibernated;
-        vm.vnc_addr = None;
-        Ok(())
-    }
-
-    async fn discard_saved_state(&self, backend_ref: &str) -> LabResult<()> {
-        let mut map = self.vms.lock().unwrap();
-        if let Some(vm) = map.get_mut(backend_ref)
-            && vm.state == MachineState::Hibernated
-        {
-            vm.state = MachineState::Stopped;
-        }
-        Ok(())
-    }
-
     async fn reboot(&self, backend_ref: &str) -> LabResult<()> {
         if !self.vms.lock().unwrap().contains_key(backend_ref) {
             return Err(LabError::not_found(backend_ref));
@@ -361,6 +344,77 @@ impl Provider for FakeProvider {
         Ok(())
     }
 
+    async fn consoles(&self, backend_ref: &str) -> LabResult<Vec<ConsoleEndpoint>> {
+        let map = self.vms.lock().unwrap();
+        let vm = map
+            .get(backend_ref)
+            .ok_or_else(|| LabError::not_found(backend_ref))?;
+        let Some(addr) = vm.vnc_addr else {
+            return Ok(Vec::new());
+        };
+        Ok(vec![ConsoleEndpoint {
+            protocol: ConsoleProtocol::Vnc,
+            scope: ConsoleScope::HostLoopback,
+            host: addr.ip().to_string(),
+            port: addr.port(),
+            password: Some("ephemeral-pw".into()),
+            username: None,
+        }])
+    }
+
+    async fn ip_address(&self, backend_ref: &str) -> LabResult<Option<String>> {
+        let map = self.vms.lock().unwrap();
+        let vm = map
+            .get(backend_ref)
+            .ok_or_else(|| LabError::not_found(backend_ref))?;
+        Ok((vm.state == MachineState::Running).then(|| "192.168.122.42".into()))
+    }
+
+    async fn claim(&self, backend_ref: &str) -> LabResult<()> {
+        let mut map = self.vms.lock().unwrap();
+        let vm = map
+            .get_mut(backend_ref)
+            .ok_or_else(|| LabError::not_found(backend_ref))?;
+        vm.claimed = true;
+        Ok(())
+    }
+
+    async fn domain_stats(&self) -> LabResult<HashMap<String, DomainSample>> {
+        let mut stats = HashMap::new();
+        stats.insert(
+            "tl-vm-1".into(),
+            DomainSample {
+                cpu_time_ns: 999_000,
+                vcpus: 4,
+                memory_used_mib: Some(2048),
+                memory_total_mib: 8192,
+            },
+        );
+        Ok(stats)
+    }
+
+    fn as_snapshots(&self) -> Option<&dyn SnapshotProvider> {
+        Some(self)
+    }
+    fn as_machine_ops(&self) -> Option<&dyn MachineOpsProvider> {
+        Some(self)
+    }
+    fn as_guest(&self) -> Option<&dyn GuestProvider> {
+        Some(self)
+    }
+    fn as_cua(&self) -> Option<&dyn CuaProvider> {
+        Some(self)
+    }
+    fn as_archive(&self) -> Option<&dyn ArchiveProvider> {
+        Some(self)
+    }
+    fn as_network(&self) -> Option<&dyn NetworkProvider> {
+        Some(self)
+    }
+}
+
+#[async_trait]
+impl SnapshotProvider for FakeProvider {
     async fn snapshots(&self, backend_ref: &str) -> LabResult<Vec<Snapshot>> {
         let map = self.vms.lock().unwrap();
         let vm = map
@@ -409,33 +463,45 @@ impl Provider for FakeProvider {
         vm.snapshots.remove(name);
         Ok(())
     }
+}
 
-    async fn consoles(&self, backend_ref: &str) -> LabResult<Vec<ConsoleEndpoint>> {
-        let map = self.vms.lock().unwrap();
+#[async_trait]
+impl MachineOpsProvider for FakeProvider {
+    async fn hibernate(&self, backend_ref: &str) -> LabResult<()> {
+        let mut map = self.vms.lock().unwrap();
         let vm = map
-            .get(backend_ref)
+            .get_mut(backend_ref)
             .ok_or_else(|| LabError::not_found(backend_ref))?;
-        let Some(addr) = vm.vnc_addr else {
-            return Ok(Vec::new());
-        };
-        Ok(vec![ConsoleEndpoint {
-            protocol: ConsoleProtocol::Vnc,
-            scope: ConsoleScope::HostLoopback,
-            host: addr.ip().to_string(),
-            port: addr.port(),
-            password: Some("ephemeral-pw".into()),
-            username: None,
-        }])
+        vm.state = MachineState::Hibernated;
+        vm.vnc_addr = None;
+        Ok(())
     }
 
-    async fn ip_address(&self, backend_ref: &str) -> LabResult<Option<String>> {
-        let map = self.vms.lock().unwrap();
+    async fn resize(&self, backend_ref: &str, resources: &Resources) -> LabResult<()> {
+        let mut map = self.vms.lock().unwrap();
         let vm = map
-            .get(backend_ref)
+            .get_mut(backend_ref)
             .ok_or_else(|| LabError::not_found(backend_ref))?;
-        Ok((vm.state == MachineState::Running).then(|| "192.168.122.42".into()))
+        vm.resources = resources.clone();
+        Ok(())
     }
 
+    async fn clone_machine(&self, spec: &CloneSpec, progress: ProgressFn<'_>) -> LabResult<String> {
+        progress(0.25);
+        progress(0.75);
+        let mut map = self.vms.lock().unwrap();
+        let src = map
+            .get(&spec.source_backend_ref)
+            .cloned()
+            .ok_or_else(|| LabError::not_found(&spec.source_backend_ref))?;
+        map.insert(spec.target_backend_name.clone(), src);
+        progress(1.0);
+        Ok(spec.target_backend_name.clone())
+    }
+}
+
+#[async_trait]
+impl GuestProvider for FakeProvider {
     async fn guest_ping(&self, backend_ref: &str) -> LabResult<bool> {
         let map = self.vms.lock().unwrap();
         let vm = map
@@ -506,7 +572,10 @@ impl Provider for FakeProvider {
             .map_err(|e| LabError::backend(format!("write staged: {e}"), None))?;
         Ok(bytes.len() as u64)
     }
+}
 
+#[async_trait]
+impl CuaProvider for FakeProvider {
     async fn screenshot(&self, backend_ref: &str) -> LabResult<Vec<u8>> {
         let map = self.vms.lock().unwrap();
         let vm = map
@@ -524,15 +593,26 @@ impl Provider for FakeProvider {
         Ok(())
     }
 
-    async fn send_mouse(&self, backend_ref: &str, events: &[MouseInputEvent]) -> LabResult<()> {
+    async fn send_mouse_sequence(
+        &self,
+        backend_ref: &str,
+        steps: &[lab_core::MouseStep],
+    ) -> LabResult<()> {
         let mut map = self.vms.lock().unwrap();
         let vm = map
             .get_mut(backend_ref)
             .ok_or_else(|| LabError::not_found(backend_ref))?;
-        vm.last_mouse = events.to_vec();
+        for step in steps {
+            if !step.events.is_empty() {
+                vm.last_mouse.clone_from(&step.events);
+            }
+        }
         Ok(())
     }
+}
 
+#[async_trait]
+impl ArchiveProvider for FakeProvider {
     async fn export_size(&self, backend_ref: &str) -> LabResult<u64> {
         if !self.vms.lock().unwrap().contains_key(backend_ref) {
             return Err(LabError::not_found(backend_ref));
@@ -547,7 +627,10 @@ impl Provider for FakeProvider {
     async fn discard_export(&self, _export: &MachineExport) -> LabResult<()> {
         Ok(())
     }
+}
 
+#[async_trait]
+impl NetworkProvider for FakeProvider {
     async fn nic(&self, backend_ref: &str) -> LabResult<NicInfo> {
         if !self.vms.lock().unwrap().contains_key(backend_ref) {
             return Err(LabError::not_found(backend_ref));
@@ -568,51 +651,6 @@ impl Provider for FakeProvider {
             mac: Some("52:54:00:11:22:33".into()),
             tap: Some("vnet0".into()),
         })
-    }
-
-    async fn claim(&self, backend_ref: &str) -> LabResult<()> {
-        let mut map = self.vms.lock().unwrap();
-        let vm = map
-            .get_mut(backend_ref)
-            .ok_or_else(|| LabError::not_found(backend_ref))?;
-        vm.claimed = true;
-        Ok(())
-    }
-
-    async fn domain_stats(&self) -> LabResult<HashMap<String, DomainSample>> {
-        let mut stats = HashMap::new();
-        stats.insert(
-            "tl-vm-1".into(),
-            DomainSample {
-                cpu_time_ns: 999_000,
-                vcpus: 4,
-                memory_used_mib: Some(2048),
-                memory_total_mib: 8192,
-            },
-        );
-        Ok(stats)
-    }
-
-    async fn resize(&self, backend_ref: &str, resources: &Resources) -> LabResult<()> {
-        let mut map = self.vms.lock().unwrap();
-        let vm = map
-            .get_mut(backend_ref)
-            .ok_or_else(|| LabError::not_found(backend_ref))?;
-        vm.resources = resources.clone();
-        Ok(())
-    }
-
-    async fn clone_machine(&self, spec: &CloneSpec, progress: ProgressFn<'_>) -> LabResult<String> {
-        progress(0.25);
-        progress(0.75);
-        let mut map = self.vms.lock().unwrap();
-        let src = map
-            .get(&spec.source_backend_ref)
-            .cloned()
-            .ok_or_else(|| LabError::not_found(&spec.source_backend_ref))?;
-        map.insert(spec.target_backend_name.clone(), src);
-        progress(1.0);
-        Ok(spec.target_backend_name.clone())
     }
 }
 
@@ -876,15 +914,18 @@ async fn remote_provider_full_parity_over_loopback_ws() {
 
     remote.send_key("tl-vm-2", &[28, 57]).await.unwrap();
     remote
-        .send_mouse(
+        .send_mouse_sequence(
             "tl-vm-2",
-            &[
-                MouseInputEvent::AbsMove { x: 1000, y: 2000 },
-                MouseInputEvent::Button {
-                    button: MouseButton::Left,
-                    down: true,
-                },
-            ],
+            &[lab_core::MouseStep::new(
+                vec![
+                    MouseInputEvent::AbsMove { x: 1000, y: 2000 },
+                    MouseInputEvent::Button {
+                        button: MouseButton::Left,
+                        down: true,
+                    },
+                ],
+                None,
+            )],
         )
         .await
         .unwrap();
@@ -943,13 +984,13 @@ async fn remote_provider_full_parity_over_loopback_ws() {
         "expected streamed RpcProgress events during clone_machine"
     );
 
-    // Hibernate, discard saved state, resize, reboot, export ops, stop, delete
+    // Hibernate, force stop (discards saved state), resize, reboot, export ops, stop, delete
     remote.hibernate("tl-vm-2").await.unwrap();
     assert_eq!(
         remote.state("tl-vm-2").await.unwrap(),
         MachineState::Hibernated
     );
-    remote.discard_saved_state("tl-vm-2").await.unwrap();
+    remote.stop("tl-vm-2", true).await.unwrap();
     assert_eq!(
         remote.state("tl-vm-2").await.unwrap(),
         MachineState::Stopped
@@ -1641,18 +1682,6 @@ async fn provider_console_dialer_rejects_non_loopback_host_loopback_ssrf() {
         async fn delete(&self, _: &str) -> LabResult<()> {
             Ok(())
         }
-        async fn snapshots(&self, _: &str) -> LabResult<Vec<Snapshot>> {
-            Ok(Vec::new())
-        }
-        async fn snapshot(&self, _: &str, _: &str, _: &str) -> LabResult<()> {
-            Ok(())
-        }
-        async fn revert(&self, _: &str, _: &str) -> LabResult<()> {
-            Ok(())
-        }
-        async fn delete_snapshot(&self, _: &str, _: &str) -> LabResult<()> {
-            Ok(())
-        }
         async fn consoles(&self, _: &str) -> LabResult<Vec<ConsoleEndpoint>> {
             Ok(vec![ConsoleEndpoint {
                 protocol: ConsoleProtocol::Vnc,
@@ -1665,25 +1694,6 @@ async fn provider_console_dialer_rejects_non_loopback_host_loopback_ssrf() {
         }
         async fn ip_address(&self, _: &str) -> LabResult<Option<String>> {
             Ok(None)
-        }
-        async fn exec(
-            &self,
-            _: &str,
-            _: &str,
-            _: &[String],
-            _: Option<Duration>,
-        ) -> LabResult<ExecOutput> {
-            Ok(ExecOutput {
-                exit_code: 0,
-                stdout: String::new(),
-                stderr: String::new(),
-            })
-        }
-        async fn push_file(&self, _: &str, _: &Path, _: &str) -> LabResult<u64> {
-            Ok(0)
-        }
-        async fn pull_file(&self, _: &str, _: &str, _: &Path) -> LabResult<u64> {
-            Ok(0)
         }
     }
 

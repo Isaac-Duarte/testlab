@@ -3,8 +3,9 @@ mod common;
 use std::time::Duration;
 
 use lab_core::{
-    ConsoleProtocol, ConsoleScope, CreateSpec, LabError, MachineState, NodeStatus, OsFamily,
-    Ownership, Provider, ProviderKind, Resources,
+    ConsoleProtocol, ConsoleScope, CreateSpec, CuaProvider, GuestProvider, LabError,
+    MachineOpsProvider, MachineState, NodeStatus, OsFamily, Ownership, Provider, ProviderKind,
+    Resources, SnapshotProvider,
 };
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -111,22 +112,25 @@ async fn full_lifecycle_snapshots_and_capacity_over_ws_tunnel() {
     let png = p.screenshot(&vm1).await.unwrap();
     assert_eq!(lab_core::mouse::png_dimensions(&png), Some((4, 2)));
     p.send_key(&vm1, &[28]).await.unwrap();
-    p.send_mouse(
+    p.send_mouse_sequence(
         &vm1,
-        &[
-            lab_core::MouseInputEvent::AbsMove {
-                x: 16_384,
-                y: 16_384,
-            },
-            lab_core::MouseInputEvent::Button {
-                button: lab_core::MouseButton::Left,
-                down: true,
-            },
-            lab_core::MouseInputEvent::Button {
-                button: lab_core::MouseButton::Left,
-                down: false,
-            },
-        ],
+        &[lab_core::MouseStep::new(
+            vec![
+                lab_core::MouseInputEvent::AbsMove {
+                    x: 16_384,
+                    y: 16_384,
+                },
+                lab_core::MouseInputEvent::Button {
+                    button: lab_core::MouseButton::Left,
+                    down: true,
+                },
+                lab_core::MouseInputEvent::Button {
+                    button: lab_core::MouseButton::Left,
+                    down: false,
+                },
+            ],
+            None,
+        )],
     )
     .await
     .unwrap();

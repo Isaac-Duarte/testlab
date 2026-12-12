@@ -12,9 +12,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use lab_core::{
-    CloneSpec, ConsoleEndpoint, CreateSpec, DiscoveredMachine, DisplayGeometry, DomainSample,
-    ExecOutput, GuestActRequest, GuestActResponse, KeyChordStep, LabError, LabResult, MachineState,
-    MouseStep, Ownership, Provider, ProviderKind, Resources, Snapshot,
+    ArchiveProvider, CloneSpec, ConsoleEndpoint, CreateSpec, CuaProvider, DiscoveredMachine,
+    DisplayGeometry, DomainSample, ExecOutput, GuestActRequest, GuestActResponse, GuestProvider,
+    KeyChordStep, LabError, LabResult, MachineOpsProvider, MachineState, MouseStep,
+    NetworkProvider, Ownership, Provider, ProviderKind, Resources, Snapshot, SnapshotProvider,
 };
 use virt::connect::Connect;
 use virt::domain::Domain;
@@ -33,7 +34,6 @@ use crate::guard::{self, Access, DomainClass};
 use crate::input::{self, InputState, LibvirtQmpSink};
 use crate::inspect;
 use crate::lifecycle;
-use crate::mouse;
 use crate::netcond;
 use crate::qga::DomainAgent;
 use crate::screenshot;
@@ -445,6 +445,143 @@ impl Provider for LibvirtProvider {
         }
     }
 
+    async fn reboot(&self, backend_ref: &str) -> LabResult<()> {
+        self.inner.input_state.invalidate_vm(backend_ref);
+        let name = backend_ref.to_owned();
+        self.on_running(backend_ref, Access::Use, move |_, dom| {
+            dom.reboot(0)
+                .map_err(|e| from_virt(&e, &format!("reboot '{name}'")))
+        })
+        .await
+    }
+
+    async fn delete(&self, backend_ref: &str) -> LabResult<()> {
+        self.inner.input_state.invalidate_vm(backend_ref);
+        let name = backend_ref.to_owned();
+        self.blocking(move |inner, conn| lifecycle::delete_blocking(inner, conn, &name, false))
+            .await
+    }
+
+    async fn consoles(&self, backend_ref: &str) -> LabResult<Vec<ConsoleEndpoint>> {
+        let name = backend_ref.to_owned();
+        self.blocking(move |inner, conn| {
+            let (dom, _, f) =
+                lookup_for_with_facts(inner, conn, &name, Access::Use, sys::VIR_DOMAIN_XML_SECURE)?;
+            if !is_active(&dom, &name)? {
+                return Ok(vec![]);
+            }
+            let mut out = inspect::graphics_endpoints(&f);
+            out.extend(inspect::network_endpoints(
+                &f.os_hint(),
+                guest_ip(&dom).as_deref(),
+            ));
+            Ok(out)
+        })
+        .await
+    }
+
+    async fn ip_address(&self, backend_ref: &str) -> LabResult<Option<String>> {
+        let name = backend_ref.to_owned();
+        self.blocking(move |inner, conn| {
+            Ok(guest_ip(&lookup_for(inner, conn, &name, Access::Read)?))
+        })
+        .await
+    }
+
+    async fn claim(&self, backend_ref: &str) -> LabResult<()> {
+        let name = backend_ref.to_owned();
+        self.blocking(move |inner, conn| {
+            let dom = lookup(conn, &name)?;
+            match class_of(inner, &dom, &name)? {
+                DomainClass::Ours => Ok(()),
+                DomainClass::Legacy => {
+                    stamp(inner, &dom, &name)?;
+                    if class_of(inner, &dom, &name)? != DomainClass::Ours {
+                        return Err(LabError::backend(
+                            format!(
+                                "'{name}' still lacks this labd's instance id after claiming it"
+                            ),
+                            Some("Check the domain's <metadata> with `virsh dumpxml`."),
+                        ));
+                    }
+                    tracing::info!(%name, instance = %inner.cfg.instance_id, "claimed legacy Testlab machine");
+                    Ok(())
+                }
+                c @ DomainClass::Foreign { .. } => guard::ensure_access(&name, &c, Access::Use),
+                DomainClass::PreExisting => Err(LabError::invalid(
+                    format!("'{name}' was not created by Testlab, so it can't be claimed"),
+                    None,
+                )),
+            }
+        })
+        .await
+    }
+
+    async fn domain_stats(&self) -> LabResult<HashMap<String, DomainSample>> {
+        self.blocking(stats::collect_blocking).await
+    }
+
+    fn as_snapshots(&self) -> Option<&dyn SnapshotProvider> {
+        Some(self)
+    }
+
+    fn as_machine_ops(&self) -> Option<&dyn MachineOpsProvider> {
+        Some(self)
+    }
+
+    fn as_guest(&self) -> Option<&dyn GuestProvider> {
+        Some(self)
+    }
+
+    fn as_cua(&self) -> Option<&dyn CuaProvider> {
+        Some(self)
+    }
+
+    fn as_archive(&self) -> Option<&dyn ArchiveProvider> {
+        Some(self)
+    }
+
+    fn as_network(&self) -> Option<&dyn NetworkProvider> {
+        Some(self)
+    }
+}
+
+#[async_trait]
+impl SnapshotProvider for LibvirtProvider {
+    async fn snapshots(&self, backend_ref: &str) -> LabResult<Vec<Snapshot>> {
+        let name = backend_ref.to_owned();
+        self.blocking(move |inner, conn| snapshots::list_blocking(inner, conn, &name))
+            .await
+    }
+
+    async fn snapshot(&self, backend_ref: &str, name: &str, description: &str) -> LabResult<()> {
+        let (dom, snap, desc) = (
+            backend_ref.to_owned(),
+            name.to_owned(),
+            description.to_owned(),
+        );
+        self.blocking(move |inner, conn| {
+            snapshots::create_blocking(inner, conn, &dom, &snap, &desc)
+        })
+        .await
+    }
+
+    async fn revert(&self, backend_ref: &str, name: &str) -> LabResult<()> {
+        self.inner.input_state.invalidate_vm(backend_ref);
+        let (dname, snap) = (backend_ref.to_owned(), name.to_owned());
+        self.blocking(move |inner, conn| snapshots::revert_blocking(inner, conn, &dname, &snap))
+            .await
+    }
+
+    async fn delete_snapshot(&self, backend_ref: &str, name: &str) -> LabResult<()> {
+        let (dname, snap) = (backend_ref.to_owned(), name.to_owned());
+        self.blocking(move |inner, conn| snapshots::delete_blocking(inner, conn, &dname, &snap))
+            .await
+    }
+}
+
+#[async_trait]
+impl MachineOpsProvider for LibvirtProvider {
     async fn hibernate(&self, backend_ref: &str) -> LabResult<()> {
         self.inner.input_state.invalidate_vm(backend_ref);
         let name = backend_ref.to_owned();
@@ -479,94 +616,32 @@ impl Provider for LibvirtProvider {
         .await
     }
 
-    async fn discard_saved_state(&self, backend_ref: &str) -> LabResult<()> {
+    async fn resize(&self, backend_ref: &str, resources: &Resources) -> LabResult<()> {
         self.inner.input_state.invalidate_vm(backend_ref);
         let name = backend_ref.to_owned();
-        self.blocking(move |inner, conn| {
-            let dom = lookup_for(inner, conn, &name, Access::Use)?;
-            if has_managed_save(&dom) {
-                dom.managed_save_remove(0)
-                    .map_err(|e| from_virt(&e, &format!("discard saved state of '{name}'")))?;
-            }
-            Ok(())
-        })
-        .await
-    }
-
-    async fn reboot(&self, backend_ref: &str) -> LabResult<()> {
-        self.inner.input_state.invalidate_vm(backend_ref);
-        let name = backend_ref.to_owned();
-        self.on_running(backend_ref, Access::Use, move |_, dom| {
-            dom.reboot(0)
-                .map_err(|e| from_virt(&e, &format!("reboot '{name}'")))
-        })
-        .await
-    }
-
-    async fn delete(&self, backend_ref: &str) -> LabResult<()> {
-        self.inner.input_state.invalidate_vm(backend_ref);
-        let name = backend_ref.to_owned();
-        self.blocking(move |inner, conn| lifecycle::delete_blocking(inner, conn, &name, false))
+        let resources = resources.clone();
+        self.blocking(move |inner, conn| lifecycle::resize_blocking(inner, conn, &name, &resources))
             .await
     }
 
-    async fn snapshots(&self, backend_ref: &str) -> LabResult<Vec<Snapshot>> {
-        let name = backend_ref.to_owned();
-        self.blocking(move |inner, conn| snapshots::list_blocking(inner, conn, &name))
-            .await
+    async fn clone_machine(
+        &self,
+        spec: &CloneSpec,
+        progress: lab_core::ProgressFn<'_>,
+    ) -> LabResult<String> {
+        let (tx, mut rx) = tokio::sync::watch::channel(0f32);
+        let spec = spec.clone();
+        let work = self.blocking(move |inner, conn| {
+            clone::clone_blocking(inner, conn, &spec, &move |p| {
+                let _ = tx.send(p);
+            })
+        });
+        with_progress(work, &mut rx, progress).await
     }
+}
 
-    async fn snapshot(&self, backend_ref: &str, name: &str, description: &str) -> LabResult<()> {
-        let (dom, snap, desc) = (
-            backend_ref.to_owned(),
-            name.to_owned(),
-            description.to_owned(),
-        );
-        self.blocking(move |inner, conn| {
-            snapshots::create_blocking(inner, conn, &dom, &snap, &desc)
-        })
-        .await
-    }
-
-    async fn revert(&self, backend_ref: &str, name: &str) -> LabResult<()> {
-        self.inner.input_state.invalidate_vm(backend_ref);
-        let (dname, snap) = (backend_ref.to_owned(), name.to_owned());
-        self.blocking(move |inner, conn| snapshots::revert_blocking(inner, conn, &dname, &snap))
-            .await
-    }
-
-    async fn delete_snapshot(&self, backend_ref: &str, name: &str) -> LabResult<()> {
-        let (dname, snap) = (backend_ref.to_owned(), name.to_owned());
-        self.blocking(move |inner, conn| snapshots::delete_blocking(inner, conn, &dname, &snap))
-            .await
-    }
-
-    async fn consoles(&self, backend_ref: &str) -> LabResult<Vec<ConsoleEndpoint>> {
-        let name = backend_ref.to_owned();
-        self.blocking(move |inner, conn| {
-            let (dom, _, f) =
-                lookup_for_with_facts(inner, conn, &name, Access::Use, sys::VIR_DOMAIN_XML_SECURE)?;
-            if !is_active(&dom, &name)? {
-                return Ok(vec![]);
-            }
-            let mut out = inspect::graphics_endpoints(&f);
-            out.extend(inspect::network_endpoints(
-                &f.os_hint(),
-                guest_ip(&dom).as_deref(),
-            ));
-            Ok(out)
-        })
-        .await
-    }
-
-    async fn ip_address(&self, backend_ref: &str) -> LabResult<Option<String>> {
-        let name = backend_ref.to_owned();
-        self.blocking(move |inner, conn| {
-            Ok(guest_ip(&lookup_for(inner, conn, &name, Access::Read)?))
-        })
-        .await
-    }
-
+#[async_trait]
+impl GuestProvider for LibvirtProvider {
     async fn guest_ping(&self, backend_ref: &str) -> LabResult<bool> {
         let name = backend_ref.to_owned();
         self.blocking(move |inner, conn| {
@@ -646,7 +721,10 @@ impl Provider for LibvirtProvider {
         })
         .await
     }
+}
 
+#[async_trait]
+impl CuaProvider for LibvirtProvider {
     async fn screenshot(&self, backend_ref: &str) -> LabResult<Vec<u8>> {
         let name = backend_ref.to_owned();
         let png = self
@@ -663,23 +741,6 @@ impl Provider for LibvirtProvider {
 
     async fn send_key(&self, backend_ref: &str, keycodes: &[u32]) -> LabResult<()> {
         Self::send_key(self, backend_ref, keycodes).await
-    }
-
-    async fn send_mouse(
-        &self,
-        backend_ref: &str,
-        events: &[lab_core::MouseInputEvent],
-    ) -> LabResult<()> {
-        let name = backend_ref.to_owned();
-        let events_owned = events.to_vec();
-        self.blocking(move |inner, conn| mouse::send_blocking(inner, conn, &name, &events_owned))
-            .await?;
-        let sink = LibvirtQmpSink::shared(Arc::clone(&self.inner));
-        self.inner
-            .input_state
-            .tracker
-            .record_mouse_events(backend_ref, events, Some(sink));
-        Ok(())
     }
 
     async fn send_key_sequence(
@@ -773,7 +834,10 @@ impl Provider for LibvirtProvider {
         )
         .await
     }
+}
 
+#[async_trait]
+impl NetworkProvider for LibvirtProvider {
     async fn nic(&self, backend_ref: &str) -> LabResult<lab_core::NicInfo> {
         let name = backend_ref.to_owned();
         self.blocking(move |inner, conn| {
@@ -803,36 +867,10 @@ impl Provider for LibvirtProvider {
         self.blocking(move |inner, conn| netcond::apply_network_blocking(inner, conn, &name, &plan))
             .await
     }
+}
 
-    async fn claim(&self, backend_ref: &str) -> LabResult<()> {
-        let name = backend_ref.to_owned();
-        self.blocking(move |inner, conn| {
-            let dom = lookup(conn, &name)?;
-            match class_of(inner, &dom, &name)? {
-                DomainClass::Ours => Ok(()),
-                DomainClass::Legacy => {
-                    stamp(inner, &dom, &name)?;
-                    if class_of(inner, &dom, &name)? != DomainClass::Ours {
-                        return Err(LabError::backend(
-                            format!(
-                                "'{name}' still lacks this labd's instance id after claiming it"
-                            ),
-                            Some("Check the domain's <metadata> with `virsh dumpxml`."),
-                        ));
-                    }
-                    tracing::info!(%name, instance = %inner.cfg.instance_id, "claimed legacy Testlab machine");
-                    Ok(())
-                }
-                c @ DomainClass::Foreign { .. } => guard::ensure_access(&name, &c, Access::Use),
-                DomainClass::PreExisting => Err(LabError::invalid(
-                    format!("'{name}' was not created by Testlab, so it can't be claimed"),
-                    None,
-                )),
-            }
-        })
-        .await
-    }
-
+#[async_trait]
+impl ArchiveProvider for LibvirtProvider {
     async fn export_size(&self, backend_ref: &str) -> LabResult<u64> {
         let name = backend_ref.to_owned();
         self.blocking(move |inner, conn| storage::export_size_blocking(inner, conn, &name))
@@ -905,33 +943,6 @@ impl Provider for LibvirtProvider {
         let export = export.clone();
         self.blocking(move |inner, conn| storage::discard_blocking(inner, conn, &export))
             .await
-    }
-
-    async fn domain_stats(&self) -> LabResult<HashMap<String, DomainSample>> {
-        self.blocking(stats::collect_blocking).await
-    }
-
-    async fn resize(&self, backend_ref: &str, resources: &Resources) -> LabResult<()> {
-        self.inner.input_state.invalidate_vm(backend_ref);
-        let name = backend_ref.to_owned();
-        let resources = resources.clone();
-        self.blocking(move |inner, conn| lifecycle::resize_blocking(inner, conn, &name, &resources))
-            .await
-    }
-
-    async fn clone_machine(
-        &self,
-        spec: &CloneSpec,
-        progress: lab_core::ProgressFn<'_>,
-    ) -> LabResult<String> {
-        let (tx, mut rx) = tokio::sync::watch::channel(0f32);
-        let spec = spec.clone();
-        let work = self.blocking(move |inner, conn| {
-            clone::clone_blocking(inner, conn, &spec, &move |p| {
-                let _ = tx.send(p);
-            })
-        });
-        with_progress(work, &mut rx, progress).await
     }
 }
 

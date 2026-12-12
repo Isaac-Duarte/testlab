@@ -62,7 +62,10 @@ pub async fn list_snapshots(
         return Ok(ApiJson(vec![]));
     }
     let provider = node_for_machine(&st, &m).await?.provider();
-    let mut list = provider.snapshots(&m.backend_ref).await?;
+    let mut list = provider
+        .require_snapshots()?
+        .snapshots(&m.backend_ref)
+        .await?;
     let meta = db::snapshot_meta_map(&st.db, id).await?;
     let clean_pack_ids = meta
         .get(machines::CLEAN_SNAPSHOT)
@@ -131,7 +134,10 @@ pub async fn create_snapshot(
             ctx.time_as(crate::estimates::SNAPSHOT, variant);
             ctx.update(format!("Taking snapshot \"{name}\""), Some(0.2))
                 .await?;
-            provider.snapshot(&backend_ref, &name, &desc).await?;
+            provider
+                .require_snapshots()?
+                .snapshot(&backend_ref, &name, &desc)
+                .await?;
             db::record_snapshot(&st2.db, id, &name, &login).await?;
             ctx.update(format!("Snapshot \"{name}\" taken"), Some(1.0))
                 .await
@@ -176,7 +182,10 @@ pub async fn revert_snapshot(
         move |ctx| async move {
             ctx.update(format!("Reverting to \"{snap}\""), Some(0.2))
                 .await?;
-            provider.revert(&backend_ref, &snap).await?;
+            provider
+                .require_snapshots()?
+                .revert(&backend_ref, &snap)
+                .await?;
             st2.ui_epochs.invalidate(id);
             st2.display_geometry_cache.invalidate(id);
             // Reverting can change power state (snapshots of running machines resume running).
@@ -228,7 +237,10 @@ pub async fn delete_snapshot(
         move |ctx| async move {
             ctx.update(format!("Deleting snapshot \"{snap}\""), Some(0.2))
                 .await?;
-            provider.delete_snapshot(&backend_ref, &snap).await?;
+            provider
+                .require_snapshots()?
+                .delete_snapshot(&backend_ref, &snap)
+                .await?;
             db::forget_snapshot(&st2.db, id, &snap).await?;
             ctx.update(format!("Snapshot \"{snap}\" deleted"), Some(1.0))
                 .await

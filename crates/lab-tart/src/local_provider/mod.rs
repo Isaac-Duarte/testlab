@@ -27,10 +27,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use lab_core::{
-    CloneSpec, ConsoleEndpoint, ConsoleProtocol, ConsoleScope, CreateSpec, DiscoveredMachine,
-    DisplayGeometry, ExecOutput, GuestActRequest, GuestActResponse, KeyChordStep, LabError,
-    LabResult, MachineState, MouseInputEvent, MouseStep, ProgressFn, Provider, ProviderKind,
-    Resources, Snapshot,
+    CloneSpec, ConsoleEndpoint, ConsoleProtocol, ConsoleScope, CreateSpec, CuaProvider,
+    DiscoveredMachine, DisplayGeometry, ExecOutput, GuestActRequest, GuestActResponse,
+    GuestProvider, KeyChordStep, LabError, LabResult, MachineOpsProvider, MachineState, MouseStep,
+    ProgressFn, Provider, ProviderKind, Resources, Snapshot, SnapshotProvider,
 };
 use uuid::Uuid;
 
@@ -177,17 +177,6 @@ impl Provider for LocalTartProvider {
             .map_err(RpcError::into_lab_error)
     }
 
-    async fn clone_machine(&self, spec: &CloneSpec, progress: ProgressFn<'_>) -> LabResult<String> {
-        let id = self.require_instance_id()?;
-        let created = self
-            .runner
-            .clone_machine(spec, &id)
-            .await
-            .map_err(RpcError::into_lab_error)?;
-        progress(1.0);
-        Ok(created)
-    }
-
     async fn start(&self, backend_ref: &str) -> LabResult<()> {
         self.ensure_access(backend_ref, Access::Use).await?;
         self.invalidate_rfb_session(backend_ref).await;
@@ -206,23 +195,6 @@ impl Provider for LocalTartProvider {
             .map_err(RpcError::into_lab_error)
     }
 
-    async fn hibernate(&self, backend_ref: &str) -> LabResult<()> {
-        self.ensure_access(backend_ref, Access::Use).await?;
-        self.invalidate_rfb_session(backend_ref).await;
-        self.runner
-            .hibernate(backend_ref)
-            .await
-            .map_err(RpcError::into_lab_error)
-    }
-
-    async fn discard_saved_state(&self, backend_ref: &str) -> LabResult<()> {
-        self.ensure_access(backend_ref, Access::Use).await?;
-        self.runner
-            .discard_saved_state(backend_ref)
-            .await
-            .map_err(RpcError::into_lab_error)
-    }
-
     async fn reboot(&self, backend_ref: &str) -> LabResult<()> {
         self.ensure_access(backend_ref, Access::Use).await?;
         self.invalidate_rfb_session(backend_ref).await;
@@ -237,39 +209,6 @@ impl Provider for LocalTartProvider {
         self.invalidate_rfb_session(backend_ref).await;
         self.runner
             .delete(backend_ref)
-            .await
-            .map_err(RpcError::into_lab_error)
-    }
-
-    async fn snapshots(&self, backend_ref: &str) -> LabResult<Vec<Snapshot>> {
-        self.ensure_access(backend_ref, Access::Read).await?;
-        self.runner
-            .snapshots(backend_ref)
-            .await
-            .map_err(RpcError::into_lab_error)
-    }
-
-    async fn snapshot(&self, backend_ref: &str, name: &str, description: &str) -> LabResult<()> {
-        self.ensure_access(backend_ref, Access::Use).await?;
-        self.runner
-            .snapshot(backend_ref, name, description)
-            .await
-            .map_err(RpcError::into_lab_error)
-    }
-
-    async fn revert(&self, backend_ref: &str, name: &str) -> LabResult<()> {
-        self.ensure_access(backend_ref, Access::Use).await?;
-        self.invalidate_rfb_session(backend_ref).await;
-        self.runner
-            .revert(backend_ref, name)
-            .await
-            .map_err(RpcError::into_lab_error)
-    }
-
-    async fn delete_snapshot(&self, backend_ref: &str, name: &str) -> LabResult<()> {
-        self.ensure_access(backend_ref, Access::Use).await?;
-        self.runner
-            .delete_snapshot(backend_ref, name)
             .await
             .map_err(RpcError::into_lab_error)
     }
@@ -316,6 +255,92 @@ impl Provider for LocalTartProvider {
             .map_err(RpcError::into_lab_error)
     }
 
+    fn as_snapshots(&self) -> Option<&dyn SnapshotProvider> {
+        Some(self)
+    }
+
+    fn as_machine_ops(&self) -> Option<&dyn MachineOpsProvider> {
+        Some(self)
+    }
+
+    fn as_guest(&self) -> Option<&dyn GuestProvider> {
+        Some(self)
+    }
+
+    fn as_cua(&self) -> Option<&dyn CuaProvider> {
+        Some(self)
+    }
+}
+
+#[async_trait]
+impl SnapshotProvider for LocalTartProvider {
+    async fn snapshots(&self, backend_ref: &str) -> LabResult<Vec<Snapshot>> {
+        self.ensure_access(backend_ref, Access::Read).await?;
+        self.runner
+            .snapshots(backend_ref)
+            .await
+            .map_err(RpcError::into_lab_error)
+    }
+
+    async fn snapshot(&self, backend_ref: &str, name: &str, description: &str) -> LabResult<()> {
+        self.ensure_access(backend_ref, Access::Use).await?;
+        self.runner
+            .snapshot(backend_ref, name, description)
+            .await
+            .map_err(RpcError::into_lab_error)
+    }
+
+    async fn revert(&self, backend_ref: &str, name: &str) -> LabResult<()> {
+        self.ensure_access(backend_ref, Access::Use).await?;
+        self.invalidate_rfb_session(backend_ref).await;
+        self.runner
+            .revert(backend_ref, name)
+            .await
+            .map_err(RpcError::into_lab_error)
+    }
+
+    async fn delete_snapshot(&self, backend_ref: &str, name: &str) -> LabResult<()> {
+        self.ensure_access(backend_ref, Access::Use).await?;
+        self.runner
+            .delete_snapshot(backend_ref, name)
+            .await
+            .map_err(RpcError::into_lab_error)
+    }
+}
+
+#[async_trait]
+impl MachineOpsProvider for LocalTartProvider {
+    async fn hibernate(&self, backend_ref: &str) -> LabResult<()> {
+        self.ensure_access(backend_ref, Access::Use).await?;
+        self.invalidate_rfb_session(backend_ref).await;
+        self.runner
+            .hibernate(backend_ref)
+            .await
+            .map_err(RpcError::into_lab_error)
+    }
+
+    async fn resize(&self, backend_ref: &str, resources: &Resources) -> LabResult<()> {
+        self.ensure_access(backend_ref, Access::Use).await?;
+        self.runner
+            .resize(backend_ref, resources)
+            .await
+            .map_err(RpcError::into_lab_error)
+    }
+
+    async fn clone_machine(&self, spec: &CloneSpec, progress: ProgressFn<'_>) -> LabResult<String> {
+        let id = self.require_instance_id()?;
+        let created = self
+            .runner
+            .clone_machine(spec, &id)
+            .await
+            .map_err(RpcError::into_lab_error)?;
+        progress(1.0);
+        Ok(created)
+    }
+}
+
+#[async_trait]
+impl GuestProvider for LocalTartProvider {
     async fn guest_ping(&self, backend_ref: &str) -> LabResult<bool> {
         self.ensure_access(backend_ref, Access::Read).await?;
         self.runner
@@ -457,17 +482,16 @@ impl Provider for LocalTartProvider {
         let _ = tokio::fs::remove_file(&staged).await;
         copy_res.map_err(RpcError::into_lab_error)
     }
+}
 
+#[async_trait]
+impl CuaProvider for LocalTartProvider {
     async fn screenshot(&self, backend_ref: &str) -> LabResult<Vec<u8>> {
         self.rfb_screenshot(backend_ref).await
     }
 
     async fn send_key(&self, backend_ref: &str, keycodes: &[u32]) -> LabResult<()> {
         self.rfb_send_key(backend_ref, keycodes).await
-    }
-
-    async fn send_mouse(&self, backend_ref: &str, events: &[MouseInputEvent]) -> LabResult<()> {
-        self.rfb_send_mouse(backend_ref, events).await
     }
 
     async fn send_key_sequence(
@@ -498,13 +522,5 @@ impl Provider for LocalTartProvider {
         req: &GuestActRequest,
     ) -> LabResult<GuestActResponse> {
         self.execute_guest_act_impl(backend_ref, req).await
-    }
-
-    async fn resize(&self, backend_ref: &str, resources: &Resources) -> LabResult<()> {
-        self.ensure_access(backend_ref, Access::Use).await?;
-        self.runner
-            .resize(backend_ref, resources)
-            .await
-            .map_err(RpcError::into_lab_error)
     }
 }

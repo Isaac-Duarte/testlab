@@ -99,7 +99,7 @@ fn ps1_utf8_bom_bytes(script: &str) -> Vec<u8> {
 }
 
 /// Write a UTF-8 BOM-prefixed `.ps1` script to a `0600` local tempfile and upload it into the
-/// guest via [`Provider::push_file`].
+/// guest via [`lab_core::GuestProvider::push_file`].
 async fn stage_windows_ps1(
     provider: &dyn Provider,
     backend_ref: &str,
@@ -120,7 +120,10 @@ async fn stage_windows_ps1(
     f.flush().await.map_err(crate::error::internal)?;
     drop(f);
 
-    provider.push_file(backend_ref, &local, guest_path).await?;
+    provider
+        .require_guest()?
+        .push_file(backend_ref, &local, guest_path)
+        .await?;
     Ok(())
 }
 
@@ -144,7 +147,10 @@ async fn cleanup_windows_interactive_files(
         "-Command".into(),
         cleanup_cmd,
     ];
-    let _ = provider
+    let Some(guest) = provider.as_guest() else {
+        return;
+    };
+    let _ = guest
         .exec(backend_ref, POWERSHELL, &args, Some(Duration::from_secs(5)))
         .await;
 }
@@ -195,6 +201,7 @@ pub(crate) async fn run_guest_command(
     if !interactive {
         let (program, argv) = build_direct_invocation(command, args, shell);
         let mut out = provider
+            .require_guest()?
             .exec(&m.backend_ref, &program, &argv, Some(timeout))
             .await?;
         if shell == Some(ExecShell::PowerShell) {
@@ -276,6 +283,7 @@ async fn run_interactive_payload(
             // its `finally` block can always clean up the scheduled task and temp files.
             let outer_timeout = timeout + Duration::from_secs(15);
             let out = match provider
+                .require_guest()?
                 .exec(&m.backend_ref, POWERSHELL, &argv, Some(outer_timeout))
                 .await
             {
@@ -297,6 +305,7 @@ async fn run_interactive_payload(
             let script = build_linux_interactive_script(user, &run_id, payload);
             let argv = vec!["-c".into(), script];
             let out = provider
+                .require_guest()?
                 .exec(&m.backend_ref, "/bin/sh", &argv, Some(timeout))
                 .await?;
             if out.exit_code == NO_SESSION_EXIT_CODE && out.stdout.contains(NO_SESSION_MARKER) {
@@ -316,6 +325,7 @@ async fn run_interactive_payload(
                 }
             };
             provider
+                .require_guest()?
                 .exec(&m.backend_ref, &program, &argv, Some(timeout))
                 .await
         }

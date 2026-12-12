@@ -83,7 +83,8 @@ fn write_png_chunk(out: &mut Vec<u8>, kind: [u8; 4], data: &[u8]) -> crate::LabR
     Ok(())
 }
 
-#[cfg(all(test, feature = "png"))]
+#[cfg(test)]
+#[cfg(feature = "png")]
 mod tests {
     use std::io::Read as _;
 

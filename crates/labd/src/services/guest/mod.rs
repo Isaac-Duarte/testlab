@@ -151,7 +151,11 @@ pub(crate) async fn capture_screenshot(
     let max_long_edge = opts.max_long_edge;
     let requested_format = opts.format;
 
-    let raw_png = match provider.screenshot(&m.backend_ref).await {
+    let screenshot_res = match provider.require_cua() {
+        Ok(cua) => cua.screenshot(&m.backend_ref).await,
+        Err(err) => Err(err),
+    };
+    let raw_png = match screenshot_res {
         Ok(bytes) => bytes,
         Err(err) => {
             emit_trajectory(

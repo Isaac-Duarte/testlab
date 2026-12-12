@@ -243,7 +243,10 @@ impl NodeArtifactCache {
     /// Holding the lock across both `ensure_artifact_with_lock` and downstream VM overlay creation
     /// eliminates lock-drop TOCTOU races with [`Self::evict_lru`] as well as self-deadlocks when
     /// a request references the same SHA-256 multiple times.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "lock-held cache ensure keeps pre-acquired key guard, client boundary, integrity metadata, observer, and cancellation explicit"
+    )]
     pub async fn ensure_artifact_with_lock(
         &self,
         _lock: &OwnedMutexGuard<()>,

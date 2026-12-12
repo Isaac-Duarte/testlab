@@ -396,7 +396,10 @@ fn handle_server_binary(
 }
 
 /// Synchronous, non-blocking server text frame handler called from `reader_fut`.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "inbound frame dispatcher keeps session maps, provider, hooks, dialer, and cancellation handles explicit"
+)]
 fn handle_server_text(
     text: &str,
     outbound: &NodeOutbound,

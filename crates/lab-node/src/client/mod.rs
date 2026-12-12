@@ -692,10 +692,7 @@ fn truncate_close_reason(reason: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lab_core::{
-        ConsoleEndpoint, CreateSpec, DiscoveredMachine, ExecOutput, MachineState, ProviderKind,
-        Snapshot,
-    };
+    use lab_core::{ConsoleEndpoint, CreateSpec, DiscoveredMachine, MachineState, ProviderKind};
 
     struct StaticConsoleProvider {
         endpoints: Vec<ConsoleEndpoint>,
@@ -727,38 +724,11 @@ mod tests {
         async fn delete(&self, _r: &str) -> LabResult<()> {
             Err(LabError::unsupported("delete"))
         }
-        async fn snapshots(&self, _r: &str) -> LabResult<Vec<Snapshot>> {
-            Ok(vec![])
-        }
-        async fn snapshot(&self, _r: &str, _n: &str, _d: &str) -> LabResult<()> {
-            Err(LabError::unsupported("snapshot"))
-        }
-        async fn revert(&self, _r: &str, _n: &str) -> LabResult<()> {
-            Err(LabError::unsupported("revert"))
-        }
-        async fn delete_snapshot(&self, _r: &str, _n: &str) -> LabResult<()> {
-            Err(LabError::unsupported("delete_snapshot"))
-        }
         async fn consoles(&self, _r: &str) -> LabResult<Vec<ConsoleEndpoint>> {
             Ok(self.endpoints.clone())
         }
         async fn ip_address(&self, _r: &str) -> LabResult<Option<String>> {
             Ok(None)
-        }
-        async fn exec(
-            &self,
-            _r: &str,
-            _p: &str,
-            _a: &[String],
-            _t: Option<Duration>,
-        ) -> LabResult<ExecOutput> {
-            Err(LabError::unsupported("exec"))
-        }
-        async fn push_file(&self, _r: &str, _l: &std::path::Path, _g: &str) -> LabResult<u64> {
-            Err(LabError::unsupported("push_file"))
-        }
-        async fn pull_file(&self, _r: &str, _g: &str, _l: &std::path::Path) -> LabResult<u64> {
-            Err(LabError::unsupported("pull_file"))
         }
     }
 

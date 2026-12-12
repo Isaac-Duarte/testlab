@@ -364,7 +364,7 @@ async fn refusals_explain_themselves() {
 
     // A leftover safety snapshot (from an interrupted attempt) must be dealt with first.
     let vm = w["backend_ref"].as_str().unwrap();
-    lab_core::Provider::snapshot(&*l.app.provider, vm, SAFETY_SNAPSHOT, "left over")
+    lab_core::SnapshotProvider::snapshot(&*l.app.provider, vm, SAFETY_SNAPSHOT, "left over")
         .await
         .unwrap();
     let (s, v) = make(&l, BOB, mid, "Other").await;

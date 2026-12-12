@@ -7,9 +7,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use base64::Engine as _;
 use lab_core::{
-    CloneSpec, ConsoleProtocol, DisplayGeometry, ExecOutput, GuestActRequest, GuestActStep,
-    KeyChordStep, MouseButton, MouseInputEvent, MouseStep, NodeCapacity, Provider, ProviderKind,
-    Resources, SettleOptions,
+    CloneSpec, ConsoleProtocol, CuaProvider, DisplayGeometry, ExecOutput, GuestActRequest,
+    GuestActStep, GuestProvider, KeyChordStep, MachineOpsProvider, MouseButton, MouseInputEvent,
+    MouseStep, NodeCapacity, Provider, ProviderKind, Resources, SettleOptions, SnapshotProvider,
 };
 use lab_node::client::{ConsoleDialer, NodeHooks, NodeMetricsProbe, WelcomeInfo};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -603,26 +603,38 @@ async fn local_provider_rfb_screenshot_keys_mouse_and_ownership_guards() {
     let tx = scale_to_tablet(100, 400).unwrap();
     let ty = scale_to_tablet(50, 200).unwrap();
     provider
-        .send_mouse("tl-mac-1", &[MouseInputEvent::AbsMove { x: tx, y: ty }])
-        .await
-        .unwrap();
-    provider
-        .send_mouse(
+        .send_mouse_sequence(
             "tl-mac-1",
-            &[MouseInputEvent::Button {
-                button: MouseButton::Left,
-                down: true,
-            }],
+            &[MouseStep::new(
+                vec![MouseInputEvent::AbsMove { x: tx, y: ty }],
+                None,
+            )],
         )
         .await
         .unwrap();
     provider
-        .send_mouse(
+        .send_mouse_sequence(
             "tl-mac-1",
-            &[MouseInputEvent::Button {
-                button: MouseButton::Left,
-                down: false,
-            }],
+            &[MouseStep::new(
+                vec![MouseInputEvent::Button {
+                    button: MouseButton::Left,
+                    down: true,
+                }],
+                None,
+            )],
+        )
+        .await
+        .unwrap();
+    provider
+        .send_mouse_sequence(
+            "tl-mac-1",
+            &[MouseStep::new(
+                vec![MouseInputEvent::Button {
+                    button: MouseButton::Left,
+                    down: false,
+                }],
+                None,
+            )],
         )
         .await
         .unwrap();
@@ -882,6 +894,10 @@ async fn adr0003_ownership_guard_blocks_unmanaged_and_foreign_vms_with_forbidden
     }
 
     // Mutating, interactive, and destructive operations MUST return Forbidden for BOTH
+    // Tart deliberately omits ArchiveProvider and NetworkProvider (never inherits remove_exported -> delete).
+    assert!(provider.as_archive().is_none());
+    assert!(provider.as_network().is_none());
+
     // Unmanaged and Foreign VMs.
     for vm in ["personal-dev-vm", "tl-foreign"] {
         assert_eq!(provider.delete(vm).await.unwrap_err().code(), "forbidden");
@@ -892,10 +908,6 @@ async fn adr0003_ownership_guard_blocks_unmanaged_and_foreign_vms_with_forbidden
         );
         assert_eq!(
             provider.hibernate(vm).await.unwrap_err().code(),
-            "forbidden"
-        );
-        assert_eq!(
-            provider.discard_saved_state(vm).await.unwrap_err().code(),
             "forbidden"
         );
         assert_eq!(provider.reboot(vm).await.unwrap_err().code(), "forbidden");

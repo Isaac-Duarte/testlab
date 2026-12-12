@@ -25,6 +25,7 @@
     clippy::print_stderr,
     reason = "live integration tests log step progress to stderr"
 )]
+#![expect(clippy::unwrap_used, reason = "integration test helpers")]
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -395,7 +396,12 @@ async fn guest_ps(l: &Live, vm: &str, script: &str, limit: Duration) -> String {
     .map(std::string::ToString::to_string)
     .collect();
     loop {
-        match p.exec(vm, PS, &args, Some(Duration::from_secs(120))).await {
+        match p
+            .require_guest()
+            .unwrap()
+            .exec(vm, PS, &args, Some(Duration::from_secs(120)))
+            .await
+        {
             Ok(o) if o.exit_code == 0 => return o.stdout,
             Ok(o) => eprintln!("({script}: exit {} {})", o.exit_code, o.stderr.trim()),
             Err(_) => {}

@@ -21,6 +21,7 @@
     clippy::print_stderr,
     reason = "live integration tests log step progress to stderr"
 )]
+#![expect(clippy::unwrap_used, reason = "integration test helpers")]
 
 use std::io::Read;
 use std::net::SocketAddr;
@@ -355,7 +356,12 @@ async fn guest(l: &Live, vm: &str, prog: &str, args: &[&str], limit: Duration) -
     let start = Instant::now();
     let args: Vec<String> = args.iter().map(std::string::ToString::to_string).collect();
     loop {
-        match p.exec(vm, prog, &args, Some(Duration::from_secs(60))).await {
+        match p
+            .require_guest()
+            .unwrap()
+            .exec(vm, prog, &args, Some(Duration::from_secs(60)))
+            .await
+        {
             Ok(o) if o.exit_code == 0 => return o.stdout,
             _ => {}
         }

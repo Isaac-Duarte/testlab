@@ -135,7 +135,11 @@ pub async fn clone_machine(
     }
     // Fail fast if a named snapshot does not exist on the source machine (outside scheduler_lock).
     if let Some(ref snap) = snapshot {
-        let snaps = pre_node.provider().snapshots(&source.backend_ref).await?;
+        let snaps = pre_node
+            .provider()
+            .require_snapshots()?
+            .snapshots(&source.backend_ref)
+            .await?;
         if !snaps.iter().any(|s| s.name == *snap) {
             return Err(LabError::not_found(format!(
                 "Snapshot \"{snap}\" on {}",
@@ -384,7 +388,10 @@ async fn run_clone(
     let step_count = if start { 2 } else { 1 };
     ctx.step(0, Some(0.05)).await?;
     let (report, reporting) = crate::services::archive::reporter(&ctx, 0, step_count);
-    let clone_res = provider.clone_machine(&spec, &report).await;
+    let clone_res = match provider.require_machine_ops() {
+        Ok(ops) => ops.clone_machine(&spec, &report).await,
+        Err(e) => Err(e),
+    };
     reporting.finish().await;
 
     let backend_ref = match clone_res {
@@ -471,20 +478,21 @@ async fn run_clone(
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
     use std::sync::Arc;
     use std::time::Duration;
 
     use async_trait::async_trait;
     use lab_core::{
-        CloneMachineRequest, CloneSpec, ConsoleEndpoint, CreateSpec, DiscoveredMachine, ExecOutput,
-        JobState, LabError, LabResult, Machine, MachineState, OsFamily, Provider, ProviderKind,
-        Resources, Snapshot,
+        CloneMachineRequest, CloneSpec, ConsoleEndpoint, CreateSpec, DiscoveredMachine, JobState,
+        LabError, LabResult, Machine, MachineState, OsFamily, Provider, ProviderKind, Resources,
+        Snapshot,
     };
     use tokio::sync::Notify;
     use uuid::Uuid;
 
     use super::clone_machine;
+    use lab_core::{MachineOpsProvider as _, SnapshotProvider as _};
+
     use crate::auth::{AuthMethod, CurrentUser};
     use crate::capacity::FixedProbe;
     use crate::config::Config;
@@ -540,15 +548,28 @@ mod tests {
         async fn stop(&self, r: &str, force: bool) -> LabResult<()> {
             self.inner.stop(r, force).await
         }
-        async fn hibernate(&self, r: &str) -> LabResult<()> {
-            self.inner.hibernate(r).await
-        }
         async fn reboot(&self, r: &str) -> LabResult<()> {
             self.inner.reboot(r).await
         }
         async fn delete(&self, r: &str) -> LabResult<()> {
             self.inner.delete(r).await
         }
+        async fn consoles(&self, r: &str) -> LabResult<Vec<ConsoleEndpoint>> {
+            self.inner.consoles(r).await
+        }
+        async fn ip_address(&self, r: &str) -> LabResult<Option<String>> {
+            self.inner.ip_address(r).await
+        }
+        fn as_snapshots(&self) -> Option<&dyn lab_core::SnapshotProvider> {
+            Some(self)
+        }
+        fn as_machine_ops(&self) -> Option<&dyn lab_core::MachineOpsProvider> {
+            Some(self)
+        }
+    }
+
+    #[async_trait]
+    impl lab_core::SnapshotProvider for WarmBarrierProvider {
         async fn snapshots(&self, r: &str) -> LabResult<Vec<Snapshot>> {
             if let Some(entered) = &self.snap_entered {
                 entered.notify_one();
@@ -567,26 +588,15 @@ mod tests {
         async fn delete_snapshot(&self, r: &str, name: &str) -> LabResult<()> {
             self.inner.delete_snapshot(r, name).await
         }
-        async fn consoles(&self, r: &str) -> LabResult<Vec<ConsoleEndpoint>> {
-            self.inner.consoles(r).await
+    }
+
+    #[async_trait]
+    impl lab_core::MachineOpsProvider for WarmBarrierProvider {
+        async fn hibernate(&self, r: &str) -> LabResult<()> {
+            self.inner.hibernate(r).await
         }
-        async fn ip_address(&self, r: &str) -> LabResult<Option<String>> {
-            self.inner.ip_address(r).await
-        }
-        async fn exec(
-            &self,
-            r: &str,
-            prog: &str,
-            args: &[String],
-            timeout: Option<Duration>,
-        ) -> LabResult<ExecOutput> {
-            self.inner.exec(r, prog, args, timeout).await
-        }
-        async fn push_file(&self, r: &str, local: &Path, guest: &str) -> LabResult<u64> {
-            self.inner.push_file(r, local, guest).await
-        }
-        async fn pull_file(&self, r: &str, guest: &str, local: &Path) -> LabResult<u64> {
-            self.inner.pull_file(r, guest, local).await
+        async fn resize(&self, r: &str, resources: &Resources) -> LabResult<()> {
+            self.inner.resize(r, resources).await
         }
         async fn clone_machine(
             &self,

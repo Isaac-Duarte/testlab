@@ -70,36 +70,44 @@ fn unseen_log_start(prev: &[JobLogLine], curr: &[JobLogLine]) -> usize {
     0
 }
 
+/// Outcome of polling a job until either a terminal state is reached or the timeout elapses.
+#[derive(Debug)]
+pub(super) enum PollJobOutcome {
+    /// The job reached a terminal state (`succeeded`, `failed`, or `cancelled`).
+    Finished(Job, Vec<JobLogLine>),
+    /// `timeout` elapsed while the job was still queued or running.
+    TimedOut {
+        job: Job,
+        logs: Vec<JobLogLine>,
+        waited_secs: u64,
+    },
+}
+
+fn job_timeout_error(job_id: Uuid, job: &Job, waited_secs: u64) -> ClientError {
+    ClientError::local(
+        format!(
+            "job {job_id} is still {} after {waited_secs}s",
+            job_state_label(job.state),
+        ),
+        Some(
+            "The job is still running; call wait_for_job with a suitable timeout_secs to continue waiting.",
+        ),
+    )
+}
+
 /// Poll `job_id` with gentle backoff (500 ms -> 2 s) until it reaches a terminal state or
 /// `timeout` elapses, retrying transient gateway/rate-limit/transport blips
 /// (`429`/`502`/`503`/`504`/`Unreachable`), emitting incremental
-/// [`crate::protocol::ProgressEvent`] updates when `progress` is set, then return the terminal
-/// [`Job`] and its recent log lines.
-pub(super) async fn poll_job<T: ApiTransport + ?Sized>(
-    client: &ApiClient<'_, T>,
-    job_id: Uuid,
-    timeout: Duration,
-    progress: Option<&ProgressSink>,
-) -> ClientResult<(Job, Vec<JobLogLine>)> {
-    poll_job_with_clock(
-        client,
-        job_id,
-        timeout,
-        progress,
-        tokio::time::Instant::now,
-        tokio::time::sleep,
-    )
-    .await
-}
-
-async fn poll_job_with_clock<T, N, S, SFut>(
+/// [`crate::protocol::ProgressEvent`] updates when `progress` is set, and returning either the
+/// finished job or a timeout snapshot with recent log lines.
+pub(super) async fn poll_job_outcome_with_clock<T, N, S, SFut>(
     client: &ApiClient<'_, T>,
     job_id: Uuid,
     timeout: Duration,
     progress: Option<&ProgressSink>,
     mut now_fn: N,
     mut sleep_fn: S,
-) -> ClientResult<(Job, Vec<JobLogLine>)>
+) -> ClientResult<PollJobOutcome>
 where
     T: ApiTransport + ?Sized,
     N: FnMut() -> tokio::time::Instant,
@@ -171,22 +179,73 @@ where
         }
 
         if is_finished(&job) {
-            return Ok((job, fetched_logs.unwrap_or_default()));
+            return Ok(PollJobOutcome::Finished(
+                job,
+                fetched_logs.unwrap_or_default(),
+            ));
         }
         let now = now_fn();
         if now >= deadline {
-            return Err(ClientError::local(
-                format!(
-                    "job {job_id} is still {} after {}s",
-                    job_state_label(job.state),
-                    timeout.as_secs()
-                ),
-                Some("The job is still running in labd; call wait_for_job to continue waiting."),
-            ));
+            let logs = match fetched_logs {
+                Some(logs) => logs,
+                None => client
+                    .job_log(job_id, Some(RECENT_JOB_LOG_LINES))
+                    .await
+                    .unwrap_or_default(),
+            };
+            return Ok(PollJobOutcome::TimedOut {
+                job,
+                logs,
+                waited_secs: timeout.as_secs(),
+            });
         }
         let sleep_for = delay.min(deadline.saturating_duration_since(now));
         sleep_fn(sleep_for).await;
         delay = Duration::from_millis((delay.as_millis() as u64 * 3 / 2).min(POLL_MAX_MS));
+    }
+}
+
+/// Poll `job_id` with gentle backoff (500 ms -> 2 s) until it reaches a terminal state or
+/// `timeout` elapses, retrying transient gateway/rate-limit/transport blips
+/// (`429`/`502`/`503`/`504`/`Unreachable`), emitting incremental
+/// [`crate::protocol::ProgressEvent`] updates when `progress` is set, then return the terminal
+/// [`Job`] and its recent log lines.
+pub(super) async fn poll_job<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    job_id: Uuid,
+    timeout: Duration,
+    progress: Option<&ProgressSink>,
+) -> ClientResult<(Job, Vec<JobLogLine>)> {
+    poll_job_with_clock(
+        client,
+        job_id,
+        timeout,
+        progress,
+        tokio::time::Instant::now,
+        tokio::time::sleep,
+    )
+    .await
+}
+
+async fn poll_job_with_clock<T, N, S, SFut>(
+    client: &ApiClient<'_, T>,
+    job_id: Uuid,
+    timeout: Duration,
+    progress: Option<&ProgressSink>,
+    now_fn: N,
+    sleep_fn: S,
+) -> ClientResult<(Job, Vec<JobLogLine>)>
+where
+    T: ApiTransport + ?Sized,
+    N: FnMut() -> tokio::time::Instant,
+    S: FnMut(Duration) -> SFut,
+    SFut: Future<Output = ()>,
+{
+    match poll_job_outcome_with_clock(client, job_id, timeout, progress, now_fn, sleep_fn).await? {
+        PollJobOutcome::Finished(job, logs) => Ok((job, logs)),
+        PollJobOutcome::TimedOut {
+            job, waited_secs, ..
+        } => Err(job_timeout_error(job_id, &job, waited_secs)),
     }
 }
 
@@ -478,14 +537,25 @@ mod tests {
     struct ScriptedJobTransport {
         job_responses:
             std::sync::Mutex<std::collections::VecDeque<ClientResult<serde_json::Value>>>,
+        log_response: serde_json::Value,
         job_calls: std::sync::atomic::AtomicUsize,
+        log_calls: std::sync::atomic::AtomicUsize,
     }
 
     impl ScriptedJobTransport {
         fn new(responses: Vec<ClientResult<serde_json::Value>>) -> Self {
+            Self::with_logs(responses, json!([]))
+        }
+
+        fn with_logs(
+            responses: Vec<ClientResult<serde_json::Value>>,
+            log_response: serde_json::Value,
+        ) -> Self {
             Self {
                 job_responses: std::sync::Mutex::new(responses.into()),
+                log_response,
                 job_calls: std::sync::atomic::AtomicUsize::new(0),
+                log_calls: std::sync::atomic::AtomicUsize::new(0),
             }
         }
     }
@@ -501,7 +571,9 @@ mod tests {
         ) -> ClientResult<serde_json::Value> {
             assert_eq!(method, crate::HttpMethod::Get);
             if path.contains("/log") {
-                return Ok(json!([]));
+                self.log_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return Ok(self.log_response.clone());
             }
             self.job_calls
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -725,5 +797,111 @@ mod tests {
             *sleeps.lock().unwrap(),
             vec![Duration::from_millis(200), Duration::from_millis(100)]
         );
+    }
+
+    #[tokio::test]
+    async fn poll_job_outcome_returns_latest_job_logs_and_waited_secs_on_timeout() {
+        let id = Uuid::new_v4();
+        let mut step1 = job_json(id, "running");
+        step1["progress"] = json!(0.25);
+        step1["step_label"] = json!("Creating disk");
+        let mut step2 = job_json(id, "running");
+        step2["progress"] = json!(0.6);
+        step2["step_label"] = json!("Installing OS");
+        step2["message"] = json!("Windows setup 60%");
+        step2["eta_seconds"] = json!(240);
+
+        let logs_payload = json!([
+            { "at": "2026-01-01T00:00:01Z", "message": "Booted installer ISO" },
+            { "at": "2026-01-01T00:00:02Z", "message": "Windows setup 60%" }
+        ]);
+        let transport = ScriptedJobTransport::with_logs(
+            vec![Ok(step1), Ok(step2.clone()), Ok(step2)],
+            logs_payload,
+        );
+        let client = ApiClient::new(&transport);
+
+        let base = tokio::time::Instant::now();
+        let elapsed = std::sync::Arc::new(std::sync::Mutex::new(Duration::ZERO));
+        let sleeps = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Duration>::new()));
+        let elapsed_now = std::sync::Arc::clone(&elapsed);
+        let elapsed_sleep = std::sync::Arc::clone(&elapsed);
+        let sleeps_rec = std::sync::Arc::clone(&sleeps);
+
+        let outcome = poll_job_outcome_with_clock(
+            &client,
+            id,
+            Duration::from_secs(1),
+            None,
+            move || base + *elapsed_now.lock().unwrap(),
+            move |d| {
+                sleeps_rec.lock().unwrap().push(d);
+                *elapsed_sleep.lock().unwrap() += d;
+                std::future::ready(())
+            },
+        )
+        .await
+        .expect("timeout should return PollJobOutcome::TimedOut");
+
+        match outcome {
+            PollJobOutcome::TimedOut {
+                job,
+                logs,
+                waited_secs,
+            } => {
+                assert_eq!(job.id, id);
+                assert_eq!(job.state, JobState::Running);
+                assert_eq!(job.step_label.as_deref(), Some("Installing OS"));
+                assert_eq!(job.eta_seconds, Some(240));
+                assert_eq!(waited_secs, 1);
+                assert_eq!(logs.len(), 2);
+                assert_eq!(logs[1].message, "Windows setup 60%");
+            }
+            PollJobOutcome::Finished(..) => panic!("expected TimedOut outcome"),
+        }
+        assert_eq!(
+            transport
+                .log_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "logs must be fetched once on timeout when progress sink is None"
+        );
+        assert_eq!(
+            *sleeps.lock().unwrap(),
+            vec![Duration::from_millis(500), Duration::from_millis(500)]
+        );
+    }
+
+    #[tokio::test]
+    async fn poll_job_wrapper_returns_timeout_error_with_timeout_secs_hint() {
+        let id = Uuid::new_v4();
+        let transport = ScriptedJobTransport::new(vec![
+            Ok(job_json(id, "running")),
+            Ok(job_json(id, "running")),
+            Ok(job_json(id, "running")),
+        ]);
+        let client = ApiClient::new(&transport);
+        let base = tokio::time::Instant::now();
+        let elapsed = std::sync::Arc::new(std::sync::Mutex::new(Duration::ZERO));
+        let elapsed_now = std::sync::Arc::clone(&elapsed);
+        let elapsed_sleep = std::sync::Arc::clone(&elapsed);
+
+        let err = poll_job_with_clock(
+            &client,
+            id,
+            Duration::from_secs(1),
+            None,
+            move || base + *elapsed_now.lock().unwrap(),
+            move |d| {
+                *elapsed_sleep.lock().unwrap() += d;
+                std::future::ready(())
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.message().contains("is still running after 1s"), "{err}");
+        let hint = err.hint().expect("timeout error must include hint");
+        assert!(hint.contains("wait_for_job"), "{hint}");
+        assert!(hint.contains("timeout_secs"), "{hint}");
     }
 }

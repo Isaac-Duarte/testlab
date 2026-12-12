@@ -2,7 +2,7 @@
 
 use serde_json::json;
 
-use super::{empty_object, machine_prop, timeout_prop};
+use super::{empty_object, machine_prop};
 use crate::protocol::{ToolAnnotations, ToolDefinition};
 
 pub(super) fn defs() -> Vec<ToolDefinition> {
@@ -128,7 +128,7 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "wait_for_job",
-            description: "Poll a job until it reaches a terminal state (succeeded, failed, or cancelled) and return the final job plus recent log lines.",
+            description: "Poll a job for up to timeout_secs (default 600, max 3600) until it reaches a terminal state (succeeded, failed, or cancelled). Returns the final job and recent log lines, or if timeout_secs elapses while still running, returns timed_out=true with the current job status, progress, and recent logs so you can decide whether to continue waiting or cancel.",
             input_schema: json!({
                 "type": "object",
                 "required": ["job_id"],
@@ -137,7 +137,13 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                         "type": "string",
                         "description": "Job UUID."
                     },
-                    "timeout_secs": timeout_prop(600)
+                    "timeout_secs": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 3600,
+                        "default": 600,
+                        "description": "Maximum seconds to wait before returning (1-3600, default: 600). Choose a duration matching how long you want to wait (e.g. 30-60s for quick progress checks, 300-600s for machine setup, up to 3600s for long image builds)."
+                    }
                 },
                 "additionalProperties": false
             }),

@@ -4,6 +4,7 @@
 	import { goto } from '$app/navigation';
 	import type { HitlApproval, HitlMachineState } from '#lib/api/cua.js';
 	import { toUiError } from '#lib/api/errors.js';
+	import { clock } from '#lib/data/clock.svelte.js';
 	import { machineHitlQuery } from '#lib/data/queries.svelte.js';
 	import { keys, queryClient } from '#lib/data/query.js';
 	import { toasts } from '#lib/data/toasts.svelte.js';
@@ -140,7 +141,7 @@
 					{takenOver ? 'Human takeover active' : 'Automated input paused'}
 				</span>
 				<span class="xs muted nowrap" title={utcTitle(approval.created_at)}>
-					{ago(approval.created_at)}
+					{ago(approval.created_at, clock.now.getTime())}
 				</span>
 			</div>
 			<span class="xs muted mono">#{approval.id.slice(0, 8)}</span>

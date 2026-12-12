@@ -134,7 +134,7 @@
 				{#if canAct && selectedRunbook}
 					<button
 						type="button"
-						class="btn btn-pri"
+						class="btn btn-sec"
 						style="align-self:flex-end"
 						disabled={!!execDisabledReason || running}
 						onclick={() => {

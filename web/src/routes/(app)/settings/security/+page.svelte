@@ -6,22 +6,20 @@
 	import type { AuthSessionInfo } from '#lib/api/types/AuthSessionInfo.js';
 	import type { TotpSetupResponse } from '#lib/api/types/TotpSetupResponse.js';
 	import { attempt, refresh } from '#lib/data/actions.js';
+	import { copyToClipboard } from '#lib/data/clipboard.js';
+	import { clock } from '#lib/data/clock.svelte.js';
 	import { mySecurityQuery, sessionsQuery } from '#lib/data/queries.svelte.js';
 	import { keys, queryClient } from '#lib/data/query.js';
 	import { toasts } from '#lib/data/toasts.svelte.js';
-	import {
-		formatBase32Groups,
-		MIN_PASSWORD_LEN,
-		normalizeOtpInput,
-		passwordProblem
-	} from '#lib/domain/auth.js';
+	import { formatBase32Groups, MIN_PASSWORD_LEN, normalizeOtpInput } from '#lib/domain/auth.js';
 	import { ago, dateTime, utcTitle } from '#lib/domain/format.js';
 	import Dialog from '#lib/ui/Dialog.svelte';
 	import ErrorNote from '#lib/ui/ErrorNote.svelte';
 	import Icon from '#lib/ui/Icon.svelte';
+	import PasswordPairFields from '#lib/ui/PasswordPairFields.svelte';
 	import QrSvg from '#lib/ui/QrSvg.svelte';
 	import Skeleton from '#lib/ui/Skeleton.svelte';
-	import StatusShape from '#lib/ui/StatusShape.svelte';
+	import StatusBadge from '#lib/ui/StatusBadge.svelte';
 
 	const security = mySecurityQuery();
 	const sessions = sessionsQuery();
@@ -33,10 +31,6 @@
 	let pwBusy = $state(false);
 	let pwError = $state<unknown>(null);
 
-	const pwProblem = $derived(newPassword ? passwordProblem(newPassword) : '');
-	const pwMismatch = $derived(
-		confirmPassword && confirmPassword !== newPassword ? 'Passwords do not match.' : ''
-	);
 	const canChangePw = $derived(
 		!pwBusy &&
 			currentPassword.length > 0 &&
@@ -139,19 +133,6 @@
 		}
 	}
 
-	async function copyText(text: string, label: string) {
-		try {
-			await navigator.clipboard.writeText(text);
-			toasts.success(`${label} copied`);
-		} catch {
-			toasts.error(
-				`Couldn’t copy ${label.toLowerCase()}`,
-				'The browser blocked clipboard access.',
-				'Select and copy the text manually.'
-			);
-		}
-	}
-
 	// Session revocation
 	let revokingId = $state<string | null>(null);
 	let revokingAll = $state(false);
@@ -245,33 +226,13 @@
 							bind:value={currentPassword}
 						/>
 					</div>
-					<div class="field">
-						<label class="label" for="new-pw">New password</label>
-						<input
-							id="new-pw"
-							class="input {pwProblem ? 'bad' : ''}"
-							type="password"
-							autocomplete="new-password"
-							required
-							minlength={MIN_PASSWORD_LEN}
-							bind:value={newPassword}
-						/>
-						<span class="help {pwProblem ? 'err' : ''}">
-							{pwProblem || `At least ${MIN_PASSWORD_LEN} characters.`}
-						</span>
-					</div>
-					<div class="field">
-						<label class="label" for="conf-pw">Confirm new password</label>
-						<input
-							id="conf-pw"
-							class="input {pwMismatch ? 'bad' : ''}"
-							type="password"
-							autocomplete="new-password"
-							required
-							bind:value={confirmPassword}
-						/>
-						{#if pwMismatch}<span class="help err">{pwMismatch}</span>{/if}
-					</div>
+					<PasswordPairFields
+						idPrefix="sec-pw"
+						bind:password={newPassword}
+						bind:confirmPassword
+						passwordLabel="New password"
+						confirmLabel="Confirm new password"
+					/>
 					{#if pwError}
 						<ErrorNote error={pwError} context="Couldn’t change password" />
 					{/if}
@@ -289,11 +250,11 @@
 				<div class="stack g-4">
 					<div class="row g-8">
 						<h2 id="totp-heading" class="sec-title">Two-factor authentication</h2>
-						{#if sec.totp_enabled}
-							<span class="badge s-run"><StatusShape shape="circle" />Enabled</span>
-						{:else}
-							<span class="badge s-stop"><StatusShape shape="square" />Not enabled</span>
-						{/if}
+						<StatusBadge
+							look={sec.totp_enabled
+								? { tone: 'run', shape: 'circle', label: 'Enabled' }
+								: { tone: 'stop', shape: 'square', label: 'Not enabled' }}
+						/>
 					</div>
 					<p class="sm muted">
 						{#if sec.totp_enabled}
@@ -320,7 +281,7 @@
 				{:else if !setup && sec.has_password}
 					<button
 						type="button"
-						class="btn btn-pri"
+						class="btn btn-sec"
 						disabled={setupBusy}
 						onclick={() => void startTotpSetup()}
 					>
@@ -350,7 +311,7 @@
 								<button
 									type="button"
 									class="btn btn-sm cmdbox-copy"
-									onclick={() => setup && copyText(setup.secret_base32, 'Secret key')}
+									onclick={() => setup && void copyToClipboard(setup.secret_base32, 'Secret key')}
 								>
 									<Icon name="clipboard" size={14} />Copy
 								</button>
@@ -401,7 +362,7 @@
 								type="button"
 								class="btn btn-sec btn-sm"
 								onclick={() =>
-									recoveryCodes && copyText(recoveryCodes.join('\n'), 'Recovery codes')}
+									recoveryCodes && void copyToClipboard(recoveryCodes.join('\n'), 'Recovery codes')}
 							>
 								<Icon name="clipboard" size={14} />Copy all
 							</button>
@@ -482,7 +443,7 @@
 								{#if s.current}<span class="chip ok">Current</span>{/if}
 							</div>
 							<div role="cell" class="sm muted" title={utcTitle(s.last_seen_at)}>
-								{ago(s.last_seen_at)}
+								{ago(s.last_seen_at, clock.now.getTime())}
 							</div>
 							<div role="cell" class="sm muted" title={utcTitle(s.expires_at)}>
 								{dateTime(s.expires_at)}

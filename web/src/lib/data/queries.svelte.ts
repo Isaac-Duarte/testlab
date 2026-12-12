@@ -231,14 +231,15 @@ export function catalogQuery(enabled: () => boolean = () => true) {
 
 export function jobLogQuery(
 	id: () => string | undefined,
-	limit: number,
+	limit: number | (() => number),
 	enabled: () => boolean = () => true
 ) {
 	return createQuery(() => {
 		const jid = id();
+		const lim = typeof limit === 'function' ? limit() : limit;
 		return {
 			queryKey: keys.jobLog(jid ?? ''),
-			queryFn: ({ signal }) => api.jobLog(jid!, { limit }, signal),
+			queryFn: ({ signal }) => api.jobLog(jid!, { limit: lim }, signal),
 			enabled: !!jid && enabled(),
 			placeholderData: (prev) => prev
 		};
@@ -258,7 +259,7 @@ export function imagesQuery() {
 }
 
 /** Every machine: everyone sees the whole team's. Polls every 15 s while any machine runs so live stats stay fresh. */
-export function machinesQuery(_session?: Session) {
+export function machinesQuery() {
 	return createQuery(() => ({
 		queryKey: keys.machines,
 		queryFn: ({ signal }) => api.machines({ all: false }, signal),

@@ -5,6 +5,7 @@
 	import type { Machine } from '#lib/api/types/Machine.js';
 	import type { MachinePackDetail } from '#lib/api/types/MachinePackDetail.js';
 	import type { PackActionDef } from '#lib/api/types/PackActionDef.js';
+	import { clock } from '#lib/data/clock.svelte.js';
 	import {
 		checkMachinePack,
 		collectMachinePackLogs,
@@ -66,10 +67,14 @@
 			{/if}
 			<div class="row g-10 xs muted">
 				{#if pack.installed_at}
-					<span title={utcTitle(pack.installed_at)}>Installed {ago(pack.installed_at)}</span>
+					<span title={utcTitle(pack.installed_at)}>
+						Installed {ago(pack.installed_at, clock.now.getTime())}
+					</span>
 				{/if}
 				{#if pack.checked_at}
-					<span title={utcTitle(pack.checked_at)}>· Checked {ago(pack.checked_at)}</span>
+					<span title={utcTitle(pack.checked_at)}>
+						· Checked {ago(pack.checked_at, clock.now.getTime())}
+					</span>
 				{/if}
 			</div>
 		</div>
@@ -216,7 +221,9 @@
 								<Markdown text={step.text} class="sm" />
 								{#if step.done && step.done_at}
 									<span class="xs muted">
-										Completed {ago(step.done_at)}{step.done_by ? ` by ${step.done_by}` : ''}
+										Completed {ago(step.done_at, clock.now.getTime())}{step.done_by
+											? ` by ${step.done_by}`
+											: ''}
 									</span>
 								{/if}
 							</div>

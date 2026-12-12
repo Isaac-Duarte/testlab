@@ -10,7 +10,7 @@
 	import Icon from '#lib/ui/Icon.svelte';
 	import Progress from '#lib/ui/Progress.svelte';
 	import Spinner from '#lib/ui/Spinner.svelte';
-	import StatusShape from '#lib/ui/StatusShape.svelte';
+	import StatusBadge from '#lib/ui/StatusBadge.svelte';
 
 	let {
 		machine,
@@ -47,9 +47,14 @@
 	</div>
 	<div class="stack g-18">
 		{#if job?.state === 'failed' || job?.state === 'cancelled'}
-			<span class="badge s-err self-start">
-				<StatusShape shape="triangle" />{job.state === 'failed' ? 'Didn’t work' : 'Cancelled'}
-			</span>
+			<StatusBadge
+				class="self-start"
+				look={{
+					tone: 'err',
+					shape: 'triangle',
+					label: job.state === 'failed' ? 'Didn’t work' : 'Cancelled'
+				}}
+			/>
 			<h2 id="wizard-step" tabindex="-1" class="creating-title">
 				Couldn’t create {machine.name}
 			</h2>
@@ -60,10 +65,12 @@
 				</button><a class="btn btn-gh btn-lg" href="/">Go to machines</a>
 			</div>
 		{:else}
-			<span class="badge {ready ? 's-run' : 's-busy'} self-start">
-				{#if ready}<StatusShape shape="circle" />Ready
-				{:else}<StatusShape shape="ring" />Creating {createPct}%{/if}
-			</span>
+			<StatusBadge
+				class="self-start"
+				look={ready
+					? { tone: 'run', shape: 'circle', label: 'Ready' }
+					: { tone: 'busy', shape: 'ring', label: `Creating ${createPct}%` }}
+			/>
 			<h2 id="wizard-step" tabindex="-1" class="creating-title">
 				{ready ? `${machine.name} is ready` : `Creating ${machine.name}`}
 			</h2>
@@ -128,13 +135,14 @@
 	.creating-card {
 		padding: clamp(20px, 4vw, 40px);
 		display: grid;
-		grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+		grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr));
 		gap: 40px;
 		align-items: center;
 	}
 	.creating-title {
 		font-size: 28px;
 		line-height: 34px;
+		overflow-wrap: anywhere;
 	}
 	.plan-item {
 		display: flex;

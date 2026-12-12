@@ -97,12 +97,12 @@
 			{#if canAct && compatiblePacks.length > 0}
 				{#if execDisabledReason}
 					<Tip text={execDisabledReason}>
-						<button type="button" class="btn btn-pri btn-sm" disabled>
+						<button type="button" class="btn btn-sec btn-sm" disabled>
 							<Icon name="plus" size={14} />Install pack…
 						</button>
 					</Tip>
 				{:else}
-					<button type="button" class="btn btn-pri btn-sm" onclick={() => openInstallDialog()}>
+					<button type="button" class="btn btn-sec btn-sm" onclick={() => openInstallDialog()}>
 						<Icon name="plus" size={14} />Install pack…
 					</button>
 				{/if}

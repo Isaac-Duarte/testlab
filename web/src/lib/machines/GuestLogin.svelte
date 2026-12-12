@@ -5,7 +5,7 @@
 	import type { Machine } from '#lib/api/types/Machine.js';
 	import type { MachineLogin } from '#lib/api/types/MachineLogin.js';
 	import { refresh } from '#lib/data/actions.js';
-	import { toasts } from '#lib/data/toasts.svelte.js';
+	import { copyToClipboard } from '#lib/data/clipboard.js';
 	import ErrorNote from '#lib/ui/ErrorNote.svelte';
 	import Icon from '#lib/ui/Icon.svelte';
 
@@ -38,19 +38,6 @@
 		login = null;
 		said = 'Login hidden.';
 	}
-
-	async function copy(text: string, what: string) {
-		try {
-			await navigator.clipboard.writeText(text);
-			toasts.success(`${what} copied`);
-		} catch {
-			toasts.error(
-				`Couldn’t copy the ${what.toLowerCase()}`,
-				'The browser didn’t allow it.',
-				'Select the text and copy it manually.'
-			);
-		}
-	}
 </script>
 
 <section class="card pad stack" style="gap:12px" aria-labelledby="login-t">
@@ -78,7 +65,7 @@
 						<button
 							type="button"
 							class="btn btn-gh btn-sm"
-							onclick={() => copy(v, k)}
+							onclick={() => void copyToClipboard(v, k)}
 							aria-label="Copy the {k.toLowerCase()}"
 						>
 							<Icon name="clipboard" />Copy

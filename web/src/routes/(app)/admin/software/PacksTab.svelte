@@ -4,6 +4,7 @@
 	import type { SoftwarePack } from '#lib/api/types/SoftwarePack.js';
 	import type { SoftwarePackSummary } from '#lib/api/types/SoftwarePackSummary.js';
 	import { attempt, refresh } from '#lib/data/actions.js';
+	import { downloadTextFile } from '#lib/data/download.js';
 	import { packsQuery } from '#lib/data/queries.svelte.js';
 	import { keys } from '#lib/data/query.js';
 	import { toasts } from '#lib/data/toasts.svelte.js';
@@ -13,18 +14,14 @@
 	import Icon from '#lib/ui/Icon.svelte';
 	import Skeleton from '#lib/ui/Skeleton.svelte';
 	import PackEditorDialog from './PackEditorDialog.svelte';
+	import TomlImportDialog from './TomlImportDialog.svelte';
 
 	const packs = packsQuery();
 
 	let editorOpen = $state(false);
 	let editingPack = $state<SoftwarePack | null>(null);
 	let loadingId = $state<string | null>(null);
-
 	let importOpen = $state(false);
-	let importToml = $state('');
-	let importBusy = $state(false);
-	let importError = $state<unknown>(null);
-
 	let syncBusy = $state(false);
 	let deleting = $state<SoftwarePackSummary | null>(null);
 	let deleteBusy = $state(false);
@@ -50,39 +47,14 @@
 			`Couldn’t export ${summary.name}`
 		);
 		if (!toml) return;
-		const blob = new Blob([toml], { type: 'application/toml;charset=utf-8' });
-		const url = URL.createObjectURL(blob);
-		const a = document.createElement('a');
-		a.href = url;
-		a.download = `${summary.slug}.pack.toml`;
-		a.click();
-		URL.revokeObjectURL(url);
+		downloadTextFile(`${summary.slug}.pack.toml`, toml, 'application/toml;charset=utf-8');
 		toasts.success(`Exported ${summary.slug}.pack.toml`);
 	}
 
-	async function submitImport(e: SubmitEvent) {
-		e.preventDefault();
-		if (importBusy || !importToml.trim()) return;
-		importBusy = true;
-		importError = null;
-		try {
-			const saved = await packsApi.importPackToml(importToml);
-			importOpen = false;
-			importToml = '';
-			toasts.success(`Imported ${saved.name}`);
-			void refresh(keys.packs);
-		} catch (err) {
-			importError = err;
-		} finally {
-			importBusy = false;
-		}
-	}
-
-	async function loadTomlFile(e: Event & { currentTarget: HTMLInputElement }) {
-		const file = e.currentTarget.files?.[0];
-		e.currentTarget.value = '';
-		if (!file) return;
-		importToml = await file.text();
+	async function importPack(toml: string) {
+		const saved = await packsApi.importPackToml(toml);
+		toasts.success(`Imported ${saved.name}`);
+		void refresh(keys.packs);
 	}
 
 	async function syncPacksDir() {
@@ -131,15 +103,7 @@
 			>
 				<Icon name="refresh" size={14} />{syncBusy ? 'Syncing…' : 'Sync packs_dir'}
 			</button>
-			<button
-				type="button"
-				class="btn btn-sec btn-sm"
-				onclick={() => {
-					importToml = '';
-					importError = null;
-					importOpen = true;
-				}}
-			>
+			<button type="button" class="btn btn-sec btn-sm" onclick={() => (importOpen = true)}>
 				<Icon name="upload" size={14} />Import TOML
 			</button>
 			<button type="button" class="btn btn-pri btn-sm" onclick={openNew}>
@@ -167,7 +131,7 @@
 				<code class="mono">packs_dir</code>.
 			</p>
 			<div class="row g-8">
-				<button type="button" class="btn btn-pri btn-sm" onclick={openNew}>New pack</button>
+				<button type="button" class="btn btn-sec btn-sm" onclick={openNew}>New pack</button>
 				<button type="button" class="btn btn-sec btn-sm" onclick={() => (importOpen = true)}>
 					Import TOML
 				</button>
@@ -233,51 +197,17 @@
 
 <PackEditorDialog bind:open={editorOpen} pack={editingPack} />
 
-<Dialog
+<TomlImportDialog
 	bind:open={importOpen}
+	idPrefix="imp-pack"
 	title="Import software pack TOML"
 	description="Paste a .pack.toml manifest or choose a file from disk."
->
-	<form id="import-pack-form" class="stack g-12" onsubmit={submitImport}>
-		<div class="row g-8">
-			<label class="btn btn-sec btn-sm" style="cursor:pointer">
-				<Icon name="upload" size={14} />Choose .pack.toml file
-				<input type="file" accept=".toml,text/plain" class="sr-only" onchange={loadTomlFile} />
-			</label>
-		</div>
-		<div class="field">
-			<label class="label" for="imp-pack-toml">TOML manifest</label>
-			<textarea
-				id="imp-pack-toml"
-				class="input mono"
-				rows="10"
-				required
-				bind:value={importToml}
-				placeholder="schema_version = 1&#10;slug = &quot;my-pack&quot;..."></textarea>
-		</div>
-		{#if importError}
-			<ErrorNote error={importError} context="Couldn’t import pack" />
-		{/if}
-	</form>
-	{#snippet actions()}
-		<button
-			type="button"
-			class="btn btn-gh"
-			disabled={importBusy}
-			onclick={() => (importOpen = false)}
-		>
-			Cancel
-		</button>
-		<button
-			type="submit"
-			form="import-pack-form"
-			class="btn btn-pri"
-			disabled={importBusy || !importToml.trim()}
-		>
-			{importBusy ? 'Importing…' : 'Import pack'}
-		</button>
-	{/snippet}
-</Dialog>
+	fileLabel="Choose .pack.toml file"
+	submitLabel="Import pack"
+	errorContext="Couldn’t import pack"
+	placeholder="schema_version = 1&#10;slug = &quot;my-pack&quot;..."
+	onimport={importPack}
+/>
 
 <Dialog
 	bind:open={

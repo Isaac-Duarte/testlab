@@ -5,8 +5,8 @@
 	import type { CreateJoinTokenResponse } from '#lib/api/types/CreateJoinTokenResponse.js';
 	import type { ProviderKind } from '#lib/api/types/ProviderKind.js';
 	import { refresh } from '#lib/data/actions.js';
+	import { copyToClipboard } from '#lib/data/clipboard.js';
 	import { keys } from '#lib/data/query.js';
-	import { toasts } from '#lib/data/toasts.svelte.js';
 	import { dateTime } from '#lib/domain/format.js';
 	import { buildJoinCommand } from '#lib/domain/nodes.js';
 	import Dialog from '#lib/ui/Dialog.svelte';
@@ -60,19 +60,6 @@
 			busy = false;
 		}
 	}
-
-	async function copyCmd() {
-		try {
-			await navigator.clipboard.writeText(joinCmd);
-			toasts.success('Join command copied');
-		} catch {
-			toasts.error(
-				'Couldn’t copy command',
-				'The browser blocked clipboard access.',
-				'Select and copy the command manually.'
-			);
-		}
-	}
 </script>
 
 <Dialog
@@ -93,7 +80,11 @@
 			<div class="cmdbox">
 				<div class="cmdbox-head">
 					<span class="xs muted">Run on worker host</span>
-					<button type="button" class="btn btn-sm cmdbox-copy" onclick={() => void copyCmd()}>
+					<button
+						type="button"
+						class="btn btn-sm cmdbox-copy"
+						onclick={() => void copyToClipboard(joinCmd, 'Join command')}
+					>
 						<Icon name="clipboard" size={14} />Copy command
 					</button>
 				</div>

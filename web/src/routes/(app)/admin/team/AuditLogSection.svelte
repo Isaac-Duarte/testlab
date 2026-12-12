@@ -1,16 +1,16 @@
 <script lang="ts">
 	// Audit log section on the Team page: filterable, paginated event table with CSV export.
 	import type { AuditEntry } from '#lib/api/types/AuditEntry.js';
+	import { downloadTextFile } from '#lib/data/download.js';
 	import { auditQuery, getSession, teamSettingsQuery } from '#lib/data/queries.svelte.js';
 	import { describeAudit, type AuditGroup } from '#lib/domain/audit.js';
 	import { auditTime, retentionText, utcTitle } from '#lib/domain/format.js';
-	import { pageOutOfRange, paginate } from '#lib/domain/pagination.js';
+	import { PAGE_SIZES, pageOutOfRange, paginate } from '#lib/domain/pagination.js';
 	import ErrorNote from '#lib/ui/ErrorNote.svelte';
 	import SearchBox from '#lib/ui/SearchBox.svelte';
 	import Segmented from '#lib/ui/Segmented.svelte';
 	import Skeleton from '#lib/ui/Skeleton.svelte';
-
-	const PAGE_SIZES = [25, 50, 100] as const;
+	import TablePager from '#lib/ui/TablePager.svelte';
 
 	const session = getSession();
 	const audit = auditQuery(() => session.isAdmin);
@@ -53,8 +53,8 @@
 		scrollTop();
 	}
 
-	function onPageSizeChange(e: Event) {
-		pageSize = Number((e.currentTarget as HTMLSelectElement).value);
+	function setPageSize(size: number) {
+		pageSize = size;
 		page = 1;
 		scrollTop();
 	}
@@ -80,13 +80,11 @@
 		const lines = [['When (UTC)', 'Who', 'What', 'On', 'Details'].map(q).join(',')].concat(
 			rows.map(({ a, line }) => [a.at, who(a), line.what, line.on, line.details].map(q).join(','))
 		);
-		const url = URL.createObjectURL(new Blob([lines.join('\n')], { type: 'text/csv' }));
-		const link = Object.assign(document.createElement('a'), {
-			href: url,
-			download: `testlab-audit-${new Date().toISOString().slice(0, 10)}.csv`
-		});
-		link.click();
-		URL.revokeObjectURL(url);
+		downloadTextFile(
+			`testlab-audit-${new Date().toISOString().slice(0, 10)}.csv`,
+			lines.join('\n'),
+			'text/csv'
+		);
 	}
 </script>
 
@@ -171,43 +169,18 @@
 				{/each}
 			</div>
 		</div>
-		<div class="audit-foot">
-			<span class="sm muted num">Showing {paged.start}–{paged.end} of {paged.total}</span>
-			<nav class="row g-12" aria-label="Audit log pagination">
-				<label class="row g-6 sm muted" for="audit-page-size">
-					<span>Rows</span>
-					<select
-						id="audit-page-size"
-						class="input sm num page-size"
-						value={String(pageSize)}
-						onchange={onPageSizeChange}
-					>
-						{#each PAGE_SIZES as size (size)}
-							<option value={String(size)}>{size}</option>
-						{/each}
-					</select>
-				</label>
-				<span class="sm muted num">Page {paged.page} of {paged.pageCount}</span>
-				<div class="row g-4">
-					<button
-						type="button"
-						class="btn btn-gh btn-sm"
-						disabled={paged.page <= 1}
-						onclick={() => setPage(paged.page - 1)}
-					>
-						Previous
-					</button>
-					<button
-						type="button"
-						class="btn btn-gh btn-sm"
-						disabled={paged.page >= paged.pageCount}
-						onclick={() => setPage(paged.page + 1)}
-					>
-						Next
-					</button>
-				</div>
-			</nav>
-		</div>
+		<TablePager
+			id="audit"
+			label="Audit log pagination"
+			page={paged.page}
+			pageCount={paged.pageCount}
+			{pageSize}
+			start={paged.start}
+			end={paged.end}
+			total={paged.total}
+			onpage={setPage}
+			onpagesize={setPageSize}
+		/>
 	{/if}
 </section>
 
@@ -254,19 +227,5 @@
 	}
 	.audit-cols {
 		grid-template-columns: 130px 120px minmax(190px, 1.3fr) minmax(140px, 1fr) minmax(220px, 2fr);
-	}
-	.audit-foot {
-		display: flex;
-		justify-content: space-between;
-		align-items: center;
-		gap: 12px;
-		flex-wrap: wrap;
-		padding: 10px 16px;
-		border-top: 1px solid var(--border);
-	}
-	.page-size {
-		width: auto;
-		padding: 0 8px;
-		font-size: 13px;
 	}
 </style>

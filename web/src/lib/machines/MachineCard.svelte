@@ -27,7 +27,6 @@
 	import OsIcon from '#lib/ui/OsIcon.svelte';
 	import Progress from '#lib/ui/Progress.svelte';
 	import StatusBadge from '#lib/ui/StatusBadge.svelte';
-	import StatusShape from '#lib/ui/StatusShape.svelte';
 	import ArchiveDialog from './ArchiveDialog.svelte';
 	import DeleteDialog from './DeleteDialog.svelte';
 	import MachineCardActions from './MachineCardActions.svelte';
@@ -181,9 +180,7 @@
 			</span>
 		{/if}
 		{#if packBadge.mode !== 'none'}
-			<span class="badge s-{packBadge.tone}" style="height:22px" title={packBadge.title}>
-				<StatusShape shape={packBadge.shape} size={10} />{packBadge.label}
-			</span>
+			<StatusBadge look={packBadge} style="height:22px" title={packBadge.title} />
 		{/if}
 		{#if fresh}<span class="chip accent">New</span>{/if}
 		{#if m.imported}<span class="chip">Imported</span>{/if}
@@ -220,7 +217,7 @@
 	{:else if archived}
 		<p class="state-copy muted">
 			Archived{m.archive
-				? ` ${ago(m.archive.archived_at)}, ${diskSize(m.archive.size_bytes)} on the archive drive`
+				? ` ${ago(m.archive.archived_at, clock.now.getTime())}, ${diskSize(m.archive.size_bytes)} on the archive drive`
 				: ''}. Restore it to use it again.
 		</p>
 	{:else if m.state === 'unknown'}

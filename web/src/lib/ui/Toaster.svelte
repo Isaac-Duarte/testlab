@@ -20,6 +20,7 @@
 	let assertive = $state('');
 	let politeSeq = $state(0);
 	let assertiveSeq = $state(0);
+	let nextSeq = 0;
 	let lastAnnouncedId = 0;
 	let announcedKind: Record<number, Toast['kind']> = {};
 
@@ -46,10 +47,10 @@
 		const msg = say(next);
 		if (next.kind === 'error') {
 			assertive = msg;
-			assertiveSeq += 1;
+			assertiveSeq = ++nextSeq;
 		} else {
 			polite = msg;
-			politeSeq += 1;
+			politeSeq = ++nextSeq;
 		}
 	});
 </script>
@@ -79,16 +80,16 @@
 				{/if}
 			</span>
 			<div class="stack" style="flex:1;gap:6px;min-width:0">
-				<div style="font-weight:600">{t.title}</div>
+				<div class="wrap-any" style="font-weight:600">{t.title}</div>
 				{#if job}
-					<div class="sm muted" style="line-height:1.45">
+					<div class="sm muted wrap-any" style="line-height:1.45">
 						{job.message}{#if job.eta_seconds !== null}, {timeLeft(job.eta_seconds)}{/if}. Safe to
 						leave this page.
 					</div>
 					<Progress value={job.state === 'queued' ? null : job.progress} label={t.title} />
 				{:else}
-					{#if t.body}<div class="sm muted" style="line-height:1.45">{t.body}</div>{/if}
-					{#if t.hint}<div class="sm" style="line-height:1.45">{t.hint}</div>{/if}
+					{#if t.body}<div class="sm muted wrap-any" style="line-height:1.45">{t.body}</div>{/if}
+					{#if t.hint}<div class="sm wrap-any" style="line-height:1.45">{t.hint}</div>{/if}
 				{/if}
 				{#if t.actions?.length}
 					<div class="row" style="gap:6px">

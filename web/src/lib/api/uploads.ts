@@ -204,7 +204,7 @@ export async function uploadArtifact<TRes = unknown>(opts: UploadArtifactOptions
 					throw new LabApiError(500, {
 						code: 'missing_etag',
 						message: 'Storage response omitted the ETag header',
-						hint: 'Ensure bucket CORS ExposeHeaders includes "ETag".'
+						hint: 'Ensure bucket CORS ExposeHeaders includes “ETag”.'
 					});
 				}
 				break;

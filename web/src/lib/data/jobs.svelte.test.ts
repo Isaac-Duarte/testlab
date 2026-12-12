@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Job } from '#lib/api/types/Job.js';
-import { jobs } from './jobs.svelte.js';
+import { jobs, MAX_TERMINAL_JOBS } from './jobs.svelte.js';
 import { toasts } from './toasts.svelte.js';
 
 function makeJob(overrides: Partial<Job> = {}): Job {
@@ -282,5 +282,52 @@ describe('jobs store', () => {
 		fetchMock.mockClear();
 		await vi.advanceTimersByTimeAsync(10_000);
 		expect(fetchMock).not.toHaveBeenCalled();
+	});
+
+	it('caps terminal job history while keeping active jobs and newest terminal jobs', () => {
+		jobs.upsert(
+			makeJob({
+				id: 'active-old',
+				state: 'running',
+				created_at: '2026-12-01T00:00:00Z',
+				updated_at: '2026-12-01T00:00:01Z'
+			})
+		);
+		jobs.upsert(
+			makeJob({
+				id: 'active-queued',
+				state: 'queued',
+				created_at: '2026-12-01T00:00:02Z',
+				updated_at: '2026-12-01T00:00:03Z'
+			})
+		);
+
+		const totalTerminal = MAX_TERMINAL_JOBS + 5;
+		for (let i = 0; i < totalTerminal; i += 1) {
+			const ts = new Date(Date.UTC(2026, 11, 9, 10, 0, i)).toISOString();
+			jobs.upsert(
+				makeJob({
+					id: `term-${String(i).padStart(3, '0')}`,
+					state: 'succeeded',
+					created_at: ts,
+					updated_at: ts,
+					message: `Done ${i}`
+				})
+			);
+		}
+
+		expect(jobs.byId['active-old']).toBeDefined();
+		expect(jobs.byId['active-queued']).toBeDefined();
+		expect(Object.keys(jobs.byId)).toHaveLength(MAX_TERMINAL_JOBS + 2);
+		for (let i = 0; i < 5; i += 1) {
+			const id = `term-${String(i).padStart(3, '0')}`;
+			expect(jobs.byId[id]).toBeUndefined();
+			expect(jobs.log[id]).toBeUndefined();
+		}
+		for (let i = 5; i < totalTerminal; i += 1) {
+			const id = `term-${String(i).padStart(3, '0')}`;
+			expect(jobs.byId[id]).toBeDefined();
+			expect(jobs.log[id]).toHaveLength(1);
+		}
 	});
 });

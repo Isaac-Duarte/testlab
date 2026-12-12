@@ -73,7 +73,8 @@ describe('Svelte {@html} XSS safety guard', () => {
 			}
 		}
 
-		expect(checkedTags).toBeGreaterThanOrEqual(3);
+		// All Markdown rendering is centralized in Markdown.svelte, leaving a single {@html} sink.
+		expect(checkedTags).toBe(1);
 		expect(violations).toEqual([]);
 	});
 });

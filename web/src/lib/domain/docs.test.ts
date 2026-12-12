@@ -38,5 +38,9 @@ describe('docs links', () => {
 	it('builds /docs/ URLs', () => {
 		expect(docsUrl('archive')).toBe('/docs/machines/archive/');
 		expect(docsUrl('home')).toBe('/docs/');
+		expect(docsUrl('packsInstall')).toBe('/docs/packs/install/');
+		expect(docsUrl('packsProfiles')).toBe('/docs/packs/profiles/');
+		expect(docsUrl('packsRunbooks')).toBe('/docs/packs/runbooks/');
+		expect(docsUrl('nodes')).toBe('/docs/admin/nodes/');
 	});
 });

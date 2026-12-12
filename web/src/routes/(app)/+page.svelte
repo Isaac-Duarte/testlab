@@ -19,7 +19,7 @@
 	import Skeleton from '#lib/ui/Skeleton.svelte';
 
 	const session = getSession();
-	const machines = machinesQuery(session);
+	const machines = machinesQuery();
 
 	const split = $derived(splitArchived(machines.data ?? []));
 	const all = $derived(split.onHost);
@@ -173,7 +173,7 @@
 				</span>
 			{:else}
 				<span style="font-size:16px">No machines yet.</span>
-				<a class="btn btn-pri" href="/machines/new">New machine</a>
+				<a class="btn btn-sec" href="/machines/new">New machine</a>
 			{/if}
 		</div>
 	{:else}

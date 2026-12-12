@@ -25,7 +25,6 @@ export const keys = {
 	recordings: (id: string) => ['recordings', id] as const,
 	machineHitl: (id: string) => ['machine-hitl', id] as const,
 	recordingTrajectory: (id: string) => ['recording-trajectory', id] as const,
-	machineTrajectory: (id: string) => ['machine-trajectory', id] as const,
 	machineJobs: (id: string) => ['jobs', id] as const,
 	machineJobsPage: (id: string, limit: number, offset: number) =>
 		['jobs', id, { limit, offset }] as const,
@@ -44,8 +43,7 @@ export const keys = {
 	pack: (id: string) => ['pack', id] as const,
 	packProfiles: (packId?: string) =>
 		packId ? (['pack-profiles', packId] as const) : (['pack-profiles'] as const),
-	runbooks: ['runbooks'] as const,
-	runbook: (id: string) => ['runbook', id] as const
+	runbooks: ['runbooks'] as const
 };
 
 export function createQueryClient() {

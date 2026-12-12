@@ -46,9 +46,6 @@ code,
 .err-text {
 	color: var(--status-error-text);
 }
-.ok-text {
-	color: var(--status-running-text);
-}
 .sr-only {
 	position: absolute;
 	width: 1px;

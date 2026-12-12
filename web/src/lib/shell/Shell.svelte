@@ -44,7 +44,7 @@
 	};
 	setSession(session);
 
-	const machines = machinesQuery(session);
+	const machines = machinesQuery();
 	const qc = useQueryClient();
 	onMount(() => {
 		live.start(qc);

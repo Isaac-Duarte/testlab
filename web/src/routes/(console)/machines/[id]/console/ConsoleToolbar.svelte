@@ -229,37 +229,6 @@
 {/snippet}
 
 <style>
-	.bar {
-		background: var(--console-toolbar);
-		border-bottom: 1px solid var(--console-border);
-		padding: 6px 10px;
-		display: flex;
-		align-items: center;
-		gap: 4px;
-		position: relative;
-		z-index: 20;
-	}
-	.bar :global(.btn-gh) {
-		color: var(--console-foreground);
-	}
-	.back-link {
-		padding-left: 6px;
-	}
-	.sep {
-		width: 1px;
-		height: 20px;
-		background: var(--console-border);
-		margin: 0 6px;
-	}
-	.who {
-		display: inline-flex;
-		align-items: center;
-		gap: 8px;
-		font-weight: 600;
-		margin-right: auto;
-		flex: 1 1 auto;
-		min-width: 0;
-	}
 	.machine-name {
 		font-size: 13.5px;
 		min-width: min(72px, 100%);
@@ -267,31 +236,6 @@
 		overflow: hidden;
 		text-overflow: ellipsis;
 		white-space: nowrap;
-	}
-	.state {
-		font-weight: 400;
-		font-size: 12.5px;
-		color: var(--console-subtle);
-		min-width: 0;
-		flex: 0 2 auto;
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
-	}
-	.pill {
-		display: inline-flex;
-		align-items: center;
-		gap: 5px;
-		padding: 2px 8px;
-		border-radius: 999px;
-		font-size: 11.5px;
-		font-weight: 600;
-		white-space: nowrap;
-	}
-	.pill.ro {
-		background: color-mix(in srgb, var(--os-windows) 18%, transparent);
-		color: var(--os-windows);
-		border: 1px solid color-mix(in srgb, var(--os-windows) 35%, transparent);
 	}
 	.pill.rec {
 		background: var(--status-error-soft);
@@ -306,16 +250,6 @@
 	}
 	.bar :global(.btn-gh.rec-active) {
 		color: var(--status-error-text);
-	}
-	.wide-flex {
-		display: inline-flex;
-		align-items: center;
-		gap: 4px;
-	}
-	.narrow-flex,
-	.narrow-block,
-	.narrow {
-		display: none;
 	}
 	:global(.popover.clip) {
 		width: 320px;
@@ -357,17 +291,5 @@
 	.clip-hint {
 		font-size: 12px;
 		color: var(--console-muted);
-	}
-	@media (max-width: 720px) {
-		.wide,
-		.wide-flex {
-			display: none;
-		}
-		.narrow-flex {
-			display: inline-flex;
-		}
-		.narrow-block {
-			display: block;
-		}
 	}
 </style>

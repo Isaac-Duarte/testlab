@@ -4,6 +4,7 @@
 	import type { OsFamily } from '#lib/api/types/OsFamily.js';
 	import type { RunbookScript } from '#lib/api/types/RunbookScript.js';
 	import { attempt, refresh } from '#lib/data/actions.js';
+	import { downloadTextFile } from '#lib/data/download.js';
 	import { runbooksQuery } from '#lib/data/queries.svelte.js';
 	import { keys } from '#lib/data/query.js';
 	import { toasts } from '#lib/data/toasts.svelte.js';
@@ -13,15 +14,13 @@
 	import Icon from '#lib/ui/Icon.svelte';
 	import Skeleton from '#lib/ui/Skeleton.svelte';
 	import RunbookEditorDialog from './RunbookEditorDialog.svelte';
+	import TomlImportDialog from './TomlImportDialog.svelte';
 
 	const runbooks = runbooksQuery();
 
 	let editorOpen = $state(false);
 	let editing = $state<RunbookScript | null>(null);
 	let importOpen = $state(false);
-	let importToml = $state('');
-	let importBusy = $state(false);
-	let importError = $state<unknown>(null);
 	let deleting = $state<RunbookScript | null>(null);
 	let deleteBusy = $state(false);
 
@@ -36,39 +35,14 @@
 	async function exportRunbook(r: RunbookScript) {
 		const toml = await attempt(() => packsApi.exportRunbookToml(r.id), `Couldn’t export ${r.name}`);
 		if (!toml) return;
-		const blob = new Blob([toml], { type: 'application/toml;charset=utf-8' });
-		const url = URL.createObjectURL(blob);
-		const a = document.createElement('a');
-		a.href = url;
-		a.download = `${r.slug}.runbook.toml`;
-		a.click();
-		URL.revokeObjectURL(url);
+		downloadTextFile(`${r.slug}.runbook.toml`, toml, 'application/toml;charset=utf-8');
 		toasts.success(`Exported ${r.slug}.runbook.toml`);
 	}
 
-	async function submitImport(e: SubmitEvent) {
-		e.preventDefault();
-		if (importBusy || !importToml.trim()) return;
-		importBusy = true;
-		importError = null;
-		try {
-			const saved = await packsApi.importRunbookToml(importToml);
-			importOpen = false;
-			importToml = '';
-			toasts.success(`Imported runbook “${saved.name}”`);
-			void refresh(keys.runbooks);
-		} catch (err) {
-			importError = err;
-		} finally {
-			importBusy = false;
-		}
-	}
-
-	async function loadTomlFile(e: Event & { currentTarget: HTMLInputElement }) {
-		const file = e.currentTarget.files?.[0];
-		e.currentTarget.value = '';
-		if (!file) return;
-		importToml = await file.text();
+	async function importRunbook(toml: string) {
+		const saved = await packsApi.importRunbookToml(toml);
+		toasts.success(`Imported runbook “${saved.name}”`);
+		void refresh(keys.runbooks);
 	}
 
 	async function confirmDelete() {
@@ -94,15 +68,7 @@
 			Standalone guest diagnostic and maintenance scripts runnable from any machine’s Software tab.
 		</p>
 		<div class="row g-8">
-			<button
-				type="button"
-				class="btn btn-sec btn-sm"
-				onclick={() => {
-					importToml = '';
-					importError = null;
-					importOpen = true;
-				}}
-			>
+			<button type="button" class="btn btn-sec btn-sm" onclick={() => (importOpen = true)}>
 				<Icon name="upload" size={14} />Import TOML
 			</button>
 			<button
@@ -135,7 +101,7 @@
 			</p>
 			<button
 				type="button"
-				class="btn btn-pri btn-sm"
+				class="btn btn-sec btn-sm"
 				onclick={() => {
 					editing = null;
 					editorOpen = true;
@@ -204,44 +170,16 @@
 
 <RunbookEditorDialog bind:open={editorOpen} runbook={editing} />
 
-<Dialog
+<TomlImportDialog
 	bind:open={importOpen}
+	idPrefix="imp-rb"
 	title="Import runbook TOML"
 	description="Paste a .runbook.toml manifest or choose a file from disk."
->
-	<form id="import-rb-form" class="stack g-12" onsubmit={submitImport}>
-		<label class="btn btn-sec btn-sm" style="cursor:pointer;align-self:flex-start">
-			<Icon name="upload" size={14} />Choose .runbook.toml file
-			<input type="file" accept=".toml,text/plain" class="sr-only" onchange={loadTomlFile} />
-		</label>
-		<div class="field">
-			<label class="label" for="imp-rb-toml">TOML manifest</label>
-			<textarea id="imp-rb-toml" class="input mono" rows="10" required bind:value={importToml}
-			></textarea>
-		</div>
-		{#if importError}
-			<ErrorNote error={importError} context="Couldn’t import runbook" />
-		{/if}
-	</form>
-	{#snippet actions()}
-		<button
-			type="button"
-			class="btn btn-gh"
-			disabled={importBusy}
-			onclick={() => (importOpen = false)}
-		>
-			Cancel
-		</button>
-		<button
-			type="submit"
-			form="import-rb-form"
-			class="btn btn-pri"
-			disabled={importBusy || !importToml.trim()}
-		>
-			{importBusy ? 'Importing…' : 'Import runbook'}
-		</button>
-	{/snippet}
-</Dialog>
+	fileLabel="Choose .runbook.toml file"
+	submitLabel="Import runbook"
+	errorContext="Couldn’t import runbook"
+	onimport={importRunbook}
+/>
 
 <Dialog
 	bind:open={

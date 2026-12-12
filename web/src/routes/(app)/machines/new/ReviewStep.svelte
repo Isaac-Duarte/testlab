@@ -179,7 +179,8 @@
 
 <div class="note">
 	<span>
-		<b class="semi">What happens next:</b> Testlab {said}. {readyIn(
+		<b class="semi">What happens next:</b>
+		{said ? `${said.charAt(0).toUpperCase()}${said.slice(1)}. ` : ''}{readyIn(
 			os.minutes,
 			os.fromCatalog
 		)}{os.os === 'windows' ? ', including one automatic restart' : ''}; you can close this tab.

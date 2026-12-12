@@ -29,7 +29,7 @@
 	import { jobs } from '#lib/data/jobs.svelte.js';
 	import Icon from '#lib/ui/Icon.svelte';
 	import Meter from '#lib/ui/Meter.svelte';
-	import StatusShape from '#lib/ui/StatusShape.svelte';
+	import StatusBadge from '#lib/ui/StatusBadge.svelte';
 	import Tip from '#lib/ui/Tip.svelte';
 	import GuestLogin from './GuestLogin.svelte';
 	import LifecycleControls from './LifecycleControls.svelte';
@@ -224,9 +224,7 @@
 				style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap"
 			>
 				<h2 id="sw-summary-t" class="sec-title">Software</h2>
-				<span class="badge s-{packBadge.tone}" title={packBadge.title}>
-					<StatusShape shape={packBadge.shape} />{packBadge.label}
-				</span>
+				<StatusBadge look={packBadge} title={packBadge.title} />
 			</div>
 			<p class="sm muted">
 				{#if packBadge.mode === 'none'}

@@ -26,6 +26,7 @@ export interface TrackOptions {
 
 const TERMINAL = new Set<Job['state']>(['succeeded', 'failed', 'cancelled']);
 const POLL_MS = 5000;
+export const MAX_TERMINAL_JOBS = 200;
 
 class Jobs {
 	byId = $state<Record<string, Job>>({});
@@ -65,7 +66,30 @@ class Jobs {
 		}
 		this.byId[job.id] = job;
 		this.#lastSeen.set(job.id, Date.now());
-		if (TERMINAL.has(job.state)) this.#finish(job);
+		if (TERMINAL.has(job.state)) {
+			this.#finish(job);
+			this.#pruneTerminal();
+		}
+	}
+
+	#pruneTerminal() {
+		const terminal = Object.values(this.byId).filter(
+			(j) => TERMINAL.has(j.state) && !this.#tracked.has(j.id) && !this.#waiters.has(j.id)
+		);
+		if (terminal.length <= MAX_TERMINAL_JOBS) return;
+		terminal.sort(
+			(a, b) =>
+				a.updated_at.localeCompare(b.updated_at) ||
+				a.created_at.localeCompare(b.created_at) ||
+				a.id.localeCompare(b.id)
+		);
+		const evict = terminal.length - MAX_TERMINAL_JOBS;
+		for (let i = 0; i < evict; i += 1) {
+			const id = terminal[i]!.id;
+			delete this.byId[id];
+			delete this.log[id];
+			this.#lastSeen.delete(id);
+		}
 	}
 
 	/** Seed from `GET /api/jobs` (on start and after a resync). */

@@ -6,6 +6,8 @@
 	import type { CreateTokenResponse } from '#lib/api/types/CreateTokenResponse.js';
 	import type { TokenScope } from '#lib/api/types/TokenScope.js';
 	import { attempt, refresh } from '#lib/data/actions.js';
+	import { copyToClipboard } from '#lib/data/clipboard.js';
+	import { clock } from '#lib/data/clock.svelte.js';
 	import { tokensQuery } from '#lib/data/queries.svelte.js';
 	import { keys } from '#lib/data/query.js';
 	import { toasts } from '#lib/data/toasts.svelte.js';
@@ -110,19 +112,6 @@
 		}
 	}
 
-	async function copySecret(secret: string) {
-		try {
-			await navigator.clipboard.writeText(secret);
-			toasts.success('API token copied');
-		} catch {
-			toasts.error(
-				'Couldn’t copy the API token',
-				'The browser didn’t allow it.',
-				'Select the token text and copy it manually.'
-			);
-		}
-	}
-
 	async function revokeToken(target: ApiToken) {
 		revokeBusy = true;
 		const ok = await attempt(
@@ -180,8 +169,8 @@
 			<div class="note warn">
 				<Icon name="warning" />
 				<span>
-					This is the only time Testlab can show this secret. Store it in your password manager,
-					<code class="mono">labctl</code> config, or MCP client configuration before closing this banner.
+					Shown once. Store it in a password manager, <code class="mono">labctl</code> config, or MCP
+					client configuration before closing this banner.
 				</span>
 			</div>
 			<div class="cmdbox">
@@ -190,7 +179,7 @@
 					<button
 						type="button"
 						class="btn btn-sm cmdbox-copy"
-						onclick={() => minted && copySecret(minted.secret)}
+						onclick={() => minted && void copyToClipboard(minted.secret, 'API token')}
 					>
 						<Icon name="clipboard" size={14} />Copy
 					</button>
@@ -399,7 +388,9 @@
 							</div>
 							<div role="cell" class="sm muted num">
 								{#if t.last_used_at}
-									<span title={utcTitle(t.last_used_at)}>{ago(t.last_used_at)}</span>
+									<span title={utcTitle(t.last_used_at)}>
+										{ago(t.last_used_at, clock.now.getTime())}
+									</span>
 								{:else}
 									Never
 								{/if}

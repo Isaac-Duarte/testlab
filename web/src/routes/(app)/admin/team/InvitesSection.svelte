@@ -7,6 +7,8 @@
 	import type { Role } from '#lib/api/types/Role.js';
 	import type { UserInvite } from '#lib/api/types/UserInvite.js';
 	import { attempt, refresh } from '#lib/data/actions.js';
+	import { copyToClipboard } from '#lib/data/clipboard.js';
+	import { clock } from '#lib/data/clock.svelte.js';
 	import { invitesQuery } from '#lib/data/queries.svelte.js';
 	import { keys } from '#lib/data/query.js';
 	import { toasts } from '#lib/data/toasts.svelte.js';
@@ -31,7 +33,7 @@
 
 	function statusOf(inv: UserInvite): 'active' | 'used' | 'expired' {
 		if (inv.used_at) return 'used';
-		if (Date.parse(inv.expires_at) <= Date.now()) return 'expired';
+		if (Date.parse(inv.expires_at) <= clock.now.getTime()) return 'expired';
 		return 'active';
 	}
 
@@ -72,19 +74,6 @@
 			void refresh(['audit']);
 		}
 	}
-
-	async function copyLink(url: string) {
-		try {
-			await navigator.clipboard.writeText(url);
-			toasts.success('Link copied');
-		} catch {
-			toasts.error(
-				'Couldn’t copy link',
-				'The browser blocked clipboard access.',
-				'Select and copy the URL manually.'
-			);
-		}
-	}
 </script>
 
 <section class="card clip-card" aria-labelledby="invites-t">
@@ -121,7 +110,7 @@
 						<button
 							type="button"
 							class="btn btn-sm cmdbox-copy"
-							onclick={() => void copyLink(fullUrl)}
+							onclick={() => void copyToClipboard(fullUrl, 'Link')}
 						>
 							<Icon name="clipboard" size={14} />Copy link
 						</button>

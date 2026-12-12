@@ -5,11 +5,12 @@
 	import type { Machine } from '#lib/api/types/Machine.js';
 	import { cancelJob } from '#lib/data/actions.js';
 	import { jobs } from '#lib/data/jobs.svelte.js';
-	import { catalogQuery, getSession, jobLogQuery } from '#lib/data/queries.svelte.js';
+	import { catalogQuery, getSession } from '#lib/data/queries.svelte.js';
 	import { choiceFrom, kindOf, opensTerminal, osLabel } from '#lib/domain/catalog.js';
 	import { gb, timeLeft } from '#lib/domain/format.js';
 	import Dialog from '#lib/ui/Dialog.svelte';
 	import Icon from '#lib/ui/Icon.svelte';
+	import JobLogBox from '#lib/ui/JobLogBox.svelte';
 	import Progress from '#lib/ui/Progress.svelte';
 	import Spinner from '#lib/ui/Spinner.svelte';
 	import { createPlan, planIndex } from '#lib/domain/create-plan.js';
@@ -40,36 +41,8 @@
 				? `About ${choice.minutes} min in total`
 				: ''
 	);
-	// The server's log; refetched under a stable query key whenever the job reports something new.
-	const log = jobLogQuery(
-		() => job?.id,
-		50,
-		() => !!job
-	);
-	let lastLogJobId: string | undefined;
-	let lastLogTick: string | undefined;
-	$effect(() => {
-		const jid = job?.id;
-		const tick = job?.updated_at;
-		if (jid !== lastLogJobId) {
-			lastLogJobId = jid;
-			lastLogTick = tick;
-			return;
-		}
-		if (tick && lastLogTick !== undefined && tick !== lastLogTick) {
-			void log.refetch();
-		}
-		lastLogTick = tick;
-	});
-	const lines = $derived((log.data ?? (job ? (jobs.log[job.id] ?? []) : [])).slice(-8));
+	const fallbackLines = $derived(job ? (jobs.log[job.id] ?? []) : []);
 	const openLabel = $derived(opensTerminal(m) ? 'Open terminal' : 'Open desktop');
-	const clock = (iso: string) =>
-		new Date(iso).toLocaleTimeString(undefined, {
-			hour: '2-digit',
-			minute: '2-digit',
-			second: '2-digit',
-			hour12: false
-		});
 	const specs = $derived([
 		['System', osLabel(m)],
 		[
@@ -154,19 +127,15 @@
 				</h3>
 				<span class="xs muted">Server progress</span>
 			</div>
-			<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-			<div
-				class="cmd"
-				role="log"
-				aria-live="polite"
-				tabindex="0"
-				aria-label="Creation log"
-				style="white-space:pre-wrap;max-height:180px;overflow:auto"
-			>
-				{#each lines as l, i (i)}<div style="display:flex;gap:14px">
-						<span style="opacity:0.6;flex:none">{clock(l.at)}</span><span>{l.message}</span>
-					</div>{:else}<span style="opacity:0.6">Waiting for the first update…</span>{/each}
-			</div>
+			<JobLogBox
+				{job}
+				fetchLimit={50}
+				maxLines={8}
+				maxHeight="180px"
+				live="polite"
+				ariaLabel="Creation log"
+				{fallbackLines}
+			/>
 			<span class="xs muted">Server-side steps only. In-guest logs are not available yet.</span>
 		</div>
 	</section>

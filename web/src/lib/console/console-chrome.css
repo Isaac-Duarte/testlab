@@ -1,0 +1,240 @@
+/* Shared dark console stage, toolbar, and overlay chrome for machine & image-build consoles. */
+
+.console {
+	--hover: rgb(255 255 255 / 0.08);
+	--ring: var(--console-ring);
+	--foreground: var(--console-foreground);
+	height: 100vh;
+	height: 100dvh;
+	display: flex;
+	flex-direction: column;
+	background: var(--console-background);
+	color: var(--console-foreground);
+	overflow: hidden;
+}
+
+.console .stage {
+	flex: 1;
+	position: relative;
+	min-height: 0;
+	overflow: hidden;
+}
+
+.console .screen {
+	position: absolute;
+	inset: 0;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	outline: none;
+	overflow: auto;
+	transition: opacity var(--duration-slow) var(--ease-standard);
+}
+
+.console .screen.dim {
+	opacity: 0.35;
+}
+
+.console .screen:focus-visible {
+	box-shadow: inset 0 0 0 2px var(--ring);
+}
+
+/* Top toolbar */
+.console .bar {
+	background: var(--console-toolbar);
+	border-bottom: 1px solid var(--console-border);
+	padding: 6px 10px;
+	display: flex;
+	align-items: center;
+	gap: 4px;
+	position: relative;
+	z-index: 20;
+}
+
+.console .bar .btn-gh,
+.console .panel .btn-gh {
+	color: var(--console-foreground);
+}
+
+.console .back-link {
+	padding-left: 6px;
+	flex: none;
+}
+
+.console .sep {
+	width: 1px;
+	height: 20px;
+	background: var(--console-border);
+	margin: 0 6px;
+	flex: none;
+}
+
+.console .who {
+	display: inline-flex;
+	align-items: center;
+	gap: 8px;
+	font-weight: 600;
+	margin-right: auto;
+	flex: 1 1 auto;
+	min-width: 0;
+}
+
+.console .state {
+	font-weight: 400;
+	font-size: 12.5px;
+	color: var(--console-subtle);
+	min-width: 0;
+	flex: 0 2 auto;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.console .pill {
+	display: inline-flex;
+	align-items: center;
+	gap: 5px;
+	padding: 2px 8px;
+	border-radius: 999px;
+	font-size: 11.5px;
+	font-weight: 600;
+	white-space: nowrap;
+	flex: none;
+}
+
+.console .pill.ro {
+	background: color-mix(in srgb, var(--os-windows) 18%, transparent);
+	color: var(--os-windows);
+	border: 1px solid color-mix(in srgb, var(--os-windows) 35%, transparent);
+}
+
+.console .wide-flex {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	flex: none;
+}
+
+.console .narrow-flex,
+.console .narrow-block,
+.console .narrow {
+	display: none;
+}
+
+@media (max-width: 720px) {
+	.console.bp-720 .wide,
+	.console.bp-720 .wide-flex {
+		display: none;
+	}
+	.console.bp-720 .narrow-flex {
+		display: inline-flex;
+	}
+	.console.bp-720 .narrow-block {
+		display: block;
+	}
+}
+
+@media (max-width: 1080px) {
+	.console.bp-1080 .wide,
+	.console.bp-1080 .wide-flex {
+		display: none;
+	}
+	.console.bp-1080 .narrow-flex {
+		display: inline-flex;
+	}
+	.console.bp-1080 .narrow {
+		display: inline;
+	}
+}
+
+/* Status & recovery overlays */
+.console .overlay-c {
+	position: absolute;
+	inset: 0;
+	display: grid;
+	place-items: center;
+	background: var(--console-background);
+	padding: 16px;
+}
+
+.console .overlay-c.translucent {
+	background: color-mix(in srgb, var(--console-background) 72%, transparent);
+}
+
+.console .panel {
+	background: var(--console-toolbar);
+	border: 1px solid var(--console-border);
+	border-radius: var(--radius-xl);
+	padding: 24px 28px;
+	width: min(440px, 100%);
+	display: flex;
+	flex-direction: column;
+	gap: 12px;
+	box-shadow: var(--shadow-lg);
+}
+
+.console .panel.wide {
+	width: min(460px, 100%);
+}
+
+.console .spin-row {
+	display: flex;
+	gap: 12px;
+	align-items: center;
+}
+
+.console .ptitle {
+	font-size: 16px;
+	font-weight: 600;
+	/* Machine and build names can be one long word. */
+	overflow-wrap: anywhere;
+	color: var(--console-foreground-strong);
+	font-family: var(--font-sans);
+	letter-spacing: 0;
+}
+
+.console .ptitle.lg {
+	font-size: 18px;
+	line-height: 26px;
+}
+
+.console .psub {
+	font-size: 13px;
+	color: var(--console-subtle);
+	overflow-wrap: anywhere;
+}
+
+.console .pbody {
+	font-size: 14px;
+	color: var(--console-foreground);
+	overflow-wrap: anywhere;
+}
+
+.console .phint {
+	font-size: 14px;
+	color: var(--console-muted);
+	overflow-wrap: anywhere;
+}
+
+.console .steps-list {
+	font-size: 13px;
+}
+
+.console .step-line {
+	display: flex;
+	gap: 8px;
+	align-items: center;
+}
+
+.console .step-dot {
+	color: var(--console-status-busy);
+}
+
+.console .step-dot.step-ok {
+	color: var(--console-status-running);
+}
+
+.console .action-row {
+	padding-top: 4px;
+	flex-wrap: wrap;
+}

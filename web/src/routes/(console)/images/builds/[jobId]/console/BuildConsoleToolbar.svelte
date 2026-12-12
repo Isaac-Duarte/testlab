@@ -148,7 +148,7 @@
 				<span class="pill rw"><Icon name="keyboard" size={12} />Interactive</span>
 			{/if}
 		{/if}
-		<span class="state num" role="status">{metaText}</span>
+		<span class="state num build-state" role="status">{metaText}</span>
 	</span>
 	<span class="wide-flex">
 		{#if !buildEnded}
@@ -223,39 +223,8 @@
 {/if}
 
 <style>
-	.bar {
-		background: var(--console-toolbar);
-		border-bottom: 1px solid var(--console-border);
-		padding: 6px 10px;
-		display: flex;
-		align-items: center;
-		gap: 4px;
-		position: relative;
-		z-index: 20;
-	}
-	.bar :global(.btn-gh),
 	.input-confirm :global(.btn-gh) {
 		color: var(--console-foreground);
-	}
-	.back-link {
-		padding-left: 6px;
-		flex: none;
-	}
-	.sep {
-		width: 1px;
-		height: 20px;
-		background: var(--console-border);
-		margin: 0 6px;
-		flex: none;
-	}
-	.who {
-		display: inline-flex;
-		align-items: center;
-		gap: 8px;
-		font-weight: 600;
-		margin-right: auto;
-		flex: 1 1 auto;
-		min-width: 0;
 	}
 	.build-title {
 		font-size: 13.5px;
@@ -266,46 +235,13 @@
 		white-space: nowrap;
 		color: var(--console-foreground-strong);
 	}
-	.state {
-		font-weight: 400;
-		font-size: 12.5px;
-		color: var(--console-subtle);
-		min-width: 0;
+	.build-state {
 		flex: 0 10 auto;
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
-	}
-	.pill {
-		display: inline-flex;
-		align-items: center;
-		gap: 5px;
-		padding: 2px 8px;
-		border-radius: 999px;
-		font-size: 11.5px;
-		font-weight: 600;
-		white-space: nowrap;
-		flex: none;
-	}
-	.pill.ro {
-		background: color-mix(in srgb, var(--os-windows) 18%, transparent);
-		color: var(--os-windows);
-		border: 1px solid color-mix(in srgb, var(--os-windows) 35%, transparent);
 	}
 	.pill.rw {
 		background: var(--status-busy-soft);
 		color: var(--status-busy-text);
 		border: 1px solid color-mix(in srgb, var(--console-status-busy) 40%, transparent);
-	}
-	.wide-flex {
-		display: inline-flex;
-		align-items: center;
-		gap: 4px;
-		flex: none;
-	}
-	.narrow-flex,
-	.narrow {
-		display: none;
 	}
 	.input-confirm {
 		background: var(--console-surface);
@@ -338,17 +274,5 @@
 		gap: 8px;
 		flex: none;
 		margin-left: auto;
-	}
-	@media (max-width: 1080px) {
-		.wide,
-		.wide-flex {
-			display: none;
-		}
-		.narrow-flex {
-			display: inline-flex;
-		}
-		.narrow {
-			display: inline;
-		}
 	}
 </style>

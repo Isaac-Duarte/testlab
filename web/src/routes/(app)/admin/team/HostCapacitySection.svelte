@@ -1,7 +1,7 @@
 <script lang="ts">
 	// Host capacity section on the Team page: RAM (with inline reserve editor),
 	// CPU threads, disk meters, and storage locations.
-	import { capacityQuery, getSession, machinesQuery } from '#lib/data/queries.svelte.js';
+	import { capacityQuery, machinesQuery } from '#lib/data/queries.svelte.js';
 	import { updateHostMemoryReserve } from '#lib/data/team-actions.js';
 	import { isActive, meterKind, pendingMibFor } from '#lib/domain/capacity.js';
 	import { gb } from '#lib/domain/format.js';
@@ -10,11 +10,10 @@
 	import ErrorNote from '#lib/ui/ErrorNote.svelte';
 	import Meter from '#lib/ui/Meter.svelte';
 	import Skeleton from '#lib/ui/Skeleton.svelte';
-	import StatusShape from '#lib/ui/StatusShape.svelte';
+	import StatusBadge from '#lib/ui/StatusBadge.svelte';
 
-	const session = getSession();
 	const cap = capacityQuery();
-	const machines = machinesQuery(session);
+	const machines = machinesQuery();
 
 	const c = $derived(cap.data);
 	const hostMachines = $derived(
@@ -54,7 +53,7 @@
 			<h2 id="host-t" class="sec-title">
 				The host{#if c}: <span class="mono semi">{c.hostname}</span>{/if}
 			</h2>
-			{#if c}<span class="badge s-run"><StatusShape shape="circle" />Answering</span>{/if}
+			{#if c}<StatusBadge look={{ tone: 'run', shape: 'circle', label: 'Answering' }} />{/if}
 		</div>
 		{#if c}<span class="xs muted">
 				{gb(c.memory_total_mib)} RAM, {c.cpu_threads} CPU threads, {c.disk_total_gib} GB disk

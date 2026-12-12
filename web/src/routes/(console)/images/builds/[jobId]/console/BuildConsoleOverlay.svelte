@@ -71,7 +71,7 @@
 
 {#if !isAdmin}
 	<div class="overlay-c">
-		<div class="panel" role="alert">
+		<div class="panel wide" role="alert">
 			<h1 class="ptitle lg">Admin access required</h1>
 			<p class="phint">Only admins can watch image build screens.</p>
 			<div class="row action-row">
@@ -81,7 +81,7 @@
 	</div>
 {:else if jobError && !job}
 	<div class="overlay-c">
-		<div class="panel" role="alert">
+		<div class="panel wide" role="alert">
 			<h1 class="ptitle lg">Couldn’t load this build</h1>
 			<p class="phint">{jobError.message}</p>
 			<div class="row action-row">
@@ -92,7 +92,7 @@
 	</div>
 {:else if notBuildJob}
 	<div class="overlay-c">
-		<div class="panel" role="alert">
+		<div class="panel wide" role="alert">
 			<h1 class="ptitle lg">No build screen for this job</h1>
 			<p class="phint">Live screens are only available while building a base image.</p>
 			<div class="row action-row">
@@ -102,7 +102,7 @@
 	</div>
 {:else if buildEnded}
 	<div class="overlay-c">
-		<div class="panel" role={buildEnded.kind === 'failed' ? 'alert' : 'status'}>
+		<div class="panel wide" role={buildEnded.kind === 'failed' ? 'alert' : 'status'}>
 			<div class="spin-row">
 				{#if buildEnded.kind === 'saving'}
 					<Spinner size={18} style="color:var(--console-status-busy)" />
@@ -134,7 +134,7 @@
 	</div>
 {:else if phase === 'requesting' || phase === 'connecting' || phase === 'reconnecting'}
 	<div class="overlay-c" role="status">
-		<div class="panel">
+		<div class="panel wide">
 			<div class="spin-row">
 				<Spinner size={18} style="color:var(--console-status-busy)" />
 				<span class="ptitle">
@@ -187,7 +187,7 @@
 {:else if phase === 'idle'}
 	<div class="overlay-c translucent">
 		<div
-			class="panel"
+			class="panel wide"
 			role="alertdialog"
 			aria-modal="true"
 			tabindex="-1"
@@ -209,7 +209,7 @@
 	</div>
 {:else if phase === 'failed' && problem}
 	<div class="overlay-c">
-		<div class="panel" role="alert">
+		<div class="panel wide" role="alert">
 			<h1 class="ptitle lg">{problem.title}</h1>
 			{#if problem.detail}<p class="pbody">{problem.detail}</p>{/if}
 			{#if problem.hint}<p class="phint">{problem.hint}</p>{/if}
@@ -227,7 +227,7 @@
 {:else if phase === 'lost' || phase === 'closed'}
 	<div class="overlay-c translucent">
 		<div
-			class="panel"
+			class="panel wide"
 			role="alertdialog"
 			aria-modal="true"
 			tabindex="-1"
@@ -253,36 +253,6 @@
 {/if}
 
 <style>
-	.overlay-c {
-		position: absolute;
-		inset: 0;
-		display: grid;
-		place-items: center;
-		background: var(--console-background);
-		padding: 16px;
-	}
-	.overlay-c.translucent {
-		background: color-mix(in srgb, var(--console-background) 72%, transparent);
-	}
-	.panel {
-		background: var(--console-toolbar);
-		border: 1px solid var(--console-border);
-		border-radius: var(--radius-xl);
-		padding: 24px 28px;
-		width: min(460px, 100%);
-		display: flex;
-		flex-direction: column;
-		gap: 12px;
-		box-shadow: var(--shadow-lg);
-	}
-	.panel :global(.btn-gh) {
-		color: var(--console-foreground);
-	}
-	.spin-row {
-		display: flex;
-		gap: 12px;
-		align-items: center;
-	}
 	.end-icon {
 		width: 26px;
 		height: 26px;
@@ -303,55 +273,10 @@
 		background: var(--status-stopped-soft);
 		color: var(--status-stopped-text);
 	}
-	.ptitle {
-		font-size: 16px;
-		font-weight: 600;
-		overflow-wrap: anywhere;
-		color: var(--console-foreground-strong);
-		font-family: var(--font-sans);
-		letter-spacing: 0;
-	}
-	.ptitle.lg {
-		font-size: 18px;
-		line-height: 26px;
-	}
 	.pstep {
 		font-size: 13px;
 		font-weight: 500;
 		color: var(--console-foreground);
 		overflow-wrap: anywhere;
-	}
-	.psub {
-		font-size: 13px;
-		color: var(--console-subtle);
-		overflow-wrap: anywhere;
-	}
-	.pbody {
-		font-size: 14px;
-		color: var(--console-foreground);
-		overflow-wrap: anywhere;
-	}
-	.phint {
-		font-size: 14px;
-		color: var(--console-muted);
-		overflow-wrap: anywhere;
-	}
-	.steps-list {
-		font-size: 13px;
-	}
-	.step-line {
-		display: flex;
-		gap: 8px;
-		align-items: center;
-	}
-	.step-dot {
-		color: var(--console-status-busy);
-	}
-	.step-dot.step-ok {
-		color: var(--console-status-running);
-	}
-	.action-row {
-		padding-top: 4px;
-		flex-wrap: wrap;
 	}
 </style>

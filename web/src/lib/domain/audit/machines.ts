@@ -176,7 +176,7 @@ export function describeMachineAudit({
 			return {
 				what: 'Found an existing machine',
 				on: name,
-				details: 'Imported; Testlab won’t delete it',
+				details: 'Imported; can’t be deleted from Testlab',
 				group: 'machines',
 				tone: 'admin'
 			};

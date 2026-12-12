@@ -91,7 +91,7 @@
 			{#if (packs.data?.length ?? 0) > 0}
 				<button
 					type="button"
-					class="btn btn-pri btn-sm"
+					class="btn btn-sec btn-sm"
 					onclick={() => {
 						editingProfile = null;
 						editorOpen = true;

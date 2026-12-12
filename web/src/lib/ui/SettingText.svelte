@@ -5,8 +5,8 @@
 	import { toUiError } from '#lib/api/errors.js';
 	import { getSetting, putSetting, type SettingKey } from '#lib/api/settings.js';
 	import { toasts } from '#lib/data/toasts.svelte.js';
-	import { renderMarkdown } from '#lib/domain/markdown.js';
 	import Icon from './Icon.svelte';
+	import Markdown from './Markdown.svelte';
 	import Skeleton from './Skeleton.svelte';
 
 	let {
@@ -69,8 +69,7 @@
 				Markdown: **bold**, *italic*, `code`, [links](https://…), and lists starting with “- ”.
 			</span>
 		{:else}
-			<!-- eslint-disable-next-line svelte/no-at-html-tags -- renderMarkdown escapes all HTML -->
-			<div class="md sm">{@html renderMarkdown(draft)}</div>
+			<Markdown text={draft} />
 		{/if}
 		<div class="row">
 			<button type="button" class="btn btn-pri btn-sm" disabled={saving} onclick={save}>
@@ -81,8 +80,7 @@
 	</div>
 {:else}
 	{#if text.trim()}
-		<!-- eslint-disable-next-line svelte/no-at-html-tags -- renderMarkdown escapes all HTML -->
-		<div class="md sm">{@html renderMarkdown(text)}</div>
+		<Markdown {text} />
 	{/if}
 	{#if canEdit}
 		<div class="row" style="gap:10px">
@@ -105,31 +103,3 @@
 		</div>
 	{/if}
 {/if}
-
-<style>
-	.md :global(ul),
-	.md :global(ol) {
-		padding-left: 20px;
-		margin: 6px 0;
-	}
-	.md :global(ul) {
-		list-style: disc;
-	}
-	.md :global(ol) {
-		list-style: decimal;
-	}
-	.md :global(p) {
-		margin: 6px 0;
-	}
-	.md :global(a) {
-		color: var(--primary);
-		text-decoration: underline;
-	}
-	.md :global(code) {
-		font-family: var(--font-mono);
-		font-size: 0.92em;
-		padding: 1px 5px;
-		border-radius: 4px;
-		background: color-mix(in srgb, var(--foreground) 8%, transparent);
-	}
-</style>

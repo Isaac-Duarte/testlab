@@ -145,7 +145,7 @@
 	<title>{buildTitle} screen · Testlab</title>
 </svelte:head>
 
-<div class="console">
+<div class="console bp-1080">
 	<BuildConsoleToolbar
 		{jobId}
 		{buildTitle}
@@ -203,40 +203,3 @@
 		/>
 	</main>
 </div>
-
-<style>
-	.console {
-		--hover: rgb(255 255 255 / 0.08);
-		--ring: var(--console-ring);
-		--foreground: var(--console-foreground);
-		height: 100vh;
-		height: 100dvh;
-		display: flex;
-		flex-direction: column;
-		background: var(--console-background);
-		color: var(--console-foreground);
-		overflow: hidden;
-	}
-	.stage {
-		flex: 1;
-		position: relative;
-		min-height: 0;
-		overflow: hidden;
-	}
-	.screen {
-		position: absolute;
-		inset: 0;
-		display: flex;
-		align-items: center;
-		justify-content: center;
-		outline: none;
-		overflow: auto;
-		transition: opacity var(--duration-slow) var(--ease-standard);
-	}
-	.screen.dim {
-		opacity: 0.35;
-	}
-	.screen:focus-visible {
-		box-shadow: inset 0 0 0 2px var(--ring);
-	}
-</style>

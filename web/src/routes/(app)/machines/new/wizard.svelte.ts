@@ -76,7 +76,7 @@ const NONE: OsChoice = {
 
 export class MachineWizard {
 	readonly session = getSession();
-	readonly machines = machinesQuery(this.session);
+	readonly machines = machinesQuery();
 	readonly cap = capacityQuery();
 	readonly cat = catalogQuery();
 	readonly imgs = imagesQuery();

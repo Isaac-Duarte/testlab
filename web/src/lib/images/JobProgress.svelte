@@ -5,11 +5,12 @@
 	import { api } from '#lib/api/client.js';
 	import type { Job } from '#lib/api/types/Job.js';
 	import { cancelJob } from '#lib/data/actions.js';
+	import { clock } from '#lib/data/clock.svelte.js';
 	import { jobs } from '#lib/data/jobs.svelte.js';
-	import { jobLogQuery } from '#lib/data/queries.svelte.js';
 	import { timeLeft } from '#lib/domain/format.js';
 	import Dialog from '#lib/ui/Dialog.svelte';
 	import Icon from '#lib/ui/Icon.svelte';
+	import JobLogBox from '#lib/ui/JobLogBox.svelte';
 	import Progress from '#lib/ui/Progress.svelte';
 	import Spinner from '#lib/ui/Spinner.svelte';
 
@@ -37,37 +38,11 @@
 	const job: Job | undefined = $derived(jobs.byId[jobId] ?? fetched.data);
 	const steps = $derived(job?.steps ?? []);
 	const at = $derived(job?.state === 'succeeded' ? steps.length : (job?.step_index ?? 0));
-	const log = jobLogQuery(
-		() => jobId,
-		40,
-		() => !!job
-	);
-	let lastLogJobId: string | undefined;
-	let lastLogTick: string | undefined;
-	$effect(() => {
-		const jid = job?.id;
-		const tick = job?.updated_at;
-		if (jid !== lastLogJobId) {
-			lastLogJobId = jid;
-			lastLogTick = tick;
-			return;
-		}
-		if (tick && lastLogTick !== undefined && tick !== lastLogTick) {
-			void log.refetch();
-		}
-		lastLogTick = tick;
-	});
-	const lines = $derived((log.data ?? []).slice(-12));
 	const isBuild = $derived(job?.kind === 'build_golden');
-	const clock = (iso: string) =>
-		new Date(iso).toLocaleTimeString(undefined, {
-			hour: '2-digit',
-			minute: '2-digit',
-			second: '2-digit',
-			hour12: false
-		});
 	const startedAgo = $derived(
-		job ? Math.max(0, Math.round((Date.now() - new Date(job.created_at).getTime()) / 60000)) : 0
+		job
+			? Math.max(0, Math.round((clock.now.getTime() - new Date(job.created_at).getTime()) / 60000))
+			: 0
 	);
 	let cancelOpen = $state(false);
 	// For screen readers: one line per step change and at the end, not every progress tick.
@@ -84,11 +59,6 @@
 							? `${what}: step ${Math.min(at + 1, steps.length)} of ${steps.length}, ${steps[Math.min(at, steps.length - 1)]}.`
 							: ''
 	);
-	let logEl = $state<HTMLElement>();
-	$effect(() => {
-		void lines.length;
-		if (logEl) logEl.scrollTop = logEl.scrollHeight;
-	});
 </script>
 
 <span class="sr-only" role="status" aria-atomic="true">{announce}</span>
@@ -161,20 +131,15 @@
 					</a>{/if}
 			</div>
 			<!-- A log, but not read out line by line: the status above announces each step. It scrolls, so it takes keyboard focus. -->
-			<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-			<div
-				bind:this={logEl}
-				class="cmd"
-				role="log"
-				aria-live="off"
-				tabindex="0"
-				aria-labelledby="log-{jobId}"
-				style="white-space:pre-wrap;max-height:200px;overflow:auto"
-			>
-				{#each lines as l, i (i)}<div style="display:flex;gap:14px">
-						<span style="opacity:0.6;flex:none">{clock(l.at)}</span><span>{l.message}</span>
-					</div>{:else}<span style="opacity:0.6">Waiting for the first update…</span>{/each}
-			</div>
+			<JobLogBox
+				{job}
+				fetchLimit={40}
+				maxLines={12}
+				maxHeight="200px"
+				live="off"
+				labelledBy="log-{jobId}"
+				autoScroll
+			/>
 		</div>
 		{#if canCancel && (job.state === 'running' || job.state === 'queued')}
 			<div class="row" style="gap:8px">

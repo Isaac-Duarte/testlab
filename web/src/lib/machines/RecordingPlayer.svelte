@@ -39,8 +39,12 @@
 	let player: SessionRecording | null = null;
 	let speedTimer: ReturnType<typeof setInterval> | undefined;
 	let lastSpeedTick = 0;
+	let seeking = false;
+	let speedGen = 0;
 
 	function stopSpeedLoop() {
+		speedGen += 1;
+		seeking = false;
 		if (speedTimer !== undefined) {
 			clearInterval(speedTimer);
 			speedTimer = undefined;
@@ -63,17 +67,23 @@
 		p.pause();
 		playing = true;
 		lastSpeedTick = Date.now();
+		const gen = ++speedGen;
+		seeking = false;
 		speedTimer = setInterval(() => {
-			if (!player || !playing) {
+			if (!player || !playing || gen !== speedGen) {
 				stopSpeedLoop();
 				return;
 			}
+			if (seeking) return;
 			const now = Date.now();
 			const elapsed = now - lastSpeedTick;
 			lastSpeedTick = now;
 			const next = advancePlaybackPosition(positionMs, elapsed, speed, durationMs);
 			positionMs = next.position;
-			player.seek(next.position);
+			seeking = true;
+			player.seek(next.position, () => {
+				if (gen === speedGen) seeking = false;
+			});
 			if (next.ended) {
 				playing = false;
 				stopSpeedLoop();
@@ -351,6 +361,12 @@
 		align-items: center;
 		justify-content: center;
 		overflow: hidden;
+	}
+	@media (max-width: 760px) {
+		.player-stage {
+			min-height: 220px;
+			height: clamp(220px, 45dvh, 340px);
+		}
 	}
 	.canvas-host {
 		position: absolute;

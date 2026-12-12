@@ -3,12 +3,12 @@
 	// usable RAM, disk space, and concurrent VM slots. Compact for the Machines capacity strip;
 	// detailed for the Team host section.
 	import type { NodeInfo } from '#lib/api/types/NodeInfo.js';
+	import { clock } from '#lib/data/clock.svelte.js';
 	import { meterLevel, nodeRam } from '#lib/domain/capacity.js';
 	import { ago, gb, utcTitle } from '#lib/domain/format.js';
 	import { nodeStatusLook, versionStatusLook } from '#lib/domain/nodes.js';
 	import Meter from '#lib/ui/Meter.svelte';
 	import StatusBadge from '#lib/ui/StatusBadge.svelte';
-	import StatusShape from '#lib/ui/StatusShape.svelte';
 
 	let {
 		node,
@@ -56,7 +56,7 @@
 				</span>
 			{:else if node.last_seen_at}
 				<span class="xs muted" title={utcTitle(node.last_seen_at)}>
-					Last seen {ago(node.last_seen_at)}
+					Last seen {ago(node.last_seen_at, clock.now.getTime())}
 				</span>
 			{/if}
 		</div>
@@ -120,9 +120,7 @@
 		<div class="compact-head">
 			<div class="row g-8">
 				<span class="semi">{node.name}</span>
-				<span class="badge s-{look.tone}" style="height:22px">
-					<StatusShape shape={look.shape} />{look.label}
-				</span>
+				<StatusBadge {look} style="height:22px" />
 			</div>
 			{#if online && ncap && ram}
 				<span class="sm num">{gb(ram.usedMib).replace(' GB', '')} of {gb(ram.poolMib)} RAM</span>
@@ -140,9 +138,9 @@
 			</span>
 		{:else if !online}
 			<span class="xs muted" title={node.last_seen_at ? utcTitle(node.last_seen_at) : undefined}>
-				Offline{node.last_seen_at ? ` (last seen ${ago(node.last_seen_at)})` : ''}. {isMacNode
-					? 'macOS machines'
-					: 'Machines'} resume when it reconnects.
+				Offline{node.last_seen_at
+					? ` (last seen ${ago(node.last_seen_at, clock.now.getTime())})`
+					: ''}. {isMacNode ? 'macOS machines' : 'Machines'} resume when it reconnects.
 			</span>
 		{:else}
 			<span class="xs muted">Connected. Waiting for capacity report…</span>

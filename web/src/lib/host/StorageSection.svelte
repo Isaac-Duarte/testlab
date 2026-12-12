@@ -16,7 +16,7 @@
 	} from '#lib/domain/storage.js';
 	import Icon from '#lib/ui/Icon.svelte';
 	import Meter from '#lib/ui/Meter.svelte';
-	import StatusShape from '#lib/ui/StatusShape.svelte';
+	import StatusBadge from '#lib/ui/StatusBadge.svelte';
 
 	let { storage }: { storage: StorageLocation[] } = $props();
 	const rows = $derived(sortStorage(storage));
@@ -33,7 +33,7 @@
 		</p>
 	</div>
 	{#if rows.length === 0}
-		<p class="sm muted">This version of labd doesn’t report its storage locations.</p>
+		<p class="sm muted">This host doesn’t report its storage locations.</p>
 	{:else}
 		<ul class="locs" aria-label="Storage locations">
 			{#each rows as loc (loc.kind)}
@@ -49,9 +49,10 @@
 						<div class="stack what" style="gap:2px;min-width:0">
 							<div class="row" style="gap:8px">
 								<span style="font-weight:600">{STORAGE_LABELS[loc.kind]}</span>
-								{#if !loc.available}<span class="badge s-err" style="height:22px">
-										<StatusShape shape="triangle" />Not available
-									</span>{/if}
+								{#if !loc.available}<StatusBadge
+										look={{ tone: 'err', shape: 'triangle', label: 'Not available' }}
+										style="height:22px"
+									/>{/if}
 								{#each tags as t (t)}<span
 										class="chip {t === 'spinning disk' || t === 'USB'
 											? loc.kind === 'data'

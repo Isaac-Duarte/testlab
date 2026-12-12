@@ -6,6 +6,7 @@
 	import type { Role } from '#lib/api/types/Role.js';
 	import type { User } from '#lib/api/types/User.js';
 	import { attempt, refresh } from '#lib/data/actions.js';
+	import { copyToClipboard } from '#lib/data/clipboard.js';
 	import { getSession, machinesQuery, usersQuery } from '#lib/data/queries.svelte.js';
 	import { keys } from '#lib/data/query.js';
 	import { updateTeamUser } from '#lib/data/team-actions.js';
@@ -37,7 +38,7 @@
 
 	const session = getSession();
 	const users = usersQuery();
-	const machines = machinesQuery(session);
+	const machines = machinesQuery();
 
 	let editing = $state<string | null>(null);
 	let draft = $state<Draft>({ role: 'member', vcpus: 0, ramGb: 0, diskGb: 0, running: 0 });
@@ -134,19 +135,6 @@
 		}
 	}
 
-	async function copyText(text: string) {
-		try {
-			await navigator.clipboard.writeText(text);
-			toasts.success('Link copied');
-		} catch {
-			toasts.error(
-				'Couldn’t copy link',
-				'The browser blocked clipboard access.',
-				'Select and copy manually.'
-			);
-		}
-	}
-
 	function userMenu(u: User): MenuItem[] {
 		const self = u.id === session.me.id;
 		const items: MenuItem[] = [
@@ -202,7 +190,7 @@
 						<button
 							type="button"
 							class="btn btn-sm cmdbox-copy"
-							onclick={() => void copyText(fullUrl)}
+							onclick={() => void copyToClipboard(fullUrl, 'Link')}
 						>
 							<Icon name="clipboard" size={14} />Copy link
 						</button>

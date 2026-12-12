@@ -172,8 +172,8 @@
 			<div class="note warn" role="note">
 				<Icon name="warning" />
 				<span>
-					Resizing requires powering off {m.name}. Testlab will stop it, apply the new size, and
-					start it again — save any open work first.{diskGrew
+					Resizing requires powering off {m.name}. It will stop, apply the new size, and start again
+					— save any open work first.{diskGrew
 						? ' The guest partition expands automatically as it boots.'
 						: ''}
 				</span>

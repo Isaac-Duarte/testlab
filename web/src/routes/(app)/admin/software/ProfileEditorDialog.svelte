@@ -12,6 +12,7 @@
 	import type { SoftwarePackSummary } from '#lib/api/types/SoftwarePackSummary.js';
 	import type { UploadProgress } from '#lib/api/uploads.js';
 	import { attempt, refresh } from '#lib/data/actions.js';
+	import { copyToClipboard } from '#lib/data/clipboard.js';
 	import { packQuery } from '#lib/data/queries.svelte.js';
 	import { keys } from '#lib/data/query.js';
 	import { toasts } from '#lib/data/toasts.svelte.js';
@@ -99,17 +100,7 @@
 
 	async function copyRevealed(key: string) {
 		const val = revealed[key];
-		if (!val) return;
-		try {
-			await navigator.clipboard.writeText(val);
-			toasts.success(`${key} copied`);
-		} catch {
-			toasts.error(
-				'Couldn’t copy value',
-				'The browser blocked clipboard access.',
-				'Select and copy manually.'
-			);
-		}
+		if (val) await copyToClipboard(val, key);
 	}
 
 	function setOsOverride(

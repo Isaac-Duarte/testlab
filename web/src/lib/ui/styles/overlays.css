@@ -136,24 +136,6 @@
 	font-size: 13px;
 	line-height: 1.5;
 }
-.hint-btn {
-	width: 20px;
-	height: 20px;
-	border-radius: 9999px;
-	border: 1px solid var(--input);
-	background: transparent;
-	color: var(--muted-foreground);
-	font: 700 11px/1 var(--font-sans);
-	display: inline-grid;
-	place-items: center;
-	cursor: pointer;
-	padding: 0;
-	vertical-align: middle;
-}
-.hint-btn:hover {
-	color: var(--foreground);
-	border-color: var(--foreground);
-}
 .toasts {
 	position: fixed;
 	right: 24px;

@@ -1,5 +1,6 @@
 <script lang="ts">
 	// Full-window pages without the sidebar (the console). Always dark.
+	import '#lib/console/console-chrome.css';
 	import { onMount } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';

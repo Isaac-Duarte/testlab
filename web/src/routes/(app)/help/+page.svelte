@@ -156,7 +156,7 @@
 			{
 				q: 'How do software packs and runbooks work?',
 				a: 'Select software packs when creating a machine or later on its Software tab. Automatic packs take a before-<pack> safety snapshot first; guided packs provide persistent Markdown checklists. Standalone runbooks run diagnostic or maintenance scripts inside running machines.',
-				doc: 'agentInstall',
+				doc: 'packsInstall',
 				about: 'software packs'
 			},
 			{
@@ -302,9 +302,7 @@
 			</div>
 			<dl style="margin:0">
 				{#each buttons as b (b.label)}
-					<div
-						style="display:grid;grid-template-columns:170px minmax(0,1fr);gap:16px;align-items:start;padding:14px 20px;border-top:1px solid var(--border)"
-					>
+					<div class="btn-row">
 						<dt class="btn-label" style="justify-self:start;--lbl:{lbl[b.kind]}">{b.label}</dt>
 						<dd class="stack" style="gap:4px;margin:0">
 							<span class="sm">{b.what}</span>
@@ -341,10 +339,10 @@
 						{#each admins as a (a.id)}
 							<li style="display:flex;gap:10px;align-items:center">
 								<span class="avatar" aria-hidden="true">{initials(a.display_name)}</span>
-								<span class="stack" style="line-height:1.35">
-									<span style="font-weight:600;font-size:13.5px">{a.display_name}</span><span
-										class="xs muted"
-									>
+								<span class="stack min-0" style="line-height:1.35">
+									<span class="wrap-any" style="font-weight:600;font-size:13.5px">
+										{a.display_name}
+									</span><span class="xs muted wrap-any">
 										{a.login}
 									</span>
 								</span>
@@ -433,5 +431,19 @@
 	}
 	.faq p {
 		margin-top: 8px;
+	}
+	.btn-row {
+		display: grid;
+		grid-template-columns: 170px minmax(0, 1fr);
+		gap: 16px;
+		align-items: start;
+		padding: 14px 20px;
+		border-top: 1px solid var(--border);
+	}
+	@media (max-width: 560px) {
+		.btn-row {
+			grid-template-columns: minmax(0, 1fr);
+			gap: 8px;
+		}
 	}
 </style>

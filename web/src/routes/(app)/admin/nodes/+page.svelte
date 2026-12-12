@@ -8,6 +8,7 @@
 	import type { NodeInfo } from '#lib/api/types/NodeInfo.js';
 	import type { NodeJoinTokenInfo } from '#lib/api/types/NodeJoinTokenInfo.js';
 	import { attempt, refresh } from '#lib/data/actions.js';
+	import { clock } from '#lib/data/clock.svelte.js';
 	import {
 		getSession,
 		joinTokensQuery,
@@ -41,7 +42,7 @@
 	const session = getSession();
 	const nodes = nodesQuery(() => session.isAdmin);
 	const joinTokens = joinTokensQuery(() => session.isAdmin);
-	const machines = machinesQuery(session);
+	const machines = machinesQuery();
 
 	let addOpen = $state(false);
 	let editingNode = $state<NodeInfo | null>(null);
@@ -237,7 +238,7 @@
 		{:else if !nodes.data || nodes.data.length === 0}
 			<section class="card pad stack g-12" style="align-items:flex-start">
 				<p class="sm muted">No compute nodes enrolled yet. Add a node to run machines.</p>
-				<button type="button" class="btn btn-pri btn-sm" onclick={() => (addOpen = true)}>
+				<button type="button" class="btn btn-sec btn-sm" onclick={() => (addOpen = true)}>
 					<Icon name="plus" size={15} />Add node
 				</button>
 			</section>
@@ -279,7 +280,7 @@
 									<span>{vmCount} {vmCount === 1 ? 'machine' : 'machines'} assigned</span>
 									{#if n.last_seen_at}
 										<span title={utcTitle(n.last_seen_at)}>
-											· Last seen {ago(n.last_seen_at)}
+											· Last seen {ago(n.last_seen_at, clock.now.getTime())}
 										</span>
 									{/if}
 								</div>
@@ -369,14 +370,19 @@
 										</div>
 									{/if}
 									<span class="xs muted">
-										<button
-											type="button"
-											class="link-btn xs"
-											onclick={() => (expandedCache[n.id] = !expandedCache[n.id])}
-										>
-											{ncap.cached_images.length} cached
-											{ncap.cached_images.length === 1 ? 'image' : 'images'}
-										</button>
+										{#if ncap.cached_images.length > 0}
+											<button
+												type="button"
+												class="link-btn xs"
+												aria-expanded={!!expandedCache[n.id]}
+												onclick={() => (expandedCache[n.id] = !expandedCache[n.id])}
+											>
+												{ncap.cached_images.length} cached
+												{ncap.cached_images.length === 1 ? 'image' : 'images'}
+											</button>
+										{:else}
+											0 cached images
+										{/if}
 									</span>
 								</div>
 							</div>
@@ -446,7 +452,7 @@
 							<span role="columnheader"><span class="sr-only">Actions</span></span>
 						</div>
 						{#each joinTokens.data as tok (tok.id)}
-							{@const st = joinTokenState(tok)}
+							{@const st = joinTokenState(tok, clock.now.getTime())}
 							<div role="row" class="trow jt-cols">
 								<div role="cell" class="mono sm">{tok.token_prefix}…</div>
 								<div role="cell" class="row g-6 sm">

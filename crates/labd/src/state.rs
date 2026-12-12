@@ -64,6 +64,10 @@ pub struct Inner {
     pub consoles: ConsoleTickets,
     /// Active browser console sessions per machine (memory only).
     pub active_consoles: ActiveConsoles,
+    /// Per-machine `HITL` pause gates and out-of-band verifier Runbook input locks.
+    pub hitl: crate::services::hitl::HitlManager,
+    /// Active headless background `.guac` recorders and trajectory coordinator.
+    pub trajectory: crate::services::trajectory::TrajectoryManager,
     /// Storage locations (data, library, archive): availability and free space.
     pub storage: Arc<Storage>,
     /// Unified central artifact store (`R2ArtifactStore` primary or `LocalFsArtifactStore` fallback, §6.1).
@@ -213,6 +217,8 @@ impl AppState {
             tracker: TaskTracker::new(),
             consoles: ConsoleTickets::default(),
             active_consoles: ActiveConsoles::default(),
+            hitl: crate::services::hitl::HitlManager::default(),
+            trajectory: crate::services::trajectory::TrajectoryManager::default(),
             lifecycle: crate::lifecycle::Lifecycle::new(),
             net: crate::netcond::NetState::default(),
             ratelimit: Arc::new(RateLimiters::default()),

@@ -11,6 +11,7 @@ pub mod logs;
 pub mod runner;
 pub mod scrub;
 pub mod store;
+pub mod verify;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};

@@ -17,6 +17,7 @@ pub mod auth;
 pub mod console;
 pub mod events;
 pub mod guest;
+pub mod hitl;
 pub mod host;
 pub mod images;
 pub mod jobs;
@@ -33,6 +34,7 @@ pub mod snapshots;
 pub mod team;
 pub mod tokens;
 pub mod tour;
+pub mod trajectory;
 pub mod users;
 
 /// Default body size cap for `/api/*` requests (1 MiB).
@@ -749,6 +751,8 @@ pub(crate) fn protected_routes(state: AppState) -> Router<AppState> {
             "/machines/{id}/runbooks/bundles/{job_id}",
             get(runbooks::download_runbook_bundle),
         )
+        .merge(hitl::router())
+        .merge(trajectory::router())
         // Inside require_user: only signed-in, successful actions count as activity.
         .route_layer(from_fn_with_state(state, crate::lifecycle::track_activity))
         .layer(axum::middleware::from_fn(run_to_completion))

@@ -55,7 +55,7 @@ Open the one-time admin bootstrap URL printed in the startup logs (`https://<TES
 
 ### 3. Optional exposure modes
 
-- **Cloudflare Tunnel (`--profile cloudflared`):** Set `CF_TUNNEL_TOKEN` (and optional `LABD_CF_*` vars for Cloudflare Access) in `deploy/.env`, route `https://<TESTLAB_DOMAIN>` → `http://labd:7610`, and start with `docker compose -f deploy/compose.yaml --profile cloudflared up -d`.
+- **Cloudflare Tunnel (`--profile cloudflared`):** Set `CF_TUNNEL_TOKEN` (and optional `LABD_CF_*` vars for Cloudflare Access) in `deploy/.env`, route `https://<TESTLAB_DOMAIN>` → `http://labd:7610`, and start without `caddy` so ports 80/443 stay unbound: `docker compose -f deploy/compose.yaml --profile cloudflared up -d postgres labd guacd cloudflared`.
 - **Bring-your-own reverse proxy or Tailscale:** Start `docker compose -f deploy/compose.yaml up -d postgres labd guacd` and proxy to `127.0.0.1:7610` with WebSocket support and unbuffered SSE.
 
 ### 4. Join compute worker nodes
@@ -78,7 +78,7 @@ sudo deploy/install.sh \
   --database-url postgres://testlab:<password>@127.0.0.1:5432/testlab
 ```
 
-`deploy/install.sh` installs pure-controller `labd` and `labctl` into `/usr/local/bin/`, creates `/etc/labd/labd.toml` (`0640`) and `/etc/labd/key` (`0600`), configures hardened `labd.service` (no `libvirt` group, no `CAP_NET_ADMIN`, `After=postgresql.service`), and sets up loopback `guacd` and Caddy (or `--expose cloudflared`).
+`deploy/install.sh` installs pure-controller `labd` and `labctl` into `/usr/local/bin/`, creates `/etc/labd/labd.toml` (`0640`) and `/etc/labd/key` (`0600`), configures hardened `labd.service` (no `libvirt` group, no `CAP_NET_ADMIN`, `After=postgresql.service`), starts loopback `guacd` when Docker is present, copies a ready-to-use Caddy snippet to `/usr/local/share/testlab/labd.Caddyfile` (with setup instructions), and optionally configures `cloudflared` (`--expose cloudflared`).
 
 ## Upgrade
 
@@ -92,7 +92,7 @@ sudo deploy/install.sh \
   ```sh
   git pull && sudo deploy/install.sh
   ```
-- **Worker nodes:** `sudo lab-node upgrade --version <semver>` (running VMs continue uninterrupted).
+- **Worker nodes:** `sudo lab-node upgrade --version <semver>` followed by restarting the `lab-node` service (running VMs continue uninterrupted).
 
 PostgreSQL schema migrations apply automatically on `labd` startup. Upgrading restarts `labd`, interrupting in-flight jobs while leaving running VMs untouched on worker nodes.
 

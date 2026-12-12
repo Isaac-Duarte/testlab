@@ -1,21 +1,22 @@
 # Testlab Agent Guide
 
-Testlab is a self-hosted multi-node VM test portal: a pure-controller Rust daemon (`labd` + PostgreSQL 17 + `guacd` + Caddy) orchestrating outbound Linux KVM and macOS Tart workers (`lab-node`), with an embedded SvelteKit + Svelte 5 SPA (`web/build`) and Astro Starlight docs site (`docs-site/dist`). Detailed design: `docs/ARCHITECTURE.md`, `docs/DISTRIBUTED-DESIGN.md`, and `docs/adr/`.
+Testlab is a self-hosted multi-node VM test portal: a pure-controller Rust daemon (`labd` + PostgreSQL 17 + `guacd` + Caddy) orchestrating outbound Linux KVM and macOS Tart workers (`lab-node`), with an embedded SvelteKit + Svelte 5 SPA (`web/build`) and Astro Starlight docs site (`docs-site/dist`). Detailed design: `docs/ARCHITECTURE.md`, `docs/DISTRIBUTED-DESIGN.md`, and `docs/adr/` (`0001`–`0009`).
 
 ## Repo Map & Enforced Architecture Boundaries
 
-- **Rust workspace (`crates/*`, 9 crates):**
+- **Rust workspace (`crates/*`, 10 crates):**
   - `lab-core` — leaf contract crate (domain types, `Provider` trait, `utoipa::ToSchema`, `ts-rs` exports, doctor types); zero HTTP/DB/hypervisor deps.
   - `lab-node` — Protocol v2 WSS transport, `RemoteProvider`, lazy zero-SSRF `TcpBridge`, `SafeDnsResolver`, worker `NodeClient` (kept separate from `lab-node-bin`).
   - `lab-node-bin` — platform-conditional `lab-node` binary (`lab-libvirt` on Linux, `lab-tart` on macOS only).
   - `lab-libvirt` / `lab-tart` — hypervisor providers; never linked into `labd`.
+  - `lab-rfb` — pure-Rust RFB/VNC client, input injector, and visual-settle framebuffer differ (ADR-0009) used by `lab-libvirt` and `lab-tart`; never linked into `labd`.
   - `lab-guac` — Guacamole protocol relay & `.guac` session recorder.
-  - `lab-mcp` — transport-agnostic MCP JSON-RPC 2.0 server shared by `labd` (`/mcp`) and `labctl mcp`.
+  - `lab-mcp` — transport-agnostic MCP JSON-RPC 2.0 server (58 tools) shared by `labd` (`/mcp`) and `labctl mcp`.
   - `labd` — pure controller daemon (Axum, PostgreSQL 17 via `sqlx 0.9`, `object_store` R2 + `LocalFS`, embedded SPA/docs via `rust-embed`; `--features e2e` builds `labd-e2e`).
   - `labctl` — HTTP CLI + local stdio MCP (HTTP + presigned HTTPS only).
-- **Other top-level directories:** `web/` (SvelteKit SPA), `docs-site/` (Astro Starlight docs), `design/` (design tokens & rules), `docs/` (architecture, ADRs, `voice.md`, diagrams), `deploy/` (Docker Compose, Caddy, systemd, install scripts).
-- **Compile-time dependency bans enforced in `ci.sh` (`cargo tree -e normal`):**
-  - `labd` MUST NOT depend on `lab-libvirt`, `virt`, `lab-tart`, or `reqwest v0.12.*`.
+- **Other top-level directories:** `web/` (SvelteKit SPA), `docs-site/` (Astro Starlight docs), `design/` (design tokens & rules), `docs/` (architecture, ADRs `0001`–`0009`, `voice.md`, diagrams), `deploy/` (Docker Compose, Caddy, systemd, install scripts).
+- **Compile-time dependency bans enforced in `ci.sh` & GHA (`cargo tree -e normal`):**
+  - `labd` MUST NOT depend on `lab-libvirt`, `virt`, `lab-tart`, `lab-rfb`, or `reqwest v0.12.*`.
   - `lab-node-bin` MUST NOT depend on `labctl` or `object_store`.
   - `labctl` MUST NOT depend on `object_store`.
   - `lab-node` MUST NOT depend on `lab-libvirt`, `virt`, or `object_store`.
@@ -32,14 +33,14 @@ Testlab is a self-hosted multi-node VM test portal: a pure-controller Rust daemo
 
 - **Toolchain & strict lints:** Rust `1.100.0` (`rust-toolchain.toml`, `edition = "2024"`, `style_edition = "2024"`), `CARGO_BUILD_WARNINGS=deny`. Workspace enables `clippy::pedantic` plus `dbg_macro`, `exit`, `get_unwrap`, `print_stdout`, `print_stderr`, `redundant_clone`, `todo`, `undocumented_unsafe_blocks`, `use_self`, `unsafe_code`, and `unreachable_pub` (all denied via `-D warnings`).
 - **Disallowed methods & rustdoc (`clippy.toml`):** `std::thread::sleep`, `std::env::set_var`, and `std::env::remove_var` are banned unless explicitly justified with `#[expect(clippy::disallowed_methods, reason = "...")]`. Keep new domain acronyms in `clippy.toml` `doc-valid-idents` because CI runs `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --document-private-items --workspace`.
-- **Supply chain (`deny.toml`):** `cargo deny check bans sources` forbids yanked crates, wildcard versions, and non-crates.io registries.
+- **Supply chain (`deny.toml`):** `cargo deny check bans sources` checks `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, and `aarch64-apple-darwin`, forbidding yanked crates, wildcard versions, and non-crates.io registries.
 - **PostgreSQL 17 test DB:** `labd` uses PostgreSQL 17 (`crates/labd/migrations/`, never SQLite). Start the ephemeral tmpfs DB with `just test-db` (port `54329` + `/tmp/testlab-pg-sock`), stop with `just test-db-stop`. `labd` tests default to the sandbox-friendly Unix socket `postgres://testlab:testlab@localhost/testlab?host=/tmp/testlab-pg-sock` (override with `TEST_DATABASE_URL` / `DATABASE_URL`) and clone/drop isolated DBs per test.
 - **Hard security & product invariants:**
   - **Pure controller (ADR-0007):** zero hypervisor code or local VM tools in `labd`; single-active leader guarded by PostgreSQL session advisory lock (`PgAdvisoryLock`).
   - **Vendor neutrality (ADR-0008):** zero vendor-specific agent logic in core Rust; everything uses generic Software Packs and Runbooks.
-  - **Instance ownership (ADR-0003):** every domain carries `<testlab:machine instance='<labd_instance_id>'/>`; `lab-libvirt` refuses an empty `instance_id` and never adopts or mutates foreign/pre-existing VMs.
+  - **Instance ownership (ADR-0003):** every domain carries `<testlab:machine instance='<labd_instance_id>'/>` (or Tart metadata); `lab-libvirt` and `lab-tart` refuse an empty `instance_id` and never adopt or mutate foreign/unmanaged VMs.
   - **Token isolation (ADR-0006/0007):** Bearer `lab_...` tokens never fall back to cookies/CF Access; `/mcp` rejects browser cookies; tokens receive `403` on human-only admin, auth, upload, console, and secret-reveal routes.
-  - **Zero-SSRF & secret scrubbing:** `labd` never sends raw `(host, port)` to workers (`lab-node` resolves local graphics ports after verifying `DomainClass::Ours`); `lab-node` keeps `control_client` (Bearer, `redirect::Policy::none()`) separate from `object_client` (no auth headers, `SafeDnsResolver`, pinned origin); `GuestScriptRunner` stages `0600` files (never CLI args) and scrubs secret/scrub values (len ≥ 3) in both UTF-8 and UTF-16LE.
+  - **Zero-SSRF & secret scrubbing:** `labd` never sends raw `(host, port)` to workers (`lab-node` resolves local graphics ports after verifying `DomainClass::Ours` and unwrapping IPv4-mapped IPv6 addresses); `lab-node` keeps `control_client` (Bearer, `redirect::Policy::none()`) separate from `object_client` (no auth headers, `SafeDnsResolver`, pinned origin); `GuestScriptRunner` stages `0600` files (never CLI args) and scrubs secret/scrub values (len ≥ 3) in both UTF-8 and UTF-16LE.
 
 ## Frontend (`web/`) & Mandatory Playwright Visual Verification
 
@@ -68,6 +69,26 @@ Testlab is a self-hosted multi-node VM test portal: a pure-controller Rust daemo
   - Use the dark monochrome palette (`#0b0b0c` / `#131316` surfaces, bundled sans/mono font stacks, `role="img"` + `aria-label`).
   - After any SVG edit, render in headless Chromium (Playwright) and inspect the PNG to verify zero clipped or overlapping labels/arrows.
 
+## Perfection Standards (Enforceable Repo Rules)
+
+### Rust Standards
+- **Defense-in-depth auth & audit:** Every human-only handler calls `user.require_human_session()?` directly (never rely solely on router middleware); secret-bearing handlers use `parse_body_no_echo`; user-initiated audit entries always attach `user.audit_detail(...)`.
+- **HTTP client & redirect safety:** Every authenticated/control `reqwest::Client` MUST set explicit `connect_timeout`, `timeout`, and `redirect::Policy::none()`. Every external/object client MUST use `SafeDnsResolver`, explicit response size caps, and `bytes::Bytes` for retryable chunk bodies.
+- **Secret redaction & `Debug` hygiene:** Redact secret fields in custom `Debug` impls (`ConsoleEndpoint`, token/auth DTOs); sort secret needles longest-first before redacting; never log raw domain XML containing VNC `passwd='...'`.
+- **Async, subprocess & file atomicity:** Offload blocking `std::fs`, `qemu-img`, and image decode/encode off Tokio worker threads (`tokio::fs` / `spawn_blocking`). Every `tokio::process::Command` sets `.kill_on_drop(true)` and drains stdout/stderr concurrently with byte caps. Every WS/SSE/teardown sink write has an explicit timeout + shutdown cancellation. Stage temp files as unique siblings created `0o600`/`0o700` + `sync_all()` + drop-unlink guard + atomic rename; keep multi-step DB invariants transactional and never hold `scheduler_lock` across remote RPCs.
+- **Schema & DTO parity (`lab-core`):** Every `Option<T>` response field with `#[ts(optional)]` MUST pair `#[serde(skip_serializing_if = "Option::is_none")]`; prefer `#[expect(..., reason = "...")]` over `#[allow(...)]`.
+
+### Frontend & Design Standards
+- **Single-source queries, DTOs & fetch:** Every `createQuery`/`createQueries` lives in `web/src/lib/data/queries.svelte.ts` using keys from `web/src/lib/data/query.ts`, passes `{ signal }`, and uses `QueryClientProvider` context (never hardcode `queryClient` or put volatile timestamps in `queryKey`). All API DTOs come from `ts-rs` (`web/src/lib/api/types/*`); all `fetch` calls route through `web/src/lib/api/client.ts`; retry callbacks passed to `attempt()` snapshot arguments instead of closing over mutable `$state`.
+- **Svelte 5 runes & lifecycle:** Use `$state.raw` for class instances and DOM/third-party handles (`ConsoleSession`, `SessionRecording`). Wrap read-only seed inputs in `untrack()` inside form-init `$effect`s so SSE refetches never clobber user input. Scope timers/global listeners to active UI state and clean up on return; use `clock.now` from `#lib/data/clock.svelte.ts` for rendered relative times.
+- **Accessibility & responsive layout:** Every scrollable container (`.scroll`, scrollable `.cmd`, scrollable `<pre>`) MUST have `tabindex="0"` and an accessible name (`role="region" aria-label=...` or `aria-labelledby`). Never use `display: none` on `<input type="file">` (use `.sr-only` inside `<label class="btn">`). Every modal/alertdialog uses `<Dialog>` or `dialogFocus` with `tabindex="-1"`, `aria-labelledby`, and `aria-describedby`. Every `role="table"` includes `role="columnheader"`. Cap mobile CSS grids with `minmax(min(<px>, 100%), 1fr)`, put `min-width: 0` + `.wrap-any` on user-string containers, and use `100dvh` (with `100vh` fallback) for full-viewport layouts.
+- **Design primitives & E2E parity:** Strictly one `btn-pri` per view; always render status pills via `<StatusBadge>`. Any route rename or wizard/heading copy change MUST update `web/e2e/screens.ts`, fixtures, and affected specs in the same PR; every top-level route MUST be registered in `web/e2e/screens.ts` so `a11y.spec.ts` gates it across dark/light and desktop/phone.
+
+### Ops, Docs & Test Standards
+- **Single-source CI & parity gates:** `.github/workflows/ci.yml`, `ci.sh`, and `just ci-all` enforce the same gates: PostgreSQL 17 service (`TEST_DATABASE_URL`), `cargo deny check bans sources` (multi-target), `check_dep_absent`, E2E fake-mode binary isolation, `shellcheck` across all tracked shell scripts including `deploy/install-node.sh` (failing loudly when `CI=1`/`true`), `design/tokens.css` ↔ `web/src/app.css` header parity, `docs/diagrams/` ↔ `docs-site/public/images/` byte parity, and `docs-site` link + asset (`href`/`src`) checks.
+- **Deploy & CLI contract:** Every healthcheck MUST hit `/api/health` (never SPA-fallback paths like `/healthz`). Every env var in `deploy/compose*.yaml` / `deploy/.env.example` MUST be wired in `labd` config. Never document `labctl` commands that hit Bearer-blocked (`403`) human-only routes. Keep `deploy/Dockerfile` Rust version aligned with `rust-toolchain.toml`, and embed worker runtime helpers (`testlab-docker-user`) inside `lab-node` so remote worker installs stay self-contained.
+- **Deterministic tests:** Zero wall-clock or fixed-sleep synchronization (use `Notify`/channels/clock injection); every PostgreSQL test uses `TestDb::create()`; mock servers abort on `Drop`; tests that spawn CLI commands or check stdin must not hang under interactive TTYs.
+
 ## Verification Gates & Git Hygiene
 
 | Scope | Command |
@@ -75,9 +96,9 @@ Testlab is a self-hosted multi-node VM test portal: a pure-controller Rust daemo
 | Rust format + clippy (default & `e2e`) + rustdoc | `just fmt-check && just clippy && just doc` |
 | Rust tests (start Postgres first) | `just test-db && just test && just test-doc` |
 | Web frontend CI | `just web-ci` (`cd web && npm run format:check && npm run lint && npm run check && npm test && npm run build`) |
-| Docs site CI (includes link checker) | `just docs-ci` |
-| Shell scripts (`bash -n` + `shellcheck`) | `just shellcheck` (also check `deploy/install-node.sh` if modified) |
-| Full local CI (without / with Playwright E2E) | `./ci.sh --no-e2e` / `./ci.sh` |
+| Docs site CI (includes `href`/`src` link checker) | `just docs-ci` |
+| Shell scripts (`bash -n` + `shellcheck`) | `just shellcheck` (covers `ci.sh`, `deploy/install.sh`, `deploy/install-node.sh`, `deploy/uninstall.sh`, `deploy/libexec/testlab-docker-user`) |
+| Full local CI (without / with Playwright E2E) | `./ci.sh --no-e2e` (`just ci-all`) / `./ci.sh` |
 
 - Keep diffs minimal and focused on the task; avoid adding dependencies unless strictly necessary.
 - **Never commit or push** unless explicitly asked by the user.

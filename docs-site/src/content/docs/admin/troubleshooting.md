@@ -20,7 +20,7 @@ Start with `labctl doctor` on the controller, `lab-node doctor` on compute worke
 
 | Symptom | Fix |
 | --- | --- |
-| Worker node shows **Offline** | On the worker host run `lab-node status` and `journalctl -u lab-node -n 50` (Linux) or `tail -f ~/.local/share/lab-node/logs/stderr.log` (macOS). Confirm outbound WSS to `https://<domain>/api/node/ws` succeeds. |
+| Worker node shows **Offline** | On the worker host run `lab-node status` and `journalctl -u lab-node -n 50` (Linux) or `tail -f ~/Library/Logs/lab-node.stderr.log` (macOS). Confirm outbound WSS to `https://<domain>/api/node/ws` succeeds. |
 | Linux KVM VMs get an IP but no internet on a Docker host | On the KVM worker host, run `sudo lab-node doctor` and `sudo lab-node service install --with-docker-user` so `testlab-docker-user.service` allows `virbr+` in `DOCKER-USER`. |
 | Slow network option unavailable on a KVM node | Confirm `lab-node.service` has `AmbientCapabilities=CAP_NET_ADMIN` and restart `lab-node`. |
 | `409 Conflict` moving a machine into an isolated group | Isolated groups are node-pinned (`ebtables` on one host's bridge). Create the machine on that group's node or pick a new group name. |

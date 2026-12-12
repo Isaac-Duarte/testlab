@@ -10,10 +10,10 @@
 #   docker compose -f deploy/guacd/compose.yaml up -d
 #
 # Security:
-# - Uses a bridged network (zero host networking) and publishes port 4822 ONLY on host
-#   loopback (`127.0.0.1:4822:4822`) so unauthenticated guacd is never exposed on the LAN.
-# - `extra_hosts` provides `host.docker.internal` so guacd can dial bare-metal `labd`'s
-#   ephemeral `TcpBridge` tunnels when configured.
+# - Uses `network_mode: host` with `-b 127.0.0.1` so `guacd` shares the host loopback
+#   interface with bare-metal `labd` (allowing `guacd` to dial `labd`'s ephemeral
+#   `TcpBridge` ports on `127.0.0.1:<port>`) while binding port 4822 strictly on
+#   `127.0.0.1` with zero LAN exposure.
 
 name: testlab-guacd
 
@@ -21,11 +21,8 @@ services:
   guacd:
     image: guacamole/guacd:1.6.0
     container_name: testlab-guacd
-    ports:
-      - "127.0.0.1:4822:4822"
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-    command: ["-b", "0.0.0.0", "-l", "4822"]
+    network_mode: host
+    command: ["-b", "127.0.0.1", "-l", "4822"]
     environment:
       LOG_LEVEL: info
     restart: unless-stopped

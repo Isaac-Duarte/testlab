@@ -60,9 +60,9 @@ Open `https://<TESTLAB_DOMAIN>` and complete first-boot admin setup.
 
 ### 3. Optional exposure modes
 
-- **Cloudflare Tunnel (`--profile cloudflared`):** For CGNAT or networks without inbound port 443, set `CF_TUNNEL_TOKEN` (and optional `LABD_CF_*` variables if using Cloudflare Access) in `deploy/.env`, configure your remote Cloudflare Tunnel ingress to route `https://<TESTLAB_DOMAIN>` → `http://labd:7610`, and start:
+- **Cloudflare Tunnel (`--profile cloudflared`):** For CGNAT or networks without inbound port 443, set `CF_TUNNEL_TOKEN` (and optional `LABD_CF_*` variables if using Cloudflare Access) in `deploy/.env`, configure your remote Cloudflare Tunnel ingress to route `https://<TESTLAB_DOMAIN>` → `http://labd:7610`, and start without `caddy` so ports 80/443 stay unbound:
   ```sh
-  docker compose -f deploy/compose.yaml --profile cloudflared up -d
+  docker compose -f deploy/compose.yaml --profile cloudflared up -d postgres labd guacd cloudflared
   ```
   If Cloudflare Access is enabled on your domain, add a Cloudflare Access **Bypass** policy for `/api/node/*` (every `/api/node/*` route enforces 256-bit constant-time bearer tokens, rejects `Origin`, and rate-limits by IP), or pass `--cf-client-id` + `--cf-client-secret-file` to `lab-node join`.
 - **Bring-your-own reverse proxy or Tailscale:** Start `postgres`, `labd`, and `guacd` without `caddy` (`docker compose -f deploy/compose.yaml up -d postgres labd guacd`) and proxy to `127.0.0.1:7610` with WebSocket support and SSE buffering disabled.
@@ -139,11 +139,7 @@ sudo deploy/install-node.sh --version 0.1.0 --server-url https://testlab.example
 
 ### 2. Mint a one-time join token (no `labd` restart required)
 
-From the Web UI (**Nodes → Add Node**) or via `labctl`:
-
-```sh
-labctl node token create --name kvm-1 --ttl 15m
-```
+Open the Web UI (**Admin → Nodes → Add Node**) and mint a short-lived one-time join token (`labjoin_...`). Node join-token creation is a human-only admin action (Bearer API tokens receive `403`).
 
 ### 3. Join the node
 
@@ -167,7 +163,7 @@ printf '%s\n' 'labjoin_...' | lab-node join https://testlab.example.com --token-
 ```sh
 lab-node status                            # config, service state, controller connectivity
 lab-node doctor                            # host KVM or Tart readiness checks
-sudo lab-node upgrade --version <semver>   # minisign-verified atomic self-upgrade
+sudo lab-node upgrade --version <semver>   # minisign-verified atomic self-upgrade (then restart service)
 sudo lab-node leave                        # deregister and remove OS service (keeps VMs)
 ```
 

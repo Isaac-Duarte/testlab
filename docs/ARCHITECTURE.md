@@ -2,7 +2,7 @@
 
 Testlab is a self-hosted, vendor-neutral portal for creating, snapshotting, and managing Windows, Linux, and macOS test VMs across a **distributed multi-node compute fleet**. A pure-controller Rust daemon (`labd`) backed by **PostgreSQL 17** orchestrates outbound **Linux KVM** and **Apple Silicon macOS Tart** worker daemons (`lab-node`), serves an embedded SvelteKit 5 web portal and Astro Starlight documentation site, proxies browser consoles through a loopback-isolated `guacd` container, and exposes a native Streamable HTTP `/mcp` server.
 
-> Detailed design specification and ADRs: [DISTRIBUTED-DESIGN.md](DISTRIBUTED-DESIGN.md), [ADR-0007](adr/0007-distributed-nodes-and-postgres.md), and [ADR-0008](adr/0008-generic-software-packs.md).
+> Detailed design specification and ADRs (`0001`–`0009`): [DISTRIBUTED-DESIGN.md](DISTRIBUTED-DESIGN.md), [ADR-0007](adr/0007-distributed-nodes-and-postgres.md), [ADR-0008](adr/0008-generic-software-packs.md), and [ADR-0009](adr/0009-computer-use-control-plane.md).
 
 ![Testlab Distributed Topology](diagrams/distributed-topology.svg)
 
@@ -23,16 +23,16 @@ Testlab splits cleanly into two runtime tiers:
 
 ## Workspace Crate Map
 
-The Rust workspace contains nine crates under `crates/`, enforcing strict compile-time dependency boundaries verified in CI (`cargo tree -e normal`):
+The Rust workspace contains ten crates under `crates/`, enforcing strict compile-time dependency boundaries verified in CI (`cargo tree -e normal`):
 
 ```text
                        lab-core (domain types, Provider trait, API/TS schemas, doctor types)
-                     ╱      │         │            │             ╲
-                    ╱       │         │            │              ╲
-             lab-guac   lab-mcp   lab-node    lab-libvirt      lab-tart
-               │         │        ╱   │   ╲        │               │
-               └────┬────┴───────┘    │    └───┬───┘               │
-                    ▼                 │        ▼                   ▼
+                     ╱      │         │            │          │       ╲
+                    ╱       │         │            │       lab-rfb     ╲
+             lab-guac   lab-mcp   lab-node         │      ╱       ╲     ╲
+               │         │        ╱   │   ╲   lab-libvirt          lab-tart
+               └────┬────┴───────┘    │    └───┬───┘                  │
+                    ▼                 │        ▼                      ▼
               labd (pure controller)  │   lab-node-bin (binary `lab-node`:
               labctl (CLI + stdio MCP)│     linux-* -> lab-libvirt,
                                       │     darwin-arm64 -> lab-tart)
@@ -45,10 +45,11 @@ The Rust workspace contains nine crates under `crates/`, enforcing strict compil
 | `lab-node-bin` | Thin platform-conditional `lab-node` binary (`join`, `run`, `doctor`, `status`, `service`, `leave`, `upgrade`) with `minisign-verify` signed self-upgrade | Never depends on `labctl` or `object_store`; compiles `lab-libvirt` on Linux and `lab-tart` on macOS only |
 | `lab-libvirt` | Local Linux KVM/libvirt `Provider`: qcow2 overlays & independent CoW forks, Secure Boot OVMF + `swtpm`, internal snapshots, `managedSave`, QGA, `nwfilter`/`tc`, ADR-0003 ownership guard, Linux metrics probe | Never linked into `labd` |
 | `lab-tart` | Local Apple Silicon Tart `Provider`: APFS `clonefile` snapshots/clones, `tart suspend`, `tart-guest-agent`, macOS metrics probe (`rustix::fs::statvfs`) | Never linked into `labd` |
+| `lab-rfb` | Pure-Rust RFB/VNC client, keyboard/mouse input injector, and visual-settle framebuffer differ (ADR-0009) used by `lab-libvirt` and `lab-tart` | Never linked into `labd`; zero hypervisor deps |
 | `lab-guac` | Guacamole protocol client, WebSocket relay, live read-only joins, and bounded `.guac` session recorder (`GuacRecorder`) | Depends only on `lab-core` |
-| `lab-mcp` | Transport-agnostic MCP JSON-RPC 2.0 server with **50 tools** over `ApiTransport`, enforcing token scopes, optional `machine_prefix`, progress streaming, and sync wait caps | Shared identically by `labd` (`POST /mcp`) and `labctl mcp` |
-| `labd` | Pure controller daemon: Axum API/SSE/WS/MCP, PostgreSQL 17 (`sqlx 0.9`), `NodeRegistry`, atomic scheduler, `JobManager`, unified `ArtifactStore` (`object_store` R2 primary + `LocalFS` fallback), `GuestScriptRunner`, local/TOTP/OIDC/CF auth, embedded SPA & docs. Builds `labd-e2e` behind `--features e2e` | Zero `lab-libvirt`, `virt`, `lab-tart`, or `reqwest 0.12` deps; E2E fakes excluded from production binaries |
-| `labctl` | HTTP CLI client (`login`, `nodes`, `machines`, `pack`, `runbook`, 64 MiB resumable ISO/pack uploads, controller `doctor`, local stdio `mcp`) | Zero `object_store` dep; talks to `labd` over HTTP + presigned HTTPS only |
+| `lab-mcp` | Transport-agnostic MCP JSON-RPC 2.0 server with **58 tools** over `ApiTransport`, enforcing token scopes, optional `machine_prefix`, progress streaming, and sync wait caps | Shared identically by `labd` (`POST /mcp`) and `labctl mcp` |
+| `labd` | Pure controller daemon: Axum API/SSE/WS/MCP, PostgreSQL 17 (`sqlx 0.9`), `NodeRegistry`, atomic scheduler, `JobManager`, unified `ArtifactStore` (`object_store` R2 primary + `LocalFS` fallback), `GuestScriptRunner`, local/TOTP/OIDC/CF auth, embedded SPA & docs. Builds `labd-e2e` behind `--features e2e` | Zero `lab-libvirt`, `virt`, `lab-tart`, `lab-rfb`, or `reqwest 0.12` deps; E2E fakes excluded from production binaries |
+| `labctl` | HTTP CLI client (`login`, `nodes`, `machines`, `software`, `runbook`, guest automation, controller `doctor`, local stdio `mcp`) | Zero `object_store` dep; talks to `labd` over HTTP + presigned HTTPS only |
 
 ## Authentication, Authorization & HTTP Hardening
 
@@ -103,6 +104,6 @@ The Rust workspace contains nine crates under `crates/`, enforcing strict compil
 `labd` serves four surfaces on one listener:
 
 - `/api/*` — JSON REST API, SSE `/api/events`, authenticated `/api/openapi.json`, WebSocket `/api/console/ws`, node `/api/node/*`.
-- `/mcp` — Streamable HTTP MCP (50 tools, Bearer tokens only, SSE `notifications/progress` + 15s keepalives).
+- `/mcp` — Streamable HTTP MCP (58 tools, Bearer tokens only, SSE `notifications/progress` + 15s keepalives).
 - `/docs/` — Embedded Astro Starlight static site (`docs-site/dist`, bundled `@fontsource-variable/*` fonts, offline Pagefind search).
 - `/*` — Embedded Svelte 5 + SvelteKit 3 static SPA (`web/build`, TanStack Query v6, `bits-ui`, zero external CDNs).

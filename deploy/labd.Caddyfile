@@ -13,30 +13,20 @@
 #   `/api/console/ws` (browser VNC/RDP/SSH consoles).
 # - Disables response buffering (`flush_interval -1`) for `/api/events` and `/mcp` SSE streams.
 #
-# Optional: uncomment to supply an email address for Let's Encrypt expiry notifications.
+# Optional: to register an email address for Let's Encrypt expiry notifications, set
+# `ACME_EMAIL` in `deploy/.env` (or Caddy's environment) and uncomment the block below.
+# Caddy's `email` directive rejects empty values, so this block stays commented by default.
 # {
 # 	email {$ACME_EMAIL}
 # }
 
 {$TESTLAB_DOMAIN:testlab.example.com} {
-	# WebSocket endpoints: outbound worker node tunnel and interactive browser consoles.
-	# Caddy v2 preserves Upgrade/Connection headers automatically.
-	@ws {
-		path /api/node/ws /api/console/ws
+	# WebSocket (`/api/node/ws`, `/api/console/ws`) and SSE (`/api/events`, `/mcp`)
+	# endpoints need unbuffered flushing; Caddy v2 preserves WebSocket upgrades automatically.
+	@streaming {
+		path /api/node/ws /api/console/ws /api/events /mcp
 	}
-	handle @ws {
-		reverse_proxy {$TESTLAB_UPSTREAM:127.0.0.1:7610} {
-			flush_interval -1
-			header_up -CF-Connecting-IP
-		}
-	}
-
-	# Server-Sent Events: live UI updates and Streamable HTTP MCP progress frames.
-	# `flush_interval -1` disables response buffering so frames flush immediately.
-	@sse {
-		path /api/events /mcp
-	}
-	handle @sse {
+	handle @streaming {
 		reverse_proxy {$TESTLAB_UPSTREAM:127.0.0.1:7610} {
 			flush_interval -1
 			header_up -CF-Connecting-IP
@@ -46,7 +36,6 @@
 	# Embedded SPA, Starlight docs (`/docs/*`), REST API, and artifact endpoints.
 	handle {
 		reverse_proxy {$TESTLAB_UPSTREAM:127.0.0.1:7610} {
-			flush_interval -1
 			header_up -CF-Connecting-IP
 		}
 	}

@@ -221,7 +221,9 @@ write_file() { # path mode
     done <<<"$content"
   else
     dir="$(dirname "$path")"
-    install -d -m 755 "$dir"
+    if [[ ! -d "$dir" ]]; then
+      install -d -m 755 "$dir"
+    fi
     tmp="$(mktemp "$dir/.tmp.XXXXXX")"
     TMP_FILES+=("$tmp")
     printf '%s\n' "$content" >"$tmp"
@@ -238,7 +240,9 @@ write_secret_file() { # path mode description
     return 0
   fi
   dir="$(dirname "$path")"
-  install -d -m 750 "$dir"
+  if [[ ! -d "$dir" ]]; then
+    install -d -m 750 "$dir"
+  fi
   tmp="$(umask 077 && mktemp "$dir/.tmp.XXXXXX")"
   TMP_FILES+=("$tmp")
   (umask 077 && printf '%s\n' "$content" >"$tmp")
@@ -774,7 +778,9 @@ else
   info "creating $KEY_FILE (32 random bytes, hex)"
   if ((!DRY_RUN)); then
     key_dir="$(dirname "${DESTDIR}$KEY_FILE")"
-    install -d -m 750 "$key_dir"
+    if [[ ! -d "$key_dir" ]]; then
+      install -d -m 750 "$key_dir"
+    fi
     key_tmp="$(umask 077 && mktemp "$key_dir/.key.XXXXXX")"
     TMP_FILES+=("$key_tmp")
     (umask 077 && od -An -tx1 -N32 /dev/urandom | tr -d ' \n' >"$key_tmp" && printf '\n' >>"$key_tmp")
@@ -916,7 +922,7 @@ else
   healthy=0
   body=""
   for ((i = 0; i < 30; i++)); do
-    if body="$(curl -fsS --max-time 2 "http://127.0.0.1:$PORT/healthz" 2>/dev/null || curl -fsS --max-time 2 "http://127.0.0.1:$PORT/api/health" 2>/dev/null)"; then
+    if body="$(curl -fsS --max-time 2 "http://127.0.0.1:$PORT/api/health" 2>/dev/null)"; then
       healthy=1
       break
     fi

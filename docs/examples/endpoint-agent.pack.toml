@@ -1,9 +1,8 @@
 # Reference Software Pack: Acme Endpoint Agent (Windows, Linux, macOS)
 #
 # Vendor-neutral reference manifest exercising every ADR-0008 software-pack
-# capability with zero vendor-specific Rust code. Import via Admin -> Software
-# -> Import TOML, `labctl pack import docs/examples/endpoint-agent.pack.toml`,
-# or by placing this file in `packs_dir` (GitOps).
+# capability with zero vendor-specific Rust code. Import via the Web UI
+# (Admin -> Software -> Import TOML) or by placing this file in `packs_dir` (GitOps).
 #
 # Secrets are NEVER stored in this file; bind `tenant`, `reg_code`, and optional
 # parameters in a Pack Profile (Admin -> Software -> Profiles).

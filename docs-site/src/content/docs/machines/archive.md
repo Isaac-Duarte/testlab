@@ -7,7 +7,7 @@ Archiving packages a KVM machine's compressed disks, UEFI NVRAM, XML definition,
 
 ## Archive
 
-On the machine page, choose **Archive…** (or run `labctl archive win11-test --wait`). Owner or admin.
+On the machine page in the Web UI, choose **Archive…** (owner or admin; requires a human session — Bearer API tokens receive `403`).
 
 1. The machine shuts down cleanly (use **Force stop** first if it will not shut down).
 2. The owning `lab-node` compresses disks (`qemu-img convert -c`), bundles NVRAM, XML, and `swtpm/` into an uncompressed `.tar`, computes SHA-256, and uploads it via resumable 64 MiB parts to central storage.
@@ -19,7 +19,7 @@ Imported machines cannot be archived. On `LocalFS` deployments with a removable 
 
 ## Restore (same node or cross-node)
 
-Open the archived machine and press **Restore…**, or run `labctl restore win11-test [--node <node-id>] [--start] --wait`. Owner or admin.
+Open the archived machine in the Web UI and press **Restore…** (owner or admin; requires a human session).
 
 - **Cross-node restore:** pick any online, non-draining KVM node. The target node pulls the archive, verifies SHA-256, re-links against its local cached golden image if present, automatically rewrites UEFI OVMF firmware paths for the target host's distro, and restores `swtpm` state best-effort.
 - **Start it afterwards** starts the machine once restored (requires free RAM on the target node and a running-machine slot in the owner's quota).

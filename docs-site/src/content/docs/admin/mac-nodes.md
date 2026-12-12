@@ -19,7 +19,7 @@ Apple Silicon Macs (Mac Studio, Mac mini, or MacBook Pro running macOS 15+) join
 ## Join the Mac node
 
 1. Install the signed `lab-node` binary (`deploy/install-node.sh --version 0.1.0` or `cargo build --release -p lab-node-bin`).
-2. Mint a join token from **Admin → Nodes → Add Node** or `labctl node token create --name mac-studio-1 --provider tart --ttl 15m`.
+2. Mint a one-time join token from **Admin → Nodes → Add Node** in the Web UI (optionally pinning provider `tart`; requires a human Admin session).
 3. Join **without `sudo`** so the LaunchAgent runs in your user GUI session:
    ```sh
    printf '%s\n' 'labjoin_...' | lab-node join https://testlab.example.com --token-stdin
@@ -32,8 +32,9 @@ Apple Silicon Macs (Mac Studio, Mac mini, or MacBook Pro running macOS 15+) join
 ```sh
 lab-node status
 lab-node doctor
-tail -f ~/.local/share/lab-node/logs/stderr.log
+tail -f ~/Library/Logs/lab-node.stderr.log
 lab-node upgrade --version <semver>
+launchctl kickstart -k "gui/$(id -u)/io.testlab.node"
 launchctl print "gui/$(id -u)/io.testlab.node"
 ```
 

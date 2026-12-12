@@ -1,5 +1,6 @@
-// After `astro build`: every link to /docs/… in the built pages must point at a page that
-// exists, and every #anchor at an id on it. Run by `npm run build`.
+// After `astro build`: every link (`href`) and asset (`src`) pointing to /docs/… in the built
+// pages must resolve to a file or page that exists, and every #anchor to an id on it.
+// Run by `npm run build`.
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -26,7 +27,7 @@ function idsOf(file) {
 const bad = [];
 for (const page of pages) {
 	const html = readFileSync(page, 'utf8');
-	for (const [, href] of html.matchAll(/href="(\/docs\/[^"]*)"/g)) {
+	for (const [, href] of html.matchAll(/(?:href|src)="(\/docs\/[^"]*)"/g)) {
 		const [path, hash] = href.split('#');
 		const rel = path.replace(/^\/docs\//, '');
 		if (/\.[a-z0-9]+$/i.test(rel)) {

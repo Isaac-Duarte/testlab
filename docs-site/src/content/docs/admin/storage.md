@@ -89,13 +89,7 @@ sudo systemctl daemon-reload && sudo mount /var/lib/libvirt/qemu/save
 
 ## Base image backups
 
-Admins can back up and restore golden images via `labctl` on `LocalFS` archives:
-
-```sh
-labctl image backup <image>
-labctl image backups
-labctl image restore <folder>
-```
+Admins can back up and restore golden images from the **Images** page in the Web UI on `LocalFS` archives (backup and restore mutations require a human Admin session; Bearer API tokens receive `403`, while `labctl image backups` provides read-only listing).
 
 ## Moving a location: migrate-storage
 

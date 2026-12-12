@@ -5,16 +5,12 @@ description: Author vendor-neutral Software Packs in the Admin UI, via TOML impo
 
 Testlab separates reusable **Software Packs** (blueprints with zero secrets) from **Pack Profiles** (environment or tenant bindings holding AEAD-sealed secrets and org-specific overrides). Authoring, TOML import, `packs_dir` sync, artifact uploads, and secret reveals require a **human Admin session** (`403` for all Bearer API tokens).
 
-## Three authoring paths
+## Two authoring paths
 
-1. **Admin Web UI (**Admin → Software**):** visual editor for packs, typed parameters, install options, OS hooks (`install`, `uninstall`, `health_check`, `pre_image_generalize`), Day-2 actions, hybrid log rules, guided Markdown steps, and one-click TOML import/export.
-2. **CLI & REST (`labctl pack`):**
-   ```sh
-   labctl pack import docs/examples/endpoint-agent.pack.toml
-   labctl pack list
-   labctl pack export endpoint-agent > endpoint-agent.pack.toml
-   ```
-3. **Optional `packs_dir` GitOps:** set `packs_dir = "/etc/labd/packs"` in `labd.toml` (or mount a read-only directory in Docker Compose). `labd` syncs `*.pack.toml` and `*.runbook.toml` at startup and on **Admin → Software → Sync `packs_dir`** (`POST /api/packs/sync`). GitOps-managed packs are marked read-only in the UI; secrets never live in TOML or Git.
+1. **Admin Web UI (Admin → Software):** visual editor for packs, typed parameters, install options, OS hooks (`install`, `uninstall`, `health_check`, `pre_image_generalize`), Day-2 actions, hybrid log rules, guided Markdown steps, and one-click TOML import/export.
+2. **Optional `packs_dir` GitOps:** set `packs_dir = "/etc/labd/packs"` in `labd.toml` (or mount a read-only directory in Docker Compose). `labd` syncs `*.pack.toml` and `*.runbook.toml` at startup and on **Admin → Software → Sync `packs_dir`**. GitOps-managed packs are marked read-only in the UI; secrets never live in TOML or Git.
+
+For read-only discovery from scripts or automation tokens (`lab:read` or `lab:packs`), run `labctl pack list` (returns sanitized metadata without secrets).
 
 See [`docs/examples/endpoint-agent.pack.toml`](https://github.com/testlab-dev/testlab/blob/main/docs/examples/endpoint-agent.pack.toml) for a complete `schema_version = 1` reference pack covering Windows MSI, Linux shell + `pre_image_generalize`, macOS `.pkg`, structured health checks, native log collectors, guided checklists, and Day-2 actions.
 

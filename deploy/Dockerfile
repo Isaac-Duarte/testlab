@@ -38,7 +38,7 @@ RUN npm run build
 # ---------------------------------------------------------------------------
 # Stage 3: Compile pure-controller `labd` binary (release, embedded SPA + docs)
 # ---------------------------------------------------------------------------
-FROM rust:1.94-bookworm AS rust-builder
+FROM rust:1.100-bookworm AS rust-builder
 WORKDIR /src
 
 # Build tools required by Rust crypto crates (aws-lc-sys). No libvirt/qemu deps.
@@ -90,6 +90,6 @@ ENV LABD_LISTEN=0.0.0.0:7610 \
 EXPOSE 7610
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-    CMD curl -fsS http://127.0.0.1:7610/healthz >/dev/null || curl -fsS http://127.0.0.1:7610/api/health >/dev/null || exit 1
+    CMD curl -fsS http://127.0.0.1:7610/api/health >/dev/null || exit 1
 
 ENTRYPOINT ["/usr/local/bin/labd"]

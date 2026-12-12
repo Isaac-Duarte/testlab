@@ -39,11 +39,7 @@ mkdir -p ~/.local/bin && cp target/release/lab-node ~/.local/bin/lab-node
 
 ## 2. Mint a one-time join token (zero `labd` restart)
 
-From the Testlab Web UI (**Admin → Nodes → Add Node**) or via `labctl`:
-
-```bash
-labctl node token create --name mac-studio-1 --provider tart --ttl 15m
-```
+Open the Testlab Web UI (**Admin → Nodes → Add Node**) and mint a join token (optionally pinning provider `tart`). Node join-token creation requires a human Admin session (`403` for Bearer API tokens).
 
 This generates a single-use 15-minute `labjoin_...` token stored as SHA-256 in PostgreSQL — no `labd.toml` editing and no `labd` restart required.
 
@@ -71,10 +67,11 @@ What `lab-node join` does automatically:
 # On the Mac:
 lab-node status
 lab-node doctor
-tail -f ~/.local/share/lab-node/logs/stderr.log
+tail -f ~/Library/Logs/lab-node.stderr.log
 
-# Upgrade in place (minisign-verified; running VMs survive daemon restart):
+# Upgrade in place (minisign-verified; restart LaunchAgent afterward — running VMs stay up):
 lab-node upgrade --version <semver>
+launchctl kickstart -k "gui/$(id -u)/io.testlab.node"
 
 # Deregister and remove LaunchAgent (keeps existing VMs untouched):
 lab-node leave

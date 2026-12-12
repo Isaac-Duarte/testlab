@@ -360,8 +360,7 @@ if "$DEST_PATH" --version >/dev/null 2>&1; then
 fi
 
 printf '\n%sNext step — enroll this worker node:%s\n' "$B" "$N"
-info "1. Mint a one-time join token in the Testlab Web UI (Nodes -> Add Node) or CLI:"
-info "     labctl node token create --name <node-name> --ttl 15m"
+info "1. Mint a one-time join token in the Testlab Web UI (Admin -> Nodes -> Add Node)."
 info "2. Enroll this host (token read from stdin so it never appears in ps/history):"
 if [[ "$HOST_OS" == "Linux" ]]; then
   info "     printf '%s\\n' 'labjoin_...' | sudo ${DEST_PATH} join ${SERVER_URL} --token-stdin"

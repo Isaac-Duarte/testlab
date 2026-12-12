@@ -48,7 +48,7 @@ Token secrets are shown once; `labd` stores only SHA-256 hashes and checks expir
 | `lab:guest` | Run guest commands (`exec`), copy files (`cp`), capture screenshots, inspect desktop UI trees, read/write clipboard, unlock console desktop, and send keyboard/mouse input |
 
 - **Server-enforced prefix (`--prefix`):** restricts every read and mutation to machines whose name starts with that prefix and hides imported VMs.
-- **Human-only routes (always `403` for Bearer tokens, even for admins):** `/api/tokens*`, `/api/users/*`, `/api/team/*`, `/api/auth/*`, `/api/audit`, node enrollment/mutations (`/api/nodes*`, `/api/node-tokens*`), pack/profile/runbook authoring, TOML import, `packs_dir` sync, secret reveals, artifact/ISO uploads, guest logins (`/api/machines/{id}/login`), browser consoles, archive/restore, and image library admin mutations.
+- **Human-only routes (always `403` for Bearer tokens, even for admins):** `/api/tokens*`, `/api/users/*`, `/api/team/*`, `/api/auth/*`, `/api/audit`, node enrollment/mutations (`/api/nodes*`, `/api/nodes/join-tokens*`), pack/profile/runbook authoring, TOML import, `packs_dir` sync, secret reveals, artifact/ISO uploads, guest logins (`/api/machines/{id}/login`), browser consoles, archive/restore, and image library admin mutations.
 
 ## HTTP & host security controls
 

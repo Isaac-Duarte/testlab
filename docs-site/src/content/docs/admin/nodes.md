@@ -13,12 +13,7 @@ Adding a new Linux KVM or Apple Silicon macOS node requires zero `labd.toml` edi
 
 ### 1. Mint a one-time join token (human admin only)
 
-From the Web UI (**Admin → Nodes → Add Node**) or via `labctl`:
-
-```sh
-labctl node token create --name kvm-2 --ttl 15m
-# Optional provider pin: --provider libvirt | tart
-```
+Open **Admin → Nodes → Add Node** in the Web UI (optionally pinning a provider: `libvirt` or `tart`). Node join-token creation requires a human Admin session (`403` for Bearer API tokens).
 
 `labd` creates a single-use 256-bit `labjoin_...` token (default 15-minute TTL, SHA-256 stored in `node_join_tokens`).
 
@@ -51,16 +46,19 @@ printf '%s\n' 'labjoin_...' | lab-node join https://testlab.example.com --token-
 
 ## Day-2 fleet operations
 
-Manage nodes from **Admin → Nodes** or `labctl node`:
+Manage nodes from **Admin → Nodes** (node mutations require a human Admin session; `labctl nodes` and `labctl capacity` provide read-only fleet inspection):
 
 - **Drain / Undrain:** Draining stops new machine placements, base-image builds, and archive restores on that node while keeping existing VMs controllable. Use **Drain VMs** to hibernate or stop running VMs before host maintenance.
 - **Edit limits & labels:** Adjust `memory_reserve_mib`, `max_vms`, display name, or node labels without restarting `labd`.
-- **Warm cache:** Pre-stage a golden base image onto a KVM node ahead of time (`POST /api/nodes/{id}/cache/warm`).
+- **Warm cache:** Pre-stage a golden base image onto a KVM node ahead of time (**Admin → Nodes → Warm cache**).
 - **Version skew & signed self-upgrade:** **Admin → Nodes** flags nodes behind the controller version (`version_status`). Upgrade in place without stopping running VMs:
   ```sh
   sudo lab-node upgrade --version <semver>
+  # Then restart the worker service to activate the new binary:
+  sudo systemctl restart lab-node                       # Linux
+  launchctl kickstart -k "gui/$(id -u)/io.testlab.node" # macOS (without sudo)
   ```
-  `lab-node upgrade` fetches from the pinned official release origin, verifies `.minisig` + signed trusted comments against the embedded public key, enforces anti-downgrade (`target >= current`), swaps atomically, and restarts the daemon while QEMU/Tart VMs keep running.
+  `lab-node upgrade` fetches from the pinned official release origin, verifies `.minisig` + signed trusted comments against the embedded public key, enforces anti-downgrade (`target >= current`), and atomically replaces the binary; restart the `lab-node` service afterward to activate the new binary while QEMU/Tart VMs keep running.
 - **Revoke / Remove / Leave:** Revoking a node drops its live WebSocket immediately. Run `sudo lab-node leave` on a decommissioned host to uninstall the service without touching existing VMs.
 
 ## Offline nodes & ownership isolation

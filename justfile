@@ -115,11 +115,11 @@ docs-ci:
 
 # Syntax-check and lint shell scripts with bash -n and shellcheck
 shellcheck:
-    for s in ci.sh deploy/install.sh deploy/uninstall.sh deploy/libexec/testlab-docker-user; do bash -n "$s"; done
-    shellcheck ci.sh deploy/install.sh deploy/uninstall.sh deploy/libexec/testlab-docker-user
+    for s in ci.sh deploy/install.sh deploy/install-node.sh deploy/uninstall.sh deploy/libexec/testlab-docker-user; do bash -n "$s"; done
+    shellcheck ci.sh deploy/install.sh deploy/install-node.sh deploy/uninstall.sh deploy/libexec/testlab-docker-user
 
-# Run Rust, web, and docs checks (fast CI gate, no Playwright E2E)
-ci-all: fmt-check clippy doc test test-doc web-ci docs-ci
+# Run the full local CI gate without Playwright E2E (aligned with ./ci.sh --no-e2e)
+ci-all: ci-fast
 
 # Regenerate TypeScript API bindings in web/src/lib/api/types/
 gen-types:

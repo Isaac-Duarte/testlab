@@ -49,4 +49,4 @@ By default, each KVM worker pulls a golden image once on first VM creation (sing
 
 ## Deleting an image
 
-Delete images on **Images** or with `labctl image delete <id>`. Testlab refuses while any linked-clone machine references the image and names those machines.
+Delete images on **Images** in the Web UI (human Admin session; Bearer API tokens receive `403`). Testlab refuses while any linked-clone machine references the image and names those machines.

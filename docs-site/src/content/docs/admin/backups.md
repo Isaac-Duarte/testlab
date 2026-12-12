@@ -35,4 +35,4 @@ To restore, stop `labd`, restore the key file with mode `0600` first, restore th
 
 ## Machines & images
 
-VM disks live on worker nodes (use [Archive](/docs/machines/archive/) for off-node snapshots). Canonical base images live in your Cloudflare R2 bucket or `LocalFS` `data_dir` (and `LocalFS` goldens can be copied to archive storage with `labctl image backup`; see [Base image backups](/docs/admin/storage/#base-image-backups)).
+VM disks live on worker nodes (use [Archive](/docs/machines/archive/) for off-node snapshots). Canonical base images live in your Cloudflare R2 bucket or `LocalFS` `data_dir` (and `LocalFS` goldens can be copied to archive storage from **Images** in the Web UI; see [Base image backups](/docs/admin/storage/#base-image-backups)).

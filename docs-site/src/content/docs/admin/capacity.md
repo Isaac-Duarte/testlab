@@ -13,7 +13,7 @@ Admission applies to everyone, admins included. On Apple Silicon macOS Tart node
 
 When **Target node** is left on **Auto**, `labd`'s atomic scheduler filters online, non-draining nodes matching the OS and network capabilities, prefers nodes that already cache the requested golden image (`+1000` score), and balances load by free-RAM ratio.
 
-Configure each node's **RAM reserve** (`memory_reserve_mib`) and optional `max_vms` from **Admin → Nodes** or `labctl node update` (no restart required). **Machines** and `labctl capacity` display live cluster and per-node usage.
+Configure each node's **RAM reserve** (`memory_reserve_mib`) and optional `max_vms` from **Admin → Nodes** (human Admin session; no restart required). **Machines** and `labctl capacity` display live cluster and per-node usage.
 
 ## Quotas
 

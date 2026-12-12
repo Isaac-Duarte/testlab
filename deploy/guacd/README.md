@@ -6,7 +6,7 @@ Browser consoles flow: browser -> `labd` (WebSocket, `/api/console/ws`) -> **gua
 
 ```sh
 docker compose -f deploy/guacd/compose.yaml up -d
-docker logs -f testlab-guacd          # "Listening on host 0.0.0.0, port 4822"
+docker logs -f testlab-guacd          # "Listening on host 127.0.0.1, port 4822"
 ss -ltn | grep 4822                   # must show 127.0.0.1:4822, never 0.0.0.0 or *
 ```
 
@@ -14,8 +14,8 @@ ss -ltn | grep 4822                   # must show 127.0.0.1:4822, never 0.0.0.0 
 
 ## Why it's set up this way
 
-- **Zero host networking.** Because `labd` is a pure controller and all VM consoles are relayed over outbound `lab-node` WebSocket tunnels through `labd`'s lazy `TcpBridge`, `guacd` never needs direct access to host `libvirt` sockets or `virbr0` bridges.
-- **Loopback-only publish.** `guacd` has no authentication of its own. This standalone compose file binds port `4822` strictly to `127.0.0.1:4822` on the host so it is never reachable on the LAN. In the main `deploy/compose.yaml` stack, `guacd` uses `network_mode: service:labd` and publishes zero host ports.
+- **Shared host loopback for bare-metal `TcpBridge`.** Because bare-metal `labd` opens ephemeral `TcpBridge` listeners on `127.0.0.1:<port>` for each console session, this standalone file uses `network_mode: host` so `guacd` can reach `labd`'s host loopback bridges while never touching `libvirt` sockets or `virbr0`. (In the primary `deploy/compose.yaml` stack, `guacd` uses `network_mode: service:labd` instead — sharing only `labd`'s container loopback with zero host networking and zero published host ports.)
+- **Loopback-only bind.** `guacd` has no authentication of its own. Passing `["-b", "127.0.0.1", "-l", "4822"]` binds port `4822` strictly to `127.0.0.1:4822` so it is never reachable on the LAN.
 - **Pinned to 1.6.0.** Matches `guacamole-common-js` 1.6.0 in `web/package.json`. Bump deliberately and re-run `cargo test -p labd --test console_live -- --ignored --nocapture`.
 
 ## Supported protocols

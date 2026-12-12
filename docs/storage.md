@@ -119,8 +119,10 @@ sudo systemctl daemon-reload && sudo mount /var/lib/libvirt/qemu/save
 
 ## Cross-node archive & restore
 
-- **Archive (`labctl archive <machine>`):** Stops the VM cleanly, compresses disks (`qemu-img convert -c`), packs disks + domain XML + NVRAM + optional `swtpm/` into an uncompressed `.tar` (`tar >= 0.4.45`), computes SHA-256, and uploads `archives/<id>.tar` via 64 MiB multipart/chunked upload. Once promoted with `manifest.json`, the source VM is removed from the worker node. If `RemoveExported` fails after promotion, Testlab keeps the valid archive intact and reports an actionable warning.
-- **Restore (`labctl restore <machine> [--node <id>] [--start]`):** Can target **any** online, schedulable KVM node. The target node pulls `archives/<id>.tar`, verifies SHA-256, re-links against its local cached golden if present, rewrites OVMF UEFI loader/VARS paths via `FirmwareSet::detect()` (handling distro path differences across `/usr/share/OVMF` and `/usr/share/edk2/ovmf`), restores `swtpm` state best-effort, and defines the VM.
+Archiving and restoring machines are human Web UI actions (Bearer API tokens receive `403` on `/api/machines/{id}/archive` and `/restore`):
+
+- **Archive (Archive… on the machine page):** Stops the VM cleanly, compresses disks (`qemu-img convert -c`), packs disks + domain XML + NVRAM + optional `swtpm/` into an uncompressed `.tar` (`tar >= 0.4.45`), computes SHA-256, and uploads `archives/<id>.tar` via 64 MiB multipart/chunked upload. Once promoted with `manifest.json`, the source VM is removed from the worker node. If `RemoveExported` fails after promotion, Testlab keeps the valid archive intact and reports an actionable warning.
+- **Restore (Restore… on an archived machine):** Can target **any** online, schedulable KVM node. The target node pulls `archives/<id>.tar`, verifies SHA-256, re-links against its local cached golden if present, rewrites OVMF UEFI loader/VARS paths via `FirmwareSet::detect()` (handling distro path differences across `/usr/share/OVMF` and `/usr/share/edk2/ovmf`), restores `swtpm` state best-effort, and defines the VM.
 
 ## Moving a `LocalFS` location (`migrate-storage`)
 

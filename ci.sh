@@ -18,13 +18,18 @@ done
 [[ "${CI_SKIP_E2E:-}" == 1 ]] && e2e=0
 
 # Shell scripts checked by `bash -n` and `shellcheck`.
-SHELL_SCRIPTS=(ci.sh deploy/install.sh deploy/uninstall.sh deploy/libexec/testlab-docker-user)
+SHELL_SCRIPTS=(ci.sh deploy/install.sh deploy/install-node.sh deploy/uninstall.sh deploy/libexec/testlab-docker-user)
 
 for s in "${SHELL_SCRIPTS[@]}"; do
   bash -n "$s"
 done
 if command -v shellcheck >/dev/null 2>&1; then
   shellcheck "${SHELL_SCRIPTS[@]}"
+elif [[ "${CI:-}" == "1" || "${CI:-}" == "true" ]]; then
+  echo "ci.sh: shellcheck is required when CI is set" >&2
+  exit 1
+else
+  echo "ci.sh: warning: shellcheck not installed; skipping shellcheck" >&2
 fi
 
 # Markers of E2E fake mode (crates/labd/src/e2e.rs). The production binary must have none.
@@ -40,6 +45,11 @@ cargo test --workspace
 cargo test --doc --workspace
 if command -v cargo-deny >/dev/null 2>&1; then
   cargo deny check bans sources
+elif [[ "${CI:-}" == "1" || "${CI:-}" == "true" ]]; then
+  echo "ci.sh: cargo-deny is required when CI is set" >&2
+  exit 1
+else
+  echo "ci.sh: warning: cargo-deny not installed; skipping cargo deny" >&2
 fi
 
 # Architecture dependency boundary checks (docs/DISTRIBUTED-DESIGN.md §10).
@@ -77,6 +87,14 @@ for m in "${FAKE_MODE_MARKERS[@]}"; do
     exit 1
   fi
 done
+
+if [[ -f design/tokens.css && -f web/src/app.css ]]; then
+  diff -u design/tokens.css <(head -n "$(wc -l < design/tokens.css)" web/src/app.css)
+fi
+
+if [[ -d docs/diagrams && -d docs-site/public/images ]]; then
+  diff -rq docs/diagrams/ docs-site/public/images/
+fi
 
 if [[ -f web/package.json ]]; then
   (cd web && npm ci --silent && npm run format:check && npm run lint && npm run check && npm test && npm run build)

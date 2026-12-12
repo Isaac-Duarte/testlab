@@ -12,8 +12,8 @@ Self-hosted, vendor-neutral test-machine portal with a **distributed central con
 - **Multi-node outbound compute fleet (`lab-node`):** Single worker binary per platform — Linux KVM/libvirt (`x86_64`, `aarch64`) and Apple Silicon macOS Tart (`arm64`) — connecting strictly outbound over WSS v2 (zero inbound ports on worker hosts). Co-locate `lab-node` on the same box for single-host setups with zero codepath drift.
 - **First-class Cloudflare R2 (or `LocalFS` fallback):** Presigned `GET` (with HTTP `Range` resume) and fixed `64 MiB` uniform-part multipart uploads stream multi-GiB golden images, ISOs, archives, and pack artifacts directly between nodes/browsers/`labctl` and R2 (~1–5 GiB controller local disk, zero WAN hairpin, zero egress fees). Air-gapped and single-host LAN deployments can use `LocalFS` with removable-drive mount guards and same-host `ioctl_ficlone` reflinks.
 - **Self-contained HTTPS & authentication:** Bundled **Caddy** automatic Let's Encrypt TLS on ports 80/443, invite-only **local auth** (one-time admin bootstrap, single-use invite links, Argon2id passwords, optional RFC 6238 TOTP 2FA with recovery codes, DB-revocable sessions), generic **OIDC + PKCE**, and optional **Cloudflare Tunnel / Access** (`--profile cloudflared`).
-- **Generic Software Packs & Runbooks:** Author vendor-neutral packs and standalone runbooks in the Admin UI, via `labctl pack import|export` (`.pack.toml` / `.runbook.toml`), or via `packs_dir` GitOps. Secrets stay AEAD-sealed in `SecretBox`, parameters are delivered via ephemeral `0700`/`0600` guest directories (never CLI args), health checks support two-tier structured JSON, and a 3-layer hybrid log collector produces UTF-8/UTF-16LE scrubbed zip bundles. See [`docs/examples/endpoint-agent.pack.toml`](docs/examples/endpoint-agent.pack.toml).
-- **Browser consoles & automation:** Central `guacd` sharing `labd`'s container loopback (`network_mode: service:labd`, zero host networking) over zero-SSRF lazy `TcpBridge` relays, with live read-only **Watch** and `.guac` session recordings. Full **`labctl`** CLI and **50 MCP tools** (Streamable HTTP `/mcp` and stdio `labctl mcp`) behind scoped Bearer tokens (`lab:read`, `lab:vm`, `lab:packs`, `lab:guest`) and optional server-enforced `machine_prefix` isolation.
+- **Generic Software Packs & Runbooks:** Author vendor-neutral packs and standalone runbooks in the Admin UI (including one-click `.pack.toml` / `.runbook.toml` import/export) or via `packs_dir` GitOps. Secrets stay AEAD-sealed in `SecretBox`, parameters are delivered via ephemeral `0700`/`0600` guest directories (never CLI args), health checks support two-tier structured JSON, and a 3-layer hybrid log collector produces UTF-8/UTF-16LE scrubbed zip bundles. See [`docs/examples/endpoint-agent.pack.toml`](docs/examples/endpoint-agent.pack.toml).
+- **Browser consoles & automation:** Central `guacd` sharing `labd`'s container loopback (`network_mode: service:labd`, zero host networking) over zero-SSRF lazy `TcpBridge` relays, with live read-only **Watch** and `.guac` session recordings. Full **`labctl`** CLI and **58 MCP tools** (Streamable HTTP `/mcp` and stdio `labctl mcp`) behind scoped Bearer tokens (`lab:read`, `lab:vm`, `lab:packs`, `lab:guest`) and optional server-enforced `machine_prefix` isolation.
 
 ![Generic Software Packs & Runbooks Lifecycle](docs/diagrams/software-packs-lifecycle.svg)
 
@@ -39,15 +39,11 @@ docker compose -f deploy/compose.yaml up -d
 docker compose -f deploy/compose.yaml logs -f labd   # prints the one-time admin bootstrap URL
 ```
 
-Open `https://<TESTLAB_DOMAIN>` using the bootstrap URL to create the initial admin account. For CGNAT or environments without inbound port 443, use `docker compose -f deploy/compose.yaml --profile cloudflared up -d`.
+Open `https://<TESTLAB_DOMAIN>` using the bootstrap URL to create the initial admin account. For CGNAT or environments without inbound port 443, start without `caddy` using `docker compose -f deploy/compose.yaml --profile cloudflared up -d postgres labd guacd cloudflared`.
 
 ### 2. Join compute worker nodes (zero `labd` restart)
 
-Mint a short-lived single-use join token from the Web UI (**Admin → Nodes → Add Node**) or via `labctl`:
-
-```sh
-labctl node token create --name kvm-1 --ttl 15m
-```
+Mint a short-lived single-use join token (`labjoin_...`) from the Web UI (**Admin → Nodes → Add Node**; human Admin session only — Bearer API tokens receive `403`).
 
 On each Linux KVM or Apple Silicon macOS host, install the signed `lab-node` binary (`deploy/install-node.sh`) and join:
 
@@ -83,13 +79,14 @@ See [deploy/README.md](deploy/README.md) for Cloudflare R2 CORS/lifecycle setup,
 | `crates/lab-libvirt` | Linux KVM/libvirt `Provider`: qcow2 overlays & CoW forks, Secure Boot OVMF + `swtpm`, internal snapshots, `managedSave`, QGA, `nwfilter`/`tc`, ADR-0003 ownership guard |
 | `crates/lab-tart` | Apple Silicon macOS Tart `Provider`: APFS `clonefile` snapshots/clones, `tart suspend`, `tart-guest-agent`, macOS memory/APFS metrics |
 | `crates/lab-guac` | Guacamole client, WebSocket relay, live read-only session joins, and bounded `.guac` session recorder |
-| `crates/lab-mcp` | Transport-agnostic MCP JSON-RPC 2.0 server with 50 tools used by `labd` (`/mcp`) and `labctl mcp` |
+| `crates/lab-rfb` | Pure-Rust RFB/VNC client, keyboard/mouse input injector, and visual-settle framebuffer differ for worker providers (never linked into `labd`) |
+| `crates/lab-mcp` | Transport-agnostic MCP JSON-RPC 2.0 server with 58 tools used by `labd` (`/mcp`) and `labctl mcp` |
 | `crates/labd` | Pure controller daemon: Axum API/SSE/WS/MCP, PostgreSQL 17 (`sqlx 0.9`), `NodeRegistry`, `ArtifactStore` (R2 + `LocalFS`), `GuestScriptRunner`, local/TOTP/OIDC/CF auth, embedded UI & docs |
-| `crates/labctl` | HTTP CLI client (`login`, `nodes`, `machines`, `pack`, `runbook`, 64 MiB resumable uploads, `doctor`, stdio `mcp`) |
+| `crates/labctl` | HTTP CLI client (`login`, `nodes`, `machines`, `software`, `runbook`, guest automation, controller `doctor`, stdio `mcp`) |
 | `web/` | Svelte 5 + SvelteKit 3 static SPA (`ts-rs` API types, TanStack Query v6, Vitest + Playwright E2E) |
 | `docs-site/` | Astro Starlight documentation embedded into `labd` at `/docs/` |
 | `deploy/` | [Deployment guide](deploy/README.md), `compose.yaml`, `Dockerfile`, `labd.Caddyfile`, `install.sh`, `install-node.sh`, systemd units |
-| `docs/` | [Architecture](docs/ARCHITECTURE.md), [Distributed design](docs/DISTRIBUTED-DESIGN.md), ADRs (`0001`–`0008`), [storage](docs/storage.md), [macOS nodes](docs/mac-node-setup.md), [diagrams](docs/diagrams/), and [reference pack](docs/examples/endpoint-agent.pack.toml) |
+| `docs/` | [Architecture](docs/ARCHITECTURE.md), [Distributed design](docs/DISTRIBUTED-DESIGN.md), ADRs (`0001`–`0009`), [storage](docs/storage.md), [macOS nodes](docs/mac-node-setup.md), [diagrams](docs/diagrams/), and [reference pack](docs/examples/endpoint-agent.pack.toml) |
 
 ## Development & verification
 

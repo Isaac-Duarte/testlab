@@ -58,7 +58,7 @@ Testlab is a self-hosted multi-node VM test portal: a pure-controller Rust daemo
   - Test **desktop (`1280×800`)** and **phone (`390×844`)** across **dark (default) and light** themes.
   - Assert zero console errors, zero page errors, zero horizontal overflow (`document.documentElement.scrollWidth <= window.innerWidth`), no zero-gap touching controls or clipped focus rings, and **visually inspect the captured PNG screenshots**.
   - **Fast standalone verification** (ideal for deterministic/pauseable states): serve `web/build/` with a lightweight mock API and import Playwright via `createRequire(path.resolve('web/package.json'))('@playwright/test')`.
-  - **Full E2E suite (`cd web && npm run e2e`):** runs `workers: 1` against `labd-e2e` (`cargo build -p labd --features e2e --bin labd-e2e`) + `just test-db` (PostgreSQL 17 required), enforcing zero-diff screenshot goldens (`maxDiffPixels: 0`) and axe WCAG 2.0/2.1 AA (`a11y.spec.ts`). Note: some legacy specs/fixtures still reference pre-refactor routes (`/agents`, `/team`, `agent_profiles`) instead of `/admin/software` & `/admin/team`; check fixture alignment before treating legacy failures as regressions.
+  - **Full E2E suite (`cd web && npm run e2e`):** runs `workers: 1` against `labd-e2e` (`cargo build -p labd --features e2e --bin labd-e2e`) + `just test-db` (PostgreSQL 17 required), enforcing zero-diff screenshot goldens (`maxDiffPixels: 0`) and axe WCAG 2.0/2.1 AA (`a11y.spec.ts`).
 
 ## Docs Site (`docs-site/`) & SVG Diagrams
 

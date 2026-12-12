@@ -70,10 +70,78 @@ fn sanitize_guest_username(raw: Option<&str>) -> String {
     }
 }
 
-/// Encode a PowerShell script as UTF-16LE base64 for `powershell.exe -EncodedCommand`.
-pub(crate) fn encode_powershell_utf16le(script: &str) -> String {
-    let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
-    B64.encode(bytes)
+/// UTF-8 byte order mark (`0xEF 0xBB 0xBF`) prepended to `.ps1` scripts so Windows PowerShell
+/// 5.1 decodes them as UTF-8 instead of the legacy system ANSI codepage.
+pub(crate) const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+
+/// Guest directory holding per-invocation Windows interactive runner, payload, and output files.
+pub(crate) fn windows_interactive_run_dir(run_id: &str) -> String {
+    format!(r"C:\Windows\Temp\testlab-ix-{run_id}")
+}
+
+/// Guest path for the staged SYSTEM-level Windows interactive wrapper `.ps1` script.
+pub(crate) fn windows_interactive_wrapper_path(run_id: &str) -> String {
+    format!(r"C:\Windows\Temp\testlab-ix-{run_id}-wrap.ps1")
+}
+
+/// Prefix `script` with a UTF-8 BOM (idempotently) for Windows PowerShell 5.1 `.ps1` files.
+fn ps1_utf8_bom_bytes(script: &str) -> Vec<u8> {
+    let stripped = script.strip_prefix('\u{FEFF}').unwrap_or(script);
+    let mut bytes = Vec::with_capacity(UTF8_BOM.len() + stripped.len());
+    bytes.extend_from_slice(UTF8_BOM);
+    bytes.extend_from_slice(stripped.as_bytes());
+    bytes
+}
+
+/// Write a UTF-8 BOM-prefixed `.ps1` script to a `0600` local tempfile and upload it into the
+/// guest via [`Provider::push_file`].
+async fn stage_windows_ps1(
+    provider: &dyn Provider,
+    backend_ref: &str,
+    guest_path: &str,
+    script: &str,
+) -> LabResult<()> {
+    use tokio::io::AsyncWriteExt as _;
+
+    let dir = tempfile::tempdir().map_err(crate::error::internal)?;
+    let local = dir.path().join("wrapper.ps1");
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut f = opts.open(&local).await.map_err(crate::error::internal)?;
+    let bytes = ps1_utf8_bom_bytes(script);
+    f.write_all(&bytes).await.map_err(crate::error::internal)?;
+    f.flush().await.map_err(crate::error::internal)?;
+    drop(f);
+
+    provider.push_file(backend_ref, &local, guest_path).await?;
+    Ok(())
+}
+
+/// Best-effort cleanup of the staged wrapper, per-run directory, and transient scheduled task if
+/// `powershell.exe -File` failed to launch or timed out before its `finally` block ran.
+async fn cleanup_windows_interactive_files(
+    provider: &dyn Provider,
+    backend_ref: &str,
+    run_id: &str,
+    wrapper_path: &str,
+) {
+    let run_dir = windows_interactive_run_dir(run_id);
+    let cleanup_cmd = format!(
+        "Unregister-ScheduledTask -TaskName 'TestlabIx-{run_id}' -Confirm:$false -ErrorAction SilentlyContinue; \
+         Remove-Item -LiteralPath '{run_dir}' -Recurse -Force -ErrorAction SilentlyContinue; \
+         Remove-Item -LiteralPath '{wrapper_path}' -Force -ErrorAction SilentlyContinue"
+    );
+    let args = vec![
+        "-NoProfile".into(),
+        "-NonInteractive".into(),
+        "-Command".into(),
+        cleanup_cmd,
+    ];
+    let _ = provider
+        .exec(backend_ref, POWERSHELL, &args, Some(Duration::from_secs(5)))
+        .await;
 }
 
 /// Build the `(program, args)` invocation for a non-interactive QGA command.
@@ -183,22 +251,38 @@ async fn run_interactive_payload(
     match m.os {
         OsFamily::Windows => {
             let timeout_secs = timeout.as_secs().max(1);
+            let wrapper_path = windows_interactive_wrapper_path(&run_id);
             let script = build_windows_interactive_script(user, &run_id, payload, timeout_secs);
-            let encoded = encode_powershell_utf16le(&script);
+            stage_windows_ps1(provider, &m.backend_ref, &wrapper_path, &script).await?;
             let argv = vec![
                 "-NoProfile".into(),
                 "-NonInteractive".into(),
                 "-OutputFormat".into(),
                 "Text".into(),
-                "-EncodedCommand".into(),
-                encoded,
+                "-ExecutionPolicy".into(),
+                "Bypass".into(),
+                "-File".into(),
+                wrapper_path.clone(),
             ];
             // Give the outer SYSTEM waiter slightly more headroom than the inner task timeout so
             // its `finally` block can always clean up the scheduled task and temp files.
             let outer_timeout = timeout + Duration::from_secs(15);
-            let out = provider
+            let out = match provider
                 .exec(&m.backend_ref, POWERSHELL, &argv, Some(outer_timeout))
-                .await?;
+                .await
+            {
+                Ok(out) => out,
+                Err(err) => {
+                    cleanup_windows_interactive_files(
+                        provider,
+                        &m.backend_ref,
+                        &run_id,
+                        &wrapper_path,
+                    )
+                    .await;
+                    return Err(err);
+                }
+            };
             parse_windows_interactive_output(user, timeout_secs, &out, scrub_ps)
         }
         OsFamily::Linux => {
@@ -246,13 +330,15 @@ pub(crate) fn build_windows_interactive_script(
     payload: GuestPayload<'_>,
     timeout_secs: u64,
 ) -> String {
+    let run_dir = windows_interactive_run_dir(run_id);
+    let wrapper_path = windows_interactive_wrapper_path(run_id);
     let (payload_ext, payload_b64, exec_block) = match payload {
         GuestPayload::Shell {
             shell: ExecShell::PowerShell,
             command,
         } => {
             let body = format!("{POWERSHELL_CLEAN_PRELUDE}{command}\r\n");
-            let b64 = B64.encode(body.as_bytes());
+            let b64 = B64.encode(ps1_utf8_bom_bytes(&body));
             let exec = "\
 $psi.FileName = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'
 $psi.Arguments = \"-NoProfile -NonInteractive -OutputFormat Text -ExecutionPolicy Bypass -File `\"$payloadPath`\"\""
@@ -297,12 +383,12 @@ $psi.Arguments = ($escaped -join ' ')"
 
     let runner_script = format!(
         r#"$ErrorActionPreference = 'Continue'
-$base = 'C:\Windows\Temp\testlab-ix-{run_id}'
-$payloadPath = "$base.{payload_ext}"
-$outPath = "$base.out"
-$errPath = "$base.err"
-$rcPath = "$base.rc"
-$donePath = "$base.done"
+$runDir = '{run_dir}'
+$payloadPath = "$runDir\payload.{payload_ext}"
+$outPath = "$runDir\out"
+$errPath = "$runDir\err"
+$rcPath = "$runDir\rc"
+$donePath = "$runDir\done"
 $rc = 1
 try {{
     $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -327,46 +413,57 @@ try {{
 }}
 "#
     );
-    let runner_b64 = B64.encode(runner_script.as_bytes());
+    let runner_b64 = B64.encode(ps1_utf8_bom_bytes(&runner_script));
     let task_limit = timeout_secs + 30;
 
     format!(
         r#"$ErrorActionPreference = 'Stop'
 $user = '{user}'
-$base = 'C:\Windows\Temp\testlab-ix-{run_id}'
+$runDir = '{run_dir}'
+$wrapperPath = '{wrapper_path}'
 $taskName = 'TestlabIx-{run_id}'
-$payloadPath = "$base.{payload_ext}"
-$runnerPath = "$base-run.ps1"
-$outPath = "$base.out"
-$errPath = "$base.err"
-$rcPath = "$base.rc"
-$donePath = "$base.done"
+$payloadPath = "$runDir\payload.{payload_ext}"
+$runnerPath = "$runDir\run.ps1"
+$outPath = "$runDir\out"
+$errPath = "$runDir\err"
+$rcPath = "$runDir\rc"
+$donePath = "$runDir\done"
+$taskRegistered = $false
 
-$hasActive = $false
 try {{
-    foreach ($line in (& quser.exe 2>$null)) {{
-        if ($line -match '^\s*>?(\S+)\s+(\S+)\s+(\d+)\s+Active\b' -and $Matches[1] -ieq $user) {{
-            $hasActive = $true
-            break
+    $hasActive = $false
+    try {{
+        foreach ($line in (& quser.exe 2>$null)) {{
+            if ($line -match '^\s*>?(\S+)\s+(\S+)\s+(\d+)\s+Active\b' -and $Matches[1] -ieq $user) {{
+                $hasActive = $true
+                break
+            }}
         }}
+    }} catch {{}}
+    if (-not $hasActive) {{
+        $hasExplorer = @(Get-Process -Name explorer -ErrorAction SilentlyContinue).Count -gt 0
+        $hasLogonUI = @(Get-Process -Name LogonUI -ErrorAction SilentlyContinue).Count -gt 0
+        if ($hasExplorer -and -not $hasLogonUI) {{ $hasActive = $true }}
     }}
-}} catch {{}}
-if (-not $hasActive) {{
-    $hasExplorer = @(Get-Process -Name explorer -ErrorAction SilentlyContinue).Count -gt 0
-    $hasLogonUI = @(Get-Process -Name LogonUI -ErrorAction SilentlyContinue).Count -gt 0
-    if ($hasExplorer -and -not $hasLogonUI) {{ $hasActive = $true }}
-}}
-if (-not $hasActive) {{
-    Write-Output '{NO_SESSION_MARKER}'
-    exit {NO_SESSION_EXIT_CODE}
-}}
+    if (-not $hasActive) {{
+        Write-Output '{NO_SESSION_MARKER}'
+        exit {NO_SESSION_EXIT_CODE}
+    }}
 
-try {{
+    New-Item -ItemType Directory -Path $runDir -Force | Out-Null
+    try {{
+        & 'C:\Windows\System32\icacls.exe' $runDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' 2>$null | Out-Null
+    }} catch {{}}
+    try {{
+        & 'C:\Windows\System32\icacls.exe' $runDir /grant ($user + ':(OI)(CI)F') 2>$null | Out-Null
+    }} catch {{}}
+
     [IO.File]::WriteAllBytes($payloadPath, [Convert]::FromBase64String('{payload_b64}'))
     [IO.File]::WriteAllBytes($runnerPath, [Convert]::FromBase64String('{runner_b64}'))
     $action = New-ScheduledTaskAction -Execute 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$runnerPath`""
     $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Seconds {task_limit})
+    $taskRegistered = $true
     Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Settings $settings -Force | Out-Null
     Start-ScheduledTask -TaskName $taskName
 
@@ -393,8 +490,11 @@ try {{
     }}
     Write-Output ('{WIN_IX_RESULT_PREFIX}' + ($obj | ConvertTo-Json -Compress))
 }} finally {{
-    Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
-    Remove-Item -Path "$base*" -Force -ErrorAction SilentlyContinue
+    if ($taskRegistered) {{
+        Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
+    }}
+    Remove-Item -LiteralPath $runDir -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $wrapperPath -Force -ErrorAction SilentlyContinue
 }}
 "#
     )
@@ -757,7 +857,7 @@ At line:1 char:1\n\
 
     #[test]
     fn interactive_scripts_safely_encode_untrusted_commands_and_clean_up() {
-        let tricky = "echo \"hello 'world' $(whoami) `id` $env:TEMP\"; exit 0";
+        let tricky = "echo \"hello 'world' $(whoami) `id` $env:TEMP café 日本語\"; exit 0";
         let win = build_windows_interactive_script(
             "labadmin",
             "0123456789abcdef",
@@ -773,8 +873,47 @@ At line:1 char:1\n\
             "New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest"
         ));
         assert!(win.contains("Unregister-ScheduledTask -TaskName $taskName"));
-        assert!(win.contains("Remove-Item -Path \"$base*\""));
+        assert!(win.contains("Remove-Item -LiteralPath $runDir -Recurse -Force"));
+        assert!(win.contains("Remove-Item -LiteralPath $wrapperPath -Force"));
+        assert!(win.contains("icacls.exe"));
+        assert!(win.contains("'*S-1-5-18:(OI)(CI)F'"));
+        assert!(win.contains("'*S-1-5-32-544:(OI)(CI)F'"));
+        assert!(win.contains("($user + ':(OI)(CI)F')"));
         assert!(win.contains(NO_SESSION_MARKER));
+
+        // The NO_SESSION check must sit inside `try { ... } finally { ... }` so early exits
+        // still delete the staged wrapper `.ps1`.
+        let try_pos = win.find("try {").expect("outer try block");
+        let no_session_pos = win.find(NO_SESSION_MARKER).expect("NO_SESSION_MARKER");
+        let finally_pos = win.rfind("finally {").expect("outer finally block");
+        assert!(try_pos < no_session_pos && no_session_pos < finally_pos);
+
+        // Decoded inner PowerShell payload and inner runner both start with UTF-8 BOM for PS 5.1.
+        let b64_payload = extract_b64_arg(&win, "$payloadPath");
+        let decoded_payload = B64.decode(b64_payload).expect("payload base64");
+        assert!(decoded_payload.starts_with(UTF8_BOM));
+        let payload_text = std::str::from_utf8(&decoded_payload[3..]).expect("UTF-8 payload");
+        assert!(payload_text.contains(tricky));
+
+        let b64_runner = extract_b64_arg(&win, "$runnerPath");
+        let decoded_runner = B64.decode(b64_runner).expect("runner base64");
+        assert!(decoded_runner.starts_with(UTF8_BOM));
+
+        // Cmd payloads must NOT include a UTF-8 BOM (cmd.exe rejects BOMs).
+        let win_cmd = build_windows_interactive_script(
+            "labadmin",
+            "0123456789abcdef",
+            GuestPayload::Shell {
+                shell: ExecShell::Cmd,
+                command: "echo hi",
+            },
+            30,
+        );
+        let cmd_bytes = B64
+            .decode(extract_b64_arg(&win_cmd, "$payloadPath"))
+            .expect("cmd payload base64");
+        assert!(!cmd_bytes.starts_with(UTF8_BOM));
+        assert!(cmd_bytes.starts_with(b"@echo off\r\n"));
 
         let lin = build_linux_interactive_script(
             "labadmin",
@@ -789,6 +928,302 @@ At line:1 char:1\n\
         assert!(lin.contains("WAYLAND_DISPLAY"));
         assert!(lin.contains("XAUTHORITY"));
         assert!(lin.contains(NO_SESSION_MARKER));
+    }
+
+    fn extract_b64_arg<'a>(script: &'a str, target_var: &str) -> &'a str {
+        let needle =
+            format!("[IO.File]::WriteAllBytes({target_var}, [Convert]::FromBase64String('");
+        let start = script.find(&needle).expect("WriteAllBytes call") + needle.len();
+        let end = script[start..].find("'))").expect("closing base64 quote");
+        &script[start..start + end]
+    }
+
+    fn fake_windows_machine(backend_ref: &str) -> Machine {
+        let now = time::OffsetDateTime::now_utc();
+        Machine {
+            id: Uuid::new_v4(),
+            name: "win11-test".into(),
+            owner_id: Uuid::new_v4(),
+            owner_login: "alice@example.com".into(),
+            os: OsFamily::Windows,
+            os_variant: "win11-24h2".into(),
+            provider: lab_core::ProviderKind::Libvirt,
+            node_id: "local".into(),
+            node_name: "local".into(),
+            backend_ref: backend_ref.into(),
+            state: lab_core::MachineState::Running,
+            resources: lab_core::Resources {
+                vcpus: 4,
+                memory_mib: 8192,
+                disk_gib: 80,
+            },
+            packs: Vec::new(),
+            ip_address: None,
+            notes: String::new(),
+            shared: false,
+            imported: false,
+            created_at: now,
+            expires_at: None,
+            keep_running: false,
+            last_activity_at: None,
+            idle_stop_at: None,
+            idle_stopped_hours: None,
+            state_changed_at: now,
+            disk_used_gib: None,
+            archive: None,
+            network_condition: lab_core::NetworkCondition::normal(),
+            network_error: None,
+            stats: None,
+            active_consoles: Vec::new(),
+            forked_from_machine_id: None,
+            forked_from_machine_name: None,
+            forked_from_snapshot: None,
+        }
+    }
+
+    fn windows_command_line_len(program: &str, args: &[String]) -> usize {
+        program.len() + args.iter().map(|a| 1 + a.len()).sum::<usize>()
+    }
+
+    #[tokio::test]
+    async fn run_interactive_payload_stages_bom_ps1_and_executes_via_file_flag() {
+        let provider = std::sync::Arc::new(crate::fake::FakeProvider::new());
+        let machine = fake_windows_machine("vm-win11");
+        provider.add_ours(
+            &machine.backend_ref,
+            lab_core::MachineState::Running,
+            machine.resources.clone(),
+        );
+
+        let provider_for_handler = std::sync::Arc::clone(&provider);
+        *provider.exec_handler.lock().unwrap() = Some(std::sync::Arc::new(move |prog, args| {
+            assert_eq!(prog, POWERSHELL);
+            assert!(
+                !args.iter().any(|a| a == "-EncodedCommand"),
+                "must not use -EncodedCommand: {args:?}"
+            );
+            assert!(args.windows(2).any(|w| w == ["-ExecutionPolicy", "Bypass"]));
+            let file_idx = args.iter().position(|a| a == "-File").expect("-File arg");
+            let staged_path = &args[file_idx + 1];
+            assert!(staged_path.starts_with(r"C:\Windows\Temp\testlab-ix-"));
+            assert!(staged_path.ends_with("-wrap.ps1"));
+
+            let staged = provider_for_handler
+                .guest_files
+                .lock()
+                .unwrap()
+                .get(staged_path)
+                .cloned()
+                .expect("wrapper file pushed before exec");
+            assert!(staged.starts_with(UTF8_BOM), "wrapper must carry UTF-8 BOM");
+            let script = std::str::from_utf8(&staged[3..]).expect("UTF-8 wrapper");
+            assert!(script.contains("finally {"));
+            assert!(script.contains("Remove-Item -LiteralPath $wrapperPath -Force"));
+
+            let out = serde_json::json!({
+                "timed_out": false,
+                "exit_code": 0,
+                "stdout_b64": B64.encode("café — 日本語\n"),
+                "stderr_b64": "",
+            });
+            Some(ExecOutput {
+                exit_code: 0,
+                stdout: format!("{WIN_IX_RESULT_PREFIX}{out}\n"),
+                stderr: String::new(),
+            })
+        }));
+
+        let unicode_cmd = "Write-Output 'café — 日本語'";
+        let res = run_interactive_payload(
+            &machine,
+            provider.as_ref(),
+            "labadmin",
+            GuestPayload::Shell {
+                shell: ExecShell::PowerShell,
+                command: unicode_cmd,
+            },
+            Duration::from_secs(30),
+        )
+        .await
+        .expect("interactive payload succeeds");
+        assert_eq!(res.exit_code, 0);
+        assert_eq!(res.stdout, "café — 日本語\n");
+
+        // Verify the inner staged payload preserves the UTF-8 Unicode text with BOM.
+        let pushes = provider.pushes.lock().unwrap().clone();
+        assert_eq!(pushes.len(), 1);
+        let staged_bytes = provider
+            .guest_files
+            .lock()
+            .unwrap()
+            .get(&pushes[0].1)
+            .cloned()
+            .expect("staged wrapper bytes");
+        let wrapper = std::str::from_utf8(&staged_bytes[3..]).expect("wrapper UTF-8");
+        let inner_bytes = B64
+            .decode(extract_b64_arg(wrapper, "$payloadPath"))
+            .expect("inner payload base64");
+        assert!(inner_bytes.starts_with(UTF8_BOM));
+        assert!(
+            std::str::from_utf8(&inner_bytes[3..])
+                .expect("inner UTF-8")
+                .contains(unicode_cmd)
+        );
+    }
+
+    #[tokio::test]
+    async fn windows_interactive_ui_tree_and_large_payloads_stay_under_createprocessw_limit() {
+        const CREATE_PROCESS_W_LIMIT: usize = 32_767;
+
+        let ui_tree_script =
+            super::super::ui_tree::build_windows_ui_tree_script(Some("Notepad"), 6, 500);
+        let large_script = format!(
+            "$data = '{}'\nWrite-Output $data.Length",
+            "é".repeat(12_000)
+        );
+        assert!(
+            large_script.len() > 20_000,
+            "test payload must exceed 20 KB"
+        );
+        let max_clipboard_script =
+            super::super::clipboard::build_windows_clipboard_set_script(&"é".repeat(32_768));
+
+        for (label, script) in [
+            ("ui_tree", ui_tree_script),
+            ("large_24kb_unicode_script", large_script),
+            ("max_64kib_clipboard_set", max_clipboard_script),
+        ] {
+            let provider = std::sync::Arc::new(crate::fake::FakeProvider::new());
+            let machine = fake_windows_machine("vm-win11-large");
+            provider.add_ours(
+                &machine.backend_ref,
+                lab_core::MachineState::Running,
+                machine.resources.clone(),
+            );
+            *provider.exec_handler.lock().unwrap() = Some(std::sync::Arc::new(|_prog, _args| {
+                let out = serde_json::json!({
+                    "timed_out": false,
+                    "exit_code": 0,
+                    "stdout_b64": B64.encode("ok\n"),
+                    "stderr_b64": "",
+                });
+                Some(ExecOutput {
+                    exit_code: 0,
+                    stdout: format!("{WIN_IX_RESULT_PREFIX}{out}\n"),
+                    stderr: String::new(),
+                })
+            }));
+
+            let res = run_interactive_payload(
+                &machine,
+                provider.as_ref(),
+                "labadmin",
+                GuestPayload::Shell {
+                    shell: ExecShell::PowerShell,
+                    command: &script,
+                },
+                Duration::from_secs(30),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{label}: interactive exec failed: {e}"));
+            assert_eq!(res.exit_code, 0, "{label}");
+
+            let execs = provider.execs.lock().unwrap().clone();
+            assert_eq!(execs.len(), 1, "{label}: expected one QGA exec");
+            let (_, prog, args) = &execs[0];
+            assert!(
+                !args.iter().any(|a| a == "-EncodedCommand"),
+                "{label}: must not pass -EncodedCommand"
+            );
+            let outer_len = windows_command_line_len(prog, args);
+            assert!(
+                outer_len < CREATE_PROCESS_W_LIMIT,
+                "{label}: outer command line exceeded CreateProcessW limit ({outer_len} chars)"
+            );
+            assert!(
+                outer_len < 512,
+                "{label}: outer command line unexpectedly long ({outer_len} chars)"
+            );
+
+            // Inspect the staged wrapper and inner runner command lines too.
+            let pushes = provider.pushes.lock().unwrap().clone();
+            assert_eq!(pushes.len(), 1, "{label}: expected one staged wrapper file");
+            let raw = provider
+                .guest_files
+                .lock()
+                .unwrap()
+                .get(&pushes[0].1)
+                .cloned()
+                .expect("staged wrapper");
+            assert!(raw.starts_with(UTF8_BOM), "{label}: wrapper missing BOM");
+            let wrapper = std::str::from_utf8(&raw[3..]).expect("wrapper UTF-8");
+            let task_action_line = wrapper
+                .lines()
+                .find(|l| l.contains("New-ScheduledTaskAction"))
+                .expect("scheduled task action");
+            assert!(
+                task_action_line.len() < 512,
+                "{label}: scheduled task action line too long ({})",
+                task_action_line.len()
+            );
+
+            let runner_bytes = B64
+                .decode(extract_b64_arg(wrapper, "$runnerPath"))
+                .expect("runner base64");
+            assert!(runner_bytes.starts_with(UTF8_BOM), "{label}: runner BOM");
+            let runner = std::str::from_utf8(&runner_bytes[3..]).expect("runner UTF-8");
+            let psi_args_line = runner
+                .lines()
+                .find(|l| l.contains("$psi.Arguments"))
+                .expect("inner ProcessStartInfo arguments");
+            assert!(
+                psi_args_line.len() < 512,
+                "{label}: inner ProcessStartInfo args line too long ({})",
+                psi_args_line.len()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn windows_interactive_exec_failure_triggers_best_effort_cleanup() {
+        let provider = std::sync::Arc::new(crate::fake::FakeProvider::new());
+        let machine = fake_windows_machine("vm-win11-err");
+        provider.add_ours(
+            &machine.backend_ref,
+            lab_core::MachineState::Running,
+            machine.resources.clone(),
+        );
+        // First `exec` (the `-File` wrapper run) fails after `push_file` succeeds; second `exec`
+        // (best-effort cleanup) succeeds and is recorded in `provider.execs`.
+        *provider.fail_method.lock().unwrap() =
+            Some(("exec".into(), "outer wait timed out".into()));
+
+        let err = run_interactive_payload(
+            &machine,
+            provider.as_ref(),
+            "labadmin",
+            GuestPayload::Shell {
+                shell: ExecShell::PowerShell,
+                command: "Start-Sleep 999",
+            },
+            Duration::from_secs(5),
+        )
+        .await
+        .expect_err("outer exec failure should propagate");
+        assert!(err.to_string().contains("outer wait timed out"), "{err}");
+
+        let pushes = provider.pushes.lock().unwrap().clone();
+        assert_eq!(pushes.len(), 1);
+        let staged_path = &pushes[0].1;
+
+        let execs = provider.execs.lock().unwrap().clone();
+        assert_eq!(execs.len(), 1, "best-effort cleanup exec should have run");
+        let (_, prog, args) = &execs[0];
+        assert_eq!(prog, POWERSHELL);
+        assert!(windows_command_line_len(prog, args) < 1024);
+        let cmd = args.last().expect("cleanup command");
+        assert!(cmd.contains("Unregister-ScheduledTask"));
+        assert!(cmd.contains(staged_path));
     }
 
     #[test]

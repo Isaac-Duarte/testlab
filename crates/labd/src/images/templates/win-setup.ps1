@@ -72,10 +72,91 @@ Step 'no device encryption' {
     }
     if ($v -and $v.VolumeStatus -ne 'FullyDecrypted') { Disable-BitLocker -MountPoint 'C:' | Out-Null; Say 'BitLocker was on; decrypting' }
 }
+Step 'trailing recovery partition' {
+    # Windows 10/11 Setup appends a WinRE Recovery partition right after C:, which blocks C: from
+    # expanding when clones or resized machines grow the virtual disk. Remove it here (only if it
+    # is strictly a Recovery partition and the final partition on the OS disk) and reclaim the space
+    # so newly built golden images keep C: as the last partition by default.
+    try { Update-HostStorageCache } catch {}
+    $drive = $env:SystemDrive.Substring(0,1)
+    $p = Get-Partition -DriveLetter $drive -ErrorAction Stop
+    $after = @(Get-Partition -DiskNumber $p.DiskNumber -ErrorAction Stop | Where-Object { $_.Offset -gt $p.Offset } | Sort-Object Offset)
+    if ($after.Count -eq 1) {
+        $rec = $after[0]
+        $isRec = ($rec.GptType -eq '{de94bba4-06d1-4d40-a16a-bfd50179d6ac}') -or ((-not $rec.GptType) -and ($rec.Type -eq 'Recovery'))
+        if ($isRec) {
+            try { & reagentc.exe /disable *> $null } catch {}
+            $global:LASTEXITCODE = 0
+            try {
+                Remove-Partition -DiskNumber $rec.DiskNumber -PartitionNumber $rec.PartitionNumber -Confirm:$false -ErrorAction Stop
+            } catch {
+                $err = $_
+                @("select disk $($rec.DiskNumber)", "select partition $($rec.PartitionNumber)", 'delete partition override', 'exit') | & diskpart.exe *> $null
+                $rc = $LASTEXITCODE
+                if ($rc -ne 0) { throw $err }
+                $global:LASTEXITCODE = 0
+            }
+            try { Update-HostStorageCache } catch {}
+            $max = (Get-PartitionSupportedSize -DriveLetter $drive -ErrorAction Stop).SizeMax
+            if ($max -gt $p.Size) {
+                Resize-Partition -DriveLetter $drive -Size $max -ErrorAction Stop
+                Say "removed trailing recovery partition and expanded ${drive}: $($p.Size)->$max"
+            } else {
+                Say 'removed trailing recovery partition'
+            }
+        } else {
+            Say "partition after ${drive}: is $($rec.Type), leaving untouched"
+        }
+    } elseif ($after.Count -eq 0) {
+        Say "no trailing recovery partition after ${drive}:"
+    } else {
+        Say "$($after.Count) partitions after ${drive}:, leaving untouched"
+    }
+}
 Step 'clone first-boot script' {
     # Runs as SYSTEM at the end of every clone's setup: grow C: into the clone's bigger disk.
     New-Item -Path 'C:\Windows\Setup\Scripts' -ItemType Directory -Force | Out-Null
-    $cmd = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$s = Get-PartitionSupportedSize -DriveLetter C; if ($s.SizeMax -gt (Get-Partition -DriveLetter C).Size + 1MB) { Resize-Partition -DriveLetter C -Size $s.SizeMax }" > C:\Windows\Temp\testlab-clone.log 2>&1'
+    $growScript = @'
+$ErrorActionPreference = 'Stop'
+try { Update-HostStorageCache } catch {}
+$drive = $env:SystemDrive.Substring(0,1)
+$p = Get-Partition -DriveLetter $drive
+$max = (Get-PartitionSupportedSize -DriveLetter $drive).SizeMax
+if ($max -le $p.Size + 1MB) {
+    $disk = Get-Disk -Number $p.DiskNumber
+    $after = @(Get-Partition -DiskNumber $p.DiskNumber | Where-Object { $_.Offset -gt $p.Offset } | Sort-Object Offset)
+    if ($after.Count -eq 1) {
+        $rec = $after[0]
+        $isRec = ($rec.GptType -eq '{de94bba4-06d1-4d40-a16a-bfd50179d6ac}') -or ((-not $rec.GptType) -and ($rec.Type -eq 'Recovery'))
+        $trailing = [int64]$disk.Size - ([int64]$rec.Offset + [int64]$rec.Size)
+        if ($isRec -and $trailing -gt 16MB) {
+            try { & reagentc.exe /disable *> $null } catch {}
+            $global:LASTEXITCODE = 0
+            try {
+                Remove-Partition -DiskNumber $rec.DiskNumber -PartitionNumber $rec.PartitionNumber -Confirm:$false
+            } catch {
+                $err = $_
+                $ErrorActionPreference = 'Continue'
+                @("select disk $($rec.DiskNumber)", "select partition $($rec.PartitionNumber)", 'delete partition override', 'exit') | & diskpart.exe *> $null
+                $rc = $LASTEXITCODE
+                $ErrorActionPreference = 'Stop'
+                if ($rc -ne 0) { throw $err }
+                $global:LASTEXITCODE = 0
+            }
+            try { Update-HostStorageCache } catch {}
+            $max = (Get-PartitionSupportedSize -DriveLetter $drive).SizeMax
+        }
+    }
+}
+if ($max -gt $p.Size + 1MB) {
+    Resize-Partition -DriveLetter $drive -Size $max
+    Write-Output "expanded:$($p.Size)->$max"
+} else {
+    Write-Output "already-max:$($p.Size)"
+}
+'@
+    Set-Content -Path 'C:\Windows\Setup\Scripts\testlab-grow-c.ps1' -Value $growScript -Encoding Ascii
+    $cmd = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\Windows\Setup\Scripts\testlab-grow-c.ps1 > C:\Windows\Temp\testlab-clone.log 2>&1'
     Set-Content -Path 'C:\Windows\Setup\Scripts\SetupComplete.cmd' -Value $cmd -Encoding Ascii
     # Early in every clone's first boot: run the clone seed disc's specialize script
     # (sysprep is started with testlab-generalize.xml; see labd's golden build).

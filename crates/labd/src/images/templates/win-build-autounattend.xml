@@ -26,6 +26,10 @@
     </component>
     <component name="Microsoft-Windows-Setup" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
       <DiskConfiguration>
+        <!-- Deliberately create only EFI + MSR + C: (no trailing Recovery partition) so C:
+             can expand freely into larger clone/resized disks. If Windows Setup still shrinks C:
+             and appends a WinRE Recovery partition during install, win-setup.ps1 disables WinRE,
+             removes that trailing Recovery partition, and reclaims the space before sysprep. -->
         <Disk wcm:action="add">
           <DiskID>0</DiskID>
           <WillWipeDisk>true</WillWipeDisk>

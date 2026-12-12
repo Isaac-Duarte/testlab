@@ -1069,10 +1069,50 @@ mod tests {
         for before in [
             "Step 'QEMU guest agent'",
             "Step 'Remote Desktop'",
+            "Step 'trailing recovery partition'",
             "Step 'clone first-boot script'",
         ] {
             assert!(s.find(before).unwrap() < ssh, "{before}");
         }
+    }
+
+    #[test]
+    fn win_setup_removes_trailing_recovery_partition_with_guards() {
+        let s = seed::WIN_SETUP_PS1;
+        let step_start = s
+            .find("Step 'trailing recovery partition'")
+            .expect("trailing recovery partition step");
+        let clone_start = s
+            .find("Step 'clone first-boot script'")
+            .expect("clone first-boot script step");
+        assert!(step_start < clone_start);
+        let step = &s[step_start..clone_start];
+
+        // Strictly gated to a single trailing Recovery partition immediately after C:.
+        assert!(step.contains("Where-Object { $_.Offset -gt $p.Offset } | Sort-Object Offset"));
+        assert!(step.contains("if ($after.Count -eq 1)"));
+        assert!(step.contains("{de94bba4-06d1-4d40-a16a-bfd50179d6ac}"));
+        assert!(step.contains("$rec.Type -eq 'Recovery'"));
+        assert!(step.contains("reagentc.exe /disable"));
+        assert!(step.contains(
+            "Remove-Partition -DiskNumber $rec.DiskNumber -PartitionNumber $rec.PartitionNumber -Confirm:$false -ErrorAction Stop"
+        ));
+        assert!(step.contains("delete partition override"));
+        assert!(step.contains("Update-HostStorageCache"));
+        assert!(step.contains("Get-PartitionSupportedSize"));
+        assert!(step.contains("Resize-Partition"));
+
+        // Clone first-boot SetupComplete.cmd delegates to the guarded testlab-grow-c.ps1 script.
+        let clone_step = &s[clone_start..s.find("Step 'OpenSSH Server'").unwrap()];
+        assert!(clone_step.contains("C:\\Windows\\Setup\\Scripts\\testlab-grow-c.ps1"));
+        assert!(clone_step.contains("{de94bba4-06d1-4d40-a16a-bfd50179d6ac}"));
+        assert!(clone_step.contains("$trailing -gt 16MB"));
+        assert!(clone_step.contains("if ($after.Count -eq 1)"));
+        assert!(clone_step.contains("reagentc.exe /disable"));
+        assert!(clone_step.contains("Remove-Partition"));
+        assert!(clone_step.contains("Resize-Partition"));
+        // PowerShell single-quoted here-string terminator must begin at column 0.
+        assert!(clone_step.contains("\n'@\n"));
     }
 
     #[test]

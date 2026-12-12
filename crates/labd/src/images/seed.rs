@@ -383,6 +383,10 @@ mod tests {
             orders[orders.len() - 7..],
             ["1", "2", "3", "4", "5", "6", "1"]
         );
+        // Disk layout ends with C: (Primary, Extend=true) and never creates a trailing Recovery partition.
+        let part_types = text(&doc, "Type");
+        assert_eq!(part_types, ["EFI", "MSR", "Primary"]);
+        assert_eq!(text(&doc, "Extend"), ["true"]);
     }
 
     #[test]

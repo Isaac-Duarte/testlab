@@ -322,15 +322,58 @@ pub async fn explain_no_agent(st: &AppState, m: &Machine, e: LabError) -> LabErr
 
 /// Windows PowerShell command that refreshes storage cache and expands the OS partition
 /// to its maximum supported size (no-op if already at maximum).
-const WINDOWS_EXPAND_DISK_SCRIPT: &str = "\
+///
+/// When `C:` cannot expand contiguously (`SizeMax <= Size + 1MB`) because Windows Setup
+/// placed a `WinRE` Recovery partition immediately after it, checks that there is genuine
+/// trailing unallocated space (`> 16MB`) on the same disk AND that the partition following
+/// `C:` is the sole/last partition on the disk AND is strictly a Recovery partition
+/// (GPT type `{de94bba4-06d1-4d40-a16a-bfd50179d6ac}` or MBR `Type -eq 'Recovery'`). Only
+/// then does it disable `WinRE` (`reagentc.exe /disable`), remove that blocking Recovery
+/// partition (`Remove-Partition -Confirm:$false`, falling back to `diskpart` override when
+/// protected GPT attributes block `Remove-Partition`), refresh the storage cache, re-query
+/// `Get-PartitionSupportedSize`, and expand `C:`. Non-Recovery partitions and disks without
+/// trailing unallocated space are never modified.
+pub(crate) const WINDOWS_EXPAND_DISK_SCRIPT: &str = "\
 $ErrorActionPreference = 'Stop'; \
 try { Update-HostStorageCache } catch {}; \
 $drive = $env:SystemDrive.Substring(0,1); \
 $p = Get-Partition -DriveLetter $drive; \
 $max = (Get-PartitionSupportedSize -DriveLetter $drive).SizeMax; \
+$removedRec = $false; \
+if ($max -le $p.Size + 1MB) { \
+    $disk = Get-Disk -Number $p.DiskNumber; \
+    $after = @(Get-Partition -DiskNumber $p.DiskNumber | Where-Object { $_.Offset -gt $p.Offset } | Sort-Object Offset); \
+    if ($after.Count -eq 1) { \
+        $rec = $after[0]; \
+        $isRec = ($rec.GptType -eq '{de94bba4-06d1-4d40-a16a-bfd50179d6ac}') -or ((-not $rec.GptType) -and ($rec.Type -eq 'Recovery')); \
+        $trailing = [int64]$disk.Size - ([int64]$rec.Offset + [int64]$rec.Size); \
+        if ($isRec -and $trailing -gt 16MB) { \
+            try { & reagentc.exe /disable *> $null } catch {}; \
+            $global:LASTEXITCODE = 0; \
+            try { \
+                Remove-Partition -DiskNumber $rec.DiskNumber -PartitionNumber $rec.PartitionNumber -Confirm:$false \
+            } catch { \
+                $err = $_; \
+                $ErrorActionPreference = 'Continue'; \
+                @(\"select disk $($rec.DiskNumber)\", \"select partition $($rec.PartitionNumber)\", 'delete partition override', 'exit') | & diskpart.exe *> $null; \
+                $rc = $LASTEXITCODE; \
+                $ErrorActionPreference = 'Stop'; \
+                if ($rc -ne 0) { throw $err }; \
+                $global:LASTEXITCODE = 0 \
+            }; \
+            $removedRec = $true; \
+            try { Update-HostStorageCache } catch {}; \
+            $max = (Get-PartitionSupportedSize -DriveLetter $drive).SizeMax \
+        } \
+    } \
+}; \
 if ($max -gt $p.Size) { \
     Resize-Partition -DriveLetter $drive -Size $max; \
-    Write-Output \"expanded:$($p.Size)->$max\" \
+    if ($removedRec) { \
+        Write-Output \"expanded-after-removing-recovery:$($p.Size)->$max\" \
+    } else { \
+        Write-Output \"expanded:$($p.Size)->$max\" \
+    } \
 } else { \
     Write-Output \"already-max:$($p.Size)\" \
 }";
@@ -519,6 +562,34 @@ mod tests {
         assert!(script.contains("Get-PartitionSupportedSize"));
         assert!(script.contains("SizeMax"));
         assert!(script.contains("Resize-Partition"));
+        // Blocking trailing WinRE Recovery partition safety guards + cleanup.
+        assert!(script.contains("Where-Object { $_.Offset -gt $p.Offset } | Sort-Object Offset"));
+        assert!(script.contains("if ($after.Count -eq 1)"));
+        assert!(script.contains("{de94bba4-06d1-4d40-a16a-bfd50179d6ac}"));
+        assert!(script.contains("$rec.Type -eq 'Recovery'"));
+        assert!(script.contains("$trailing -gt 16MB"));
+        assert!(script.contains("reagentc.exe /disable"));
+        assert!(script.contains(
+            "Remove-Partition -DiskNumber $rec.DiskNumber -PartitionNumber $rec.PartitionNumber -Confirm:$false"
+        ));
+        assert!(script.contains("delete partition override"));
+        assert!(script.contains("expanded-after-removing-recovery:"));
+        assert!(script.contains("already-max:"));
+        // Storage cache is refreshed both before initial query and after removing Recovery.
+        assert!(
+            script.matches("Update-HostStorageCache").count() >= 2,
+            "must refresh storage cache before querying and after removing Recovery"
+        );
+        // Get-PartitionSupportedSize is re-queried after removing Recovery before Resize-Partition.
+        let remove_pos = script.find("Remove-Partition").unwrap();
+        let requery_pos = script.rfind("Get-PartitionSupportedSize").unwrap();
+        let resize_pos = script.find("Resize-Partition").unwrap();
+        assert!(remove_pos < requery_pos && requery_pos < resize_pos);
+        // Basic syntax sanity: balanced braces, parens, and quotes.
+        assert_eq!(script.matches('{').count(), script.matches('}').count());
+        assert_eq!(script.matches('(').count(), script.matches(')').count());
+        assert_eq!(script.matches('\'').count() % 2, 0);
+        assert_eq!(script.matches('"').count() % 2, 0);
     }
 
     #[test]

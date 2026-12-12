@@ -177,7 +177,7 @@ Write-Output ('{CLIPBOARD_B64_PREFIX}' + [Convert]::ToBase64String($bytes))
     )
 }
 
-fn build_windows_clipboard_set_script(text: &str) -> String {
+pub(super) fn build_windows_clipboard_set_script(text: &str) -> String {
     let b64 = B64.encode(text.as_bytes());
     format!(
         r"$ErrorActionPreference = 'Stop'

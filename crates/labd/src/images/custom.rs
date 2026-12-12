@@ -1013,7 +1013,8 @@ foreach ($k in 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based 
 New-Item -ItemType Directory -Force -Path 'C:\Windows\Setup\Scripts' | Out-Null
 [IO.File]::WriteAllBytes('C:\Windows\System32\Sysprep\testlab-generalize.xml', [Convert]::FromBase64String('{generalize}'))
 [IO.File]::WriteAllBytes('C:\Windows\Setup\Scripts\testlab-specialize.ps1', [Convert]::FromBase64String('{bootstrap}'))
-$grow = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$s = Get-PartitionSupportedSize -DriveLetter C; if ($s.SizeMax -gt (Get-Partition -DriveLetter C).Size + 1MB) {{ Resize-Partition -DriveLetter C -Size $s.SizeMax }}" > C:\Windows\Temp\testlab-clone.log 2>&1'
+[IO.File]::WriteAllBytes('C:\Windows\Setup\Scripts\testlab-grow-c.ps1', [Convert]::FromBase64String('{grow}'))
+$grow = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\Windows\Setup\Scripts\testlab-grow-c.ps1 > C:\Windows\Temp\testlab-clone.log 2>&1'
 Set-Content -Path 'C:\Windows\Setup\Scripts\SetupComplete.cmd' -Value $grow -Encoding Ascii
 # Leftovers of this machine's own first boot.
 Remove-Item -Force -Path 'C:\Windows\Panther\unattend.xml', 'C:\Windows\Panther\autounattend.xml', 'C:\Windows\Panther\Unattend\*', 'C:\Windows\System32\Sysprep\unattend.xml'
@@ -1052,6 +1053,7 @@ Start-Process -FilePath 'C:\Windows\System32\Sysprep\sysprep.exe' -ArgumentList 
 "#,
         generalize = b64(seed::WIN_GENERALIZE_UNATTEND),
         bootstrap = b64(seed::WIN_SPECIALIZE_BOOTSTRAP),
+        grow = b64(crate::guest::WINDOWS_EXPAND_DISK_SCRIPT),
     )
 }
 
@@ -1106,6 +1108,8 @@ mod tests {
         let s = sysprep_script();
         assert!(s.starts_with(SYSPREP_MARKER));
         assert!(s.contains("/generalize"));
+        assert!(s.contains("testlab-grow-c.ps1"));
+        assert!(s.contains(&b64(crate::guest::WINDOWS_EXPAND_DISK_SCRIPT)));
         // powershell -EncodedCommand: UTF-16LE + base64, under Windows' 32767-char limit.
         assert!(
             golden::encoded(&s).len() < 30_000,

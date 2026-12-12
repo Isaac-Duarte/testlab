@@ -146,7 +146,7 @@ fn parse_ui_tree_output(stdout: &str, stderr: &str, exit_code: i32) -> LabResult
     Ok(resp)
 }
 
-fn build_windows_ui_tree_script(
+pub(super) fn build_windows_ui_tree_script(
     window_filter: Option<&str>,
     max_depth: u32,
     max_elements: u32,

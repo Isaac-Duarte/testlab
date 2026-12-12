@@ -1304,10 +1304,34 @@ async fn exec_shell_cmd_clean_ps_stderr_os_validation_and_interactive() {
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["stderr"], "quser.exe : No User exists for *\n");
 
-    // 4. Windows interactive=true: active session returns decoded stdout/stderr/exit_code.
-    *app.provider.exec_handler.lock().unwrap() = Some(Arc::new(|prog, args| {
+    // 4. Windows interactive=true: active session stages BOM-prefixed .ps1 via push_file,
+    //    executes via -File (not -EncodedCommand), and returns decoded stdout/stderr/exit_code.
+    let provider_for_exec = Arc::clone(&app.provider);
+    *app.provider.exec_handler.lock().unwrap() = Some(Arc::new(move |prog, args| {
         assert_eq!(prog, crate::images::golden::POWERSHELL);
-        let decoded = crate::fake::decode_powershell(args).expect("EncodedCommand");
+        assert!(
+            !args.iter().any(|a| a == "-EncodedCommand"),
+            "Windows interactive execution must stage via -File, not -EncodedCommand: {args:?}"
+        );
+        let file_idx = args.iter().position(|a| a == "-File").expect("-File flag");
+        let staged_path = args.get(file_idx + 1).expect("staged wrapper path");
+        assert!(
+            staged_path.starts_with(r"C:\Windows\Temp\testlab-ix-")
+                && staged_path.ends_with("-wrap.ps1"),
+            "unexpected staged wrapper path: {staged_path}"
+        );
+        let raw = provider_for_exec
+            .guest_files
+            .lock()
+            .unwrap()
+            .get(staged_path)
+            .cloned()
+            .expect("staged wrapper script must be pushed before exec");
+        assert!(
+            raw.starts_with(crate::services::guest::session::UTF8_BOM),
+            "staged .ps1 must start with UTF-8 BOM"
+        );
+        let decoded = std::str::from_utf8(&raw[3..]).expect("valid UTF-8 wrapper");
         assert!(decoded.contains("New-ScheduledTaskPrincipal"));
         let payload = json!({
             "timed_out": false,

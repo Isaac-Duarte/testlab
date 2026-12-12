@@ -1,9 +1,10 @@
 //! Domain XML rewriting for cloned/forked libvirt machines.
 //!
 //! Takes an inactive source domain XML document and produces an independent target domain XML
-//! with fresh identity (name, UUID, Testlab metadata stamp, VNC password), stripped MAC
-//! addresses (so libvirt generates unique MACs), stripped network filters/link states, stripped
-//! parent-directory media/missing ISOs, stripped QGA socket paths, and updated disk/NVRAM paths.
+//! with fresh identity (name, UUID, Testlab metadata stamp, VNC password), fresh QEMU/KVM unicast
+//! MAC addresses (avoiding DHCP/ARP collisions per ADR-0005), stripped network filters/link states,
+//! stripped parent-directory media/missing ISOs, stripped QGA socket paths, and updated disk/NVRAM
+//! paths.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -115,11 +116,30 @@ fn rewrite_driver_qcow2(slice: &str) -> Option<String> {
     None
 }
 
+/// Generate a fresh QEMU/KVM locally-administered unicast MAC address (`52:54:00:xx:yy:zz`)
+/// guaranteed not to collide with any address in `avoid` (source MACs and already-assigned MACs).
+pub fn fresh_kvm_mac(avoid: &[String]) -> String {
+    loop {
+        let bytes = *uuid::Uuid::new_v4().as_bytes();
+        let (b3, b4, b5) = (bytes[0], bytes[1], bytes[2]);
+        if (b3 == 0x00 && b4 == 0x00 && b5 == 0x00) || (b3 == 0xff && b4 == 0xff && b5 == 0xff) {
+            continue;
+        }
+        let mac = format!("52:54:00:{b3:02x}:{b4:02x}:{b5:02x}");
+        if !avoid
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&mac))
+        {
+            return mac;
+        }
+    }
+}
+
 /// Rewrite an inactive source domain XML document into a completely independent forked domain:
-/// fresh name, fresh UUID, fresh Testlab metadata stamp, fresh VNC password, stripped MAC
-/// addresses (so libvirt generates unique MACs), stripped network filters/link state, stripped
-/// parent-directory CD-ROMs and missing ISOs, stripped QGA socket paths, and updated disk/NVRAM
-/// paths.
+/// fresh name, fresh UUID, fresh Testlab metadata stamp, fresh VNC password, fresh QEMU/KVM
+/// unicast MAC addresses (avoiding DHCP/ARP collisions per ADR-0005), stripped network
+/// filters/link state, stripped parent-directory CD-ROMs and missing ISOs, stripped QGA socket
+/// paths, and updated disk/NVRAM paths.
 pub fn rewrite_for_clone(
     xml: &str,
     params: &CloneXmlParams<'_>,
@@ -210,6 +230,14 @@ pub fn rewrite_for_clone(
         .children()
         .find(|n| n.is_element() && n.has_tag_name("devices"))
     {
+        let mut used_macs: Vec<String> = devs
+            .children()
+            .filter(|n| n.is_element() && n.has_tag_name("interface"))
+            .flat_map(|iface| iface.children())
+            .filter(|c| c.is_element() && c.has_tag_name("mac"))
+            .filter_map(|m| m.attribute("address").map(str::to_ascii_lowercase))
+            .collect();
+
         for child in devs.children().filter(roxmltree::Node::is_element) {
             match child.tag_name().name() {
                 "disk" => {
@@ -258,9 +286,16 @@ pub fn rewrite_for_clone(
                 }
                 "interface" => {
                     let is_net = child.attribute("type") == Some("network");
+                    let fresh_mac = fresh_kvm_mac(&used_macs);
+                    used_macs.push(fresh_mac.clone());
+                    let mut replaced_mac = false;
                     for ic in child.children().filter(roxmltree::Node::is_element) {
                         match ic.tag_name().name() {
-                            "mac" | "filterref" | "link" | "target" => {
+                            "mac" => {
+                                replaced_mac = true;
+                                edits.push((ic.range(), format!("<mac address='{fresh_mac}'/>")));
+                            }
+                            "filterref" | "link" | "target" => {
                                 edits.push((ic.range(), String::new()));
                             }
                             "source" if is_net => {
@@ -272,6 +307,13 @@ pub fn rewrite_for_clone(
                                 }
                             }
                             _ => {}
+                        }
+                    }
+                    if !replaced_mac {
+                        let iface_slice = &xml[child.range()];
+                        if let Some(close_rel) = iface_slice.rfind("</interface>") {
+                            let pos = child.range().start + close_rel;
+                            edits.push((pos..pos, format!("  <mac address='{fresh_mac}'/>\n    ")));
                         }
                     }
                 }
@@ -444,5 +486,92 @@ mod tests {
             parsed.disks[0].source.as_deref(),
             Some(Path::new("/srv/machines/tl-alice-child-2222/disk0.qcow2"))
         );
+        // Fresh QEMU/KVM unicast MAC address is explicitly assigned and distinct from source MAC.
+        let nics = crate::netcond::nics(&out).unwrap();
+        assert_eq!(nics.len(), 1);
+        let mac = nics[0].mac.as_deref().expect("fresh MAC assigned");
+        assert!(mac.starts_with("52:54:00:"), "unexpected MAC {mac}");
+        assert_ne!(mac, "52:54:00:aa:bb:cc");
+    }
+
+    #[test]
+    fn repeated_checkpoint_clones_receive_distinct_uuids_and_fresh_macs() {
+        let sample = format!(
+            "<domain type='kvm'>
+  <name>tl-golden-ckpt</name>
+  <uuid>11111111-1111-1111-1111-111111111111</uuid>
+  <metadata>
+    <testlab:machine xmlns:testlab='{TESTLAB_NS}' os='linux' variant='ubuntu-24.04' created='2026-01-01T00:00:00Z' instance='inst-1'/>
+  </metadata>
+  <devices>
+    <disk type='file' device='disk'>
+      <driver name='qemu' type='qcow2'/>
+      <source file='/srv/machines/tl-golden-ckpt/disk0.qcow2'/>
+      <target dev='vda' bus='virtio'/>
+    </disk>
+    <interface type='network'>
+      <mac address='52:54:00:11:22:33'/>
+      <source network='default'/>
+      <model type='virtio'/>
+    </interface>
+  </devices>
+</domain>"
+        );
+        let uuid_a = uuid::Uuid::new_v4();
+        let uuid_b = uuid::Uuid::new_v4();
+        assert_ne!(uuid_a, uuid_b);
+
+        let renames_a = vec![(
+            PathBuf::from("/srv/machines/tl-golden-ckpt/disk0.qcow2"),
+            PathBuf::from("/srv/machines/tl-run-a/disk0.qcow2"),
+        )];
+        let renames_b = vec![(
+            PathBuf::from("/srv/machines/tl-golden-ckpt/disk0.qcow2"),
+            PathBuf::from("/srv/machines/tl-run-b/disk0.qcow2"),
+        )];
+        let make = |name, uuid, renames| {
+            rewrite_for_clone(
+                &sample,
+                &CloneXmlParams {
+                    target_name: name,
+                    uuid,
+                    created: "2026-06-01T12:00:00Z",
+                    instance: "inst-1",
+                    console_password: "pw123456",
+                    os_hint: OsFamily::Linux,
+                    variant_hint: "ubuntu-24.04",
+                    base_image: None,
+                    src_dir: Path::new("/srv/machines/tl-golden-ckpt"),
+                    disk_renames: renames,
+                    nvram_dest: None,
+                    resources: None,
+                    network: None,
+                },
+                |_| true,
+            )
+            .unwrap()
+        };
+
+        let xml_a = make("tl-run-a", uuid_a, &renames_a);
+        let xml_b = make("tl-run-b", uuid_b, &renames_b);
+
+        assert!(xml_a.contains(&uuid_a.to_string()));
+        assert!(xml_b.contains(&uuid_b.to_string()));
+        assert!(!xml_a.contains("11111111-1111-1111-1111-111111111111"));
+        assert!(!xml_b.contains("11111111-1111-1111-1111-111111111111"));
+
+        let mac_a = crate::netcond::nics(&xml_a).unwrap()[0]
+            .mac
+            .clone()
+            .unwrap();
+        let mac_b = crate::netcond::nics(&xml_b).unwrap()[0]
+            .mac
+            .clone()
+            .unwrap();
+        assert!(mac_a.starts_with("52:54:00:"));
+        assert!(mac_b.starts_with("52:54:00:"));
+        assert_ne!(mac_a, "52:54:00:11:22:33");
+        assert_ne!(mac_b, "52:54:00:11:22:33");
+        assert_ne!(mac_a, mac_b);
     }
 }

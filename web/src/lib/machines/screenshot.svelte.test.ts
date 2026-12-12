@@ -264,7 +264,9 @@ describe('createLiveScreenshot', () => {
 		const h = makeHarness({ machineId: 'm 1/a', enabled: true, intervalMs: 10_000 });
 		try {
 			expect(envRef.current.fetchCalls).toHaveLength(1);
-			expect(envRef.current.fetchCalls[0]?.url).toBe('/api/machines/m%201%2Fa/screenshot');
+			expect(envRef.current.fetchCalls[0]?.url).toBe(
+				'/api/machines/m%201%2Fa/screenshot?preview=true'
+			);
 			expect(envRef.current.fetchCalls[0]?.init.cache).toBe('no-store');
 			expect(h.shot.refreshing).toBe(true);
 			expect(h.shot.url).toBeNull();
@@ -357,7 +359,7 @@ describe('createLiveScreenshot', () => {
 			expect(h.shot.url).toBeNull();
 			expect(envRef.current.revokedUrls).toEqual(['blob:shot-1']);
 			expect(envRef.current.fetchCalls).toHaveLength(3);
-			expect(envRef.current.fetchCalls[2]?.url).toBe('/api/machines/m-b/screenshot');
+			expect(envRef.current.fetchCalls[2]?.url).toBe('/api/machines/m-b/screenshot?preview=true');
 
 			// Disabling aborts in-flight fetch for m-b.
 			h.setEnabled(false);

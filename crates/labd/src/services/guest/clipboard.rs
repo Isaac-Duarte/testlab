@@ -123,6 +123,57 @@ pub(super) async fn set_clipboard_raw(
     Ok(())
 }
 
+/// Atomically read the prior guest desktop clipboard and overwrite it with `text` in a single
+/// interactive script invocation (zero content logging).
+///
+/// Returns `Ok(Some(prior))` when prior clipboard text was captured (including `Some("")` for an
+/// empty clipboard), or `Ok(None)` when the prior clipboard could not be read — never failing the
+/// write when prior clipboard capture is unavailable.
+pub(super) async fn swap_clipboard_raw(
+    st: &AppState,
+    m: &Machine,
+    provider: &dyn Provider,
+    text: &str,
+) -> LabResult<Option<String>> {
+    let (shell, script) = match m.os {
+        OsFamily::Windows => (
+            ExecShell::PowerShell,
+            build_windows_clipboard_swap_script(text),
+        ),
+        OsFamily::Linux => (ExecShell::Sh, build_linux_clipboard_swap_script(text)),
+        OsFamily::MacOs => (ExecShell::Sh, build_macos_clipboard_swap_script(text)),
+    };
+
+    let out = match session::run_interactive_script(
+        st,
+        m,
+        provider,
+        shell,
+        &script,
+        Duration::from_secs(20),
+    )
+    .await
+    {
+        Ok(out) => out,
+        Err(e) => return Err(crate::guest::explain_no_agent(st, m, e).await),
+    };
+
+    if out.exit_code != 0 {
+        // Never echo clipboard text in error messages; only include safe tool diagnostics.
+        return Err(LabError::backend(
+            format!(
+                "Clipboard operation failed inside guest (exit {})",
+                out.exit_code
+            ),
+            Some(
+                "Ensure the guest desktop is unlocked (call guest_unlock first) and a clipboard utility (wl-clipboard/xclip/xsel on Linux) is available.",
+            ),
+        ));
+    }
+
+    Ok(parse_clipboard_swap_output(&out.stdout))
+}
+
 /// Read or write the active guest desktop clipboard.
 ///
 /// Clipboard text is never logged to audit records, tracing, or error messages.
@@ -292,6 +343,74 @@ fn build_macos_clipboard_set_script(text: &str) -> String {
     format!("printf '%s' '{b64}' | base64 -D | pbcopy\n")
 }
 
+fn build_windows_clipboard_swap_script(text: &str) -> String {
+    let b64 = B64.encode(text.as_bytes());
+    format!(
+        r"$ErrorActionPreference = 'Stop'
+try {{
+    $raw = Get-Clipboard -Raw -ErrorAction SilentlyContinue
+    if ($null -eq $raw) {{ $raw = '' }}
+    $bytes = [Text.Encoding]::UTF8.GetBytes([string]$raw)
+    if ($bytes.Length -gt {MAX_CLIPBOARD_BYTES}) {{
+        $bytes = $bytes[0..({MAX_CLIPBOARD_BYTES} - 1)]
+    }}
+    Write-Output ('{CLIPBOARD_B64_PREFIX}' + [Convert]::ToBase64String($bytes))
+}} catch {{}}
+$text = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{b64}'))
+if ($text.Length -eq 0) {{
+    if ($PSVersionTable.PSVersion.Major -ge 7) {{
+        Set-Clipboard -Value ''
+    }} else {{
+        Add-Type -AssemblyName System.Windows.Forms
+        [System.Windows.Forms.Clipboard]::Clear()
+    }}
+}} else {{
+    Set-Clipboard -Value $text
+}}
+"
+    )
+}
+
+fn build_linux_clipboard_swap_script(text: &str) -> String {
+    let b64 = B64.encode(text.as_bytes());
+    format!(
+        r#"if [ -n "${{WAYLAND_DISPLAY:-}}" ] && command -v wl-paste >/dev/null 2>&1; then
+  DATA=$(wl-paste -n 2>/dev/null | head -c {MAX_CLIPBOARD_BYTES} | base64 | tr -d '\r\n') || DATA=''
+  printf '{CLIPBOARD_B64_PREFIX}%s\n' "$DATA"
+elif command -v xclip >/dev/null 2>&1; then
+  DATA=$(xclip -selection clipboard -out 2>/dev/null | head -c {MAX_CLIPBOARD_BYTES} | base64 | tr -d '\r\n') || DATA=''
+  printf '{CLIPBOARD_B64_PREFIX}%s\n' "$DATA"
+elif command -v xsel >/dev/null 2>&1; then
+  DATA=$(xsel --clipboard --output 2>/dev/null | head -c {MAX_CLIPBOARD_BYTES} | base64 | tr -d '\r\n') || DATA=''
+  printf '{CLIPBOARD_B64_PREFIX}%s\n' "$DATA"
+fi
+if [ -n "${{WAYLAND_DISPLAY:-}}" ] && command -v wl-copy >/dev/null 2>&1; then
+  printf '%s' '{b64}' | base64 -d | wl-copy >/dev/null 2>&1
+elif command -v xclip >/dev/null 2>&1; then
+  printf '%s' '{b64}' | base64 -d | xclip -selection clipboard -in >/dev/null 2>&1
+elif command -v xsel >/dev/null 2>&1; then
+  printf '%s' '{b64}' | base64 -d | xsel --clipboard --input >/dev/null 2>&1
+else
+  exit 127
+fi
+"#
+    )
+}
+
+fn build_macos_clipboard_swap_script(text: &str) -> String {
+    let b64 = B64.encode(text.as_bytes());
+    format!(
+        r#"DATA=$(pbpaste 2>/dev/null | head -c {MAX_CLIPBOARD_BYTES} | base64 | tr -d '\r\n') || DATA=''
+printf '{CLIPBOARD_B64_PREFIX}%s\n' "$DATA"
+printf '%s' '{b64}' | base64 -D | pbcopy
+"#
+    )
+}
+
+fn parse_clipboard_swap_output(stdout: &str) -> Option<String> {
+    parse_clipboard_get_output(stdout).ok()
+}
+
 fn parse_clipboard_get_output(stdout: &str) -> LabResult<String> {
     let Some(b64) = stdout
         .lines()
@@ -356,6 +475,83 @@ mod tests {
         assert!(
             non_empty.contains("Set-Clipboard -Value $text"),
             "non-empty branch should still set clipboard value: {non_empty}"
+        );
+    }
+
+    #[test]
+    fn swap_scripts_read_prior_before_writing_for_windows_linux_and_macos() {
+        let payload = "café 日本語 🚀";
+        let expected_b64 = B64.encode(payload.as_bytes());
+
+        // Windows: reads prior clipboard inside try/catch, emits prefix before Set-Clipboard,
+        // never interpolates raw clipboard text, and keeps PS 5.1 empty-clear fallback.
+        let win = build_windows_clipboard_swap_script(payload);
+        assert!(!win.contains(payload), "must base64-encode payload: {win}");
+        assert!(win.contains(&expected_b64));
+        let win_read_pos = win.find("Get-Clipboard").expect("Get-Clipboard");
+        let win_emit_pos = win
+            .find(CLIPBOARD_B64_PREFIX)
+            .expect("CLIPBOARD_B64_PREFIX");
+        let win_write_pos = win
+            .find("Set-Clipboard -Value $text")
+            .expect("Set-Clipboard");
+        assert!(win_read_pos < win_emit_pos && win_emit_pos < win_write_pos);
+        assert!(win.contains("try {") && win.contains("} catch {}"));
+        assert!(win.contains("[System.Windows.Forms.Clipboard]::Clear()"));
+
+        // Linux: reads via wl-paste/xclip/xsel without failing on read miss, writes via
+        // wl-copy/xclip/xsel (exiting 127 only if no writer exists).
+        let lin = build_linux_clipboard_swap_script(payload);
+        assert!(!lin.contains(payload));
+        assert!(lin.contains(&expected_b64));
+        assert!(lin.contains("wl-paste") && lin.contains("wl-copy"));
+        assert!(lin.contains("xclip -selection clipboard -out"));
+        assert!(lin.contains("xclip -selection clipboard -in"));
+        assert!(lin.contains("xsel --clipboard --output"));
+        assert!(lin.contains("xsel --clipboard --input"));
+        let lin_emit_pos = lin
+            .find(CLIPBOARD_B64_PREFIX)
+            .expect("CLIPBOARD_B64_PREFIX");
+        let lin_write_pos = lin.find("wl-copy").expect("wl-copy");
+        assert!(lin_emit_pos < lin_write_pos);
+        assert_eq!(lin.matches("exit 127").count(), 1);
+
+        // macOS: pbpaste -> prefix output -> base64 -D | pbcopy.
+        let mac = build_macos_clipboard_swap_script(payload);
+        assert!(!mac.contains(payload));
+        assert!(mac.contains(&expected_b64));
+        let mac_read_pos = mac.find("pbpaste").expect("pbpaste");
+        let mac_emit_pos = mac
+            .find(CLIPBOARD_B64_PREFIX)
+            .expect("CLIPBOARD_B64_PREFIX");
+        let mac_write_pos = mac.find("pbcopy").expect("pbcopy");
+        assert!(mac_read_pos < mac_emit_pos && mac_emit_pos < mac_write_pos);
+    }
+
+    #[test]
+    fn parse_clipboard_swap_output_handles_unicode_empty_and_unavailable_prior() {
+        let unicode = "prior: 日本語 — café 🎉";
+        let ok_stdout = format!("noise\n{CLIPBOARD_B64_PREFIX}{}\n", B64.encode(unicode));
+        assert_eq!(
+            parse_clipboard_swap_output(&ok_stdout),
+            Some(unicode.to_owned())
+        );
+
+        // Empty prior clipboard emits prefix with empty base64 -> Some("").
+        let empty_stdout = format!("{CLIPBOARD_B64_PREFIX}\n");
+        assert_eq!(
+            parse_clipboard_swap_output(&empty_stdout),
+            Some(String::new())
+        );
+
+        // Missing prefix (prior read unavailable/failed) -> None without failing swap.
+        assert_eq!(parse_clipboard_swap_output(""), None);
+        assert_eq!(parse_clipboard_swap_output("unrelated output\n"), None);
+
+        // Corrupt base64 -> None without failing swap.
+        assert_eq!(
+            parse_clipboard_swap_output(&format!("{CLIPBOARD_B64_PREFIX}!!!not-b64!!!\n")),
+            None
         );
     }
 }

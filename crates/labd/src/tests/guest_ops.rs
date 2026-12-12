@@ -1435,6 +1435,77 @@ async fn screenshot_crop_grid_headers_and_validation() {
 }
 
 #[tokio::test]
+async fn screenshot_preview_suppresses_trajectory_while_explicit_capture_records_it() {
+    let app = test_app().await;
+    users(&app).await;
+    let vm = create_ready(&app, BOB, "preview-traj-box").await;
+    let id = vm["id"].as_str().unwrap();
+
+    let src = lab_core::png::encode_rgb8_png(320, 200, &vec![40u8; 320 * 200 * 3]).unwrap();
+    *app.provider.screenshot_bytes.lock().unwrap() = Some(src.clone());
+
+    // 1. Background UI preview (`?preview=true`) succeeds without emitting a trajectory event.
+    let (s, ct, _, bytes) = get_bytes(
+        &app,
+        &format!("/api/machines/{id}/screenshot?preview=true"),
+        Some(BOB),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(ct.as_deref(), Some("image/png"));
+    assert_eq!(lab_core::mouse::png_dimensions(&bytes), Some((320, 200)));
+
+    let (s, traj) = get(&app, &format!("/api/machines/{id}/trajectory"), BOB).await;
+    assert_eq!(s, StatusCode::OK, "{traj}");
+    assert!(
+        traj.as_array().unwrap().is_empty(),
+        "preview=true must not append a guest_screenshot trajectory event: {traj}"
+    );
+
+    // 2. Preview error path (`?preview=true` with invalid PNG bytes) also suppresses trajectory.
+    *app.provider.screenshot_bytes.lock().unwrap() = Some(b"not-a-valid-png".to_vec());
+    let (s, _, _, _) = get_bytes(
+        &app,
+        &format!("/api/machines/{id}/screenshot?preview=true"),
+        Some(BOB),
+    )
+    .await;
+    assert_ne!(s, StatusCode::OK);
+
+    let (s, traj) = get(&app, &format!("/api/machines/{id}/trajectory"), BOB).await;
+    assert_eq!(s, StatusCode::OK, "{traj}");
+    assert!(
+        traj.as_array().unwrap().is_empty(),
+        "preview=true errors must not append a guest_screenshot trajectory event: {traj}"
+    );
+
+    // 3. Explicit capture (without `preview=true`) appends a `guest_screenshot` trajectory event.
+    *app.provider.screenshot_bytes.lock().unwrap() = Some(src);
+    let (s, _, _, _) = get_bytes(&app, &format!("/api/machines/{id}/screenshot"), Some(BOB)).await;
+    assert_eq!(s, StatusCode::OK);
+
+    let (s, traj) = get(&app, &format!("/api/machines/{id}/trajectory"), BOB).await;
+    assert_eq!(s, StatusCode::OK, "{traj}");
+    let events = traj.as_array().unwrap();
+    assert_eq!(events.len(), 1, "expected 1 trajectory event: {traj}");
+    assert_eq!(events[0]["tool"], "guest_screenshot");
+    assert!(events[0]["error"].is_null());
+
+    // 4. Explicit `?preview=false` also records a `guest_screenshot` trajectory event.
+    let (s, _, _, _) = get_bytes(
+        &app,
+        &format!("/api/machines/{id}/screenshot?preview=false"),
+        Some(BOB),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+
+    let (s, traj) = get(&app, &format!("/api/machines/{id}/trajectory"), BOB).await;
+    assert_eq!(s, StatusCode::OK, "{traj}");
+    assert_eq!(traj.as_array().unwrap().len(), 2, "{traj}");
+}
+
+#[tokio::test]
 async fn ui_tree_and_clipboard_enforce_validation_audit_privacy_and_isolation() {
     let app = test_app_custom(Arc::new(FakeImages), |c| c.import_existing_vms = true).await;
     users(&app).await;

@@ -44,7 +44,8 @@ pub async fn screenshot(
         format: q.format.unwrap_or_default(),
         geometry: None,
     };
-    let processed = svc::capture_screenshot(&st, &user, id, opts).await?;
+    let record_trajectory = !q.preview.unwrap_or(false);
+    let processed = svc::capture_screenshot(&st, &user, id, opts, record_trajectory).await?;
 
     let mut headers = HeaderMap::new();
     headers.insert(

@@ -32,10 +32,10 @@ pub(crate) const WIN_IX_RESULT_PREFIX: &str = "TESTLAB_IX_JSON:";
 /// Scheduled Task when absent (ADR-0008).
 pub(crate) const WIN_INTERACTIVE_PIPE_NAME: &str = "testlab-interactive";
 
-/// PowerShell prelude injected before user commands to suppress verbose `CategoryInfo` formatting
-/// and prevent native command stderr from terminating scripts under PowerShell 7+.
-pub(crate) const POWERSHELL_CLEAN_PRELUDE: &str =
-    "$ErrorView = 'ConciseView'; $PSNativeCommandUseErrorActionPreference = $false; ";
+/// PowerShell prelude injected before user commands to ensure UTF-8 stdout/stderr encoding under
+/// Windows PowerShell 5.1 and 7+, suppress verbose `CategoryInfo` formatting, and prevent native
+/// command stderr from terminating scripts under PowerShell 7+.
+pub(crate) const POWERSHELL_CLEAN_PRELUDE: &str = "try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) } catch {}; $OutputEncoding = [Text.UTF8Encoding]::new($false); $ErrorView = 'ConciseView'; $PSNativeCommandUseErrorActionPreference = $false; ";
 
 /// Payload executed either directly via QGA or inside an interactive desktop session.
 #[derive(Debug, Clone, Copy)]
@@ -399,6 +399,18 @@ $psi.Arguments = ($escaped -join ' ')"
         }
     };
 
+    let encoding_block = if matches!(
+        payload,
+        GuestPayload::Shell {
+            shell: ExecShell::PowerShell,
+            ..
+        }
+    ) {
+        "\n    $psi.StandardOutputEncoding = [Text.UTF8Encoding]::new($false)\n    $psi.StandardErrorEncoding = [Text.UTF8Encoding]::new($false)"
+    } else {
+        ""
+    };
+
     let runner_script = format!(
         r#"$ErrorActionPreference = 'Continue'
 $runDir = '{run_dir}'
@@ -413,7 +425,7 @@ try {{
     {exec_block}
     $psi.UseShellExecute = $false
     $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
+    $psi.RedirectStandardError = $true{encoding_block}
     $psi.CreateNoWindow = $true
     $proc = [System.Diagnostics.Process]::Start($psi)
     $outTask = $proc.StandardOutput.ReadToEndAsync()
@@ -949,12 +961,31 @@ At line:1 char:1\n\
         assert!(decoded_payload.starts_with(UTF8_BOM));
         let payload_text = std::str::from_utf8(&decoded_payload[3..]).expect("UTF-8 payload");
         assert!(payload_text.contains(tricky));
+        assert!(
+            payload_text.contains(
+                "try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) } catch {}"
+            ),
+            "PS payload must set [Console]::OutputEncoding safely: {payload_text}"
+        );
+        assert!(
+            payload_text.contains("$OutputEncoding = [Text.UTF8Encoding]::new($false)"),
+            "PS payload must set $OutputEncoding to UTF-8: {payload_text}"
+        );
 
         let b64_runner = extract_b64_arg(&win, "$runnerPath");
         let decoded_runner = B64.decode(b64_runner).expect("runner base64");
         assert!(decoded_runner.starts_with(UTF8_BOM));
+        let runner_text = std::str::from_utf8(&decoded_runner[3..]).expect("UTF-8 runner");
+        assert!(
+            runner_text.contains("$psi.StandardOutputEncoding = [Text.UTF8Encoding]::new($false)"),
+            "PS interactive runner must set StandardOutputEncoding to UTF-8: {runner_text}"
+        );
+        assert!(
+            runner_text.contains("$psi.StandardErrorEncoding = [Text.UTF8Encoding]::new($false)"),
+            "PS interactive runner must set StandardErrorEncoding to UTF-8: {runner_text}"
+        );
 
-        // Cmd payloads must NOT include a UTF-8 BOM (cmd.exe rejects BOMs).
+        // Cmd payloads must NOT include a UTF-8 BOM (cmd.exe rejects BOMs) or force PS UTF-8 PSI encoding.
         let win_cmd = build_windows_interactive_script(
             "labadmin",
             "0123456789abcdef",
@@ -969,6 +1000,12 @@ At line:1 char:1\n\
             .expect("cmd payload base64");
         assert!(!cmd_bytes.starts_with(UTF8_BOM));
         assert!(cmd_bytes.starts_with(b"@echo off\r\n"));
+        let cmd_runner_bytes = B64
+            .decode(extract_b64_arg(&win_cmd, "$runnerPath"))
+            .expect("cmd runner base64");
+        let cmd_runner = std::str::from_utf8(&cmd_runner_bytes[3..]).expect("UTF-8 cmd runner");
+        assert!(!cmd_runner.contains("StandardOutputEncoding"));
+        assert!(!cmd_runner.contains("StandardErrorEncoding"));
 
         let lin = build_linux_interactive_script(
             "labadmin",
@@ -1293,5 +1330,61 @@ At line:1 char:1\n\
             "labadmin"
         );
         assert_eq!(sanitize_guest_username(None), "labadmin");
+    }
+
+    #[test]
+    fn powershell_prelude_and_interactive_runner_preserve_utf8_cjk_and_emoji() {
+        let cmd = "Write-Output '日本語 — café 🚀'";
+        let (prog, argv) = build_direct_invocation(cmd, &[], Some(ExecShell::PowerShell));
+        assert_eq!(prog, POWERSHELL);
+        let invoked = argv.last().expect("powershell -Command argument");
+        assert!(
+            invoked.starts_with(POWERSHELL_CLEAN_PRELUDE),
+            "direct PowerShell invocation must prepend UTF-8 prelude: {invoked}"
+        );
+        assert!(invoked.contains(
+            "try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) } catch {}"
+        ));
+        assert!(invoked.contains("$OutputEncoding = [Text.UTF8Encoding]::new($false)"));
+        assert!(invoked.ends_with(cmd));
+
+        let win = build_windows_interactive_script(
+            "labadmin",
+            "abcdef0123456789",
+            GuestPayload::Shell {
+                shell: ExecShell::PowerShell,
+                command: cmd,
+            },
+            30,
+        );
+        let payload_bytes = B64
+            .decode(extract_b64_arg(&win, "$payloadPath"))
+            .expect("payload base64");
+        assert!(payload_bytes.starts_with(UTF8_BOM));
+        let payload_text = std::str::from_utf8(&payload_bytes[3..]).expect("UTF-8 payload");
+        assert!(payload_text.starts_with(POWERSHELL_CLEAN_PRELUDE));
+        assert!(payload_text.contains("日本語 — café 🚀"));
+
+        let runner_bytes = B64
+            .decode(extract_b64_arg(&win, "$runnerPath"))
+            .expect("runner base64");
+        let runner_text = std::str::from_utf8(&runner_bytes[3..]).expect("UTF-8 runner");
+        let redirect_err_pos = runner_text
+            .find("$psi.RedirectStandardError = $true")
+            .expect("RedirectStandardError");
+        let stdout_enc_pos = runner_text
+            .find("$psi.StandardOutputEncoding = [Text.UTF8Encoding]::new($false)")
+            .expect("StandardOutputEncoding");
+        let stderr_enc_pos = runner_text
+            .find("$psi.StandardErrorEncoding = [Text.UTF8Encoding]::new($false)")
+            .expect("StandardErrorEncoding");
+        let start_pos = runner_text
+            .find("[System.Diagnostics.Process]::Start($psi)")
+            .expect("Process::Start");
+        assert!(
+            redirect_err_pos < stdout_enc_pos
+                && stdout_enc_pos < stderr_enc_pos
+                && stderr_enc_pos < start_pos
+        );
     }
 }

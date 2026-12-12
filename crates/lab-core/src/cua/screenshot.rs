@@ -49,6 +49,10 @@ api_type! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         pub format: Option<ScreenshotFormat>,
+        /// When `true`, suppresses CUA trajectory event emission for background UI previews.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub preview: Option<bool>,
         /// Legacy crop origin X in full-screen pixels (paired with `y`, `w`, and `h`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]

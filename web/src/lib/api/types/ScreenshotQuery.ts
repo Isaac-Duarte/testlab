@@ -22,6 +22,10 @@ max_long_edge?: number,
  */
 format?: ScreenshotFormat, 
 /**
+ * When `true`, suppresses CUA trajectory event emission for background UI previews.
+ */
+preview?: boolean, 
+/**
  * Legacy crop origin X in full-screen pixels (paired with `y`, `w`, and `h`).
  */
 x?: number, 

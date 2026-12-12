@@ -138,11 +138,15 @@ pub(super) async fn emit_trajectory(
 
 /// Capture and optionally crop, grid-overlay, downscale, and PNG/WebP-encode a live screenshot
 /// of a running guest, refreshing the per-machine [`input::DisplayGeometryCache`].
+///
+/// Set `record_trajectory` to `false` for background UI previews (`?preview=true`) so thumbnail
+/// polling does not emit `guest_screenshot` trajectory events.
 pub(crate) async fn capture_screenshot(
     st: &AppState,
     user: &CurrentUser,
     id: Uuid,
     mut opts: ScreenshotOptions,
+    record_trajectory: bool,
 ) -> LabResult<ProcessedScreenshot> {
     let m = load_running_guest(st, user, id).await?;
     let provider = node_for_machine(st, &m).await?.provider();
@@ -158,23 +162,25 @@ pub(crate) async fn capture_screenshot(
     let raw_png = match screenshot_res {
         Ok(bytes) => bytes,
         Err(err) => {
-            emit_trajectory(
-                st,
-                user,
-                m.id,
-                "guest_screenshot",
-                None,
-                serde_json::json!({
-                    "format": requested_format,
-                    "grid": grid,
-                    "has_crop": has_crop,
-                    "max_long_edge": max_long_edge,
-                }),
-                None,
-                None,
-                Some(err.to_string()),
-            )
-            .await;
+            if record_trajectory {
+                emit_trajectory(
+                    st,
+                    user,
+                    m.id,
+                    "guest_screenshot",
+                    None,
+                    serde_json::json!({
+                        "format": requested_format,
+                        "grid": grid,
+                        "has_crop": has_crop,
+                        "max_long_edge": max_long_edge,
+                    }),
+                    None,
+                    None,
+                    Some(err.to_string()),
+                )
+                .await;
+            }
             return Err(err);
         }
     };
@@ -193,23 +199,25 @@ pub(crate) async fn capture_screenshot(
     let processed = match processed_res {
         Ok(p) => p,
         Err(err) => {
-            emit_trajectory(
-                st,
-                user,
-                m.id,
-                "guest_screenshot",
-                None,
-                serde_json::json!({
-                    "format": requested_format,
-                    "grid": grid,
-                    "has_crop": has_crop,
-                    "max_long_edge": max_long_edge,
-                }),
-                None,
-                None,
-                Some(err.to_string()),
-            )
-            .await;
+            if record_trajectory {
+                emit_trajectory(
+                    st,
+                    user,
+                    m.id,
+                    "guest_screenshot",
+                    None,
+                    serde_json::json!({
+                        "format": requested_format,
+                        "grid": grid,
+                        "has_crop": has_crop,
+                        "max_long_edge": max_long_edge,
+                    }),
+                    None,
+                    None,
+                    Some(err.to_string()),
+                )
+                .await;
+            }
             return Err(err);
         }
     };
@@ -225,27 +233,29 @@ pub(crate) async fn capture_screenshot(
         );
     }
 
-    emit_trajectory(
-        st,
-        user,
-        m.id,
-        "guest_screenshot",
-        None,
-        serde_json::json!({
-            "format": processed.format,
-            "width": processed.width,
-            "height": processed.height,
-            "full_width": processed.full_width,
-            "full_height": processed.full_height,
-            "grid": grid,
-            "has_crop": has_crop,
-            "max_long_edge": max_long_edge,
-        }),
-        None,
-        None,
-        None,
-    )
-    .await;
+    if record_trajectory {
+        emit_trajectory(
+            st,
+            user,
+            m.id,
+            "guest_screenshot",
+            None,
+            serde_json::json!({
+                "format": processed.format,
+                "width": processed.width,
+                "height": processed.height,
+                "full_width": processed.full_width,
+                "full_height": processed.full_height,
+                "grid": grid,
+                "has_crop": has_crop,
+                "max_long_edge": max_long_edge,
+            }),
+            None,
+            None,
+            None,
+        )
+        .await;
+    }
 
     Ok(processed)
 }

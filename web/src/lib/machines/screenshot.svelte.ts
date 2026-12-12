@@ -69,7 +69,7 @@ export function createLiveScreenshot(opts: LiveScreenshotOptions): LiveScreensho
 			inflight = ctrl;
 			refreshing = true;
 			try {
-				const res = await fetch(`/api/machines/${encodeURIComponent(id)}/screenshot`, {
+				const res = await fetch(`/api/machines/${encodeURIComponent(id)}/screenshot?preview=true`, {
 					cache: 'no-store',
 					signal: ctrl.signal
 				});

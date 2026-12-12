@@ -240,16 +240,16 @@ pub(crate) fn should_use_clipboard_paste(text: &str, mode: UnicodeMode) -> bool 
     }
 }
 
-/// Save guest clipboard, write `text`, send the OS paste chord, and best-effort restore the prior
-/// clipboard. Never logs `text` or clipboard contents anywhere.
+/// Atomically save guest clipboard and write `text`, send the OS paste chord, and best-effort
+/// restore the prior clipboard when it differs from `text`. Never logs `text` or clipboard
+/// contents anywhere.
 async fn paste_text_via_clipboard(
     st: &AppState,
     m: &Machine,
     provider: &dyn Provider,
     text: &str,
 ) -> LabResult<()> {
-    let saved = clipboard::get_clipboard_raw(st, m, provider).await.ok();
-    clipboard::set_clipboard_raw(st, m, provider, text).await?;
+    let saved = clipboard::swap_clipboard_raw(st, m, provider, text).await?;
     pause_ms(CLIPBOARD_PASTE_SETTLE_MS).await;
     let paste_step = KeyChordStep::press(clipboard::paste_chord(m.os));
     let paste_res = match provider.require_cua() {
@@ -259,7 +259,9 @@ async fn paste_text_via_clipboard(
         }
         Err(e) => Err(e),
     };
-    if let Some(prev) = saved {
+    if let Some(prev) = saved
+        && prev != text
+    {
         pause_ms(CLIPBOARD_PASTE_SETTLE_MS).await;
         let _ = clipboard::set_clipboard_raw(st, m, provider, &prev).await;
     }
@@ -1089,5 +1091,217 @@ mod tests {
         assert!(cache.get(stale_id).is_none());
         let inner = crate::lock_unpoison(&cache.inner);
         assert!(!inner.lru.contains(&stale_id));
+    }
+
+    fn fake_machine(os: lab_core::OsFamily, backend_ref: &str) -> Machine {
+        let now = time::OffsetDateTime::now_utc();
+        Machine {
+            id: Uuid::new_v4(),
+            name: "clip-test-vm".into(),
+            owner_id: Uuid::new_v4(),
+            owner_login: "alice@example.com".into(),
+            os,
+            os_variant: match os {
+                lab_core::OsFamily::Windows => "win11-24h2".into(),
+                lab_core::OsFamily::Linux => "ubuntu-24.04".into(),
+                lab_core::OsFamily::MacOs => "macos-15".into(),
+            },
+            provider: lab_core::ProviderKind::Libvirt,
+            node_id: "local".into(),
+            node_name: "local".into(),
+            backend_ref: backend_ref.into(),
+            state: lab_core::MachineState::Running,
+            resources: lab_core::Resources {
+                vcpus: 2,
+                memory_mib: 4096,
+                disk_gib: 32,
+            },
+            packs: Vec::new(),
+            ip_address: None,
+            notes: String::new(),
+            shared: false,
+            imported: false,
+            created_at: now,
+            expires_at: None,
+            keep_running: false,
+            last_activity_at: None,
+            idle_stop_at: None,
+            idle_stopped_hours: None,
+            state_changed_at: now,
+            disk_used_gib: None,
+            archive: None,
+            network_condition: lab_core::NetworkCondition::normal(),
+            network_error: None,
+            stats: None,
+            active_consoles: Vec::new(),
+            forked_from_machine_id: None,
+            forked_from_machine_name: None,
+            forked_from_snapshot: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn paste_text_via_clipboard_uses_atomic_swap_and_minimizes_interactive_calls() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD as B64;
+        use lab_core::{ExecOutput, OsFamily};
+
+        let app = crate::test_support::test_app().await;
+        let machine = fake_machine(OsFamily::Linux, "vm-clip-lin");
+        app.provider.add_ours(
+            &machine.backend_ref,
+            lab_core::MachineState::Running,
+            machine.resources.clone(),
+        );
+
+        let install_linux_handler = |prior_stdout: Option<String>| {
+            let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+            let calls_ref = Arc::clone(&calls);
+            *app.provider.exec_handler.lock().unwrap() = Some(Arc::new(move |_prog, args| {
+                let mut list = calls_ref.lock().unwrap();
+                let call_idx = list.len();
+                list.push(args.join(" "));
+                let stdout = if call_idx == 0 {
+                    prior_stdout.clone().unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                Some(ExecOutput {
+                    exit_code: 0,
+                    stdout,
+                    stderr: String::new(),
+                })
+            }));
+            calls
+        };
+
+        // 1. Prior clipboard differs from pasted text: 2 interactive calls (swap + restore),
+        //    down from 3 (get + set + restore).
+        let prior = "prior clipboard value";
+        let pasted = "日本語テスト 🚀";
+        let calls = install_linux_handler(Some(format!(
+            "{}{}\n",
+            clipboard::CLIPBOARD_B64_PREFIX,
+            B64.encode(prior)
+        )));
+        app.provider.sent_keys.lock().unwrap().clear();
+        paste_text_via_clipboard(&app.state, &machine, app.provider.as_ref(), pasted)
+            .await
+            .expect("swap + paste + restore succeeds");
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            2,
+            "expected 2 interactive calls (swap + restore), not 3"
+        );
+        assert_eq!(
+            app.provider.sent_keys.lock().unwrap().len(),
+            1,
+            "expected single Ctrl+V paste chord"
+        );
+
+        // 2. Prior clipboard already equals pasted text: 1 interactive call (swap only, skip restore).
+        let calls = install_linux_handler(Some(format!(
+            "{}{}\n",
+            clipboard::CLIPBOARD_B64_PREFIX,
+            B64.encode(pasted)
+        )));
+        app.provider.sent_keys.lock().unwrap().clear();
+        paste_text_via_clipboard(&app.state, &machine, app.provider.as_ref(), pasted)
+            .await
+            .expect("swap + paste without redundant restore succeeds");
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            1,
+            "expected 1 interactive call when prior == text"
+        );
+        assert_eq!(app.provider.sent_keys.lock().unwrap().len(), 1);
+
+        // 3. Empty prior clipboard (`TESTLAB_CLIP_B64:\n`): restores empty clipboard (2 calls).
+        let calls = install_linux_handler(Some(format!("{}\n", clipboard::CLIPBOARD_B64_PREFIX)));
+        app.provider.sent_keys.lock().unwrap().clear();
+        paste_text_via_clipboard(&app.state, &machine, app.provider.as_ref(), pasted)
+            .await
+            .expect("empty prior clipboard swap + restore succeeds");
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            2,
+            "expected swap + restore to clear empty prior clipboard"
+        );
+        assert_eq!(app.provider.sent_keys.lock().unwrap().len(), 1);
+
+        // 4. Prior clipboard unavailable (no marker emitted, write still succeeds): 1 interactive call.
+        let calls = install_linux_handler(None);
+        app.provider.sent_keys.lock().unwrap().clear();
+        paste_text_via_clipboard(&app.state, &machine, app.provider.as_ref(), pasted)
+            .await
+            .expect("unavailable prior clipboard tolerates missing marker");
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            1,
+            "expected 1 interactive call when prior clipboard could not be read"
+        );
+        assert_eq!(app.provider.sent_keys.lock().unwrap().len(), 1);
+
+        // 5. Windows atomic swap + restore uses 2 interactive calls when prior != text, 1 when equal,
+        //    and never leaks clipboard content when the swap exits non-zero.
+        let win_machine = fake_machine(OsFamily::Windows, "vm-clip-win");
+        app.provider.add_ours(
+            &win_machine.backend_ref,
+            lab_core::MachineState::Running,
+            win_machine.resources.clone(),
+        );
+        let win_calls = Arc::new(Mutex::new(0usize));
+        let win_calls_ref = Arc::clone(&win_calls);
+        let prior_line = format!("{}{}\n", clipboard::CLIPBOARD_B64_PREFIX, B64.encode(prior));
+        *app.provider.exec_handler.lock().unwrap() = Some(Arc::new(move |_prog, _args| {
+            let mut n = win_calls_ref.lock().unwrap();
+            let idx = *n;
+            *n += 1;
+            let stdout_b64 = if idx == 0 {
+                B64.encode(&prior_line)
+            } else {
+                String::new()
+            };
+            let wrap = serde_json::json!({
+                "timed_out": false,
+                "exit_code": 0,
+                "stdout_b64": stdout_b64,
+                "stderr_b64": "",
+            });
+            Some(ExecOutput {
+                exit_code: 0,
+                stdout: format!("{}{wrap}\n", super::super::session::WIN_IX_RESULT_PREFIX),
+                stderr: String::new(),
+            })
+        }));
+        app.provider.sent_keys.lock().unwrap().clear();
+        paste_text_via_clipboard(&app.state, &win_machine, app.provider.as_ref(), pasted)
+            .await
+            .expect("Windows swap + paste + restore succeeds");
+        assert_eq!(*win_calls.lock().unwrap(), 2);
+        assert_eq!(app.provider.sent_keys.lock().unwrap().len(), 1);
+
+        // Swap failure never echoes clipboard text in the returned error.
+        let secret = "TOP_SECRET_CLIPBOARD_VALUE_42";
+        *app.provider.exec_handler.lock().unwrap() = Some(Arc::new(move |_prog, _args| {
+            let wrap = serde_json::json!({
+                "timed_out": false,
+                "exit_code": 1,
+                "stdout_b64": B64.encode(secret),
+                "stderr_b64": B64.encode(secret),
+            });
+            Some(ExecOutput {
+                exit_code: 0,
+                stdout: format!("{}{wrap}\n", super::super::session::WIN_IX_RESULT_PREFIX),
+                stderr: String::new(),
+            })
+        }));
+        let err = paste_text_via_clipboard(&app.state, &win_machine, app.provider.as_ref(), secret)
+            .await
+            .expect_err("non-zero swap exit code must fail");
+        assert!(
+            !err.to_string().contains(secret),
+            "clipboard secret must never leak in error message: {err}"
+        );
     }
 }

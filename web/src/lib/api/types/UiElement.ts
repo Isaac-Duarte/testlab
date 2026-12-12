@@ -5,6 +5,10 @@
  */
 export type UiElement = { 
 /**
+ * Ephemeral epoch-scoped element reference (e.g. `"e1"`, `"e2"`) for `target_ref` clicks.
+ */
+ref_id?: string, 
+/**
  * Accessible label or display text.
  */
 name: string, 
@@ -16,6 +20,10 @@ control_type: string,
  * Platform automation identifier when available.
  */
 automation_id?: string, 
+/**
+ * Current control value (e.g. text-input content or slider value) when available.
+ */
+value?: string, 
 /**
  * Left edge in framebuffer pixels.
  */
@@ -43,4 +51,24 @@ center_y: number,
 /**
  * `true` if the control is currently enabled for user input.
  */
-enabled: boolean, };
+enabled: boolean, 
+/**
+ * `true` if the control currently holds keyboard focus.
+ */
+focused: boolean, 
+/**
+ * Tri-state checked flag for checkboxes/radio controls (`None` when not applicable).
+ */
+checked?: boolean, 
+/**
+ * Selection state for list/tab/option items (`None` when not applicable).
+ */
+selected?: boolean, 
+/**
+ * Expansion state for tree nodes/menus/accordions (`None` when not applicable).
+ */
+expanded?: boolean, 
+/**
+ * Pruned interactive descendant elements when hierarchical mode is populated.
+ */
+children?: Array<UiElement>, };

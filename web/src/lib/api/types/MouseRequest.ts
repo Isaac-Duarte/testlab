@@ -7,7 +7,7 @@ import type { MouseAction } from "./MouseAction.js";
  */
 export type MouseRequest = { 
 /**
- * Pointer action to perform at `(x, y)`.
+ * Pointer action to perform at `(x, y)` (or `target_ref`).
  */
 action: MouseAction, 
 /**
@@ -27,14 +27,34 @@ to_x?: number,
  */
 to_y?: number, 
 /**
- * Scroll wheel ticks (positive = up, negative = down; non-zero in `-20..=20`, required when `action` is `scroll`).
+ * Vertical scroll wheel ticks (positive = up, negative = down; in `-20..=20`).
  */
 scroll_delta?: number, 
 /**
- * Optional framebuffer width in pixels (paired with `screen_height`; omitted = auto-detect from live screenshot).
+ * Horizontal scroll wheel ticks (positive = right, negative = left; in `-20..=20`).
+ */
+scroll_dx?: number, 
+/**
+ * Optional modifier keys held during the pointer action (e.g. `["Ctrl"]`, `["Shift"]`).
+ */
+modifiers?: Array<string>, 
+/**
+ * Optional epoch-scoped UI element reference from `guest_ui_tree` (e.g. `"e5"`).
+ */
+target_ref?: string, 
+/**
+ * UI tree snapshot epoch paired with `target_ref` for staleness detection.
+ */
+epoch?: number, 
+/**
+ * Optional intent narrative recorded in trajectory logs.
+ */
+intent?: string, 
+/**
+ * Optional framebuffer width in pixels (paired with `screen_height`; omitted = auto-detect).
  */
 screen_width?: number, 
 /**
- * Optional framebuffer height in pixels (paired with `screen_width`; omitted = auto-detect from live screenshot).
+ * Optional framebuffer height in pixels (paired with `screen_width`; omitted = auto-detect).
  */
 screen_height?: number, };

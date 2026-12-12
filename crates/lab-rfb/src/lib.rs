@@ -1,8 +1,8 @@
-//! Pure-Rust loopback RFB 3.8 (VNC) client with zero `lab-tart`-specific coupling.
+//! Pure-Rust loopback RFB 3.8 (VNC) client, HID input injector, and visual-settle frame differ
+//! shared by Testlab worker crates (`lab-tart` and `lab-libvirt`).
 //!
-//! Structured as a self-contained module (`auth`, `keysym`, `frame`, `client`) that depends only
-//! on `std`, `tokio`, `tracing`, and `lab_core` so it can be extracted cleanly into a shared
-//! `lab-rfb` worker crate (used by both `lab-tart` and `lab-libvirt`, never `labd` per ADR-0007).
+//! Never linked into `labd` (ADR-0007 / ADR-0009): all loopback VNC connections and frame diffing
+//! run strictly on worker nodes.
 //!
 //! Security & safety invariants:
 //! - Strictly loopback-only dialing (`127.0.0.1` / `::1`) via [`RfbClient::connect_loopback`].
@@ -14,6 +14,7 @@
 
 pub mod auth;
 pub mod client;
+pub mod diff;
 pub mod frame;
 pub mod keysym;
 
@@ -23,8 +24,12 @@ use std::time::Duration;
 use lab_core::LabError;
 
 pub use auth::{SecurityType, vnc_des_decrypt_challenge, vnc_des_encrypt_challenge};
-pub use client::RfbClient;
-pub use frame::{PixelFormat, RgbFrame, blit_raw_rect};
+pub use client::{DEFAULT_RFB_IO_TIMEOUT, RfbClient};
+pub use diff::{
+    DEFAULT_PIXEL_DELTA_THRESHOLD, FrameDiff, dhash_hamming_distance, dhash64, dhash64_hex,
+    diff_frames, format_dhash64, wait_for_visual_settle, wait_for_visual_settle_from,
+};
+pub use frame::{PixelFormat, Rect, RgbFrame, blit_raw_rect};
 pub use keysym::{chord_to_keysyms, evdev_to_keysym, is_modifier_evdev, unicode_to_keysym};
 
 /// RFB 3.8 protocol banner (`"RFB 003.008\n"`).

@@ -7,6 +7,14 @@ import type { UiWindow } from "./UiWindow.js";
  */
 export type UiTreeResponse = { 
 /**
+ * Monotonic per-machine snapshot epoch invalidated on stop, revert, reboot, or HITL resume.
+ */
+epoch: number, 
+/**
+ * Compact indented YAML representation when `format: "yaml"` was requested.
+ */
+yaml?: string, 
+/**
  * Visible top-level desktop windows.
  */
 windows: Array<UiWindow>, 

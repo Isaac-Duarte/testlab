@@ -192,11 +192,7 @@ async fn spawn_mock_vnc_server() -> SocketAddr {
                 // ("RFB 003."), run a real loopback RFB 3.8 server (VNC DES auth, 4x2 BGRA
                 // framebuffer, KeyEvent & PointerEvent sink); otherwise fall back to raw echo
                 // mode for the TcpBridge relay test.
-                if stream
-                    .write_all(lab_tart::rfb::RFB_VERSION_3_8)
-                    .await
-                    .is_err()
-                {
+                if stream.write_all(lab_rfb::RFB_VERSION_3_8).await.is_err() {
                     return;
                 }
                 let mut first = [0u8; 4096];
@@ -225,10 +221,8 @@ async fn spawn_mock_vnc_server() -> SocketAddr {
                     if stream.read_exact(&mut resp).await.is_err() {
                         return;
                     }
-                    let expected = lab_tart::rfb::vnc_des_encrypt_challenge(
-                        b"mock-vnc-passphrase",
-                        &challenge,
-                    );
+                    let expected =
+                        lab_rfb::vnc_des_encrypt_challenge(b"mock-vnc-passphrase", &challenge);
                     if resp != expected {
                         let _ = stream.write_all(&1u32.to_be_bytes()).await;
                         return;
@@ -244,7 +238,7 @@ async fn spawn_mock_vnc_server() -> SocketAddr {
                     let mut init = Vec::new();
                     init.extend_from_slice(&4u16.to_be_bytes());
                     init.extend_from_slice(&2u16.to_be_bytes());
-                    init.extend_from_slice(&lab_tart::rfb::PixelFormat::bgra32_le().to_wire());
+                    init.extend_from_slice(&lab_rfb::PixelFormat::bgra32_le().to_wire());
                     init.extend_from_slice(&9u32.to_be_bytes());
                     init.extend_from_slice(b"mock-tart");
                     if stream.write_all(&init).await.is_err() {

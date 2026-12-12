@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use lab_core::mouse::TABLET_MAX;
-use lab_core::{MouseButton, MouseInputEvent};
+use lab_core::{KeyAction, KeyChordStep, MouseButton, MouseInputEvent, MouseStep};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::TcpStream;
 
@@ -470,6 +470,56 @@ impl RfbClient {
         Ok(())
     }
 
+    /// Execute a sequence of [`KeyChordStep`]s (`Press`, `Down`, `Up`, `Hold`) with per-step
+    /// optional delays (falling back to `default_delay`) and held-keysym tracking.
+    pub async fn send_key_chord_steps(
+        &mut self,
+        steps: &[KeyChordStep],
+        default_hold: Duration,
+        default_delay: Duration,
+    ) -> Result<(), RfbError> {
+        for (idx, step) in steps.iter().enumerate() {
+            if !step.keycodes.is_empty() {
+                match step.action {
+                    KeyAction::Press => {
+                        self.send_key_chord(&step.keycodes, default_hold).await?;
+                    }
+                    KeyAction::Hold { hold_ms } => {
+                        self.send_key_chord(
+                            &step.keycodes,
+                            Duration::from_millis(u64::from(hold_ms)),
+                        )
+                        .await?;
+                    }
+                    KeyAction::Down => {
+                        let keysyms = chord_to_keysyms(&step.keycodes)?;
+                        let mut pressed_here = Vec::with_capacity(keysyms.len());
+                        for &ks in &keysyms {
+                            if let Err(err) = self.send_key_event(ks, true).await {
+                                let _ = self.release_keysyms_reverse(&pressed_here).await;
+                                return Err(err);
+                            }
+                            pressed_here.push(ks);
+                        }
+                    }
+                    KeyAction::Up => {
+                        let keysyms = chord_to_keysyms(&step.keycodes)?;
+                        self.release_keysyms_reverse(&keysyms).await?;
+                    }
+                }
+            }
+            if idx + 1 < steps.len() {
+                let pause = step
+                    .delay_ms
+                    .map_or(default_delay, |ms| Duration::from_millis(u64::from(ms)));
+                if !pause.is_zero() {
+                    tokio::time::sleep(pause).await;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Release all currently held keysyms in reverse order.
     pub async fn release_all_keys(&mut self) -> Result<(), RfbError> {
         let held = std::mem::take(&mut self.held_keysyms);
@@ -541,6 +591,21 @@ impl RfbClient {
         }
         self.write_and_flush(&buf).await?;
         self.pointer_state = state;
+        Ok(())
+    }
+
+    /// Execute a sequence of [`MouseStep`]s, honoring each step's optional post-step `dwell_ms`.
+    pub async fn send_mouse_steps(&mut self, steps: &[MouseStep]) -> Result<(), RfbError> {
+        for step in steps {
+            if !step.events.is_empty() {
+                self.send_mouse_events(&step.events).await?;
+            }
+            if let Some(dwell_ms) = step.dwell_ms
+                && dwell_ms > 0
+            {
+                tokio::time::sleep(Duration::from_millis(u64::from(dwell_ms))).await;
+            }
+        }
         Ok(())
     }
 
@@ -787,6 +852,8 @@ pub const fn mouse_button_to_rfb_bit(button: MouseButton) -> u8 {
         MouseButton::Right => button_mask::RIGHT,
         MouseButton::WheelUp => button_mask::WHEEL_UP,
         MouseButton::WheelDown => button_mask::WHEEL_DOWN,
+        MouseButton::WheelLeft => button_mask::WHEEL_LEFT,
+        MouseButton::WheelRight => button_mask::WHEEL_RIGHT,
     }
 }
 
@@ -954,8 +1021,8 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
-    use crate::rfb::RfbMouseButton;
-    use crate::rfb::keysym::x11;
+    use crate::RfbMouseButton;
+    use crate::keysym::x11;
 
     /// Configurable loopback RFB 3.8 mock server for unit tests.
     struct MockRfbConfig {
@@ -1446,5 +1513,109 @@ mod tests {
         assert_eq!(tablet_to_pixel(u32::MAX, 1440), 1439);
         assert_eq!(tablet_to_pixel(0, 1), 0);
         assert_eq!(tablet_to_pixel(100, 0), 0);
+    }
+
+    #[tokio::test]
+    async fn send_key_chord_steps_and_mouse_steps_support_split_keys_and_hscroll() {
+        let (addr, recorded) = spawn_mock_rfb(MockRfbConfig {
+            require_password: None,
+            width: 200,
+            height: 100,
+            bgra_pixels: vec![0u8; 200 * 100 * 4],
+            split_tiles: false,
+            resize_on_first_update: None,
+        })
+        .await;
+
+        let mut client = RfbClient::connect_loopback(addr, None, Duration::from_secs(5))
+            .await
+            .unwrap();
+
+        client
+            .send_key_chord_steps(
+                &[
+                    KeyChordStep {
+                        keycodes: vec![code::LEFTCTRL],
+                        action: KeyAction::Down,
+                        delay_ms: Some(1),
+                    },
+                    KeyChordStep::press(vec![code::C]),
+                    KeyChordStep {
+                        keycodes: vec![code::LEFTCTRL],
+                        action: KeyAction::Up,
+                        delay_ms: None,
+                    },
+                    KeyChordStep {
+                        keycodes: vec![code::SPACE],
+                        action: KeyAction::Hold { hold_ms: 5 },
+                        delay_ms: None,
+                    },
+                ],
+                Duration::ZERO,
+                Duration::ZERO,
+            )
+            .await
+            .unwrap();
+        assert!(client.held_keysyms().is_empty());
+
+        let tx = scale_to_tablet(100, 200).unwrap();
+        let ty = scale_to_tablet(50, 100).unwrap();
+        client
+            .send_mouse_steps(&[
+                MouseStep::new(vec![MouseInputEvent::AbsMove { x: tx, y: ty }], Some(1)),
+                MouseStep::new(
+                    vec![
+                        MouseInputEvent::Button {
+                            button: MouseButton::WheelLeft,
+                            down: true,
+                        },
+                        MouseInputEvent::Button {
+                            button: MouseButton::WheelLeft,
+                            down: false,
+                        },
+                    ],
+                    None,
+                ),
+                MouseStep::new(
+                    vec![
+                        MouseInputEvent::Button {
+                            button: MouseButton::WheelRight,
+                            down: true,
+                        },
+                        MouseInputEvent::Button {
+                            button: MouseButton::WheelRight,
+                            down: false,
+                        },
+                    ],
+                    None,
+                ),
+            ])
+            .await
+            .unwrap();
+        drop(client);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let rec = recorded.lock().unwrap();
+        assert_eq!(
+            rec.key_events,
+            vec![
+                (true, x11::CONTROL_L),
+                (true, u32::from(b'c')),
+                (false, u32::from(b'c')),
+                (false, x11::CONTROL_L),
+                (true, u32::from(b' ')),
+                (false, u32::from(b' ')),
+            ]
+        );
+        assert_eq!(
+            rec.pointer_events,
+            vec![
+                (0, 100, 50),
+                (button_mask::WHEEL_LEFT, 100, 50),
+                (0, 100, 50),
+                (button_mask::WHEEL_RIGHT, 100, 50),
+                (0, 100, 50),
+            ]
+        );
     }
 }

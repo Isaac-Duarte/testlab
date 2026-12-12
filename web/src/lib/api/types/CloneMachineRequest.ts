@@ -24,4 +24,12 @@ notes?: string,
 /**
  * Optional RFC 3339 automatic deletion timestamp (1..=365 days in the future).
  */
-expires_at?: string | null, };
+expires_at?: string | null, 
+/**
+ * When `true`, clone a warm/hibernated checkpoint (including saved RAM state when supported).
+ */
+warm_checkpoint?: boolean, 
+/**
+ * Alias for `snapshot` used by checkpoint-oriented CUA callers (`snapshot` takes precedence if both are set).
+ */
+from_snapshot?: string, };

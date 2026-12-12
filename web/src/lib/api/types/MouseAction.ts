@@ -3,4 +3,4 @@
 /**
  * Pointer operation performed by `POST /api/machines/{id}/mouse`.
  */
-export type MouseAction = "click" | "double_click" | "right_click" | "middle_click" | "move" | "drag" | "scroll";
+export type MouseAction = "click" | "double_click" | "triple_click" | "right_click" | "middle_click" | "move" | "mouse_down" | "mouse_up" | "drag" | "scroll";

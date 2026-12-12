@@ -19,22 +19,26 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use base64::Engine as _;
 use lab_core::{
     CloneSpec, ConsoleEndpoint, ConsoleProtocol, ConsoleScope, CreateSpec, DiscoveredMachine,
-    ExecOutput, LabError, LabResult, MachineState, MouseInputEvent, NodeCapabilities, NodeCapacity,
-    ProgressFn, Provider, ProviderKind, Resources, Snapshot,
+    DisplayGeometry, ExecOutput, GuestActRequest, GuestActResponse, GuestActStep, KeyChordStep,
+    LabError, LabResult, MachineState, MouseInputEvent, MouseStep, NodeCapabilities, NodeCapacity,
+    ProgressFn, Provider, ProviderKind, Resources, ScreenshotFormat, ScreenshotMeta, SettleOptions,
+    SettleReport, Snapshot, execute_guest_act_default,
 };
 use lab_node::client::{ConsoleDialer, NodeHooks, NodeMetricsProbe, RpcContext, WelcomeInfo};
 use lab_node::protocol::{ImageRef, RpcError as NodeRpcError};
+use lab_rfb::{
+    DEFAULT_RFB_IO_TIMEOUT, RfbClient, RfbError, RfbMouseAction, RgbFrame, chord_to_keysyms,
+    wait_for_visual_settle, wait_for_visual_settle_from,
+};
 use tokio::net::TcpStream;
 use uuid::Uuid;
 
 use crate::node::metrics::HostMetrics;
 use crate::node::runner::{
     TartRunner, create_private_file, ensure_private_dir, validate_safe_ident,
-};
-use crate::rfb::{
-    RfbClient, RfbError, RfbMouseAction, RgbFrame, chord_to_keysyms, client::DEFAULT_RFB_IO_TIMEOUT,
 };
 use crate::{MAX_MACOS_CONCURRENT_VMS, RpcError as TartRpcError, lock_unpoison};
 
@@ -62,19 +66,25 @@ enum RfbCommand<'a> {
         keycodes: &'a [u32],
         hold: Duration,
     },
-    KeySequence {
-        chords: &'a [Vec<u32>],
-        hold: Duration,
-        delay: Duration,
+    KeyChordSteps {
+        steps: &'a [KeyChordStep],
+        default_hold: Duration,
+        default_delay: Duration,
     },
     MouseEvents(&'a [MouseInputEvent]),
+    MouseSteps(&'a [MouseStep]),
     MouseAction(&'a RfbMouseAction),
+    WaitSettle {
+        baseline: Option<&'a RgbFrame>,
+        opts: &'a SettleOptions,
+    },
 }
 
 enum RfbCommandOutput {
     Geometry((u32, u32)),
     Rgb(RgbFrame),
     Png(Vec<u8>),
+    Settled(RgbFrame, SettleReport),
     Unit,
 }
 
@@ -88,24 +98,52 @@ impl RfbCommand<'_> {
                 .send_key_chord(keycodes, hold)
                 .await
                 .map(|()| RfbCommandOutput::Unit),
-            Self::KeySequence {
-                chords,
-                hold,
-                delay,
+            Self::KeyChordSteps {
+                steps,
+                default_hold,
+                default_delay,
             } => client
-                .send_key_sequence(chords, hold, delay)
+                .send_key_chord_steps(steps, default_hold, default_delay)
                 .await
                 .map(|()| RfbCommandOutput::Unit),
             Self::MouseEvents(events) => client
                 .send_mouse_events(events)
                 .await
                 .map(|()| RfbCommandOutput::Unit),
+            Self::MouseSteps(steps) => client
+                .send_mouse_steps(steps)
+                .await
+                .map(|()| RfbCommandOutput::Unit),
             Self::MouseAction(action) => client
                 .send_mouse_action(action)
                 .await
                 .map(|()| RfbCommandOutput::Unit),
+            Self::WaitSettle { baseline, opts } => {
+                let (frame, report) = if let Some(base) = baseline {
+                    wait_for_visual_settle_from(client, Some(base), opts).await?
+                } else {
+                    wait_for_visual_settle(client, opts).await?
+                };
+                Ok(RfbCommandOutput::Settled(frame, report))
+            }
         }
     }
+}
+
+const fn step_needs_geometry(step: &GuestActStep) -> bool {
+    matches!(
+        step,
+        GuestActStep::Click { .. }
+            | GuestActStep::DoubleClick { .. }
+            | GuestActStep::TripleClick { .. }
+            | GuestActStep::RightClick { .. }
+            | GuestActStep::MiddleClick { .. }
+            | GuestActStep::Move { .. }
+            | GuestActStep::MouseDown { .. }
+            | GuestActStep::MouseUp { .. }
+            | GuestActStep::Drag { .. }
+            | GuestActStep::Scroll { .. }
+    )
 }
 
 fn tart_err_to_lab(err: TartRpcError) -> LabError {
@@ -344,46 +382,13 @@ impl LocalTartProvider {
         }
     }
 
-    /// Query the running VM's authoritative RFB framebuffer dimensions `(width, height)` without
-    /// transferring a full PNG screenshot.
-    pub async fn display_geometry(&self, backend_ref: &str) -> LabResult<(u32, u32)> {
-        match self.run_rfb(backend_ref, RfbCommand::Geometry).await? {
-            RfbCommandOutput::Geometry(dims) => Ok(dims),
-            _ => Err(LabError::backend("unexpected RFB geometry result", None)),
-        }
-    }
-
-    /// Capture the running VM's raw 8-bit RGB framebuffer over loopback RFB (for Wave 2 visual
-    /// settle diffing and lossless encoding).
+    /// Capture the running VM's raw 8-bit RGB framebuffer over loopback RFB (for visual-settle
+    /// diffing and lossless encoding).
     pub async fn capture_rgb_frame(&self, backend_ref: &str) -> LabResult<RgbFrame> {
         match self.run_rfb(backend_ref, RfbCommand::CaptureRgb).await? {
             RfbCommandOutput::Rgb(frame) => Ok(frame),
             _ => Err(LabError::backend("unexpected RFB frame result", None)),
         }
-    }
-
-    /// Deliver a batched sequence of Linux evdev key chords over loopback RFB in a single call.
-    pub async fn send_key_sequence(
-        &self,
-        backend_ref: &str,
-        chords: &[Vec<u32>],
-        hold: Duration,
-        delay: Duration,
-    ) -> LabResult<()> {
-        for chord in chords {
-            chord_to_keysyms(chord).map_err(RfbError::into_lab_error)?;
-        }
-        let _ = self
-            .run_rfb(
-                backend_ref,
-                RfbCommand::KeySequence {
-                    chords,
-                    hold,
-                    delay,
-                },
-            )
-            .await?;
-        Ok(())
     }
 
     /// Execute a high-level pixel-space [`RfbMouseAction`] (`Click`, `DoubleClick`, `Drag`,
@@ -396,28 +401,6 @@ impl LocalTartProvider {
         let _ = self
             .run_rfb(backend_ref, RfbCommand::MouseAction(action))
             .await?;
-        Ok(())
-    }
-
-    /// Release all currently held RFB modifiers and mouse buttons on `backend_ref` (if a session
-    /// is active).
-    pub async fn release_all_inputs(&self, backend_ref: &str) -> LabResult<()> {
-        self.verify_instance_ownership(backend_ref).await?;
-        let slot = {
-            let map = lock_unpoison(&self.rfb_sessions);
-            map.get(backend_ref).cloned()
-        };
-        if let Some(slot) = slot {
-            let mut guard = slot.lock().await;
-            if let Some(sess) = guard.as_mut()
-                && let Err(err) = sess.client.release_all_inputs().await
-            {
-                if err.is_transport_error() {
-                    *guard = None;
-                }
-                return Err(err.into_lab_error());
-            }
-        }
         Ok(())
     }
 }
@@ -779,6 +762,245 @@ impl Provider for LocalTartProvider {
             .run_rfb(backend_ref, RfbCommand::MouseEvents(events))
             .await?;
         Ok(())
+    }
+
+    async fn send_key_sequence(
+        &self,
+        backend_ref: &str,
+        steps: &[KeyChordStep],
+        default_delay_ms: u32,
+    ) -> LabResult<()> {
+        if steps.is_empty() {
+            self.verify_instance_ownership(backend_ref).await?;
+            return Ok(());
+        }
+        for step in steps {
+            if !step.keycodes.is_empty() {
+                chord_to_keysyms(&step.keycodes).map_err(RfbError::into_lab_error)?;
+            }
+        }
+        let _ = self
+            .run_rfb(
+                backend_ref,
+                RfbCommand::KeyChordSteps {
+                    steps,
+                    default_hold: DEFAULT_KEY_HOLD,
+                    default_delay: Duration::from_millis(u64::from(default_delay_ms)),
+                },
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn send_mouse_sequence(&self, backend_ref: &str, steps: &[MouseStep]) -> LabResult<()> {
+        if steps.is_empty() {
+            self.verify_instance_ownership(backend_ref).await?;
+            return Ok(());
+        }
+        let _ = self
+            .run_rfb(backend_ref, RfbCommand::MouseSteps(steps))
+            .await?;
+        Ok(())
+    }
+
+    async fn display_geometry(&self, backend_ref: &str) -> LabResult<DisplayGeometry> {
+        self.verify_instance_ownership(backend_ref).await?;
+        match self.resolve_loopback_vnc_after_ownership(backend_ref).await {
+            Ok((addr, password)) => {
+                match self
+                    .run_rfb_at(
+                        backend_ref,
+                        addr,
+                        password.as_deref(),
+                        &RfbCommand::Geometry,
+                    )
+                    .await
+                {
+                    Ok(RfbCommandOutput::Geometry((w, h))) => {
+                        return Ok(DisplayGeometry::from_physical(w, h));
+                    }
+                    Ok(_) => {}
+                    Err(rfb_err) => {
+                        tracing::debug!(
+                            vm = %backend_ref,
+                            error = %rfb_err,
+                            "loopback RFB geometry failed; falling back to PNG screenshot IHDR"
+                        );
+                    }
+                }
+            }
+            Err(vnc_err) => {
+                if matches!(vnc_err, LabError::Invalid { .. }) {
+                    return Err(vnc_err);
+                }
+            }
+        }
+
+        let png = self
+            .runner
+            .screenshot(backend_ref)
+            .await
+            .map_err(tart_err_to_lab)?;
+        let (w, h) = lab_core::mouse::png_dimensions(&png).ok_or_else(|| {
+            LabError::backend(
+                "Couldn't determine display geometry from screenshot PNG header",
+                None,
+            )
+        })?;
+        Ok(DisplayGeometry::from_physical(w, h))
+    }
+
+    async fn release_all_inputs(&self, backend_ref: &str) -> LabResult<()> {
+        self.verify_instance_ownership(backend_ref).await?;
+        let slot = {
+            let map = lock_unpoison(&self.rfb_sessions);
+            map.get(backend_ref).cloned()
+        };
+        if let Some(slot) = slot {
+            let mut guard = slot.lock().await;
+            if let Some(sess) = guard.as_mut()
+                && let Err(err) = sess.client.release_all_inputs().await
+            {
+                if err.is_transport_error() {
+                    *guard = None;
+                }
+                return Err(err.into_lab_error());
+            }
+        }
+        Ok(())
+    }
+
+    async fn execute_guest_act(
+        &self,
+        backend_ref: &str,
+        req: &GuestActRequest,
+    ) -> LabResult<GuestActResponse> {
+        self.verify_instance_ownership(backend_ref).await?;
+
+        let pre_frame = if req.settle.is_some() {
+            match self.capture_rgb_frame(backend_ref).await {
+                Ok(frame) => Some(frame),
+                Err(err @ LabError::Invalid { .. }) => return Err(err),
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+
+        let mut cached_geom = match (req.screen_width, req.screen_height) {
+            (Some(w), Some(h)) if w > 0 && h > 0 => Some(DisplayGeometry::from_physical(w, h)),
+            _ => pre_frame
+                .as_ref()
+                .map(|f| DisplayGeometry::from_physical(f.width, f.height)),
+        };
+
+        let mut steps_executed = 0u32;
+        let mut failed_step = None;
+        let mut failure_error = None;
+
+        for (idx, step) in req.steps.iter().enumerate() {
+            if let GuestActStep::Sleep { ms } = step {
+                if *ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(u64::from(*ms))).await;
+                }
+                steps_executed = steps_executed.saturating_add(1);
+                continue;
+            }
+
+            if step_needs_geometry(step) && cached_geom.is_none() {
+                match self.display_geometry(backend_ref).await {
+                    Ok(geom) => cached_geom = Some(geom),
+                    Err(err) => {
+                        let _ = self.release_all_inputs(backend_ref).await;
+                        failed_step = Some(u32::try_from(idx).unwrap_or(u32::MAX));
+                        failure_error = Some(err.to_string());
+                        break;
+                    }
+                }
+            }
+
+            let single = GuestActRequest {
+                steps: vec![step.clone()],
+                settle: None,
+                include_screenshot: false,
+                max_long_edge: None,
+                format: None,
+                intent: None,
+                screen_width: cached_geom.map(|g| g.width),
+                screen_height: cached_geom.map(|g| g.height),
+            };
+            let res = execute_guest_act_default(self, backend_ref, &single).await?;
+            if res.failed_step.is_some() {
+                failed_step = Some(u32::try_from(idx).unwrap_or(u32::MAX));
+                failure_error = res.error;
+                break;
+            }
+            steps_executed = steps_executed.saturating_add(1);
+        }
+
+        let (settled_frame, settle_report) = if failed_step.is_none()
+            && let Some(ref settle_opts) = req.settle
+        {
+            match self
+                .run_rfb(
+                    backend_ref,
+                    RfbCommand::WaitSettle {
+                        baseline: pre_frame.as_ref(),
+                        opts: settle_opts,
+                    },
+                )
+                .await
+            {
+                Ok(RfbCommandOutput::Settled(frame, report)) => (Some(frame), Some(report)),
+                Ok(_) => (None, None),
+                Err(err) => return Err(err),
+            }
+        } else {
+            (None, None)
+        };
+
+        let (screenshot_base64, screenshot_meta) = if req.include_screenshot {
+            let png_res = if let Some(frame) = settled_frame {
+                frame.to_png().map_err(RfbError::into_lab_error)
+            } else {
+                self.screenshot(backend_ref).await
+            };
+            match png_res {
+                Ok(png) => {
+                    let (w, h) = lab_core::mouse::png_dimensions(&png).unwrap_or((0, 0));
+                    let geom = cached_geom
+                        .filter(|g| g.width == w && g.height == h)
+                        .unwrap_or_else(|| DisplayGeometry::from_physical(w, h));
+                    let meta = ScreenshotMeta {
+                        width: w,
+                        height: h,
+                        full_width: w,
+                        full_height: h,
+                        logical_width: geom.logical_width,
+                        logical_height: geom.logical_height,
+                        scale_factor: geom.scale_factor,
+                        crop_x: 0,
+                        crop_y: 0,
+                        format: ScreenshotFormat::Png,
+                    };
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+                    (Some(b64), Some(meta))
+                }
+                Err(err) if failed_step.is_none() => return Err(err),
+                Err(_) => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+
+        Ok(GuestActResponse {
+            steps_executed,
+            failed_step,
+            error: failure_error,
+            settle: settle_report,
+            screenshot_base64,
+            screenshot_meta,
+        })
     }
 
     async fn resize(&self, backend_ref: &str, resources: &Resources) -> LabResult<()> {
@@ -1415,10 +1637,10 @@ mod tests {
         use lab_core::mouse::{png_dimensions, scale_to_tablet};
         use lab_core::{MouseButton, MouseInputEvent};
 
-        use crate::rfb::auth::vnc_des_encrypt_challenge;
-        use crate::rfb::frame::PixelFormat;
-        use crate::rfb::keysym::x11;
-        use crate::rfb::{RFB_VERSION_3_8, RfbMouseAction, RfbMouseButton, button_mask};
+        use lab_rfb::auth::vnc_des_encrypt_challenge;
+        use lab_rfb::frame::PixelFormat;
+        use lab_rfb::keysym::x11;
+        use lab_rfb::{RFB_VERSION_3_8, RfbMouseAction, RfbMouseButton, button_mask};
 
         let tmp = tempfile::tempdir().unwrap();
         let runner = Arc::new(FakeTartRunner::new(tmp.path().join("xfer"), "inst-owner"));
@@ -1582,7 +1804,7 @@ mod tests {
         assert_eq!(png_dimensions(&png), Some((400, 200)));
         assert_eq!(
             provider.display_geometry("tl-mac-1").await.unwrap(),
-            (400, 200)
+            DisplayGeometry::from_physical(400, 200)
         );
 
         // Keyboard injection (Cmd+V) via Provider::send_key.
@@ -1656,6 +1878,293 @@ mod tests {
                 (button_mask::RIGHT, 20, 30),
                 (0, 20, 30),
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn local_provider_cua_sequences_release_and_execute_guest_act_with_settle() {
+        use std::sync::atomic::AtomicUsize;
+
+        use lab_core::keymap::code;
+        use lab_core::{CropRegion, KeyAction, MouseButton};
+        use lab_rfb::auth::vnc_des_encrypt_challenge;
+        use lab_rfb::frame::PixelFormat;
+        use lab_rfb::keysym::x11;
+        use lab_rfb::{RFB_VERSION_3_8, button_mask};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let runner = Arc::new(FakeTartRunner::new(tmp.path().join("xfer"), "inst-owner"));
+        let provider =
+            Arc::new(LocalTartProvider::with_instance_id(runner.clone(), 2, "inst-owner").unwrap());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        *runner.vnc_addr.lock().unwrap() = Some(addr);
+
+        let recorded_keys = Arc::new(Mutex::new(Vec::<(bool, u32)>::new()));
+        let recorded_ptrs = Arc::new(Mutex::new(Vec::<(u8, u16, u16)>::new()));
+        let frame_idx = Arc::new(AtomicUsize::new(0));
+        let rk = recorded_keys.clone();
+        let rp = recorded_ptrs.clone();
+        let fi = frame_idx.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let rk = rk.clone();
+                let rp = rp.clone();
+                let fi = fi.clone();
+                tokio::spawn(async move {
+                    if s.write_all(RFB_VERSION_3_8).await.is_err() {
+                        return;
+                    }
+                    let mut cver = [0u8; 12];
+                    if s.read_exact(&mut cver).await.is_err() {
+                        return;
+                    }
+                    if s.write_all(&[1, 2]).await.is_err() {
+                        return;
+                    }
+                    if s.read_u8().await.ok() != Some(2) {
+                        return;
+                    }
+                    let challenge = [0x11u8; 16];
+                    if s.write_all(&challenge).await.is_err() {
+                        return;
+                    }
+                    let mut resp = [0u8; 16];
+                    if s.read_exact(&mut resp).await.is_err() {
+                        return;
+                    }
+                    if resp != vnc_des_encrypt_challenge(b"vncpass", &challenge) {
+                        let _ = s.write_all(&1u32.to_be_bytes()).await;
+                        return;
+                    }
+                    if s.write_all(&0u32.to_be_bytes()).await.is_err() {
+                        return;
+                    }
+                    if s.read_u8().await.is_err() {
+                        return;
+                    }
+                    let mut init = Vec::new();
+                    init.extend_from_slice(&40u16.to_be_bytes());
+                    init.extend_from_slice(&20u16.to_be_bytes());
+                    init.extend_from_slice(&PixelFormat::bgra32_le().to_wire());
+                    init.extend_from_slice(&3u32.to_be_bytes());
+                    init.extend_from_slice(b"mac");
+                    if s.write_all(&init).await.is_err() {
+                        return;
+                    }
+
+                    while let Ok(msg) = s.read_u8().await {
+                        match msg {
+                            0 => {
+                                let mut b = [0u8; 19];
+                                if s.read_exact(&mut b).await.is_err() {
+                                    break;
+                                }
+                            }
+                            2 => {
+                                let _ = s.read_u8().await;
+                                let Ok(n) = s.read_u16().await else {
+                                    break;
+                                };
+                                let mut b = vec![0u8; usize::from(n) * 4];
+                                if s.read_exact(&mut b).await.is_err() {
+                                    break;
+                                }
+                            }
+                            3 => {
+                                let mut req = [0u8; 9];
+                                if s.read_exact(&mut req).await.is_err() {
+                                    break;
+                                }
+                                let n = fi.fetch_add(1, Ordering::Relaxed);
+                                let mut out = Vec::new();
+                                out.push(0);
+                                out.push(0);
+                                out.extend_from_slice(&1u16.to_be_bytes());
+                                out.extend_from_slice(&0u16.to_be_bytes());
+                                out.extend_from_slice(&0u16.to_be_bytes());
+                                out.extend_from_slice(&40u16.to_be_bytes());
+                                out.extend_from_slice(&20u16.to_be_bytes());
+                                out.extend_from_slice(&0i32.to_be_bytes());
+                                // Frame 0 (pre-action): dark gray; subsequent frames: draw a
+                                // bright 10x5 box at (5..15, 4..9) then hold steady.
+                                for y in 0..20u16 {
+                                    for x in 0..40u16 {
+                                        let bright =
+                                            n >= 1 && (5..15).contains(&x) && (4..9).contains(&y);
+                                        let v = if bright { 240u8 } else { 20u8 };
+                                        out.extend_from_slice(&[v, v, v, 0xff]);
+                                    }
+                                }
+                                if s.write_all(&out).await.is_err() {
+                                    break;
+                                }
+                            }
+                            4 => {
+                                let mut b = [0u8; 7];
+                                if s.read_exact(&mut b).await.is_err() {
+                                    break;
+                                }
+                                let ks = u32::from_be_bytes([b[3], b[4], b[5], b[6]]);
+                                rk.lock().unwrap().push((b[0] != 0, ks));
+                            }
+                            5 => {
+                                let mut b = [0u8; 5];
+                                if s.read_exact(&mut b).await.is_err() {
+                                    break;
+                                }
+                                let x = u16::from_be_bytes([b[1], b[2]]);
+                                let y = u16::from_be_bytes([b[3], b[4]]);
+                                rp.lock().unwrap().push((b[0], x, y));
+                            }
+                            _ => break,
+                        }
+                    }
+                });
+            }
+        });
+
+        // 1. Provider::send_key_sequence with split Down + release_all_inputs releases stuck keys.
+        provider
+            .send_key_sequence(
+                "tl-mac-1",
+                &[KeyChordStep {
+                    keycodes: vec![code::LEFTCTRL],
+                    action: KeyAction::Down,
+                    delay_ms: None,
+                }],
+                0,
+            )
+            .await
+            .unwrap();
+        provider.release_all_inputs("tl-mac-1").await.unwrap();
+
+        // 2. Provider::send_mouse_sequence with horizontal wheel step.
+        provider
+            .send_mouse_sequence(
+                "tl-mac-1",
+                &[MouseStep::new(
+                    vec![
+                        MouseInputEvent::Button {
+                            button: MouseButton::WheelRight,
+                            down: true,
+                        },
+                        MouseInputEvent::Button {
+                            button: MouseButton::WheelRight,
+                            down: false,
+                        },
+                    ],
+                    None,
+                )],
+            )
+            .await
+            .unwrap();
+
+        // 3. Provider::execute_guest_act with Sleep + Click + Key + visual settle + screenshot.
+        let resp = provider
+            .execute_guest_act(
+                "tl-mac-1",
+                &GuestActRequest {
+                    steps: vec![
+                        GuestActStep::Click {
+                            x: Some(10),
+                            y: Some(6),
+                            target_ref: None,
+                            epoch: None,
+                            modifiers: Vec::new(),
+                        },
+                        GuestActStep::Sleep { ms: 5 },
+                        GuestActStep::Key {
+                            keys: vec!["Return".into()],
+                            delay_ms: Some(0),
+                        },
+                    ],
+                    settle: Some(SettleOptions {
+                        grace_ms: Some(10),
+                        poll_ms: Some(10),
+                        stable_ms: Some(25),
+                        timeout_ms: Some(500),
+                        threshold: Some(0.002),
+                    }),
+                    include_screenshot: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(resp.steps_executed, 3);
+        assert_eq!(resp.failed_step, None);
+        assert_eq!(resp.error, None);
+        let settle = resp.settle.expect("settle report expected");
+        assert!(settle.settled);
+        assert_eq!(
+            settle.changed_bbox,
+            Some(CropRegion {
+                x: 5,
+                y: 4,
+                w: 10,
+                h: 5,
+            })
+        );
+        let meta = resp.screenshot_meta.expect("screenshot_meta expected");
+        assert_eq!((meta.width, meta.height), (40, 20));
+        let png = base64::engine::general_purpose::STANDARD
+            .decode(resp.screenshot_base64.expect("screenshot_base64 expected"))
+            .unwrap();
+        assert_eq!(lab_core::mouse::png_dimensions(&png), Some((40, 20)));
+
+        // 4. Fail-fast on invalid step stops before later steps.
+        let fail_resp = provider
+            .execute_guest_act(
+                "tl-mac-1",
+                &GuestActRequest {
+                    steps: vec![
+                        GuestActStep::Sleep { ms: 1 },
+                        GuestActStep::Click {
+                            x: None,
+                            y: None,
+                            target_ref: Some("ref_stale".into()),
+                            epoch: Some(1),
+                            modifiers: Vec::new(),
+                        },
+                        GuestActStep::Key {
+                            keys: vec!["a".into()],
+                            delay_ms: None,
+                        },
+                    ],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(fail_resp.steps_executed, 1);
+        assert_eq!(fail_resp.failed_step, Some(1));
+        assert!(fail_resp.error.is_some());
+
+        provider.stop("tl-mac-1", false).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let keys = recorded_keys.lock().unwrap();
+        assert_eq!(
+            *keys,
+            vec![
+                (true, x11::CONTROL_L),
+                (false, x11::CONTROL_L),
+                (true, x11::RETURN),
+                (false, x11::RETURN),
+            ]
+        );
+        let ptrs = recorded_ptrs.lock().unwrap();
+        assert!(
+            ptrs.iter()
+                .any(|&(mask, _, _)| mask == button_mask::WHEEL_RIGHT)
+        );
+        assert!(
+            ptrs.iter()
+                .any(|&(mask, x, y)| mask == button_mask::LEFT && x == 10 && y == 6)
         );
     }
 }

@@ -16,6 +16,7 @@ lab-libvirt = { path = "crates/lab-libvirt" }
 lab-mcp = { path = "crates/lab-mcp" }
 labd = { path = "crates/labd" }
 lab-guac = { path = "crates/lab-guac" }
+lab-rfb = { path = "crates/lab-rfb" }
 lab-tart = { path = "crates/lab-tart" }
 anyhow = "1"
 aws-lc-rs = { version = "1", default-features = false }

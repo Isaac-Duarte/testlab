@@ -57,7 +57,7 @@ check_dep_absent() {
   done
 }
 
-check_dep_absent labd "lab-libvirt " "virt " "lab-tart " "reqwest v0\.12\."
+check_dep_absent labd "lab-libvirt " "virt " "lab-tart " "lab-rfb " "reqwest v0\.12\."
 check_dep_absent lab-node-bin "labctl " "object_store "
 check_dep_absent labctl "object_store "
 check_dep_absent lab-node "lab-libvirt " "virt " "object_store "

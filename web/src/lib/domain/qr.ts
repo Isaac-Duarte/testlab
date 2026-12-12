@@ -1,10 +1,14 @@
-// Pure client-side ISO/IEC 18004 QR Code encoder (Byte mode, Error Correction Level M).
+// Pure client-side ISO/IEC 18004 QR Code encoder (Byte mode, Versions 1..15, EC Levels L/M/Q/H).
 // Zero external dependencies and zero server requests: renders `otpauth://` URIs
 // directly as SVG path geometry for TOTP 2FA enrollment.
+
+export type QrEcLevel = 'L' | 'M' | 'Q' | 'H';
 
 export interface QrMatrix {
 	/** QR version (1..15). */
 	version: number;
+	/** Error correction level ('L' | 'M' | 'Q' | 'H'). */
+	ecLevel: QrEcLevel;
 	/** Matrix width/height in modules (21..77). */
 	size: number;
 	/** Quiet zone width in modules (ISO standard: 4). */
@@ -17,28 +21,90 @@ export interface QrMatrix {
 	path: string;
 }
 
+/** ISO/IEC 18004 Table 12 — 2-bit format info error correction level indicators. */
+const EC_FORMAT_BITS: Record<QrEcLevel, number> = {
+	L: 0b01,
+	M: 0b00,
+	Q: 0b11,
+	H: 0b10
+};
+
 /**
- * Version parameters for Error Correction Level M (Versions 1..15, up to 412 UTF-8 bytes).
+ * Version parameters per Error Correction Level (ISO/IEC 18004 Table 9, Versions 1..15).
  * Tuple: [totalCodewords, ecCodewordsPerBlock, group1Blocks, group1Data, group2Blocks, group2Data].
  */
-const VERSION_M: readonly (readonly [number, number, number, number, number, number])[] = [
-	// v1..v15 (ISO/IEC 18004 Table 9)
-	[26, 10, 1, 16, 0, 0], // v1 (14 bytes)
-	[44, 16, 1, 28, 0, 0], // v2 (26 bytes)
-	[70, 26, 1, 44, 0, 0], // v3 (42 bytes)
-	[100, 18, 2, 32, 0, 0], // v4 (62 bytes)
-	[134, 24, 2, 43, 0, 0], // v5 (84 bytes)
-	[172, 16, 4, 27, 0, 0], // v6 (106 bytes)
-	[196, 18, 4, 31, 0, 0], // v7 (122 bytes)
-	[242, 22, 2, 38, 2, 39], // v8 (152 bytes)
-	[292, 22, 3, 36, 2, 37], // v9 (180 bytes)
-	[346, 26, 4, 43, 1, 44], // v10 (213 bytes)
-	[404, 30, 1, 50, 4, 51], // v11 (251 bytes)
-	[466, 22, 6, 36, 2, 37], // v12 (287 bytes)
-	[532, 22, 8, 37, 1, 38], // v13 (331 bytes)
-	[581, 24, 4, 40, 5, 41], // v14 (362 bytes)
-	[655, 24, 5, 41, 5, 42] // v15 (412 bytes)
-];
+type VersionRow = readonly [number, number, number, number, number, number];
+
+const VERSION_TABLES: Record<QrEcLevel, readonly VersionRow[]> = {
+	L: [
+		[26, 7, 1, 19, 0, 0], // v1 (17 bytes)
+		[44, 10, 1, 34, 0, 0], // v2 (32 bytes)
+		[70, 15, 1, 55, 0, 0], // v3 (53 bytes)
+		[100, 20, 1, 80, 0, 0], // v4 (78 bytes)
+		[134, 26, 1, 108, 0, 0], // v5 (106 bytes)
+		[172, 18, 2, 68, 0, 0], // v6 (134 bytes)
+		[196, 20, 2, 78, 0, 0], // v7 (154 bytes)
+		[242, 24, 2, 97, 0, 0], // v8 (192 bytes)
+		[292, 30, 2, 116, 0, 0], // v9 (230 bytes)
+		[346, 18, 2, 68, 2, 69], // v10 (271 bytes)
+		[404, 20, 4, 81, 0, 0], // v11 (321 bytes)
+		[466, 24, 2, 92, 2, 93], // v12 (367 bytes)
+		[532, 26, 4, 107, 0, 0], // v13 (425 bytes)
+		[581, 30, 3, 115, 1, 116], // v14 (458 bytes)
+		[655, 22, 5, 87, 1, 88] // v15 (520 bytes)
+	],
+	M: [
+		[26, 10, 1, 16, 0, 0], // v1 (14 bytes)
+		[44, 16, 1, 28, 0, 0], // v2 (26 bytes)
+		[70, 26, 1, 44, 0, 0], // v3 (42 bytes)
+		[100, 18, 2, 32, 0, 0], // v4 (62 bytes)
+		[134, 24, 2, 43, 0, 0], // v5 (84 bytes)
+		[172, 16, 4, 27, 0, 0], // v6 (106 bytes)
+		[196, 18, 4, 31, 0, 0], // v7 (122 bytes)
+		[242, 22, 2, 38, 2, 39], // v8 (152 bytes)
+		[292, 22, 3, 36, 2, 37], // v9 (180 bytes)
+		[346, 26, 4, 43, 1, 44], // v10 (213 bytes)
+		[404, 30, 1, 50, 4, 51], // v11 (251 bytes)
+		[466, 22, 6, 36, 2, 37], // v12 (287 bytes)
+		[532, 22, 8, 37, 1, 38], // v13 (331 bytes)
+		[581, 24, 4, 40, 5, 41], // v14 (362 bytes)
+		[655, 24, 5, 41, 5, 42] // v15 (412 bytes)
+	],
+	Q: [
+		[26, 13, 1, 13, 0, 0], // v1 (11 bytes)
+		[44, 22, 1, 22, 0, 0], // v2 (20 bytes)
+		[70, 18, 2, 17, 0, 0], // v3 (32 bytes)
+		[100, 26, 2, 24, 0, 0], // v4 (46 bytes)
+		[134, 18, 2, 15, 2, 16], // v5 (60 bytes)
+		[172, 24, 4, 19, 0, 0], // v6 (74 bytes)
+		[196, 18, 2, 14, 4, 15], // v7 (86 bytes)
+		[242, 22, 4, 18, 2, 19], // v8 (108 bytes)
+		[292, 20, 4, 16, 4, 17], // v9 (130 bytes)
+		[346, 24, 6, 19, 2, 20], // v10 (151 bytes)
+		[404, 28, 4, 22, 4, 23], // v11 (177 bytes)
+		[466, 26, 4, 20, 6, 21], // v12 (203 bytes)
+		[532, 24, 8, 20, 4, 21], // v13 (241 bytes)
+		[581, 20, 11, 16, 5, 17], // v14 (258 bytes)
+		[655, 30, 5, 24, 7, 25] // v15 (292 bytes)
+	],
+	H: [
+		[26, 17, 1, 9, 0, 0], // v1 (7 bytes)
+		[44, 28, 1, 16, 0, 0], // v2 (14 bytes)
+		[70, 22, 2, 13, 0, 0], // v3 (24 bytes)
+		[100, 16, 4, 9, 0, 0], // v4 (34 bytes)
+		[134, 22, 2, 11, 2, 12], // v5 (44 bytes)
+		[172, 28, 4, 15, 0, 0], // v6 (58 bytes)
+		[196, 26, 4, 13, 1, 14], // v7 (64 bytes)
+		[242, 26, 4, 14, 2, 15], // v8 (84 bytes)
+		[292, 24, 4, 12, 4, 13], // v9 (98 bytes)
+		[346, 28, 6, 15, 2, 16], // v10 (119 bytes)
+		[404, 24, 3, 12, 8, 13], // v11 (137 bytes)
+		[466, 28, 7, 14, 4, 15], // v12 (155 bytes)
+		[532, 22, 12, 11, 4, 12], // v13 (177 bytes)
+		[581, 24, 11, 12, 5, 13], // v14 (194 bytes)
+		[655, 24, 11, 12, 7, 13] // v15 (220 bytes)
+	]
+};
 
 /** Alignment pattern center coordinates per version (ISO/IEC 18004 Annex E). */
 const ALIGNMENT_POSITIONS: readonly (readonly number[])[] = [
@@ -106,9 +172,10 @@ function rsRemainder(data: Uint8Array, ecCount: number): Uint8Array {
 	return rem;
 }
 
-function pickVersion(byteLen: number): number {
-	for (let v = 1; v <= VERSION_M.length; v++) {
-		const [, , g1b, g1d, g2b, g2d] = VERSION_M[v - 1]!;
+function pickVersion(byteLen: number, ecLevel: QrEcLevel): number {
+	const table = VERSION_TABLES[ecLevel];
+	for (let v = 1; v <= table.length; v++) {
+		const [, , g1b, g1d, g2b, g2d] = table[v - 1]!;
 		const dataCodewords = g1b * g1d + g2b * g2d;
 		const countBits = v <= 9 ? 8 : 16;
 		const capacityBytes = Math.floor((dataCodewords * 8 - 4 - countBits) / 8);
@@ -117,8 +184,9 @@ function pickVersion(byteLen: number): number {
 	throw new Error('Text too long for QR code');
 }
 
-function buildCodewords(bytes: Uint8Array, version: number): Uint8Array {
-	const [totalCodewords, ecPerBlock, g1Blocks, g1Data, g2Blocks, g2Data] = VERSION_M[version - 1]!;
+function buildCodewords(bytes: Uint8Array, version: number, ecLevel: QrEcLevel): Uint8Array {
+	const [totalCodewords, ecPerBlock, g1Blocks, g1Data, g2Blocks, g2Data] =
+		VERSION_TABLES[ecLevel][version - 1]!;
 	const dataCapacity = g1Blocks * g1Data + g2Blocks * g2Data;
 	const bits: number[] = [];
 	const pushBits = (val: number, len: number) => {
@@ -222,10 +290,14 @@ function drawAlignment(modules: boolean[][], isFunc: boolean[][], cx: number, cy
 	}
 }
 
-function drawFormatBits(modules: boolean[][], isFunc: boolean[][], mask: number): void {
+function drawFormatBits(
+	modules: boolean[][],
+	isFunc: boolean[][],
+	ecLevel: QrEcLevel,
+	mask: number
+): void {
 	const size = modules.length;
-	// EC Level M = 00
-	const bits = bchFormatBits(0b00, mask);
+	const bits = bchFormatBits(EC_FORMAT_BITS[ecLevel], mask);
 	// First copy around top-left finder (ISO/IEC 18004 Figure 25):
 	// bits 0..5 at col 8 rows 0..5, bit 6 at (8,7), bit 7 at (8,8), bit 8 at (7,8),
 	// bits 9..14 at row 8 cols 5..0.
@@ -298,32 +370,53 @@ function maskBit(mask: number, x: number, y: number): boolean {
 	}
 }
 
+// ISO/IEC 18004 Section 7.8.3.1 Rule 3 finder-like 11-module patterns:
+// 10111010000 (0x5d0) and 00001011101 (0x05d).
+const FINDER_LIKE_A = 0b10111010000;
+const FINDER_LIKE_B = 0b00001011101;
+const WINDOW_11_MASK = 0x7ff;
+
 function penaltyScore(modules: boolean[][]): number {
 	const n = modules.length;
 	let penalty = 0;
 
-	// Rule 1: adjacent runs of >= 5 same-color modules
+	// Rule 1 (adjacent runs >= 5) and Rule 3 (finder-like 1:1:3:1:1 + 4 light) across rows
 	for (let y = 0; y < n; y++) {
+		const row = modules[y]!;
 		let run = 1;
+		let window = row[0] ? 1 : 0;
 		for (let x = 1; x < n; x++) {
-			if (modules[y]![x] === modules[y]![x - 1]) {
+			const cell = row[x]!;
+			if (cell === row[x - 1]) {
 				run++;
 				if (run === 5) penalty += 3;
 				else if (run > 5) penalty += 1;
 			} else {
 				run = 1;
 			}
+			window = ((window << 1) | (cell ? 1 : 0)) & WINDOW_11_MASK;
+			if (x >= 10 && (window === FINDER_LIKE_A || window === FINDER_LIKE_B)) {
+				penalty += 40;
+			}
 		}
 	}
+
+	// Rule 1 and Rule 3 across columns
 	for (let x = 0; x < n; x++) {
 		let run = 1;
+		let window = modules[0]![x] ? 1 : 0;
 		for (let y = 1; y < n; y++) {
-			if (modules[y]![x] === modules[y - 1]![x]) {
+			const cell = modules[y]![x]!;
+			if (cell === modules[y - 1]![x]) {
 				run++;
 				if (run === 5) penalty += 3;
 				else if (run > 5) penalty += 1;
 			} else {
 				run = 1;
+			}
+			window = ((window << 1) | (cell ? 1 : 0)) & WINDOW_11_MASK;
+			if (y >= 10 && (window === FINDER_LIKE_A || window === FINDER_LIKE_B)) {
+				penalty += 40;
 			}
 		}
 	}
@@ -349,11 +442,14 @@ function penaltyScore(modules: boolean[][]): number {
 }
 
 /** Encode a UTF-8 string (e.g. an `otpauth://totp/...` URI) as a QR code matrix + SVG path. */
-export function encodeQrCode(text: string, quietZone = 4): QrMatrix {
+export function encodeQrCode(text: string, quietZone = 4, ecLevel: QrEcLevel = 'M'): QrMatrix {
+	if (!Number.isInteger(quietZone) || quietZone < 0) {
+		throw new RangeError('quietZone must be a non-negative integer');
+	}
 	const bytes = new TextEncoder().encode(text);
-	const version = pickVersion(bytes.length);
+	const version = pickVersion(bytes.length, ecLevel);
 	const size = version * 4 + 17;
-	const codewords = buildCodewords(bytes, version);
+	const codewords = buildCodewords(bytes, version, ecLevel);
 
 	const base = createGrid(size);
 	const isFunc = createGrid(size);
@@ -382,7 +478,7 @@ export function encodeQrCode(text: string, quietZone = 4): QrMatrix {
 	}
 
 	// Reserve format & version areas before placing data bits
-	drawFormatBits(base, isFunc, 0);
+	drawFormatBits(base, isFunc, ecLevel, 0);
 	drawVersionBits(base, isFunc, version);
 
 	// Place codeword bits in zigzag columns right-to-left
@@ -407,7 +503,6 @@ export function encodeQrCode(text: string, quietZone = 4): QrMatrix {
 	}
 
 	// Evaluate all 8 mask patterns and pick the lowest penalty
-	let bestMask = 0;
 	let bestPenalty = Number.POSITIVE_INFINITY;
 	let bestModules = base;
 
@@ -418,15 +513,13 @@ export function encodeQrCode(text: string, quietZone = 4): QrMatrix {
 				if (!isFunc[y]![x] && maskBit(mask, x, y)) cand[y]![x] = !cand[y]![x];
 			}
 		}
-		drawFormatBits(cand, isFunc, mask);
+		drawFormatBits(cand, isFunc, ecLevel, mask);
 		const score = penaltyScore(cand);
 		if (score < bestPenalty) {
 			bestPenalty = score;
-			bestMask = mask;
 			bestModules = cand;
 		}
 	}
-	void bestMask;
 
 	// Build compact horizontal run SVG path
 	const cmds: string[] = [];
@@ -447,6 +540,7 @@ export function encodeQrCode(text: string, quietZone = 4): QrMatrix {
 	const total = size + quietZone * 2;
 	return {
 		version,
+		ecLevel,
 		size,
 		quietZone,
 		modules: bestModules,

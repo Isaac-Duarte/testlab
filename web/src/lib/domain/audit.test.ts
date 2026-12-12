@@ -501,6 +501,130 @@ describe('describeAudit', () => {
 		});
 	});
 
+	it('describes software packs, profiles, and runbooks in words', () => {
+		expect(
+			describeAudit(entry('pack.create', { name: 'Docker', slug: 'docker' }, 'pk-1'))
+		).toMatchObject({
+			what: 'Created software pack',
+			on: 'Docker',
+			details: 'docker',
+			group: 'admin',
+			tone: 'admin'
+		});
+		expect(
+			describeAudit(
+				entry(
+					'pack.artifact_upload',
+					{ pack_slug: 'docker', file_name: 'docker.msi', os: 'windows' },
+					'pk-1'
+				)
+			)
+		).toMatchObject({
+			what: 'Uploaded a pack artifact',
+			on: 'docker',
+			details: 'docker.msi for Windows',
+			group: 'admin'
+		});
+		expect(
+			describeAudit(entry('pack.action', { name: 'win11', pack_slug: 'docker', action: 'restart' }))
+		).toMatchObject({
+			what: 'Ran software pack action',
+			on: 'win11',
+			details: 'docker: restart',
+			group: 'machines'
+		});
+		expect(
+			describeAudit(entry('runbook.run', { name: 'win11', runbook_slug: 'collect-sysinfo' }))
+		).toMatchObject({
+			what: 'Ran runbook script',
+			on: 'win11',
+			details: 'collect-sysinfo',
+			group: 'machines'
+		});
+	});
+
+	it('describes auth, user management, and node operations in words', () => {
+		expect(
+			describeAudit(entry('auth.oidc_login', { login: 'dana@example.com', provider: 'Okta' }, 'u1'))
+		).toMatchObject({
+			what: 'Signed in with SSO',
+			on: 'dana@example.com',
+			details: 'Okta',
+			group: 'admin',
+			tone: 'neutral'
+		});
+		expect(
+			describeAudit(
+				entry(
+					'auth.invite_create',
+					{ purpose: 'password_reset', email: 'dana@example.com', role: 'member' },
+					'inv-1'
+				)
+			)
+		).toMatchObject({
+			what: 'Issued password reset link',
+			on: 'dana@example.com',
+			details: 'member',
+			group: 'admin'
+		});
+		expect(describeAudit(entry('user.disable', { login: 'bob@example.com' }, 'u2'))).toMatchObject({
+			what: 'Disabled account',
+			on: 'bob@example.com',
+			details: 'Revoked sessions and API tokens',
+			group: 'admin',
+			tone: 'err'
+		});
+		expect(
+			describeAudit(
+				entry('node.join', { name: 'kvm-01', provider: 'libvirt', arch: 'x86_64' }, 'n1')
+			)
+		).toMatchObject({
+			what: 'Enrolled compute node',
+			on: 'kvm-01',
+			details: 'libvirt, x86_64',
+			group: 'admin',
+			tone: 'ok'
+		});
+		expect(
+			describeAudit(
+				entry('node.update', { name: 'kvm-01', draining: true, schedulable: false }, 'n1')
+			)
+		).toMatchObject({
+			what: 'Updated compute node',
+			on: 'kvm-01',
+			details: 'draining, unschedulable',
+			group: 'admin'
+		});
+		expect(
+			describeAudit(
+				entry(
+					'node.join_token.create',
+					{ suggested_name: 'mac-mini-01', token_prefix: 'labn_1234', expected_provider: 'tart' },
+					'jt-1'
+				)
+			)
+		).toMatchObject({
+			what: 'Created node join token',
+			on: 'mac-mini-01',
+			details: 'labn_1234, tart',
+			group: 'admin'
+		});
+	});
+
+	it('marks non-zero guest exec exit codes as err and formats hour durations', () => {
+		expect(
+			describeAudit(entry('machine.exec', { name: 'win11', command: 'whoami', exit_code: 1 }))
+		).toMatchObject({
+			what: 'Ran a guest command',
+			on: 'win11',
+			details: 'whoami — exit 1',
+			tone: 'err'
+		});
+		expect(describeAudit(entry('console.close', { name: 'w', duration_secs: 3900 })).details).toBe(
+			'After 1 h 5 min'
+		);
+	});
+
 	it('humanises an action it doesn’t know instead of showing it raw', () => {
 		expect(describeAudit(entry('settings.update', {})).what).toBe('Settings update');
 	});

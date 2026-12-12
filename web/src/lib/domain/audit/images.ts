@@ -1,0 +1,81 @@
+import { str } from './formatters.js';
+import type { AuditContext, AuditLine } from './types.js';
+
+export function describeImageAudit({ entry: a, detail: d, name }: AuditContext): AuditLine | null {
+	switch (a.action) {
+		case 'image.create_from_machine':
+			return {
+				what: 'Started making a base image',
+				on: name,
+				details: str(d.image_name) ? `“${str(d.image_name)}”` : '',
+				group: 'machines',
+				tone: 'neutral'
+			};
+		case 'image.create_from_machine.done':
+			return {
+				what: 'Made a base image',
+				on: str(d.name) || str(a.target_id),
+				details: str(d.machine) ? `From ${str(d.machine)}` : '',
+				group: 'machines',
+				tone: 'neutral'
+			};
+		case 'image.update':
+			return {
+				what: 'Renamed or described a base image',
+				on: str(d.name) || str(a.target_id),
+				details: str(d.was) && str(d.was) !== str(d.name) ? `Was ${str(d.was)}` : '',
+				group: 'machines',
+				tone: 'neutral'
+			};
+		case 'image.download':
+			return {
+				what: 'Started downloading an image',
+				on: str(a.target_id),
+				details: '',
+				group: 'admin',
+				tone: 'admin'
+			};
+		case 'image.register':
+			return {
+				what: 'Added an image file from the host',
+				on: str(a.target_id),
+				details: str(d.path),
+				group: 'admin',
+				tone: 'admin'
+			};
+		case 'image.build':
+			return {
+				what: 'Started building a base image',
+				on: str(a.target_id),
+				details: '',
+				group: 'admin',
+				tone: 'admin'
+			};
+		case 'image.backup':
+			return {
+				what: 'Backed up a base image',
+				on: str(d.name) || str(a.target_id),
+				details: str(d.path) ? `To ${str(d.path)}` : '',
+				group: 'admin',
+				tone: 'admin'
+			};
+		case 'image.restore':
+			return {
+				what: 'Restored a base image from a backup',
+				on: str(d.name) || str(a.target_id),
+				details: str(d.from) ? `From ${str(d.from)}` : '',
+				group: 'admin',
+				tone: 'admin'
+			};
+		case 'image.delete':
+			return {
+				what: 'Deleted an image',
+				on: str(d.name) || str(a.target_id),
+				details: str(d.path),
+				group: 'admin',
+				tone: 'admin'
+			};
+		default:
+			return null;
+	}
+}

@@ -387,13 +387,29 @@ fn audit_actions_all_have_words() {
     ] {
         assert!(actions.contains(a), "the scan missed {a}: {actions:?}");
     }
-    let ts = std::fs::read_to_string(root.join("../../web/src/lib/domain/audit.ts")).unwrap();
+    let audit_root = root.join("../../web/src/lib/domain");
+    let mut ts = std::fs::read_to_string(audit_root.join("audit.ts")).unwrap();
+    let audit_dir = audit_root.join("audit");
+    if audit_dir.is_dir() {
+        for entry in std::fs::read_dir(&audit_dir).unwrap() {
+            let path = entry.unwrap().path();
+            let is_source = path.extension().is_some_and(|ext| ext == "ts")
+                && !path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with(".test.ts"));
+            if is_source {
+                ts.push('\n');
+                ts.push_str(&std::fs::read_to_string(&path).unwrap());
+            }
+        }
+    }
     let missing: Vec<&String> = actions
         .iter()
         .filter(|a| !ts.contains(&format!("case '{a}':")))
         .collect();
     assert!(
         missing.is_empty(),
-        "audit actions without words in web/src/lib/domain/audit.ts (they'd show raw on the Team page): {missing:?}"
+        "audit actions without words in web/src/lib/domain/audit/ (they'd show raw on the Team page): {missing:?}"
     );
 }

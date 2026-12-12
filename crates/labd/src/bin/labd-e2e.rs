@@ -33,7 +33,9 @@ struct Args {
 
 fn main() -> anyhow::Result<()> {
     // No network to the outside: anything labd would download (images, agent installers)
-    // goes to a proxy that isn't there and fails fast. Set before any thread starts.
+    // fails closed immediately without touching the network. Keep the dead proxy env vars
+    // for any non-SSRF HTTP client, plus TESTLAB_E2E_BLOCK_OUTBOUND for `.no_proxy()`
+    // SSRF-hardened download clients. Set before any thread starts.
     #[expect(
         unsafe_code,
         clippy::disallowed_methods,
@@ -41,6 +43,7 @@ fn main() -> anyhow::Result<()> {
     )]
     // SAFETY: single-threaded here; the runtime is built below.
     unsafe {
+        std::env::set_var("TESTLAB_E2E_BLOCK_OUTBOUND", "1");
         for k in [
             "HTTP_PROXY",
             "HTTPS_PROXY",

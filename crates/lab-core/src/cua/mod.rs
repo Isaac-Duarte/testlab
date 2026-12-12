@@ -12,6 +12,7 @@
 //! - [`profile`]: selectable MCP tool catalog profiles (`full`, `cua`, `infra`).
 
 pub mod act;
+pub mod act_exec;
 pub mod hitl;
 pub mod input;
 pub mod profile;
@@ -23,8 +24,9 @@ pub mod wait;
 pub use act::{
     DEFAULT_SETTLE_GRACE_MS, DEFAULT_SETTLE_POLL_MS, DEFAULT_SETTLE_STABLE_MS,
     DEFAULT_SETTLE_THRESHOLD, DEFAULT_SETTLE_TIMEOUT_MS, GuestActRequest, GuestActResponse,
-    GuestActStep, SettleOptions, SettleReport, execute_guest_act_default,
+    GuestActStep, SettleOptions, SettleReport,
 };
+pub use act_exec::execute_guest_act_default;
 pub use hitl::{GuestTypeSecretRequest, HitlApproval, HitlRequest, HitlStatus};
 pub use input::{DisplayGeometry, KeyAction, KeyChordStep, MouseStep, UnicodeMode};
 pub use profile::McpProfile;

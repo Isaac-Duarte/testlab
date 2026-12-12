@@ -1,0 +1,299 @@
+use lab_core::LabError;
+use uuid::Uuid;
+
+use self::test_helpers::{ALICE, BOB, create_ready, get, post};
+use super::*;
+use crate::auth::CurrentUser;
+use crate::test_support::test_app;
+
+pub(crate) mod test_helpers {
+    use std::time::Duration;
+
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use serde_json::{Value, json};
+    use tower::ServiceExt as _;
+
+    use crate::test_support::{TEST_USER_HEADER, TestApp};
+
+    pub(crate) const ALICE: &str = "alice@example.com";
+    pub(crate) const BOB: &str = "bob@example.com";
+
+    pub(crate) async fn call(
+        app: &TestApp,
+        method: &str,
+        uri: &str,
+        user: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut req = Request::builder().method(method).uri(uri);
+        if let Some(u) = user {
+            req = req.header(TEST_USER_HEADER, u);
+        }
+        let req = match body {
+            Some(b) => req
+                .header("content-type", "application/json")
+                .body(Body::from(b.to_string())),
+            None => req.body(Body::empty()),
+        }
+        .unwrap();
+        let resp = app.router.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes)
+                .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into()))
+        };
+        (status, v)
+    }
+
+    pub(crate) async fn get(app: &TestApp, uri: &str, user: &str) -> (StatusCode, Value) {
+        call(app, "GET", uri, Some(user), None).await
+    }
+
+    pub(crate) async fn post(
+        app: &TestApp,
+        uri: &str,
+        user: &str,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        call(app, "POST", uri, Some(user), Some(body)).await
+    }
+
+    pub(crate) async fn create_ready(app: &TestApp, user: &str, name: &str) -> Value {
+        let (s, v) = post(
+            app,
+            "/api/machines",
+            user,
+            json!({
+                "name": name,
+                "os": "linux",
+                "os_variant": "ubuntu-24.04",
+                "size": "small",
+            }),
+        )
+        .await;
+        assert_eq!(s, StatusCode::ACCEPTED, "create {name}: {v}");
+        let jid = v["job"]["id"].as_str().unwrap().to_owned();
+        let mid = v["machine"]["id"].as_str().unwrap().to_owned();
+        for _ in 0..200 {
+            let (_, j) = get(app, &format!("/api/jobs/{jid}"), user).await;
+            let state = j["state"].as_str().unwrap();
+            if state == "succeeded" {
+                let (_, m) = get(app, &format!("/api/machines/{mid}"), user).await;
+                return m;
+            }
+            assert!(
+                state != "failed" && state != "cancelled",
+                "create {name} job ended in {state}: {j}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("create {name} job timed out");
+    }
+}
+
+#[test]
+fn hitl_manager_pause_verifier_lock_and_generation() {
+    let mgr = HitlManager::default();
+    let mid = Uuid::new_v4();
+    let aid = Uuid::new_v4();
+
+    assert_eq!(mgr.is_paused(mid), None);
+    assert!(mgr.require_unpaused(mid).is_ok());
+    assert_eq!(mgr.resume_generation(mid), 0);
+
+    // Acquiring a verifier lock pauses agent input and releases cleanly on drop.
+    let guard = mgr.acquire_verifier_lock(mid).unwrap();
+    assert!(mgr.is_verifier_locked(mid));
+    assert!(mgr.is_paused(mid).is_some());
+    let err = mgr.require_unpaused(mid).unwrap_err();
+    assert!(err.to_string().contains("hitl_paused"));
+    // Second verifier lock conflicts.
+    assert!(matches!(
+        mgr.acquire_verifier_lock(mid),
+        Err(LabError::Conflict { .. })
+    ));
+    drop(guard);
+
+    assert!(!mgr.is_verifier_locked(mid));
+    assert_eq!(mgr.is_paused(mid), None);
+
+    // HITL approval pause blocks verifier lock and agent input until synced clear.
+    mgr.set_approval_paused(mid, aid);
+    assert_eq!(mgr.is_paused(mid), Some(aid));
+    assert!(matches!(
+        mgr.acquire_verifier_lock(mid),
+        Err(LabError::Conflict { .. })
+    ));
+
+    mgr.sync_pending_approval(mid, None);
+    assert_eq!(mgr.is_paused(mid), None);
+    assert_eq!(mgr.bump_resume_generation(mid), 1);
+    assert_eq!(mgr.resume_generation(mid), 1);
+}
+
+#[test]
+fn console_deep_link_is_human_web_route_only() {
+    let id = Uuid::nil();
+    assert_eq!(
+        machine_console_deep_link(id),
+        "/machines/00000000-0000-0000-0000-000000000000"
+    );
+}
+
+#[tokio::test]
+async fn hitl_lifecycle_token_rejection_and_restart_recovery() {
+    use axum::http::StatusCode;
+    use lab_core::TokenScope;
+    use serde_json::json;
+
+    use crate::auth::{AuthMethod, TokenClaims};
+
+    let app = test_app().await;
+    let m = create_ready(&app, ALICE, "hitl-vm").await;
+    let mid: Uuid = m["id"].as_str().unwrap().parse().unwrap();
+    let other = create_ready(&app, ALICE, "other-vm").await;
+    let other_id: Uuid = other["id"].as_str().unwrap().parse().unwrap();
+
+    // 1. Request human takeover via HTTP.
+    let (status, body) = post(
+        &app,
+        &format!("/api/machines/{mid}/hitl/request"),
+        ALICE,
+        json!({
+            "reason": "2FA code required",
+            "action_summary": "Enter OTP on SSO prompt"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let approval_id: Uuid = body["id"].as_str().unwrap().parse().unwrap();
+    assert_eq!(body["status"], "pending");
+    assert_eq!(body["console_url"], format!("/machines/{mid}"));
+    assert!(app.state.hitl.is_paused(mid).is_some());
+
+    // 2. GET /api/machines/{id}/hitl returns paused state + approval list.
+    let (status, state_body) = get(&app, &format!("/api/machines/{mid}/hitl"), ALICE).await;
+    assert_eq!(status, StatusCode::OK, "{state_body}");
+    assert_eq!(state_body["paused"], true);
+    assert_eq!(state_body["active_approval_id"], approval_id.to_string());
+    assert_eq!(state_body["approvals"].as_array().unwrap().len(), 1);
+
+    // 3. GET /api/machines/{id}/hitl/{approval_id} works on owning machine and 404s on another.
+    let (status, single) = get(
+        &app,
+        &format!("/api/machines/{mid}/hitl/{approval_id}"),
+        ALICE,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{single}");
+    assert_eq!(single["id"], approval_id.to_string());
+
+    let (status, _) = get(
+        &app,
+        &format!("/api/machines/{other_id}/hitl/{approval_id}"),
+        ALICE,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // 4. Defense-in-depth (ADR-0006): Bearer API tokens are rejected with 403 on takeover & resume.
+    let alice_user = crate::db::get_user_by_login(&app.state.db, ALICE)
+        .await
+        .unwrap()
+        .unwrap();
+    let token_user = CurrentUser::new(
+        alice_user,
+        AuthMethod::ApiToken(TokenClaims {
+            id: Uuid::new_v4(),
+            name: "cua-bot".into(),
+            token_prefix: "lab_12345678".into(),
+            scopes: vec![TokenScope::Guest, TokenScope::Read, TokenScope::Vm],
+            machine_prefix: None,
+        }),
+    );
+    assert!(matches!(
+        takeover(&app.state, &token_user, mid, approval_id).await,
+        Err(LabError::Forbidden { .. })
+    ));
+    assert!(matches!(
+        resume(
+            &app.state,
+            &token_user,
+            mid,
+            approval_id,
+            &HitlResumeRequest {
+                approved: true,
+                note: None
+            }
+        )
+        .await,
+        Err(LabError::Forbidden { .. })
+    ));
+
+    // 5. Non-owner without share cannot take over.
+    let _ = get(&app, "/api/me", BOB).await;
+    let (status, _) = post(
+        &app,
+        &format!("/api/machines/{mid}/hitl/{approval_id}/takeover"),
+        BOB,
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // 6. Restart recovery: clear in-memory pause and verify PG restores it.
+    app.state.hitl.sync_pending_approval(mid, None);
+    assert_eq!(app.state.hitl.is_paused(mid), None);
+    assert_eq!(
+        app.state
+            .hitl
+            .is_paused_checked(&app.state.db, mid)
+            .await
+            .unwrap(),
+        Some(approval_id)
+    );
+    assert_eq!(app.state.hitl.is_paused(mid), Some(approval_id));
+
+    // 7. Human takeover succeeds and keeps machine paused.
+    let (status, took) = post(
+        &app,
+        &format!("/api/machines/{mid}/hitl/{approval_id}/takeover"),
+        ALICE,
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{took}");
+    assert_eq!(took["status"], "pending");
+    assert_eq!(app.state.hitl.is_paused(mid), Some(approval_id));
+
+    // 8. Human resume approves, clears pause, bumps resume_generation, and forbids double-resolve.
+    let gen_before = app.state.hitl.resume_generation(mid);
+    let (status, resumed) = post(
+        &app,
+        &format!("/api/machines/{mid}/hitl/{approval_id}/resume"),
+        ALICE,
+        json!({ "approved": true, "note": "Completed 2FA" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resumed}");
+    assert_eq!(resumed["status"], "approved");
+    assert_eq!(resumed["resolved_by"], ALICE);
+    assert!(resumed["resolved_at"].is_string());
+    assert_eq!(app.state.hitl.is_paused(mid), None);
+    assert_eq!(app.state.hitl.resume_generation(mid), gen_before + 1);
+
+    let (status, _) = post(
+        &app,
+        &format!("/api/machines/{mid}/hitl/{approval_id}/resume"),
+        ALICE,
+        json!({ "approved": false }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+}

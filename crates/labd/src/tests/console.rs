@@ -163,17 +163,22 @@ async fn console_request_validation_and_endpoint_choice() {
 }
 
 /// A scripted guacd on a real TCP port: answers the handshake, sends a first frame, and
-/// records everything it receives. Hangs up when told `disconnect`.
-async fn fake_guacd() -> (String, Arc<Mutex<Vec<Instruction>>>) {
-    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = l.local_addr().unwrap().to_string();
+/// records everything it receives. Hangs up when told `disconnect`, and aborts all tasks on drop.
+async fn fake_guacd() -> (String, Arc<Mutex<Vec<Instruction>>>, AbortOnDrop) {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind fake_guacd");
+    let addr = l.local_addr().expect("fake_guacd addr").to_string();
     let seen = Arc::new(Mutex::new(vec![]));
     let seen2 = seen.clone();
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
+        let mut conns = tokio::task::JoinSet::new();
         loop {
-            let (mut s, _) = l.accept().await.unwrap();
+            let Ok((mut s, _)) = l.accept().await else {
+                break;
+            };
             let seen = seen2.clone();
-            tokio::spawn(async move {
+            conns.spawn(async move {
                 let mut p = Parser::new(LengthUnit::CodePoints);
                 let mut buf = [0u8; 4096];
                 loop {
@@ -182,8 +187,8 @@ async fn fake_guacd() -> (String, Arc<Mutex<Vec<Instruction>>>) {
                         return;
                     }
                     p.push(&buf[..n]);
-                    while let Some(i) = p.next_instruction().unwrap() {
-                        seen.lock().unwrap().push(i.clone());
+                    while let Some(i) = p.next_instruction().expect("parse guac") {
+                        seen.lock().expect("lock seen").push(i.clone());
                         let reply: &[u8] = match i.opcode.as_str() {
                             "select" => {
                                 if i.args.first().is_some_and(|a| a.starts_with('$')) {
@@ -198,28 +203,31 @@ async fn fake_guacd() -> (String, Arc<Mutex<Vec<Instruction>>>) {
                             "disconnect" => return,
                             _ => b"",
                         };
-                        s.write_all(reply).await.unwrap();
+                        if s.write_all(reply).await.is_err() {
+                            return;
+                        }
                     }
                 }
             });
         }
     });
-    (addr, seen)
+    (addr, seen, AbortOnDrop(task))
 }
 
-async fn serve(app: &TestApp) -> SocketAddr {
-    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = l.local_addr().unwrap();
+async fn serve(app: &TestApp) -> (SocketAddr, AbortOnDrop) {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind serve");
+    let addr = l.local_addr().expect("serve addr");
     let router = app.router.clone();
-    tokio::spawn(async move {
-        axum::serve(
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(
             l,
             router.into_make_service_with_connect_info::<SocketAddr>(),
         )
-        .await
-        .unwrap();
+        .await;
     });
-    addr
+    (addr, AbortOnDrop(task))
 }
 
 type Ws =
@@ -270,9 +278,9 @@ async fn wait_audit(app: &TestApp, action: &str) -> lab_core::AuditEntry {
 
 #[tokio::test]
 async fn console_tunnel_end_to_end() {
-    let (guacd, seen) = fake_guacd().await;
+    let (guacd, seen, _guacd_guard) = fake_guacd().await;
     let app = test_app_custom(Arc::new(FakeImages), |c| c.guacd_addr = guacd).await;
-    let addr = serve(&app).await;
+    let (addr, _serve_guard) = serve(&app).await;
     let m = create_ready(&app, ALICE, "desk").await;
     let (s, v) = open(&app, &id(&m), ALICE, size()).await;
     assert_eq!(s, StatusCode::OK, "{v}");
@@ -350,12 +358,11 @@ async fn console_tunnel_end_to_end() {
 #[tokio::test]
 async fn console_tunnel_rejections() {
     let app = test_app_custom(Arc::new(FakeImages), |c| {
-        // Nothing listens here.
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        c.guacd_addr = l.local_addr().unwrap().to_string();
+        // Deterministic closed port (no ephemeral bind-and-drop TOCTOU race).
+        c.guacd_addr = "127.0.0.1:1".into();
     })
     .await;
-    let addr = serve(&app).await;
+    let (addr, _serve_guard) = serve(&app).await;
     get(&app, "/api/me", ALICE).await;
     let m = create_ready(&app, BOB, "desk").await;
 
@@ -384,13 +391,13 @@ async fn console_tunnel_rejections() {
 
 #[tokio::test]
 async fn console_tunnel_inactivity_timeout_disconnects_and_frees_guard() {
-    let (guacd, _seen) = fake_guacd().await;
+    let (guacd, _seen, _guacd_guard) = fake_guacd().await;
     let app = test_app_custom(Arc::new(FakeImages), |c| {
         c.guacd_addr = guacd;
         c.console_idle_timeout_secs = 1;
     })
     .await;
-    let addr = serve(&app).await;
+    let (addr, _serve_guard) = serve(&app).await;
     let m = create_ready(&app, ALICE, "idle-desk").await;
     let mid: Uuid = id(&m).parse().unwrap();
     let (s, v) = open(&app, &id(&m), ALICE, size()).await;
@@ -456,9 +463,9 @@ async fn console_tunnel_inactivity_timeout_disconnects_and_frees_guard() {
 
 #[tokio::test]
 async fn read_only_live_join_and_fresh_watch() {
-    let (guacd, seen) = fake_guacd().await;
+    let (guacd, seen, _guacd_guard) = fake_guacd().await;
     let app = test_app_custom(Arc::new(FakeImages), |c| c.guacd_addr = guacd).await;
-    let addr = serve(&app).await;
+    let (addr, _serve_guard) = serve(&app).await;
     get(&app, "/api/me", ALICE).await; // admin
     get(&app, "/api/me", CAROL).await;
     let m = create_ready(&app, BOB, "watch-desk").await;
@@ -585,9 +592,9 @@ async fn read_only_live_join_and_fresh_watch() {
 
 #[tokio::test]
 async fn console_recording_end_to_end_stream_rbac_and_cleanup() {
-    let (guacd, _seen) = fake_guacd().await;
+    let (guacd, _seen, _guacd_guard) = fake_guacd().await;
     let app = test_app_custom(Arc::new(FakeImages), |c| c.guacd_addr = guacd).await;
-    let addr = serve(&app).await;
+    let (addr, _serve_guard) = serve(&app).await;
     get(&app, "/api/me", ALICE).await; // admin
     get(&app, "/api/me", CAROL).await;
     let m = create_ready(&app, BOB, "rec-desk").await;
@@ -793,9 +800,9 @@ async fn recording_preflight_blocks_when_disk_is_full() {
 
 #[tokio::test]
 async fn hibernated_machine_rejects_console_and_preserves_recordings_across_lifecycle() {
-    let (guacd, _seen) = fake_guacd().await;
+    let (guacd, _seen, _guacd_guard) = fake_guacd().await;
     let app = test_app_custom(Arc::new(FakeImages), |c| c.guacd_addr = guacd).await;
-    let addr = serve(&app).await;
+    let (addr, _serve_guard) = serve(&app).await;
 
     let m = create_ready(&app, ALICE, "hib-console").await;
     let mid = id(&m);
@@ -822,14 +829,17 @@ async fn hibernated_machine_rejects_console_and_preserves_recordings_across_life
     let _ = next(&mut ws).await;
     let _ = wait_audit(&app, "console.close").await;
 
-    // Wait for recording finalization.
-    for _ in 0..50 {
+    // Wait for recording finalization with hard timeout assertion.
+    let mut finalized = false;
+    for _ in 0..200 {
         let (_, list) = get(&app, &format!("/api/machines/{mid}/recordings"), ALICE).await;
         if list[0]["ended_at"].is_string() {
+            finalized = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    assert!(finalized, "recording did not finalize within timeout");
 
     // Hibernate the machine.
     let hib_j = act(
@@ -980,9 +990,9 @@ async fn create_fake_build_vm(provider: &FakeProvider, vm_name: &str) {
 
 #[tokio::test]
 async fn build_console_admin_opens_tunnels_joins_and_forbids_non_admin() {
-    let (guacd, seen) = fake_guacd().await;
+    let (guacd, seen, _guacd_guard) = fake_guacd().await;
     let app = test_app_custom(Arc::new(FakeImages), |c| c.guacd_addr = guacd).await;
-    let addr = serve(&app).await;
+    let (addr, _serve_guard) = serve(&app).await;
 
     let (_, alice) = get(&app, "/api/me", ALICE).await;
     let (_, _bob) = get(&app, "/api/me", BOB).await;
@@ -1112,47 +1122,16 @@ async fn build_console_allows_admin_cookie_and_blocks_bearer_token() {
     use axum::http::header;
     use lab_core::TokenScope;
 
-    let dir = tempfile::tempdir().unwrap();
-    let test_db = db::TestDb::create().await.unwrap();
-    let config = crate::config::Config {
-        data_dir: dir.path().to_owned(),
-        database_url: test_db.url.clone(),
-        ..crate::config::Config::default()
-    };
-    let db = test_db.pool.clone();
-    db::ensure_local_node(
-        &db,
-        lab_core::ProviderKind::Libvirt,
-        config.memory_reserve_mib,
-    )
-    .await
-    .unwrap();
-    let provider = Arc::new(FakeProvider::new());
-    let nodes = Arc::new(crate::providers::NodeRegistry::new());
-    nodes.register(Arc::new(crate::providers::NodeHandle::local(
-        db::LOCAL_NODE_ID,
-        "Local host",
-        provider.clone(),
-        config.memory_reserve_mib,
-    )));
-    let auth = Arc::new(crate::auth::CompositeAuth::with_options(
-        db.clone(),
-        None,
-        true,
-        true,
-    ));
-    let state = crate::state::AppState::try_new(crate::state::Deps {
-        config,
-        db: db.clone(),
-        nodes,
-        auth,
-        probe: Arc::new(crate::capacity::FixedProbe::new(roomy_host())),
-        images: Arc::new(FakeImages),
-        secrets: Arc::new(crate::secrets::SecretBox::ephemeral()),
+    let env = composite_test_app(Arc::new(FakeImages), |c| {
+        c.auth.cloudflare_access = None;
+        c.auth.local.enabled = true;
+        c.auth.local.allow_insecure_lan_cookie = true;
     })
-    .unwrap();
-    crate::lifecycle::init(&state).await.unwrap();
-    let router = crate::app(state.clone());
+    .await;
+    let state = env.app.state;
+    let provider = env.app.provider;
+    let db = state.db.clone();
+    let router = env.app.router;
 
     // Create admin user, a local browser session cookie, and a full-scope API token.
     let (admin, _) = db::upsert_user(&db, ALICE, "alice").await.unwrap();
@@ -1342,9 +1321,9 @@ async fn build_console_job_state_and_phase_errors() {
 
 #[tokio::test]
 async fn concurrent_builds_resolve_distinct_vms_and_sessions() {
-    let (guacd, _seen) = fake_guacd().await;
+    let (guacd, _seen, _guacd_guard) = fake_guacd().await;
     let app = test_app_custom(Arc::new(FakeImages), |c| c.guacd_addr = guacd).await;
-    let addr = serve(&app).await;
+    let (addr, _serve_guard) = serve(&app).await;
 
     let (_, alice) = get(&app, "/api/me", ALICE).await;
     let alice_id: Uuid = alice["id"].as_str().unwrap().parse().unwrap();

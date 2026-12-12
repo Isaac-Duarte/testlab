@@ -52,13 +52,16 @@ fn parse_rfc3339(s: &str) -> time::OffsetDateTime {
 
 /// Pretend `id` has had no activity (and labd has been up) for `ago`.
 async fn backdate(app: &TestApp, id: Uuid, ago: Duration) {
+    // Ensure any just-finished job (e.g. `create_ready`) has committed its post-job
+    // `db::touch_machine` write so it cannot race and overwrite our backdated timestamp.
+    wait_idle(app, id).await;
     let at = db::now() - ago;
     sqlx::query("UPDATE machines SET last_activity_at = $2, state_changed_at = $2 WHERE id = $1")
         .bind(id)
         .bind(at)
         .execute(&app.state.db)
         .await
-        .unwrap();
+        .expect("backdate machine");
     let floor = at - time::Duration::days(1);
     if app.state.lifecycle.idle_floor() > floor {
         app.state.lifecycle.set_idle_floor(floor);
@@ -66,13 +69,37 @@ async fn backdate(app: &TestApp, id: Uuid, ago: Duration) {
 }
 
 async fn wait_idle(app: &TestApp, id: Uuid) {
-    for _ in 0..500 {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
         if !app.state.jobs.machine_busy(id) {
-            return;
+            let jobs = db::list_jobs(&app.state.db, Some(id), 10)
+                .await
+                .expect("list jobs");
+            let has_open = jobs
+                .iter()
+                .any(|j| matches!(j.state, JobState::Queued | JobState::Running));
+            if !has_open {
+                let Some(m) = db::get_machine(&app.state.db, id)
+                    .await
+                    .expect("get machine")
+                else {
+                    return;
+                };
+                // `JobRunner` calls `db::touch_machine(mid, done.updated_at)` right after writing
+                // the job's terminal state; wait until that touch lands so callers like `backdate`
+                // never race with it.
+                let latest_job_ts = jobs.iter().map(|j| j.updated_at).max();
+                if latest_job_ts.is_none_or(|ts| m.last_activity_at >= Some(ts)) {
+                    return;
+                }
+            }
         }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "machine {id} stayed busy or post-job touch did not settle"
+        );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    panic!("machine {id} stayed busy");
 }
 
 async fn audit_for(app: &TestApp, id: Uuid) -> Vec<Value> {
@@ -625,6 +652,7 @@ async fn idle_stop_powers_off_when_shutdown_hangs() {
     let (s, v) = patch_lifecycle(&app, ALICE, json!({ "idle_action": "stop" })).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     let m = id_of(&create_ready(&app, ALICE, "stubborn").await);
+    wait_idle(&app, m).await;
     app.provider.ignore_shutdown.store(true, Ordering::SeqCst);
     backdate(&app, m, 5 * HOUR).await;
     let r = lifecycle::sweep(&app.state, app.state.lifecycle.now())
@@ -632,7 +660,14 @@ async fn idle_stop_powers_off_when_shutdown_hangs() {
         .unwrap();
     assert_eq!(r.stopped, vec![m]);
     let (_, jobs) = get(&app, &format!("/api/jobs?machine_id={m}"), ALICE).await;
-    let job = wait_job(&app, jobs[0]["id"].as_str().unwrap()).await;
+    let stop_job_id = jobs
+        .as_array()
+        .expect("jobs array")
+        .iter()
+        .find(|j| j["kind"] == "stop_machine")
+        .and_then(|j| j["id"].as_str())
+        .unwrap_or_else(|| panic!("expected stop job in {jobs}"));
+    let job = wait_job(&app, stop_job_id).await;
     assert_eq!(job.state, JobState::Succeeded, "{job:?}");
     assert_eq!(machine(&app, m).await.unwrap().state, MachineState::Stopped);
     let (_, log) = get(&app, &format!("/api/jobs/{}/log", job.id), ALICE).await;
@@ -1309,6 +1344,7 @@ async fn idle_hibernate_falls_back_to_stop_on_unsupported() {
     let app = test_app().await;
     get(&app, "/api/me", ALICE).await;
     let m = id_of(&create_ready(&app, ALICE, "tart-idle").await);
+    wait_idle(&app, m).await;
 
     *app.provider.fail_method_error.lock().unwrap() = Some((
         "hibernate".into(),
@@ -1321,7 +1357,14 @@ async fn idle_hibernate_falls_back_to_stop_on_unsupported() {
     assert_eq!(r.hibernated, vec![m], "{r:?}");
 
     let (_, jobs) = get(&app, &format!("/api/jobs?machine_id={m}"), ALICE).await;
-    let job = wait_job(&app, jobs[0]["id"].as_str().unwrap()).await;
+    let hib_job_id = jobs
+        .as_array()
+        .expect("jobs array")
+        .iter()
+        .find(|j| j["kind"] == "hibernate")
+        .and_then(|j| j["id"].as_str())
+        .unwrap_or_else(|| panic!("expected hibernate job in {jobs}"));
+    let job = wait_job(&app, hib_job_id).await;
     assert_eq!(job.state, JobState::Succeeded, "{job:?}");
 
     let (_, v) = get(&app, &format!("/api/machines/{m}"), ALICE).await;
@@ -1356,6 +1399,7 @@ async fn idle_hibernate_falls_back_to_force_stop_on_capacity_and_hanging_shutdow
     let app = test_app_custom(Arc::new(FakeImages), |c| c.stop_timeout_secs = 1).await;
     get(&app, "/api/me", ALICE).await;
     let m = id_of(&create_ready(&app, ALICE, "disk-full-idle").await);
+    wait_idle(&app, m).await;
 
     *app.provider.fail_method_error.lock().unwrap() = Some((
         "hibernate".into(),
@@ -1372,7 +1416,14 @@ async fn idle_hibernate_falls_back_to_force_stop_on_capacity_and_hanging_shutdow
     assert_eq!(r.hibernated, vec![m], "{r:?}");
 
     let (_, jobs) = get(&app, &format!("/api/jobs?machine_id={m}"), ALICE).await;
-    let job = wait_job(&app, jobs[0]["id"].as_str().unwrap()).await;
+    let hib_job_id = jobs
+        .as_array()
+        .expect("jobs array")
+        .iter()
+        .find(|j| j["kind"] == "hibernate")
+        .and_then(|j| j["id"].as_str())
+        .unwrap_or_else(|| panic!("expected hibernate job in {jobs}"));
+    let job = wait_job(&app, hib_job_id).await;
     assert_eq!(job.state, JobState::Succeeded, "{job:?}");
 
     let (_, v) = get(&app, &format!("/api/machines/{m}"), ALICE).await;

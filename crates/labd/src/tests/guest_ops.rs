@@ -1638,67 +1638,22 @@ async fn hitl_pause_blocks_mouse_until_human_cookie_resume_and_rejects_bearer() 
     use axum::http::header;
     use lab_core::TokenScope;
 
-    use crate::auth::CompositeAuth;
-    use crate::capacity::FixedProbe;
-    use crate::config::{AuthConfig, Config, LocalAuthConfig};
-    use crate::providers::{NodeHandle, NodeRegistry};
-    use crate::state::{AppState, Deps};
-
-    let dir = tempfile::tempdir().unwrap();
-    let test_db = db::TestDb::create().await.unwrap();
-    let config = Config {
-        data_dir: dir.path().to_owned(),
-        database_url: test_db.url.clone(),
-        auth: AuthConfig {
-            local: LocalAuthConfig {
-                allow_insecure_lan_cookie: true,
-                ..LocalAuthConfig::default()
-            },
-            ..AuthConfig::default()
-        },
-        ..Config::default()
-    };
-    let db_pool = test_db.pool.clone();
-    db::ensure_local_node(
-        &db_pool,
-        lab_core::ProviderKind::Libvirt,
-        config.memory_reserve_mib,
-    )
-    .await
-    .unwrap();
-    let provider = Arc::new(FakeProvider::new());
-    let nodes = Arc::new(NodeRegistry::new());
-    nodes.register(Arc::new(NodeHandle::local(
-        "local",
-        "Local",
-        provider.clone(),
-        config.memory_reserve_mib,
-    )));
-    let auth = Arc::new(CompositeAuth::with_options(
-        db_pool.clone(),
-        None,
-        true,
-        true,
-    ));
-    let state = AppState::try_new(Deps {
-        config,
-        db: db_pool.clone(),
-        nodes,
-        auth,
-        probe: Arc::new(FixedProbe::new(roomy_host())),
-        images: Arc::new(FakeImages),
-        secrets: Arc::new(crate::secrets::SecretBox::ephemeral()),
+    let env = composite_test_app(Arc::new(FakeImages), |c| {
+        c.auth.cloudflare_access = None;
+        c.auth.local.enabled = true;
+        c.auth.local.allow_insecure_lan_cookie = true;
     })
-    .unwrap();
-    crate::lifecycle::init(&state).await.unwrap();
-    let router = crate::app(state.clone());
+    .await;
+    let state = &env.app.state;
+    let db_pool = &state.db;
+    let router = &env.app.router;
 
-    let (alice, _) = db::upsert_user(&db_pool, ALICE, "Alice").await.unwrap();
-    let (_, raw_session) = db::create_session(&db_pool, alice.id, time::Duration::hours(1))
+    let (alice, _) = db::upsert_user(db_pool, ALICE, "Alice").await.unwrap();
+    let (_, raw_session) = db::create_session(db_pool, alice.id, time::Duration::hours(1))
         .await
         .unwrap();
     let (_, raw_token) = db::create_token(
-        &db_pool,
+        db_pool,
         alice.id,
         "cua-bot",
         &[TokenScope::Read, TokenScope::Vm, TokenScope::Guest],
@@ -1740,26 +1695,7 @@ async fn hitl_pause_blocks_mouse_until_human_cookie_resume_and_rejects_bearer() 
     let call_bearer = |method: &'static str, uri: String, body: Option<Value>| {
         let router = router.clone();
         let raw_token = raw_token.clone();
-        async move {
-            let req = Request::builder()
-                .method(method)
-                .uri(uri)
-                .header(header::AUTHORIZATION, format!("Bearer {raw_token}"));
-            let req = match body {
-                Some(b) => req
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(b.to_string())),
-                None => req.body(Body::empty()),
-            }
-            .unwrap();
-            let resp = router.oneshot(req).await.unwrap();
-            let status = resp.status();
-            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-                .await
-                .unwrap();
-            let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-            (status, v)
-        }
+        async move { bearer_call(&router, method, &uri, &raw_token, body).await }
     };
 
     // 1. Create a running machine via Bearer token.
@@ -1776,16 +1712,17 @@ async fn hitl_pause_blocks_mouse_until_human_cookie_resume_and_rejects_bearer() 
     )
     .await;
     assert_eq!(s, StatusCode::ACCEPTED, "{created}");
-    let jid = created["job"]["id"].as_str().unwrap().to_owned();
-    let mid = created["machine"]["id"].as_str().unwrap().to_owned();
-    let mid_uuid: Uuid = mid.parse().unwrap();
-    for _ in 0..200 {
-        let (_, j) = call_bearer("GET", format!("/api/jobs/{jid}"), None).await;
-        if j["state"] == "succeeded" {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
+    let jid: Uuid = created["job"]["id"]
+        .as_str()
+        .expect("job id")
+        .parse()
+        .expect("uuid");
+    let mid = created["machine"]["id"]
+        .as_str()
+        .expect("machine id")
+        .to_owned();
+    let mid_uuid: Uuid = mid.parse().expect("machine uuid");
+    wait_job_ok(&state.db, jid).await;
 
     // Record a UI-tree epoch so we can verify HITL resume invalidates stale refs.
     let mut ref_map = std::collections::HashMap::new();

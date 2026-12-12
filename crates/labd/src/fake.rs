@@ -2,7 +2,8 @@
 //! It records every call so tests can assert which methods were (not) used.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -36,15 +37,88 @@ pub struct FakeVm {
     pub boots: u32,
 }
 
+/// Deterministic synchronization barrier for pausing [`FakeProvider`] calls in tests
+/// without wall-clock `sleep` races.
+#[derive(Default)]
+pub struct FakeBarrier {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    entered_count: AtomicUsize,
+    released: AtomicBool,
+}
+
+impl FakeBarrier {
+    /// Create a new closed barrier.
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Record entry and wait until [`Self::release`] is called.
+    pub async fn wait(&self) {
+        self.entered_count.fetch_add(1, Ordering::SeqCst);
+        self.entered.notify_waiters();
+        loop {
+            let notified = self.release.notified();
+            if self.released.load(Ordering::SeqCst) {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Number of callers that have reached [`Self::wait`] so far.
+    pub fn entered_count(&self) -> usize {
+        self.entered_count.load(Ordering::SeqCst)
+    }
+
+    /// Wait until at least `count` callers have entered [`Self::wait`], panicking after `timeout`.
+    pub async fn wait_entered(&self, count: usize, timeout: Duration) {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.entered.notified();
+            if self.entered_count.load(Ordering::SeqCst) >= count {
+                return;
+            }
+            assert!(
+                tokio::time::timeout_at(deadline, notified).await.is_ok(),
+                "timed out waiting for {count} callers at FakeBarrier (saw {})",
+                self.entered_count.load(Ordering::SeqCst)
+            );
+        }
+    }
+
+    /// Release all current and future waiters on this barrier.
+    pub fn release(&self) {
+        self.released.store(true, Ordering::SeqCst);
+        self.release.notify_waiters();
+    }
+}
+
+struct ActiveGuard<'a>(&'a AtomicUsize);
+
+impl Drop for ActiveGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 pub struct FakeProvider {
     kind: ProviderKind,
     vms: Mutex<HashMap<String, FakeVm>>,
     calls: Mutex<Vec<String>>,
     /// Artificial latency for `create()`, to test progress and cancellation.
     pub create_delay: Mutex<Duration>,
+    /// Optional deterministic barrier entered inside `create()`.
+    pub create_gate: Mutex<Option<Arc<FakeBarrier>>>,
+    /// Number of concurrent `create()` calls currently in flight.
+    pub active_creates: AtomicUsize,
+    /// Peak concurrent `create()` calls observed on this provider.
+    pub peak_creates: AtomicUsize,
     /// Artificial latency for every other call that changes a VM (start, stop, reboot,
     /// delete, snapshot, revert), so jobs are visibly "running" for a moment (e2e fake mode).
     pub op_delay: Mutex<Duration>,
+    /// Optional deterministic barrier entered inside `pause()` (mutating ops other than `create`).
+    pub op_gate: Mutex<Option<Arc<FakeBarrier>>>,
     /// If set, the next mutating call fails with this backend error.
     pub fail_next: Mutex<Option<String>>,
     /// If set, the next call of this method (e.g. "snapshot") fails with this message.
@@ -159,7 +233,11 @@ impl FakeProvider {
             vms: Mutex::new(HashMap::new()),
             calls: Mutex::new(Vec::new()),
             create_delay: Mutex::new(Duration::ZERO),
+            create_gate: Mutex::new(None),
+            active_creates: AtomicUsize::new(0),
+            peak_creates: AtomicUsize::new(0),
             op_delay: Mutex::new(Duration::ZERO),
+            op_gate: Mutex::new(None),
             fail_next: Mutex::new(None),
             fail_method: Mutex::new(None),
             fail_method_error: Mutex::new(None),
@@ -314,8 +392,12 @@ impl FakeProvider {
         Ok(())
     }
 
-    /// Sleep for `op_delay` (if any).
+    /// Wait on `op_gate` (if set) and sleep for `op_delay` (if any).
     async fn pause(&self) {
+        let gate = lock_unpoison(&self.op_gate).clone();
+        if let Some(gate) = gate {
+            gate.wait().await;
+        }
         let delay = *lock_unpoison(&self.op_delay);
         if !delay.is_zero() {
             tokio::time::sleep(delay).await;
@@ -390,6 +472,13 @@ impl Provider for FakeProvider {
 
     async fn create(&self, spec: &CreateSpec) -> LabResult<String> {
         self.mutate("create", &spec.backend_name)?;
+        let active = self.active_creates.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak_creates.fetch_max(active, Ordering::SeqCst);
+        let _guard = ActiveGuard(&self.active_creates);
+        let gate = lock_unpoison(&self.create_gate).clone();
+        if let Some(gate) = gate {
+            gate.wait().await;
+        }
         let delay = *lock_unpoison(&self.create_delay);
         if !delay.is_zero() {
             tokio::time::sleep(delay).await;

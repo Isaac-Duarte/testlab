@@ -32,91 +32,34 @@ use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 
 use super::*;
-use crate::auth::CompositeAuth;
+use crate::AppState;
 use crate::auth_local::{LocalAuthState, TOTP_PERIOD_SECS, totp_code_for_step};
-use crate::capacity::FixedProbe;
-use crate::config::{AuthConfig, Config, LocalAuthConfig, OidcConfig};
-use crate::providers::{NodeHandle, NodeRegistry};
+use crate::config::{Config, LocalAuthConfig, OidcConfig};
 use crate::ratelimit::{parse_trusted_proxies, resolve_client_ip};
-use crate::state::{AppState, Deps};
 
 struct LocalAuthHarness {
     router: Router,
     state: AppState,
-    _dir: tempfile::TempDir,
-    _test_db: db::TestDb,
+    _env: CompositeTestApp,
 }
 
 async fn local_auth_app(tweak: impl FnOnce(&mut Config)) -> LocalAuthHarness {
-    let dir = tempfile::tempdir().unwrap();
-    let test_db = db::TestDb::create().await.unwrap();
-    let mut config = Config {
-        data_dir: dir.path().to_owned(),
-        database_url: test_db.url.clone(),
-        auth: AuthConfig {
-            local: LocalAuthConfig::default(),
-            cloudflare_access: None,
-            oidc: None,
-        },
-        ..Config::default()
-    };
-    tweak(&mut config);
-    let db = test_db.pool.clone();
-    db::ensure_local_node(
-        &db,
-        lab_core::ProviderKind::Libvirt,
-        config.memory_reserve_mib,
-    )
-    .await
-    .unwrap();
-    let provider = Arc::new(FakeProvider::new());
-    let nodes = Arc::new(NodeRegistry::new());
-    nodes.register(Arc::new(NodeHandle::local(
-        "local",
-        "Local",
-        provider,
-        config.memory_reserve_mib,
-    )));
-    let auth = Arc::new(CompositeAuth::with_options(
-        db.clone(),
-        None,
-        config.auth.local.enabled || config.auth.oidc.is_some(),
-        config.auth.local.allow_insecure_lan_cookie,
-    ));
-    let state = AppState::try_new(Deps {
-        config,
-        db,
-        nodes,
-        auth,
-        probe: Arc::new(FixedProbe::new(roomy_host())),
-        images: Arc::new(FakeImages),
-        secrets: Arc::new(crate::secrets::SecretBox::ephemeral()),
+    let env = composite_test_app(Arc::new(FakeImages), |c| {
+        c.auth.local = LocalAuthConfig::default();
+        c.auth.cloudflare_access = None;
+        c.auth.oidc = None;
+        tweak(c);
     })
-    .unwrap();
-    crate::lifecycle::init(&state).await.unwrap();
-    let router = crate::app(state.clone());
+    .await;
     LocalAuthHarness {
-        router,
-        state,
-        _dir: dir,
-        _test_db: test_db,
+        router: env.app.router.clone(),
+        state: env.app.state.clone(),
+        _env: env,
     }
 }
 
 async fn send(router: &Router, req: Request<Body>) -> (StatusCode, HeaderMap, Value) {
-    let resp = router.clone().oneshot(req).await.unwrap();
-    let status = resp.status();
-    let headers = resp.headers().clone();
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let body = if bytes.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_slice(&bytes)
-            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into()))
-    };
-    (status, headers, body)
+    send_raw(router, req).await
 }
 
 fn extract_set_cookie_pair(headers: &HeaderMap, name: &str) -> Option<String> {
@@ -406,12 +349,14 @@ async fn totp_enrollment_replay_recovery_lockout_and_pre_2fa_isolation() {
         .decode(secret_b32.as_bytes())
         .unwrap();
 
-    // Confirm using current_step - 1 so `current_step` and `current_step + 1` remain available
-    // for immediate login verification & replay tests without sleeping!
+    // Confirm using `now_step` and verify next login with `now_step + 1`:
+    // both remain inside the ±1 step verification window even if a 30s epoch boundary ticks
+    // mid-test (step `now_step` is accepted for server steps `now_step..=now_step+1`, and
+    // `now_step + 1` is accepted for server steps `now_step..=now_step+2`).
     let now_step = OffsetDateTime::now_utc()
         .unix_timestamp()
         .div_euclid(TOTP_PERIOD_SECS);
-    let enroll_code = totp_code_for_step(&secret_bytes, now_step - 1);
+    let enroll_code = totp_code_for_step(&secret_bytes, now_step);
     let (s, _, confirmed) = send(
         &h.router,
         Request::post("/api/auth/totp/confirm")
@@ -491,8 +436,8 @@ async fn totp_enrollment_replay_recovery_lockout_and_pre_2fa_isolation() {
     .await;
     assert_eq!(s, StatusCode::UNAUTHORIZED, "replayed TOTP step must fail");
 
-    // 5. Newer valid step (`now_step`) succeeds and issues a real session cookie.
-    let fresh_code = totp_code_for_step(&secret_bytes, now_step);
+    // 5. Newer valid step (`now_step + 1`) succeeds and issues a real session cookie.
+    let fresh_code = totp_code_for_step(&secret_bytes, now_step + 1);
     let (s, verify_hdrs, verify_body) = send(
         &h.router,
         Request::post("/api/auth/totp/verify")
@@ -595,9 +540,9 @@ async fn totp_enrollment_replay_recovery_lockout_and_pre_2fa_isolation() {
 #[tokio::test]
 async fn revocation_tears_down_sse_and_console_and_disable_blocks_tokens() {
     // Minimal fake guacd that completes handshake and stays open until labd closes it.
-    let guacd_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let guacd_addr = guacd_listener.local_addr().unwrap().to_string();
-    tokio::spawn(async move {
+    let guacd_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind guacd");
+    let guacd_addr = guacd_listener.local_addr().expect("guacd addr").to_string();
+    let _guacd_guard = AbortOnDrop(tokio::spawn(async move {
         if let Ok((mut s, _)) = guacd_listener.accept().await {
             let mut buf = [0u8; 4096];
             let _ = s.read(&mut buf).await;
@@ -611,7 +556,7 @@ async fn revocation_tears_down_sse_and_console_and_disable_blocks_tokens() {
                 }
             }
         }
-    });
+    }));
 
     let h = local_auth_app(|c| {
         c.guacd_addr = guacd_addr;
@@ -717,13 +662,13 @@ async fn revocation_tears_down_sse_and_console_and_disable_blocks_tokens() {
     let srv_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let srv_addr = srv_listener.local_addr().unwrap();
     let srv_router = h.router.clone();
-    let srv_task = tokio::spawn(async move {
+    let srv_guard = AbortOnDrop(tokio::spawn(async move {
         let _ = axum::serve(
             srv_listener,
             srv_router.into_make_service_with_connect_info::<SocketAddr>(),
         )
         .await;
-    });
+    }));
 
     // Create a running machine owned by Bob and open a console ticket.
     let (s, _, created) = send(
@@ -736,15 +681,13 @@ async fn revocation_tears_down_sse_and_console_and_disable_blocks_tokens() {
     )
     .await;
     assert_eq!(s, StatusCode::ACCEPTED, "{created}");
-    let job_id: Uuid = created["job"]["id"].as_str().unwrap().parse().unwrap();
-    for _ in 0..200 {
-        let j = db::get_job(&h.state.db, job_id).await.unwrap().unwrap();
-        if j.state == JobState::Succeeded {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    let machine_id = created["machine"]["id"].as_str().unwrap();
+    let job_id: Uuid = created["job"]["id"]
+        .as_str()
+        .expect("job id")
+        .parse()
+        .expect("uuid");
+    wait_job_ok(&h.state.db, job_id).await;
+    let machine_id = created["machine"]["id"].as_str().expect("machine id");
 
     let (s, _, ticket) = send(
         &h.router,
@@ -775,8 +718,19 @@ async fn revocation_tears_down_sse_and_console_and_disable_blocks_tokens() {
         .insert(header::COOKIE, bob_cookie.parse().unwrap());
     let (mut ws, _) = tokio_tungstenite::connect_async(ws_req).await.unwrap();
 
-    // Give tunnel a moment to register with guacd.
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Wait deterministically for the tunnel to receive `5.ready` from mock guacd.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(frame)) = ws.next().await {
+            if let tokio_tungstenite::tungstenite::Message::Text(txt) = frame
+                && txt.contains("5.ready")
+            {
+                return;
+            }
+        }
+        panic!("console WS ended before receiving guacd ready frame");
+    })
+    .await
+    .expect("timed out waiting for console WS ready frame");
 
     // Now Alice disables Bob -> MUST immediately tear down Bob's SSE stream AND console WS,
     // AND invalidate Bob's session cookie, login, and API token!
@@ -899,7 +853,7 @@ async fn revocation_tears_down_sse_and_console_and_disable_blocks_tokens() {
         "admin role demotion must immediately revoke sessions"
     );
 
-    srv_task.abort();
+    drop(srv_guard);
 }
 
 #[tokio::test]
@@ -1141,9 +1095,9 @@ async fn oidc_pkce_flow_against_local_mock_provider() {
             }),
         );
 
-    let mock_task = tokio::spawn(async move {
+    let mock_guard = AbortOnDrop(tokio::spawn(async move {
         let _ = axum::serve(mock_listener, mock_idp).await;
-    });
+    }));
 
     let h = local_auth_app(|c| {
         c.public_origin = Some("https://testlab.example.com".into());
@@ -1251,7 +1205,7 @@ async fn oidc_pkce_flow_against_local_mock_provider() {
     .await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
 
-    mock_task.abort();
+    drop(mock_guard);
 }
 
 #[tokio::test]
@@ -1549,9 +1503,9 @@ async fn oidc_omitted_email_verified_fails_closed_and_unknown_kid_refreshes_jwks
             }),
         );
 
-    let mock_task = tokio::spawn(async move {
+    let mock_guard = AbortOnDrop(tokio::spawn(async move {
         let _ = axum::serve(mock_listener, mock_idp).await;
-    });
+    }));
 
     let h = local_auth_app(|c| {
         c.public_origin = Some("https://testlab.example.com".into());
@@ -1589,7 +1543,7 @@ async fn oidc_omitted_email_verified_fails_closed_and_unknown_kid_refreshes_jwks
         "unknown kid must trigger JWKS refresh and succeed, got {s}: {body}"
     );
 
-    mock_task.abort();
+    drop(mock_guard);
 }
 
 #[tokio::test]

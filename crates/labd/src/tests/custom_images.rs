@@ -10,7 +10,7 @@ use uuid::Uuid;
 use super::images::{Lib, create, fake_golden, lib_app};
 use super::*;
 use crate::images::custom::{LINUX_GENERALIZE_MARKER, LINUX_MAKE_STEPS, SAFETY_SNAPSHOT};
-use crate::images::{seed, store};
+use crate::images::store;
 
 async fn linux_vm(l: &Lib, user: &str, name: &str, variant: &str, size: &str) -> Value {
     let (m, job) = create(
@@ -59,7 +59,7 @@ async fn machine(l: &Lib, id: &str) -> Value {
 
 #[tokio::test]
 async fn owner_makes_an_image_everyone_uses_it_and_it_outlives_its_parent() {
-    if !seed::xorriso_available() {
+    if !require_host_tool("xorriso") {
         return;
     }
     let l = lib_app().await;
@@ -291,59 +291,29 @@ async fn owner_makes_an_image_everyone_uses_it_and_it_outlives_its_parent() {
 
 #[tokio::test]
 async fn refusals_explain_themselves() {
-    if !seed::xorriso_available() {
+    if !require_host_tool("xorriso") {
         return;
     }
     let l = lib_app().await;
     fake_golden(&l, "win11-24h2").await;
 
     // Imported machines (not created in Testlab) are refused.
-    let imported_id = Uuid::new_v4();
     let (_, alice) = get(&l.app, "/api/me", ALICE).await;
-    db::insert_machine(
-        &l.app.state.db,
-        &lab_core::Machine {
-            id: imported_id,
-            name: "foreign-box".into(),
-            owner_id: alice["id"].as_str().unwrap().parse().unwrap(),
-            owner_login: ALICE.into(),
-            os: lab_core::OsFamily::Linux,
-            os_variant: "imported".into(),
-            provider: lab_core::ProviderKind::Libvirt,
-            node_id: db::LOCAL_NODE_ID.into(),
-            node_name: "Local host".into(),
-            backend_ref: "foreign-box".into(),
-            state: MachineState::Running,
-            resources: Resources {
-                vcpus: 2,
-                memory_mib: 2048,
-                disk_gib: 24,
-            },
-            packs: Vec::new(),
-            ip_address: None,
-            notes: String::new(),
-            shared: false,
-            imported: true,
-            created_at: db::now(),
-            expires_at: None,
-            keep_running: false,
-            last_activity_at: None,
-            idle_stop_at: None,
-            idle_stopped_hours: None,
-            state_changed_at: db::now(),
-            disk_used_gib: None,
-            archive: None,
-            network_condition: lab_core::NetworkCondition::normal(),
-            network_error: None,
-            stats: None,
-            active_consoles: Vec::new(),
-            forked_from_machine_id: None,
-            forked_from_machine_name: None,
-            forked_from_snapshot: None,
-        },
-    )
-    .await
-    .unwrap();
+    let alice_id: Uuid = alice["id"]
+        .as_str()
+        .expect("alice id")
+        .parse()
+        .expect("uuid");
+    let mut imported_m = sample_machine(alice_id, ALICE, db::LOCAL_NODE_ID, "foreign-box");
+    imported_m.os_variant = "imported".into();
+    imported_m.node_name = "Local host".into();
+    imported_m.backend_ref = "foreign-box".into();
+    imported_m.resources.disk_gib = 24;
+    imported_m.imported = true;
+    let imported_id = imported_m.id;
+    db::insert_machine(&l.app.state.db, &imported_m)
+        .await
+        .expect("insert imported machine");
     let (s, v) = make(&l, ALICE, &imported_id.to_string(), "from-imported").await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
     assert!(
@@ -377,7 +347,7 @@ async fn refusals_explain_themselves() {
 
 #[tokio::test]
 async fn a_stopped_machine_is_started_for_sysprep_and_stopped_again() {
-    if !seed::xorriso_available() {
+    if !require_host_tool("xorriso") {
         return;
     }
     let l = lib_app().await;
@@ -399,7 +369,7 @@ async fn a_stopped_machine_is_started_for_sysprep_and_stopped_again() {
 
 #[tokio::test]
 async fn a_failure_puts_the_machine_back_and_leaves_no_image() {
-    if !seed::xorriso_available() {
+    if !require_host_tool("xorriso") {
         return;
     }
     let l = lib_app().await;
@@ -435,7 +405,7 @@ async fn a_failure_puts_the_machine_back_and_leaves_no_image() {
 
 #[tokio::test]
 async fn cancel_puts_the_machine_back() {
-    if !seed::xorriso_available() {
+    if !require_host_tool("xorriso") {
         return;
     }
     let l = lib_app().await;
@@ -449,19 +419,25 @@ async fn cancel_puts_the_machine_back() {
     let iid = v["image"]["id"].as_str().unwrap().to_owned();
     let jid = v["job"]["id"].as_str().unwrap();
     // Cancel once the safety snapshot exists.
+    let mut saw_snap = false;
     for _ in 0..100 {
         if l.app
             .provider
             .vm(&vm)
-            .unwrap()
+            .expect("vm")
             .snapshots
             .iter()
             .any(|s| s.name == SAFETY_SNAPSHOT)
         {
+            saw_snap = true;
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
+    assert!(
+        saw_snap,
+        "timed out waiting for safety snapshot before cancel"
+    );
     let (s, _) = post(&l.app, &format!("/api/jobs/{jid}/cancel"), BOB, json!({})).await;
     assert!(s.is_success(), "{s}");
     let job = wait_job(&l.app, jid).await;
@@ -482,7 +458,7 @@ async fn cancel_puts_the_machine_back() {
 
 #[tokio::test]
 async fn baked_packs_in_an_image_come_with_its_clones() {
-    if !seed::xorriso_available() {
+    if !require_host_tool("xorriso") {
         return;
     }
     let l = lib_app().await;
@@ -632,7 +608,7 @@ async fn baked_packs_in_an_image_come_with_its_clones() {
 
 #[tokio::test]
 async fn linux_server_and_desktop_make_image_and_clone_with_cloud_init_seed() {
-    if !seed::xorriso_available() {
+    if !require_host_tool("xorriso") {
         return;
     }
     let l = lib_app().await;
@@ -772,7 +748,7 @@ async fn linux_server_and_desktop_make_image_and_clone_with_cloud_init_seed() {
 
 #[tokio::test]
 async fn a_stopped_linux_machine_is_started_generalized_and_stopped_again() {
-    if !seed::xorriso_available() {
+    if !require_host_tool("xorriso") {
         return;
     }
     let l = lib_app().await;
@@ -795,7 +771,7 @@ async fn a_stopped_linux_machine_is_started_generalized_and_stopped_again() {
 
 #[tokio::test]
 async fn linux_failure_and_cancel_put_the_machine_back() {
-    if !seed::xorriso_available() {
+    if !require_host_tool("xorriso") {
         return;
     }
     let l = lib_app().await;
@@ -843,19 +819,25 @@ async fn linux_failure_and_cancel_put_the_machine_back() {
     assert_eq!(s, StatusCode::ACCEPTED, "{v}");
     let iid = v["image"]["id"].as_str().unwrap().to_owned();
     let jid = v["job"]["id"].as_str().unwrap();
+    let mut saw_snap = false;
     for _ in 0..100 {
         if l.app
             .provider
             .vm(&vm)
-            .unwrap()
+            .expect("vm")
             .snapshots
             .iter()
             .any(|s| s.name == SAFETY_SNAPSHOT)
         {
+            saw_snap = true;
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
+    assert!(
+        saw_snap,
+        "timed out waiting for safety snapshot before cancel"
+    );
     let (s, _) = post(&l.app, &format!("/api/jobs/{jid}/cancel"), BOB, json!({})).await;
     assert!(s.is_success(), "{s}");
     let job = wait_job(&l.app, jid).await;
@@ -875,7 +857,7 @@ async fn linux_failure_and_cancel_put_the_machine_back() {
 
 #[tokio::test]
 async fn linux_pack_pre_image_generalize_runs_and_marks_generalized() {
-    if !seed::xorriso_available() {
+    if !require_host_tool("xorriso") {
         return;
     }
     let l = lib_app().await;

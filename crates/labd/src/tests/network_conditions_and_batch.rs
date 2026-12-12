@@ -586,18 +586,40 @@ async fn bulk_create_checks_host_ram_for_the_whole_batch() {
 
 #[tokio::test]
 async fn bulk_create_runs_a_few_at_a_time_and_leaves_workers_free() {
+    use std::sync::atomic::Ordering;
+
     let app = app().await; // job_workers = 4: a batch runs 2 at a time
     let other = create_ready(&app, ALICE, "other").await;
-    *app.provider.create_delay.lock().unwrap() = Duration::from_millis(300);
+    app.provider.peak_creates.store(0, Ordering::SeqCst);
+
+    // Hold batch `create()` calls at a deterministic barrier instead of racing a wall-clock delay.
+    let barrier = FakeBarrier::new();
+    *app.provider.create_gate.lock().expect("lock gate") = Some(barrier.clone());
+
     let (s, v) = post(&app, "/api/machines/batch", ALICE, batch("b", 6)).await;
     assert_eq!(s, StatusCode::ACCEPTED, "{v}");
     let ids: Vec<Uuid> = v["machines"]
         .as_array()
-        .unwrap()
+        .expect("machines array")
         .iter()
-        .map(|c| c["job"]["id"].as_str().unwrap().parse().unwrap())
+        .map(|c| {
+            c["job"]["id"]
+                .as_str()
+                .expect("job id")
+                .parse()
+                .expect("job uuid")
+        })
         .collect();
-    // Meanwhile another job still gets a worker straight away.
+
+    // Exactly 2 batch workers enter `create()` concurrently (half of job_workers = 4).
+    barrier.wait_entered(2, Duration::from_secs(5)).await;
+    assert_eq!(
+        app.provider.active_creates.load(Ordering::SeqCst),
+        2,
+        "at most half the workers should run batch creates concurrently"
+    );
+
+    // Meanwhile another job still gets a free worker straight away while the batch is blocked.
     let j = act(
         &app,
         &format!("/api/machines/{}/stop", id_of(&other)),
@@ -606,25 +628,22 @@ async fn bulk_create_runs_a_few_at_a_time_and_leaves_workers_free() {
     )
     .await;
     assert_eq!(j.state, JobState::Succeeded);
-    let mut most = 0;
-    loop {
-        let mut running = 0;
-        let mut done = 0;
-        for id in &ids {
-            let j = db::get_job(&app.state.db, *id).await.unwrap().unwrap();
-            match j.state {
-                JobState::Running => running += 1,
-                JobState::Succeeded => done += 1,
-                JobState::Queued => {}
-                s => panic!("{s:?}: {j:?}"),
-            }
-        }
-        most = most.max(running);
-        if done == ids.len() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(
+        app.provider.peak_creates.load(Ordering::SeqCst),
+        2,
+        "batch must never exceed 2 concurrent creates"
+    );
+
+    // Release the barrier and wait deterministically (with bounded timeout) for every batch job.
+    *app.provider.create_gate.lock().expect("lock gate") = None;
+    barrier.release();
+    for id in &ids {
+        wait_job_ok(&app.state.db, *id).await;
     }
-    assert_eq!(most, 2, "at most half the workers");
+    assert_eq!(
+        app.provider.peak_creates.load(Ordering::SeqCst),
+        2,
+        "at most half the workers"
+    );
     assert_eq!(names_of(&app).await.len(), 7);
 }

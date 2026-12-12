@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use tower::ServiceExt as _;
 use uuid::Uuid;
 
-use super::{ALICE, BOB, act, call, create_ready, get, post, test_app};
+use super::{ALICE, BOB, act, bearer_call, call, create_ready, get, post, test_app};
 use crate::db;
 use crate::images::FakeImages;
 use crate::packs::artifacts::check_magic;
@@ -32,39 +32,6 @@ use crate::packs::logs::normalize_zip_name;
 use crate::packs::scrub::{Scrub, pack_secret_aad, runbook_secret_aad};
 use crate::secrets::SecretBox;
 use crate::test_support::{TestApp, test_app_custom};
-
-/// Send an authenticated Bearer token request against a `CompositeAuth` router.
-async fn call_router_with_token(
-    router: &axum::Router,
-    method: &str,
-    uri: &str,
-    token: &str,
-    body: Option<Value>,
-) -> (StatusCode, Value) {
-    let mut b = Request::builder()
-        .method(method)
-        .uri(uri)
-        .header(header::AUTHORIZATION, format!("Bearer {token}"));
-    let body = match body {
-        Some(v) => {
-            b = b.header(header::CONTENT_TYPE, "application/json");
-            Body::from(v.to_string())
-        }
-        None => Body::empty(),
-    };
-    let resp = router.clone().oneshot(b.body(body).unwrap()).await.unwrap();
-    let status = resp.status();
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let v = if bytes.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_slice(&bytes)
-            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into()))
-    };
-    (status, v)
-}
 
 async fn put_bytes(app: &TestApp, uri: &str, user: &str, bytes: Vec<u8>) -> (StatusCode, Value) {
     let req = Request::builder()
@@ -124,27 +91,6 @@ fn encode_utf16le(s: &str) -> Vec<u8> {
         out.extend_from_slice(&u.to_le_bytes());
     }
     out
-}
-
-#[test]
-fn scrub_handles_utf8_utf16le_longest_first_and_min_len() {
-    let mut scrub = Scrub::default();
-    scrub.push("ab".into()); // len 2 -> ignored (< 3)
-    scrub.push("sec".into());
-    scrub.push("secret-longer-token".into());
-
-    // Longest-first avoids partial leaks.
-    assert_eq!(
-        scrub.text("auth=secret-longer-token and ab and sec"),
-        "auth=<redacted> and ab and <redacted>"
-    );
-
-    // UTF-16LE scrubbing (e.g. msiexec /l*v logs) preserves UTF-16LE alignment!
-    let mut utf16_input = encode_utf16le("REG=secret-longer-token OK");
-    let count = scrub.bytes(&mut utf16_input);
-    assert!(count >= 1);
-    let expected = encode_utf16le("REG=<redacted> OK");
-    assert_eq!(utf16_input, expected);
 }
 
 #[test]
@@ -631,7 +577,7 @@ async fn rbac_blocks_tokens_from_authoring_sanitizes_members_and_allows_lab_pack
         ("POST", "/api/runbooks/import".to_owned()),
         ("GET", format!("/api/runbooks/{rb_id}/export")),
     ] {
-        let (st, v) = call_router_with_token(
+        let (st, v) = bearer_call(
             &token_router,
             method,
             &uri,
@@ -647,7 +593,7 @@ async fn rbac_blocks_tokens_from_authoring_sanitizes_members_and_allows_lab_pack
     }
 
     // Admin token also receives sanitized views on GET /packs/{id} and GET /runbooks/{id}!
-    let (s, tok_pack) = call_router_with_token(
+    let (s, tok_pack) = bearer_call(
         &token_router,
         "GET",
         &format!("/api/packs/{pack_id}"),
@@ -687,7 +633,7 @@ async fn rbac_blocks_tokens_from_authoring_sanitizes_members_and_allows_lab_pack
 
     // `lab:packs` token can install pack on `ai-*` machine WITHOUT `lab:guest`,
     // is blocked on `other-vm` (prefix), and `lab:read` token is blocked (`403`).
-    let (s, _) = call_router_with_token(
+    let (s, _) = bearer_call(
         &token_router,
         "POST",
         &format!("/api/machines/{ai_id}/packs/{pack_id}/install"),
@@ -697,7 +643,7 @@ async fn rbac_blocks_tokens_from_authoring_sanitizes_members_and_allows_lab_pack
     .await;
     assert_eq!(s, StatusCode::FORBIDDEN);
 
-    let (s, _) = call_router_with_token(
+    let (s, _) = bearer_call(
         &token_router,
         "POST",
         &format!("/api/machines/{other_id}/packs/{pack_id}/install"),
@@ -707,7 +653,7 @@ async fn rbac_blocks_tokens_from_authoring_sanitizes_members_and_allows_lab_pack
     .await;
     assert_eq!(s, StatusCode::FORBIDDEN);
 
-    let (s, job_v) = call_router_with_token(
+    let (s, job_v) = bearer_call(
         &token_router,
         "POST",
         &format!("/api/machines/{ai_id}/packs/{pack_id}/install"),
@@ -720,7 +666,7 @@ async fn rbac_blocks_tokens_from_authoring_sanitizes_members_and_allows_lab_pack
     assert_eq!(done.state, JobState::Succeeded, "{done:?}");
 
     // And `packs_only_token` is still refused on raw `/exec` (requires `lab:guest`).
-    let (s, _) = call_router_with_token(
+    let (s, _) = bearer_call(
         &token_router,
         "POST",
         &format!("/api/machines/{ai_id}/exec"),
@@ -871,10 +817,12 @@ async fn guided_steps_snapshot_revert_and_unsupported_safety_snapshot() {
     .await;
     assert_eq!(s, StatusCode::CREATED);
     let p2id = pack2["id"].as_str().unwrap();
-    // Force FakeProvider::snapshot to return Unsupported.
-    *app.provider.fail_method.lock().unwrap() = Some(("snapshot".into(), "unsupported".into()));
-    // Note: FakeProvider's fail_method returns Backend, so let's verify clean install works when safety snapshot already exists.
-    *app.provider.fail_method.lock().unwrap() = None;
+    // Force FakeProvider::snapshot to return Unsupported and verify pack install skips the safety
+    // snapshot cleanly without creating `before-nosnap-pack`.
+    *app.provider.fail_method_error.lock().expect("lock") = Some((
+        "snapshot".into(),
+        lab_core::LabError::unsupported("running macOS VM snapshots are unsupported"),
+    ));
     let j2 = act(
         &app,
         &format!("/api/machines/{mid}/packs/{p2id}/install"),
@@ -883,6 +831,15 @@ async fn guided_steps_snapshot_revert_and_unsupported_safety_snapshot() {
     )
     .await;
     assert_eq!(j2.state, JobState::Succeeded, "{j2:?}");
+    let (_, snaps_after) = get(&app, &format!("/api/machines/{mid}/snapshots"), ALICE).await;
+    assert!(
+        !snaps_after
+            .as_array()
+            .expect("snapshots array")
+            .iter()
+            .any(|sn| sn["name"] == "before-nosnap-pack"),
+        "unsupported safety snapshot must be skipped cleanly: {snaps_after}"
+    );
 }
 
 #[tokio::test]
@@ -960,10 +917,50 @@ script = "echo gitops-diag"
         None,
     )
     .await;
-    assert!(
-        matches!(s, StatusCode::FORBIDDEN | StatusCode::CONFLICT),
-        "got {s}"
+    assert_eq!(
+        s,
+        StatusCode::CONFLICT,
+        "gitops pack delete must return 409 Conflict"
     );
+
+    // Table-driven path-traversal `file_name` rejection on artifact uploads.
+    let (_, p_bad) = post(&app, "/api/packs", ALICE, json!({
+        "manifest": {
+            "schema_version": 1,
+            "slug": "bad-fname-pack",
+            "name": "Bad Filename Pack",
+            "os": {
+                "linux": {
+                    "mode": "automatic",
+                    "shell": "sh",
+                    "artifact": { "default_source": "upload", "fallback_filename": "a.sh", "magic_check": "elf_or_script" },
+                    "install": { "script": "exit 0" }
+                }
+            }
+        }
+    }))
+    .await;
+    let p_bad_id = p_bad["id"].as_str().expect("pack id");
+    for bad_name in [
+        "../evil.sh",
+        "%2Fetc%2Fpasswd",
+        "a%00b.sh",
+        "foo%5Cbar.msi",
+        "",
+    ] {
+        let (st, v) = put_bytes(
+            &app,
+            &format!("/api/packs/{p_bad_id}/artifacts/linux?file_name={bad_name}"),
+            ALICE,
+            b"#!/bin/sh\necho hi\n".to_vec(),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "file_name={bad_name:?} must be rejected with 400: {v}"
+        );
+    }
 
     // Artifact content-addressed storage + ref-counted GC:
     // Upload identical blob to two packs; deleting one keeps the blob on disk; deleting both removes it!

@@ -1,5 +1,8 @@
 //! Integration tests for copy-on-write machine & snapshot forking (`POST /api/machines/{id}/clone`).
 
+use std::sync::Arc;
+use std::time::Duration;
+
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use lab_core::{JobKind, JobState, TokenScope};
@@ -9,6 +12,7 @@ use uuid::Uuid;
 
 use super::{ALICE, BOB, CAROL, act, assert_api_error, call, create_ready, get, post, wait_job};
 use crate::db;
+use crate::images::FakeImages;
 use crate::images::store::{GuestRecord, get_guest, insert_guest};
 use crate::test_support::*;
 
@@ -197,42 +201,12 @@ async fn clone_rbac_allows_owner_admin_and_shared_members() {
 
 #[tokio::test]
 async fn clone_enforces_token_scope_and_machine_prefix_on_new_name() {
-    let dir = tempfile::tempdir().unwrap();
-    let test_db = db::TestDb::create().await.unwrap();
-    let config = crate::config::Config {
-        data_dir: dir.path().to_owned(),
-        database_url: test_db.url.clone(),
-        ..crate::config::Config::default()
-    };
-    let db_pool = test_db.pool.clone();
-    db::ensure_local_node(
-        &db_pool,
-        lab_core::ProviderKind::Libvirt,
-        config.memory_reserve_mib,
-    )
-    .await
-    .unwrap();
-    let provider = std::sync::Arc::new(crate::fake::FakeProvider::new());
-    let nodes = std::sync::Arc::new(crate::providers::NodeRegistry::new());
-    nodes.register(std::sync::Arc::new(crate::providers::NodeHandle::local(
-        db::LOCAL_NODE_ID,
-        "Local host",
-        provider,
-        config.memory_reserve_mib,
-    )));
-    let auth = std::sync::Arc::new(crate::auth::CompositeAuth::new(db_pool.clone(), None));
-    let state = crate::state::AppState::try_new(crate::state::Deps {
-        config,
-        db: db_pool,
-        nodes,
-        auth,
-        probe: std::sync::Arc::new(crate::capacity::FixedProbe::new(roomy_host())),
-        images: std::sync::Arc::new(crate::images::FakeImages),
-        secrets: std::sync::Arc::new(crate::secrets::SecretBox::ephemeral()),
+    let env = composite_test_app(Arc::new(FakeImages), |c| {
+        c.auth.cloudflare_access = None;
     })
-    .unwrap();
-    crate::lifecycle::init(&state).await.unwrap();
-    let bearer_router = crate::app(state.clone());
+    .await;
+    let state = &env.app.state;
+    let bearer_router = &env.app.router;
 
     let (alice, _) = db::upsert_user(&state.db, ALICE, "Alice").await.unwrap();
     let alice_id = alice.id;
@@ -258,99 +232,73 @@ async fn clone_enforces_token_scope_and_machine_prefix_on_new_name() {
     .await
     .unwrap();
 
-    let bearer_post = |secret: &str, path: &str, body: serde_json::Value| {
-        let router = bearer_router.clone();
-        let auth = format!("Bearer {secret}");
-        let path = path.to_owned();
-        async move {
-            let req = Request::builder()
-                .method("POST")
-                .uri(&path)
-                .header("authorization", auth)
-                .header("content-type", "application/json")
-                .body(Body::from(body.to_string()))
-                .unwrap();
-            let resp = router.oneshot(req).await.unwrap();
-            let status = resp.status();
-            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-                .await
-                .unwrap();
-            let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
-            (status, v)
-        }
-    };
-
     // Create a source machine inside the `ai-` prefix and wait until ready.
-    let (s, created) = bearer_post(
-        &vm_secret,
+    let (s, created) = bearer_call(
+        bearer_router,
+        "POST",
         "/api/machines",
-        json!({
+        &vm_secret,
+        Some(json!({
             "name": "ai-base",
             "os": "linux",
             "os_variant": "ubuntu-24.04-server",
             "size": "small",
             "take_clean_snapshot": false
-        }),
+        })),
     )
     .await;
     assert_eq!(s, StatusCode::ACCEPTED, "{created}");
-    let src_id = created["machine"]["id"].as_str().unwrap().to_owned();
-    let create_job_id: Uuid = created["job"]["id"].as_str().unwrap().parse().unwrap();
-    for _ in 0..200 {
-        let j = db::get_job(&state.db, create_job_id)
-            .await
-            .unwrap()
-            .unwrap();
-        if matches!(
-            j.state,
-            JobState::Succeeded | JobState::Failed | JobState::Cancelled
-        ) {
-            assert_eq!(j.state, JobState::Succeeded, "{j:?}");
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
+    let src_id = created["machine"]["id"]
+        .as_str()
+        .expect("machine id")
+        .to_owned();
+    let create_job_id: Uuid = created["job"]["id"]
+        .as_str()
+        .expect("job id")
+        .parse()
+        .expect("uuid");
+    wait_job_ok(&state.db, create_job_id).await;
 
     // Read-only token is refused (lacks lab:vm).
-    let (s, v) = bearer_post(
-        &read_secret,
+    let (s, v) = bearer_call(
+        bearer_router,
+        "POST",
         &format!("/api/machines/{src_id}/clone"),
-        json!({ "name": "ai-fork-1" }),
+        &read_secret,
+        Some(json!({ "name": "ai-fork-1" })),
     )
     .await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
     assert_api_error(&v, "forbidden");
 
     // Prefixed lab:vm token cannot create a fork outside its machine_prefix.
-    let (s, v) = bearer_post(
-        &vm_secret,
+    let (s, v) = bearer_call(
+        bearer_router,
+        "POST",
         &format!("/api/machines/{src_id}/clone"),
-        json!({ "name": "escaped-name" }),
+        &vm_secret,
+        Some(json!({ "name": "escaped-name" })),
     )
     .await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
     assert_api_error(&v, "forbidden");
 
     // Prefixed lab:vm token succeeds when both source and target match the prefix.
-    let (s, resp) = bearer_post(
-        &vm_secret,
+    let (s, resp) = bearer_call(
+        bearer_router,
+        "POST",
         &format!("/api/machines/{src_id}/clone"),
-        json!({ "name": "ai-fork-1" }),
+        &vm_secret,
+        Some(json!({ "name": "ai-fork-1" })),
     )
     .await;
     assert_eq!(s, StatusCode::ACCEPTED, "{resp}");
-    let clone_job_id: Uuid = resp["job"]["id"].as_str().unwrap().parse().unwrap();
-    for _ in 0..200 {
-        let j = db::get_job(&state.db, clone_job_id).await.unwrap().unwrap();
-        if matches!(
-            j.state,
-            JobState::Succeeded | JobState::Failed | JobState::Cancelled
-        ) {
-            assert_eq!(j.state, JobState::Succeeded, "{j:?}");
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
+    let clone_job_id: Uuid = resp["job"]["id"]
+        .as_str()
+        .expect("job id")
+        .parse()
+        .expect("uuid");
+    wait_job_ok(&state.db, clone_job_id).await;
 }
 
 #[tokio::test]
@@ -477,42 +425,12 @@ async fn clone_missing_snapshot_and_provider_failure_cleanup() {
 
 #[tokio::test]
 async fn mcp_clone_machine_enforces_prefix_and_forks_snapshot() {
-    let dir = tempfile::tempdir().unwrap();
-    let test_db = db::TestDb::create().await.unwrap();
-    let config = crate::config::Config {
-        data_dir: dir.path().to_owned(),
-        database_url: test_db.url.clone(),
-        ..crate::config::Config::default()
-    };
-    let db_pool = test_db.pool.clone();
-    db::ensure_local_node(
-        &db_pool,
-        lab_core::ProviderKind::Libvirt,
-        config.memory_reserve_mib,
-    )
-    .await
-    .unwrap();
-    let provider = std::sync::Arc::new(crate::fake::FakeProvider::new());
-    let nodes = std::sync::Arc::new(crate::providers::NodeRegistry::new());
-    nodes.register(std::sync::Arc::new(crate::providers::NodeHandle::local(
-        db::LOCAL_NODE_ID,
-        "Local host",
-        provider,
-        config.memory_reserve_mib,
-    )));
-    let auth = std::sync::Arc::new(crate::auth::CompositeAuth::new(db_pool.clone(), None));
-    let state = crate::state::AppState::try_new(crate::state::Deps {
-        config,
-        db: db_pool,
-        nodes,
-        auth,
-        probe: std::sync::Arc::new(crate::capacity::FixedProbe::new(roomy_host())),
-        images: std::sync::Arc::new(crate::images::FakeImages),
-        secrets: std::sync::Arc::new(crate::secrets::SecretBox::ephemeral()),
+    let env = composite_test_app(Arc::new(FakeImages), |c| {
+        c.auth.cloudflare_access = None;
     })
-    .unwrap();
-    crate::lifecycle::init(&state).await.unwrap();
-    let router = crate::app(state.clone());
+    .await;
+    let state = &env.app.state;
+    let router = &env.app.router;
 
     let (alice, _) = db::upsert_user(&state.db, ALICE, "Alice").await.unwrap();
     let (_, secret) = db::create_token(
@@ -621,8 +539,9 @@ async fn clone_locks_source_machine_against_concurrent_mutations() {
     let src = create_ready(&app, ALICE, "busy-src").await;
     let src_id = src["id"].as_str().unwrap();
 
-    // Slow down clone_machine so the job stays in flight while we probe concurrent mutations.
-    *app.provider.op_delay.lock().unwrap() = std::time::Duration::from_millis(250);
+    // Hold clone_machine at a deterministic barrier while we probe concurrent mutations.
+    let barrier = FakeBarrier::new();
+    *app.provider.op_gate.lock().expect("lock gate") = Some(barrier.clone());
 
     let (s, resp) = post(
         &app,
@@ -632,7 +551,8 @@ async fn clone_locks_source_machine_against_concurrent_mutations() {
     )
     .await;
     assert_eq!(s, StatusCode::ACCEPTED, "{resp}");
-    let job_id = resp["job"]["id"].as_str().unwrap().to_owned();
+    let job_id = resp["job"]["id"].as_str().expect("job id").to_owned();
+    barrier.wait_entered(1, Duration::from_secs(5)).await;
 
     // Concurrent stop, delete, and second clone on the source must all be refused with 409 Conflict.
     let (s, v) = post(
@@ -666,11 +586,12 @@ async fn clone_locks_source_machine_against_concurrent_mutations() {
     assert_eq!(s, StatusCode::CONFLICT, "{v}");
     assert_api_error(&v, "conflict");
 
-    // Once the clone finishes, source lock is released and actions succeed again.
+    // Release the clone barrier; once the clone finishes, source lock is released and actions succeed again.
+    *app.provider.op_gate.lock().expect("lock gate") = None;
+    barrier.release();
     let j = wait_job(&app, &job_id).await;
     assert_eq!(j.state, JobState::Succeeded, "{j:?}");
 
-    *app.provider.op_delay.lock().unwrap() = std::time::Duration::ZERO;
     let stop_j = act(
         &app,
         &format!("/api/machines/{src_id}/stop"),

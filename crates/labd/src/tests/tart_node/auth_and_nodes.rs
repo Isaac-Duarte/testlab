@@ -1,25 +1,22 @@
 //! `/api/node/ws` authentication, CSWSH Origin defense, token isolation, rate limiting,
 //! `GET /api/nodes`, `HostCapacity::nodes`, and Bearer API token scope tests.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use lab_core::{ProviderKind, TokenScope};
 use lab_node::{NodeSession, NodeSessionConfig};
-use serde_json::json;
 use tower::ServiceExt as _;
 
 use super::harness::{connect_fake_node, default_mac_capacity, tart_env};
-use crate::auth::{CloudflareAccessAuth, CompositeAuth};
-use crate::capacity::FixedProbe;
-use crate::config::{CloudflareAccessConfig, Config};
+use crate::auth::CompositeAuth;
+use crate::config::CloudflareAccessConfig;
 use crate::db;
 use crate::images::FakeImages;
-use crate::providers::{NodeHandle, NodeRegistry};
+use crate::providers::NodeHandle;
 use crate::state::{AppState, Deps};
-use crate::test_support::{roomy_host, sign_rs256_jwt, test_app, test_rsa_keypair};
+use crate::test_support::{composite_test_app, sign_cf_jwt, test_app};
 use crate::tests::{ALICE, get};
 
 #[tokio::test]
@@ -40,17 +37,18 @@ async fn node_ws_security_and_auth_boundaries() {
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 
     // 2. Build an app with real CompositeAuth + DB-enrolled node to verify strict token isolation.
-    let dir = tempfile::tempdir().unwrap();
-    let test_db = db::TestDb::create().await.unwrap();
-    let config = Config {
-        data_dir: dir.path().to_owned(),
-        database_url: test_db.url.clone(),
-        ..Config::default()
-    };
-    let db = test_db.pool.clone();
-    let (alice, _) = db::upsert_user(&db, ALICE, "alice").await.unwrap();
+    let env = composite_test_app(Arc::new(FakeImages), |c| {
+        c.auth.cloudflare_access = Some(CloudflareAccessConfig {
+            team_domain: "team.cloudflareaccess.com".into(),
+            aud: vec!["aud-1".into()],
+            allowed_emails: vec![ALICE.into()],
+        });
+    })
+    .await;
+    let db = &env.app.state.db;
+    let (alice, _) = db::upsert_user(db, ALICE, "alice").await.unwrap();
     let (_, raw_join) = db::create_join_token(
-        &db,
+        db,
         alice.id,
         Some("MacBook Pro"),
         Some(ProviderKind::Tart),
@@ -59,7 +57,7 @@ async fn node_ws_security_and_auth_boundaries() {
     .await
     .unwrap();
     let (rec, node_token) = db::claim_join_token_and_register_node(
-        &db,
+        db,
         &raw_join,
         "mac-node",
         "MacBook Pro",
@@ -71,7 +69,7 @@ async fn node_ws_security_and_auth_boundaries() {
     .await
     .unwrap();
     let (_, user_token) = db::create_token(
-        &db,
+        db,
         alice.id,
         "cli",
         &[TokenScope::Read, TokenScope::Vm],
@@ -81,30 +79,11 @@ async fn node_ws_security_and_auth_boundaries() {
     .await
     .unwrap();
 
-    let (kp, jwk) = test_rsa_keypair();
-    let mut keys = HashMap::new();
-    keys.insert("k1".into(), jwk);
-    let cf = CloudflareAccessAuth::with_static_keys(
-        CloudflareAccessConfig {
-            team_domain: "team.cloudflareaccess.com".into(),
-            aud: vec!["aud-1".into()],
-            allowed_emails: vec![ALICE.into()],
-        },
-        keys,
-    );
-    let now = time::OffsetDateTime::now_utc().unix_timestamp();
-    let human_jwt = sign_rs256_jwt(
-        &kp,
-        &json!({ "alg": "RS256", "kid": "k1" }),
-        &json!({
-            "iss": "https://team.cloudflareaccess.com",
-            "aud": ["aud-1"],
-            "exp": now + 300,
-            "iat": now - 10,
-            "type": "app",
-            "sub": "sub-alice",
-            "email": ALICE,
-        }),
+    let human_jwt = sign_cf_jwt(
+        &env.rsa_keypair,
+        "team.cloudflareaccess.com",
+        "aud-1",
+        ALICE,
     );
 
     let session_cfg = NodeSessionConfig::new(&rec.id, &rec.name, "inst-1")
@@ -112,23 +91,12 @@ async fn node_ws_security_and_auth_boundaries() {
         .with_max_vms(Some(1))
         .with_memory_reserve_mib(16384);
     let session = Arc::new(NodeSession::new(session_cfg));
-    let nodes = Arc::new(NodeRegistry::new());
-    nodes.register(Arc::new(NodeHandle::remote_v2(
+    env.app.state.nodes.register(Arc::new(NodeHandle::remote_v2(
         &rec,
         session,
-        config.stop_timeout_secs,
+        env.app.state.config.stop_timeout_secs,
     )));
-    let state = AppState::try_new(Deps {
-        config,
-        db: db.clone(),
-        nodes,
-        auth: Arc::new(CompositeAuth::new(db, Some(cf))),
-        probe: Arc::new(FixedProbe::new(roomy_host())),
-        images: Arc::new(FakeImages),
-        secrets: Arc::new(crate::secrets::SecretBox::ephemeral()),
-    })
-    .unwrap();
-    let router = crate::app(state);
+    let router = &env.app.router;
 
     // Origin header is always rejected with 403 on /api/node/ws (CSWSH defense).
     let resp = router

@@ -7,7 +7,6 @@ use lab_core::{ExecOutput, LabError};
 
 use super::images::{create, fake_golden, lib_app};
 use super::*;
-use crate::images::seed;
 
 /// Like `wait_job`, for jobs that take a few seconds (the guest-agent waits poll every 3 s).
 async fn wait_long(app: &TestApp, id: &str) -> Job {
@@ -54,12 +53,7 @@ async fn job_log(app: &TestApp, id: Uuid) -> Vec<String> {
 /// script sits in the OpenSSH step for a while, then gives up on it; sysprep powers off.
 #[tokio::test]
 async fn windows_build_heartbeats_and_finishes_without_openssh() {
-    if !seed::xorriso_available()
-        || std::process::Command::new("qemu-img")
-            .arg("--version")
-            .output()
-            .is_err()
-    {
+    if !require_host_tool("xorriso") || !require_host_tool("qemu-img") {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
@@ -74,9 +68,7 @@ async fn windows_build_heartbeats_and_finishes_without_openssh() {
     let app = test_app_custom(Arc::new(lib), move |c| c.data_dir = data2).await;
     get(&app, "/api/me", ALICE).await;
     // The temp dir's disk may be small; the build checks for ~50 GB free.
-    app.state
-        .storage
-        .replace_fs(Arc::new(super::archive::TightFs(1 << 40)));
+    app.state.storage.replace_fs(Arc::new(TightFs(1 << 40)));
     for (id, file) in [("win11-24h2", "win.iso"), ("virtio-win", "virtio.iso")] {
         let p = data.join(file);
         std::fs::write(&p, id).unwrap();
@@ -89,7 +81,7 @@ async fn windows_build_heartbeats_and_finishes_without_openssh() {
         .await;
         assert_eq!(j.state, JobState::Succeeded, "{j:?}");
     }
-    let started = Instant::now();
+    let setup_polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let provider = app.provider.clone();
     let data3 = data.clone();
     *app.provider.guest_handler.lock().unwrap() = Some(Arc::new(move |vm, program, args| {
@@ -107,12 +99,14 @@ async fn windows_build_heartbeats_and_finishes_without_openssh() {
                 stderr: "The system cannot find the file specified.".into(),
             })
         };
-        // The OpenSSH download "takes" 400 ms, then the script gives up on it.
-        let done = started.elapsed() > Duration::from_millis(400);
+        // Deterministically stay in the OpenSSH step for 12 setup polls (guaranteeing heartbeat
+        // ticks regardless of CPU speed) before finishing without OpenSSH.
         let joined = args.join(" ");
         if program.ends_with("cmd.exe") && joined.contains("testlab-setup.done") {
-            return if done { ok("done\r\n") } else { no() };
+            let polls = setup_polls.fetch_add(1, Ordering::SeqCst) + 1;
+            return if polls >= 12 { ok("done\r\n") } else { no() };
         }
+        let done = setup_polls.load(Ordering::SeqCst) >= 12;
         if program.ends_with("cmd.exe") && joined.contains("testlab-setup.log") {
             let mut log = "2026-12-09 10:00:00Z Testlab setup starting\r\n\
                            2026-12-09 10:00:01Z BEGIN QEMU guest agent\r\n\
@@ -370,13 +364,13 @@ async fn restart_succeeds_once_the_guest_agent_answers_from_the_new_boot() {
 async fn restart_without_a_guest_agent_is_quick() {
     let app = test_app().await;
     let m = create_ready(&app, ALICE, "noagent").await;
-    let id = m["id"].as_str().unwrap();
+    let id = m["id"].as_str().expect("machine id");
+    let probes = Arc::new(AtomicU32::new(0));
     uptime_guest(
         &app,
         Arc::new(std::sync::Mutex::new(vec![None])),
-        Arc::default(),
+        probes.clone(),
     );
-    let t = Instant::now();
     let j = act(
         &app,
         &format!("/api/machines/{id}/reboot"),
@@ -386,7 +380,11 @@ async fn restart_without_a_guest_agent_is_quick() {
     .await;
     assert_eq!(j.state, JobState::Succeeded, "{j:?}");
     assert!(j.message.contains("is rebooting"), "{}", j.message);
-    assert!(t.elapsed() < crate::guest::POLL);
+    assert_eq!(
+        probes.load(Ordering::SeqCst),
+        1,
+        "without a guest agent, reboot must not enter the wait-for-boot poll loop"
+    );
 }
 
 #[tokio::test]
@@ -584,25 +582,35 @@ async fn a_create_that_waits_until_ready_is_timed() {
     body["take_clean_snapshot"] = json!(true);
     let (s, v) = post(&app, "/api/machines", ALICE, body).await;
     assert_eq!(s, StatusCode::ACCEPTED, "{v}");
-    let j = wait_long(&app, v["job"]["id"].as_str().unwrap()).await;
+    let j = wait_long(&app, v["job"]["id"].as_str().expect("job id")).await;
     assert_eq!(j.state, JobState::Succeeded, "{j:?}");
-    // The job's final state (and its timing) lands just after the machine is freed.
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let e = crate::estimates::from_history(
-        &app.state.db,
-        crate::estimates::CREATE,
-        "ubuntu-24.04-server",
-    )
-    .await
-    .unwrap();
-    assert_eq!(e.map(|e| e.runs), Some(1));
+    // Poll until the post-job timing write commits instead of using a fixed sleep.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let runs = loop {
+        let e = crate::estimates::from_history(
+            &app.state.db,
+            crate::estimates::CREATE,
+            "ubuntu-24.04-server",
+        )
+        .await
+        .expect("from_history");
+        if let Some(est) = e {
+            break est.runs;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for create timing history row"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert_eq!(runs, 1);
 }
 
 // ---------- 4. make-image progress; 3. clean snapshot of a clone with the agent ----------
 
 #[tokio::test]
 async fn make_image_log_has_percentages_and_no_host_paths() {
-    if !seed::xorriso_available() {
+    if !require_host_tool("xorriso") {
         return;
     }
     let l = lib_app().await;
@@ -657,13 +665,31 @@ async fn copy_progress_is_a_throttled_percentage() {
             move |ctx| async move {
                 ctx.step(0, None).await?;
                 let (report, reporting) = crate::services::archive::reporter(&ctx, 0, 1);
-                // qemu-img reports many times a second, for about 4 s here.
-                for i in 0..=80 {
-                    report(i as f32 / 80.0);
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                    let j = db::get_job(&db2, ctx.id()).await;
-                    if let Ok(Some(j)) = j {
-                        seen2.lock().unwrap().push(j.message);
+                // Emit rapid bursts separated by deterministic DB-observed ticks so we verify
+                // both 1s message throttling and 10%-bucket log deduplication without a 4.05s loop.
+                for (burst, want_pct) in [
+                    (&[0.10f32, 0.12, 0.15][..], 15u32),
+                    (&[0.32, 0.35, 0.38][..], 38),
+                    (&[0.70, 0.72, 0.75][..], 75),
+                ] {
+                    for &p in burst {
+                        report(p);
+                    }
+                    let want_msg = format!("Saving the base image ({want_pct}%)");
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                    loop {
+                        if let Ok(Some(j)) = db::get_job(&db2, ctx.id()).await {
+                            let msg = j.message;
+                            seen2.lock().expect("lock seen").push(msg.clone());
+                            if msg == want_msg {
+                                break;
+                            }
+                        }
+                        assert!(
+                            tokio::time::Instant::now() < deadline,
+                            "timed out waiting for throttled message {want_msg}"
+                        );
+                        tokio::time::sleep(Duration::from_millis(20)).await;
                     }
                 }
                 reporting.finish().await;
@@ -698,7 +724,7 @@ async fn copy_progress_is_a_throttled_percentage() {
 
 #[tokio::test]
 async fn a_clone_of_an_image_with_baked_packs_says_clean_has_them() {
-    if !seed::xorriso_available() {
+    if !require_host_tool("xorriso") {
         return;
     }
     let l = lib_app().await;

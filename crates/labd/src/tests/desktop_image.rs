@@ -19,11 +19,7 @@ const DESKTOP: &str = "ubuntu-24.04-desktop";
 const SERVER: &str = "ubuntu-24.04-server";
 
 fn tools() -> bool {
-    seed::xorriso_available()
-        && std::process::Command::new("qemu-img")
-            .arg("--version")
-            .output()
-            .is_ok()
+    require_host_tool("xorriso") && require_host_tool("qemu-img")
 }
 
 async fn fast_lib() -> Lib {

@@ -200,14 +200,33 @@ impl Default for SimulatedMacNode {
 
 pub(super) struct ConnectedNode {
     pub(super) state: Arc<Mutex<SimulatedMacNode>>,
+    session: Arc<NodeSession>,
     heartbeat_tx: mpsc::UnboundedSender<NodeCapacity>,
     task: tokio::task::JoinHandle<()>,
 }
 
+impl Drop for ConnectedNode {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 impl ConnectedNode {
     pub(super) async fn send_heartbeat(&self, cap: NodeCapacity) {
+        let expected = cap.clone();
         let _ = self.heartbeat_tx.send(cap);
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if self.session.capacity().as_ref() == Some(&expected) {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "NodeSession did not observe updated heartbeat capacity {expected:?}; got {:?}",
+                self.session.capacity()
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     pub(super) async fn disconnect(self, session: &NodeSession) {
@@ -320,6 +339,7 @@ pub(super) async fn connect_fake_node(
 
     ConnectedNode {
         state,
+        session: env.session.clone(),
         heartbeat_tx: hb_tx,
         task,
     }

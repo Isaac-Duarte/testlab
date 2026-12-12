@@ -13,8 +13,8 @@ use uuid::Uuid;
 
 use super::*;
 use crate::catalog::Catalog;
+use crate::images::ImageLibrary;
 use crate::images::store::{self, ImageRecord};
-use crate::images::{ImageLibrary, seed};
 
 pub(super) struct Lib {
     pub(super) app: TestApp,
@@ -257,8 +257,8 @@ async fn build_needs_iso_and_drivers_and_explains() {
         json!({ "catalog_id": "win11-24h2" }),
     )
     .await;
-    if !seed::xorriso_available() {
-        assert!(v["hint"].as_str().unwrap().contains("xorriso"), "{v}");
+    if !require_host_tool("xorriso") {
+        assert!(v["hint"].as_str().expect("hint").contains("xorriso"), "{v}");
         return;
     }
     assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
@@ -324,27 +324,40 @@ pub(super) async fn create(l: &Lib, user: &str, body: Value) -> (Value, Job) {
     let (s, v) = post(&l.app, "/api/machines", user, body).await;
     assert_eq!(s, StatusCode::ACCEPTED, "{v}");
     // The create job waits (for the clean snapshot) until the guest reports its new name.
-    let id: Uuid = v["machine"]["id"].as_str().unwrap().parse().unwrap();
+    let id: Uuid = v["machine"]["id"]
+        .as_str()
+        .expect("machine id")
+        .parse()
+        .expect("uuid");
+    let mut saw_guest = false;
     for _ in 0..200 {
         if let Some(g) = store::get_guest(&l.app.state.db, &l.app.state.secrets, id)
             .await
-            .unwrap()
+            .expect("get_guest")
         {
-            l.app.provider.hostnames.lock().unwrap().insert(
-                v["machine"]["backend_ref"].as_str().unwrap().to_owned(),
+            l.app.provider.hostnames.lock().expect("lock").insert(
+                v["machine"]["backend_ref"]
+                    .as_str()
+                    .expect("backend_ref")
+                    .to_owned(),
                 g.hostname.to_ascii_lowercase(),
             );
+            saw_guest = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    assert!(
+        saw_guest,
+        "timed out waiting for guest record for machine {id}"
+    );
     let job = wait_job(&l.app, v["job"]["id"].as_str().unwrap()).await;
     (v["machine"].clone(), job)
 }
 
 #[tokio::test]
 async fn clones_get_a_seed_a_login_and_rdp_credentials() {
-    if !seed::xorriso_available() {
+    if !require_host_tool("xorriso") {
         return;
     }
     let l = lib_app().await;
@@ -390,10 +403,7 @@ async fn clones_get_a_seed_a_login_and_rdp_credentials() {
     assert_eq!(s, StatusCode::OK);
     get(&l.app, "/api/me", CAROL).await;
     let (s, v) = get(&l.app, &format!("/api/machines/{id}/login"), CAROL).await;
-    assert!(
-        s == StatusCode::NOT_FOUND || s == StatusCode::FORBIDDEN,
-        "{s} {v}"
-    );
+    assert_eq!(s, StatusCode::FORBIDDEN, "{s} {v}");
     assert!(!v.to_string().contains(&g.password));
     // Once shared with the team, anyone who can use it can see the login (still audited).
     let (s, v) = super::call(
@@ -514,7 +524,7 @@ fn find(hay: &[u8], needle: &[u8]) -> bool {
 
 #[tokio::test]
 async fn linux_clones_get_a_cloud_init_seed() {
-    if !seed::xorriso_available() {
+    if !require_host_tool("xorriso") {
         return;
     }
     let l = lib_app().await;
@@ -570,7 +580,7 @@ async fn reconciler_ignores_golden_build_vms() {
 
 // ---------- downloads, against a local HTTP server ----------
 
-async fn serve(dir: &Path) -> String {
+async fn serve(dir: &Path) -> (String, AbortOnDrop) {
     use axum::routing::get as route_get;
     let d = dir.to_owned();
     let app = axum::Router::new().route(
@@ -597,10 +607,14 @@ async fn serve(dir: &Path) -> String {
             },
         ),
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    format!("http://{addr}")
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind test file server");
+    let addr = listener.local_addr().expect("local addr");
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{addr}"), AbortOnDrop(task))
 }
 
 fn download_catalog(base: &str) -> Catalog {
@@ -639,7 +653,7 @@ async fn downloads_verify_resume_and_explain_mismatches() {
         format!("{} *other\n{sha} *tiny.img\n", "1".repeat(64)),
     )
     .unwrap();
-    let base = serve(www.path()).await;
+    let (base, _server) = serve(www.path()).await;
     let l = lib_app_with_policy(download_catalog(&base), true).await;
 
     // A partial file from an earlier, interrupted attempt is resumed.
@@ -1024,14 +1038,11 @@ async fn build_inputs_track_virtio_and_exclude_failed_builds() {
 
 #[tokio::test]
 async fn start_build_persists_all_windows_inputs_and_frees_them_on_failure() {
-    if !seed::xorriso_available() {
+    if !require_host_tool("xorriso") {
         return;
     }
     let l = lib_app().await;
-    l.app
-        .state
-        .storage
-        .replace_fs(Arc::new(super::archive::TightFs(1 << 40)));
+    l.app.state.storage.replace_fs(Arc::new(TightFs(1 << 40)));
     let win11_iso = insert_ready_iso(&l, "win11-24h2", "Windows 11", "win11.iso").await;
     let virtio_iso = insert_ready_iso(
         &l,

@@ -117,3 +117,27 @@ client_id = "testlab"
         "expected issuer_url detail in stderr, got:\n{stderr}"
     );
 }
+
+#[test]
+fn labd_fails_fast_on_r2_missing_bucket() {
+    let output = run_labd_with_config(
+        r#"
+[artifacts]
+backend = "r2"
+endpoint = "https://acct.r2.cloudflarestorage.com"
+region = "auto"
+access_key_id = "AKIAEXAMPLE"
+secret_access_key = "example-secret-key"
+"#,
+    );
+
+    assert!(
+        !output.status.success(),
+        "labd must exit non-zero when R2 bucket is missing"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("bucket"),
+        "expected missing R2 bucket detail in stderr, got:\n{stderr}"
+    );
+}

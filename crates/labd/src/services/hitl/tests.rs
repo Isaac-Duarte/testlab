@@ -7,14 +7,10 @@ use crate::auth::CurrentUser;
 use crate::test_support::test_app;
 
 pub(crate) mod test_helpers {
-    use std::time::Duration;
+    use axum::http::StatusCode;
+    use serde_json::Value;
 
-    use axum::body::Body;
-    use axum::http::{Request, StatusCode};
-    use serde_json::{Value, json};
-    use tower::ServiceExt as _;
-
-    use crate::test_support::{TEST_USER_HEADER, TestApp};
+    use crate::test_support::{TestApp, call_json, create_ready_machine, get_json, post_json};
 
     pub(crate) const ALICE: &str = "alice@example.com";
     pub(crate) const BOB: &str = "bob@example.com";
@@ -26,33 +22,11 @@ pub(crate) mod test_helpers {
         user: Option<&str>,
         body: Option<Value>,
     ) -> (StatusCode, Value) {
-        let mut req = Request::builder().method(method).uri(uri);
-        if let Some(u) = user {
-            req = req.header(TEST_USER_HEADER, u);
-        }
-        let req = match body {
-            Some(b) => req
-                .header("content-type", "application/json")
-                .body(Body::from(b.to_string())),
-            None => req.body(Body::empty()),
-        }
-        .unwrap();
-        let resp = app.router.clone().oneshot(req).await.unwrap();
-        let status = resp.status();
-        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let v = if bytes.is_empty() {
-            Value::Null
-        } else {
-            serde_json::from_slice(&bytes)
-                .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into()))
-        };
-        (status, v)
+        call_json(&app.router, method, uri, user, body).await
     }
 
     pub(crate) async fn get(app: &TestApp, uri: &str, user: &str) -> (StatusCode, Value) {
-        call(app, "GET", uri, Some(user), None).await
+        get_json(app, uri, user).await
     }
 
     pub(crate) async fn post(
@@ -61,39 +35,11 @@ pub(crate) mod test_helpers {
         user: &str,
         body: Value,
     ) -> (StatusCode, Value) {
-        call(app, "POST", uri, Some(user), Some(body)).await
+        post_json(app, uri, user, body).await
     }
 
     pub(crate) async fn create_ready(app: &TestApp, user: &str, name: &str) -> Value {
-        let (s, v) = post(
-            app,
-            "/api/machines",
-            user,
-            json!({
-                "name": name,
-                "os": "linux",
-                "os_variant": "ubuntu-24.04",
-                "size": "small",
-            }),
-        )
-        .await;
-        assert_eq!(s, StatusCode::ACCEPTED, "create {name}: {v}");
-        let jid = v["job"]["id"].as_str().unwrap().to_owned();
-        let mid = v["machine"]["id"].as_str().unwrap().to_owned();
-        for _ in 0..200 {
-            let (_, j) = get(app, &format!("/api/jobs/{jid}"), user).await;
-            let state = j["state"].as_str().unwrap();
-            if state == "succeeded" {
-                let (_, m) = get(app, &format!("/api/machines/{mid}"), user).await;
-                return m;
-            }
-            assert!(
-                state != "failed" && state != "cancelled",
-                "create {name} job ended in {state}: {j}"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        panic!("create {name} job timed out");
+        create_ready_machine(app, user, name).await
     }
 }
 
@@ -529,15 +475,17 @@ async fn windows_hitl_resume_triggers_best_effort_tscon_console_reattach() {
     )
     .await;
     assert_eq!(s, StatusCode::ACCEPTED, "{v}");
-    let jid = v["job"]["id"].as_str().unwrap().to_owned();
-    let mid: Uuid = v["machine"]["id"].as_str().unwrap().parse().unwrap();
-    for _ in 0..200 {
-        let (_, j) = get(&app, &format!("/api/jobs/{jid}"), ALICE).await;
-        if j["state"] == "succeeded" {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
+    let jid: Uuid = v["job"]["id"]
+        .as_str()
+        .expect("job id")
+        .parse()
+        .expect("job uuid");
+    let mid: Uuid = v["machine"]["id"]
+        .as_str()
+        .expect("machine id")
+        .parse()
+        .expect("machine uuid");
+    crate::test_support::wait_job_ok(&app.state.db, jid).await;
 
     // Request HITL takeover.
     let (s, req_body) = post(

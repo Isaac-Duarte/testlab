@@ -1479,10 +1479,120 @@ mod tests {
 
         tokio::task::spawn_blocking(move || lab.shutdown())
             .await
-            .unwrap();
+            .expect("shutdown blocking");
         assert!(
             !data_dir.join("state-2").exists(),
             "shutdown must remove the final state directory"
         );
+    }
+
+    #[tokio::test]
+    async fn default_fixture_double_reset_cleans_pg_db_and_dirs_and_serves_identities() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_dir = dir.path().join("data");
+        let fixtures_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/e2e/fixtures");
+        let lab = FakeLab::new(Options {
+            data_dir: data_dir.clone(),
+            fixtures_dir,
+            job_delay_ms: Some(0),
+        });
+
+        // 1st reset with real `default` fixture and `job_delay_ms = None`.
+        let seeded1 = lab
+            .reset("default", None)
+            .await
+            .expect("reset default fixture");
+        assert_eq!(seeded1.fixture, "default");
+        assert!(!seeded1.users.is_empty(), "default fixture seeds users");
+        assert!(
+            !seeded1.machines.is_empty(),
+            "default fixture seeds machines"
+        );
+
+        let (db1_name, router1) = {
+            let cur = crate::read_unpoison(&lab.current);
+            let cur = cur.as_ref().expect("current state");
+            assert_eq!(
+                cur.state.config.database_url, cur.test_db.url,
+                "DATABASE_URL isolation: config.database_url must match isolated TestDb URL"
+            );
+            assert!(
+                !cur.state.config.database_url.ends_with("/testlab"),
+                "e2e state must never share the ambient template DB URL"
+            );
+            assert!(data_dir.join("state-1").is_dir());
+            (cur.test_db.name().to_owned(), cur.router.clone())
+        };
+
+        // Verify header and cookie identity resolution work on the seeded router.
+        let admin_login = seeded1
+            .users
+            .keys()
+            .next()
+            .expect("seeded user login")
+            .clone();
+        let req_hdr = axum::http::Request::get("/api/me")
+            .header(TEST_USER_HEADER, &admin_login)
+            .body(axum::body::Body::empty())
+            .expect("header req");
+        let (st_hdr, _, me_hdr) = crate::test_support::send_raw(&router1, req_hdr).await;
+        assert_eq!(st_hdr, axum::http::StatusCode::OK, "{me_hdr}");
+        assert_eq!(me_hdr["login"], admin_login);
+
+        let req_cookie = axum::http::Request::get("/api/me")
+            .header(
+                axum::http::header::COOKIE,
+                format!("{TEST_USER_COOKIE}={admin_login}"),
+            )
+            .body(axum::body::Body::empty())
+            .expect("cookie req");
+        let (st_cookie, _, me_cookie) = crate::test_support::send_raw(&router1, req_cookie).await;
+        assert_eq!(st_cookie, axum::http::StatusCode::OK, "{me_cookie}");
+        assert_eq!(me_cookie["login"], admin_login);
+
+        // 2nd reset cleans up the first PostgreSQL database AND `state-1` directory.
+        let seeded2 = lab
+            .reset("default", None)
+            .await
+            .expect("second reset default fixture");
+        assert_eq!(seeded2.fixture, "default");
+        assert!(
+            !data_dir.join("state-1").exists(),
+            "old state-1 dir must be removed on double-reset"
+        );
+        assert!(data_dir.join("state-2").is_dir());
+
+        let (db2_name, pool2) = {
+            let cur = crate::read_unpoison(&lab.current);
+            let cur = cur.as_ref().expect("current state 2");
+            assert_ne!(cur.test_db.name(), db1_name);
+            (cur.test_db.name().to_owned(), cur.state.db.clone())
+        };
+        let db1_still_exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_database WHERE datname = $1)")
+                .bind(&db1_name)
+                .fetch_one(&pool2)
+                .await
+                .expect("query pg_database");
+        assert!(
+            !db1_still_exists,
+            "old default-fixture PG database {db1_name} leaked after double-reset"
+        );
+
+        let probe = db::TestDb::create().await.expect("probe test db");
+        tokio::task::spawn_blocking(move || lab.shutdown())
+            .await
+            .expect("shutdown blocking");
+        let db2_still_exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_database WHERE datname = $1)")
+                .bind(&db2_name)
+                .fetch_one(&probe.pool)
+                .await
+                .expect("query pg_database after shutdown");
+        assert!(
+            !db2_still_exists,
+            "final default-fixture PG database {db2_name} leaked after shutdown"
+        );
+        assert!(!data_dir.join("state-2").exists());
     }
 }

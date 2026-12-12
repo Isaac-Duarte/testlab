@@ -1,104 +1,14 @@
 //! Tests for API token CRUD, scopes, server-enforced `machine_prefix`, hard-blocked admin
 //! routes, HTTP hardening (`Host`, `Origin`, `Sec-Fetch-Site`, security headers), and rate limits.
 
-use std::collections::HashMap;
-
 use axum::http::header;
 use lab_core::TokenScope;
 
 use super::*;
-use crate::auth::{CloudflareAccessAuth, CompositeAuth};
-use crate::capacity::FixedProbe;
-use crate::config::{AuthConfig, CloudflareAccessConfig, Config};
-use crate::providers::{NodeHandle, NodeRegistry};
-use crate::state::{AppState, Deps};
+use crate::config::Config;
 
-/// Build a production-auth `TestApp` (`CompositeAuth` backed by Postgres `api_tokens`) with
-/// optional Host/Origin hardening config.
-async fn composite_app(
-    tweak: impl FnOnce(&mut Config),
-) -> (axum::Router, AppState, (tempfile::TempDir, db::TestDb)) {
-    let dir = tempfile::tempdir().unwrap();
-    let test_db = db::TestDb::create().await.unwrap();
-    let mut config = Config {
-        data_dir: dir.path().to_owned(),
-        database_url: test_db.url.clone(),
-        auth: AuthConfig {
-            cloudflare_access: Some(CloudflareAccessConfig {
-                team_domain: "your-team.cloudflareaccess.com".into(),
-                aud: vec!["aud-1".into()],
-                allowed_emails: vec![ALICE.into()],
-            }),
-            ..AuthConfig::default()
-        },
-        ..Config::default()
-    };
-    tweak(&mut config);
-    let db = test_db.pool.clone();
-    db::ensure_local_node(
-        &db,
-        lab_core::ProviderKind::Libvirt,
-        config.memory_reserve_mib,
-    )
-    .await
-    .unwrap();
-    let provider = Arc::new(FakeProvider::new());
-    let nodes = Arc::new(NodeRegistry::new());
-    nodes.register(Arc::new(NodeHandle::local(
-        "local",
-        "Local",
-        provider,
-        config.memory_reserve_mib,
-    )));
-    let cf = CloudflareAccessAuth::with_static_keys(
-        config.auth.cloudflare_access.clone().unwrap(),
-        HashMap::new(),
-    );
-    let auth = Arc::new(CompositeAuth::new(db.clone(), Some(cf)));
-    let state = AppState::try_new(Deps {
-        config,
-        db,
-        nodes,
-        auth,
-        probe: Arc::new(FixedProbe::new(roomy_host())),
-        images: Arc::new(FakeImages),
-        secrets: Arc::new(crate::secrets::SecretBox::ephemeral()),
-    })
-    .unwrap();
-    crate::lifecycle::init(&state).await.unwrap();
-    (crate::app(state.clone()), state, (dir, test_db))
-}
-
-async fn bearer_call(
-    router: &axum::Router,
-    method: &str,
-    uri: &str,
-    token: &str,
-    body: Option<Value>,
-) -> (StatusCode, Value) {
-    let req = Request::builder()
-        .method(method)
-        .uri(uri)
-        .header(header::AUTHORIZATION, format!("Bearer {token}"));
-    let req = match body {
-        Some(b) => req
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(b.to_string())),
-        None => req.body(Body::empty()),
-    }
-    .unwrap();
-    let resp = router.clone().oneshot(req).await.unwrap();
-    let status = resp.status();
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let v = if bytes.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_slice(&bytes)
-            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into()))
-    };
-    (status, v)
+async fn composite_app(tweak: impl FnOnce(&mut Config)) -> CompositeTestApp {
+    composite_test_app(Arc::new(FakeImages), tweak).await
 }
 
 #[tokio::test]
@@ -159,7 +69,9 @@ async fn token_crud_and_audit_log() {
 
 #[tokio::test]
 async fn bearer_token_enforces_scopes_prefix_and_hard_blocks() {
-    let (router, state, _dir) = composite_app(|_| {}).await;
+    let env = composite_app(|_| {}).await;
+    let router = env.app.router.clone();
+    let state = &env.app.state;
     let (alice, _) = db::upsert_user(&state.db, ALICE, "Alice").await.unwrap();
 
     // Seed two machines: one inside prefix `ai-`, one outside (`prod-box`).
@@ -187,51 +99,16 @@ async fn bearer_token_enforces_scopes_prefix_and_hard_blocks() {
     let prod_job_id = prod["job"]["id"].as_str().unwrap().to_owned();
 
     // Also insert an imported machine row to verify API tokens never see it in GET /api/machines.
-    let imported_id = Uuid::new_v4();
-    db::insert_machine(
-        &state.db,
-        &lab_core::Machine {
-            id: imported_id,
-            name: "ai-imported-box".into(),
-            owner_id: alice.id,
-            owner_login: alice.login.clone(),
-            os: lab_core::OsFamily::Linux,
-            os_variant: "ubuntu-24.04-server".into(),
-            provider: lab_core::ProviderKind::Libvirt,
-            node_id: db::LOCAL_NODE_ID.into(),
-            node_name: "Local host".into(),
-            backend_ref: "preexisting-domain".into(),
-            state: MachineState::Stopped,
-            resources: Resources {
-                vcpus: 2,
-                memory_mib: 2048,
-                disk_gib: 20,
-            },
-            packs: Vec::new(),
-            ip_address: None,
-            notes: String::new(),
-            shared: false,
-            imported: true,
-            created_at: db::now(),
-            expires_at: None,
-            keep_running: false,
-            last_activity_at: None,
-            idle_stop_at: None,
-            idle_stopped_hours: None,
-            state_changed_at: db::now(),
-            disk_used_gib: None,
-            archive: None,
-            network_condition: lab_core::NetworkCondition::default(),
-            network_error: None,
-            stats: None,
-            active_consoles: Vec::new(),
-            forked_from_machine_id: None,
-            forked_from_machine_name: None,
-            forked_from_snapshot: None,
-        },
-    )
-    .await
-    .unwrap();
+    let mut imported_machine =
+        sample_machine(alice.id, &alice.login, db::LOCAL_NODE_ID, "ai-imported-box");
+    imported_machine.os_variant = "ubuntu-24.04-server".into();
+    imported_machine.node_name = "Local host".into();
+    imported_machine.backend_ref = "preexisting-domain".into();
+    imported_machine.state = MachineState::Stopped;
+    imported_machine.imported = true;
+    db::insert_machine(&state.db, &imported_machine)
+        .await
+        .expect("insert imported machine");
 
     // Mint a prefixed token (`ai-`) with `lab:read` + `lab:vm` (no `lab:guest`).
     let (_, prefixed_secret) = db::create_token(
@@ -355,23 +232,172 @@ async fn bearer_token_enforces_scopes_prefix_and_hard_blocks() {
         "{err}"
     );
 
-    // Hard-blocked admin/sensitive routes are ALWAYS 403 even for an admin's Bearer token.
-    for (method, path) in [
-        ("GET", "/api/tokens"),
-        ("POST", "/api/tokens"),
-        ("GET", "/api/users"),
-        ("GET", "/api/audit"),
-        ("GET", &format!("/api/machines/{ai_id}/audit")),
-        ("PATCH", "/api/host"),
-        ("GET", &format!("/api/machines/{ai_id}/login")),
-        ("POST", &format!("/api/machines/{ai_id}/console")),
-        ("POST", "/api/images/download"),
-    ] {
-        let (s, _) = bearer_call(&router, method, path, &all_secret, None).await;
+    // Hard-blocked human-only admin, auth, upload, console, secret-reveal & HITL routes are ALWAYS
+    // 403 even for an admin's full-scope Bearer token (ADR-0006/0007 defense-in-depth).
+    let (bob, _) = db::upsert_user(&state.db, BOB, "Bob")
+        .await
+        .expect("seed bob");
+    let (_, full_secret) = db::create_token(
+        &state.db,
+        alice.id,
+        "admin-all-scopes",
+        &[
+            TokenScope::Read,
+            TokenScope::Vm,
+            TokenScope::Guest,
+            TokenScope::Packs,
+        ],
+        None,
+        Some(db::now() + time::Duration::days(1)),
+    )
+    .await
+    .expect("create full token");
+    let fake_uuid = Uuid::new_v4();
+    let human_only_routes: Vec<(&str, String, Option<Value>)> = vec![
+        // Auth & session management (/api/auth/*)
+        ("POST", "/api/auth/logout".into(), Some(json!({}))),
+        ("GET", "/api/auth/sessions".into(), None),
+        ("DELETE", format!("/api/auth/sessions/{fake_uuid}"), None),
+        ("GET", "/api/auth/me/security".into(), None),
+        (
+            "POST",
+            "/api/auth/password".into(),
+            Some(json!({ "current_password": "old", "new_password": "NewPassword123!" })),
+        ),
+        ("POST", "/api/auth/totp/setup".into(), Some(json!({}))),
+        (
+            "POST",
+            "/api/auth/totp/confirm".into(),
+            Some(json!({ "code": "123456" })),
+        ),
+        (
+            "POST",
+            "/api/auth/totp/disable".into(),
+            Some(json!({ "password": "pw" })),
+        ),
+        ("GET", "/api/auth/invites".into(), None),
+        (
+            "POST",
+            "/api/auth/invites".into(),
+            Some(json!({ "email": "new@example.com" })),
+        ),
+        ("DELETE", format!("/api/auth/invites/{fake_uuid}"), None),
+        // Tokens & user lifecycle (/api/tokens*, /api/users*)
+        ("GET", "/api/tokens".into(), None),
+        (
+            "POST",
+            "/api/tokens".into(),
+            Some(json!({ "name": "x", "scopes": ["lab:read"] })),
+        ),
+        ("DELETE", format!("/api/tokens/{fake_uuid}"), None),
+        ("GET", "/api/users".into(), None),
+        (
+            "PATCH",
+            format!("/api/users/{}", bob.id),
+            Some(json!({ "role": "admin" })),
+        ),
+        (
+            "POST",
+            format!("/api/users/{}/disable", bob.id),
+            Some(json!({})),
+        ),
+        (
+            "POST",
+            format!("/api/users/{}/enable", bob.id),
+            Some(json!({})),
+        ),
+        (
+            "POST",
+            format!("/api/users/{}/reset-totp", bob.id),
+            Some(json!({})),
+        ),
+        (
+            "POST",
+            format!("/api/users/{}/reset-password", bob.id),
+            Some(json!({})),
+        ),
+        // Audit, team, host, lifecycle & settings
+        ("GET", "/api/audit".into(), None),
+        ("GET", format!("/api/machines/{ai_id}/audit"), None),
+        (
+            "PATCH",
+            "/api/team/settings".into(),
+            Some(json!({ "default_max_running": 5 })),
+        ),
+        (
+            "PATCH",
+            "/api/host".into(),
+            Some(json!({ "memory_reserve_mib": 4096 })),
+        ),
+        (
+            "PATCH",
+            "/api/host/lifecycle".into(),
+            Some(json!({ "idle_action": "stop" })),
+        ),
+        (
+            "PUT",
+            "/api/settings/theme_notice".into(),
+            Some(json!({ "value": "x" })),
+        ),
+        // Image downloads & multipart uploads (ISO + pack artifacts)
+        (
+            "POST",
+            "/api/images/download".into(),
+            Some(json!({ "catalog_id": "ubuntu-24.04-server" })),
+        ),
+        (
+            "POST",
+            "/api/images/uploads".into(),
+            Some(json!({
+                "catalog_id": "ubuntu-24.04-server",
+                "filename": "u.iso",
+                "size_bytes": 1024
+            })),
+        ),
+        (
+            "POST",
+            "/api/packs/uploads".into(),
+            Some(json!({
+                "pack_id": fake_uuid,
+                "os": "linux",
+                "filename": "a.sh",
+                "size_bytes": 16
+            })),
+        ),
+        (
+            "PUT",
+            format!("/api/packs/{fake_uuid}/artifacts/linux?file_name=a.sh"),
+            Some(json!({})),
+        ),
+        // Console, login credential reveal & HITL human takeover/resume
+        ("GET", format!("/api/machines/{ai_id}/login"), None),
+        (
+            "POST",
+            format!("/api/machines/{ai_id}/console"),
+            Some(json!({ "protocol": "vnc" })),
+        ),
+        (
+            "POST",
+            format!("/api/images/builds/{fake_uuid}/console"),
+            Some(json!({ "protocol": "vnc" })),
+        ),
+        (
+            "POST",
+            format!("/api/machines/{ai_id}/hitl/{fake_uuid}/takeover"),
+            Some(json!({})),
+        ),
+        (
+            "POST",
+            format!("/api/machines/{ai_id}/hitl/{fake_uuid}/resume"),
+            Some(json!({ "approved": true })),
+        ),
+    ];
+    for (method, path, body) in human_only_routes {
+        let (s, resp) = bearer_call(&router, method, &path, &full_secret, body).await;
         assert_eq!(
             s,
             StatusCode::FORBIDDEN,
-            "{method} {path} must be 403 for Bearer tokens"
+            "{method} {path} must be 403 for Bearer tokens, got {s}: {resp}"
         );
     }
 
@@ -387,11 +413,12 @@ async fn bearer_token_enforces_scopes_prefix_and_hard_blocks() {
 
 #[tokio::test]
 async fn hardening_host_origin_csrf_headers_and_rate_limit() {
-    let (router, _state, _dir) = composite_app(|cfg| {
+    let env = composite_app(|cfg| {
         cfg.allowed_hosts = vec!["testlab.example.com".into()];
         cfg.public_origin = Some("https://testlab.example.com".into());
     })
     .await;
+    let router = env.app.router;
 
     // 1. Disallowed Host header -> 403 (DNS rebinding defense).
     let req = Request::get("/api/health")
@@ -468,11 +495,12 @@ async fn hardening_host_origin_csrf_headers_and_rate_limit() {
 
 #[tokio::test]
 async fn hardening_fails_closed_when_origin_present_without_expected_origin() {
-    let (router, _state, _dir) = composite_app(|c| {
+    let env = composite_app(|c| {
         c.public_origin = None;
         c.allowed_hosts = vec![];
     })
     .await;
+    let router = env.app.router;
 
     // Request carries an Origin header with neither public_origin nor a Host header, so
     // expected_origin is None -> must fail closed with 403 Forbidden.
@@ -489,7 +517,9 @@ async fn deleted_machine_job_isolation_and_sse_event_filtering() {
     use futures_util::StreamExt as _;
     use lab_core::{Event, Job, JobKind, JobState};
 
-    let (router, state, _dir) = composite_app(|_| {}).await;
+    let env = composite_app(|_| {}).await;
+    let router = env.app.router.clone();
+    let state = &env.app.state;
     let (alice, _) = db::upsert_user(&state.db, ALICE, "Alice").await.unwrap();
     let (bob, _) = db::upsert_user(&state.db, "bob@example.com", "Bob")
         .await

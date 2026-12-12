@@ -480,6 +480,8 @@ struct TestWorkerHooks {
     welcome: StdMutex<Option<WelcomeInfo>>,
     seen_seeds: StdMutex<Vec<SeedSpec>>,
     block_create_until_cancel: AtomicBool,
+    create_entered: Arc<tokio::sync::Notify>,
+    create_entered_count: AtomicUsize,
     create_cancelled: AtomicBool,
     flatten_payload: StdMutex<Vec<u8>>,
     flatten_calls: AtomicUsize,
@@ -503,6 +505,8 @@ impl NodeHooks for TestWorkerHooks {
             self.seen_seeds.lock().unwrap().push(seed.clone());
         }
         if self.block_create_until_cancel.load(Ordering::SeqCst) {
+            self.create_entered_count.fetch_add(1, Ordering::SeqCst);
+            self.create_entered.notify_waiters();
             ctx.progress(0.1).await;
             ctx.log("Waiting for cancel signal in worker create_remote")
                 .await;
@@ -775,6 +779,8 @@ fn spawn_live_worker(
         welcome: StdMutex::new(None),
         seen_seeds: StdMutex::new(Vec::new()),
         block_create_until_cancel: AtomicBool::new(false),
+        create_entered: Arc::new(tokio::sync::Notify::new()),
+        create_entered_count: AtomicUsize::new(0),
         create_cancelled: AtomicBool::new(false),
         flatten_payload: StdMutex::new(vec![0x51u8; 4096 * 2 + 512]),
         flatten_calls: AtomicUsize::new(0),
@@ -1068,10 +1074,21 @@ async fn loopback_ws_concurrent_placement_and_batch_spread_with_seed_spec() {
     .await;
     assert_eq!(s, StatusCode::OK);
 
-    // Hold creating jobs briefly so all 3 concurrent POST /api/machines requests contend on
-    // `scheduler_lock` while the first 2 are still in `creating` state (no overcommit!).
-    *cluster.worker_a.provider.create_delay.lock().unwrap() = Duration::from_millis(200);
-    *cluster.worker_b.provider.create_delay.lock().unwrap() = Duration::from_millis(200);
+    // Hold creating jobs on a deterministic barrier so all 3 concurrent POST /api/machines
+    // requests contend on `scheduler_lock` while the first 2 are still in `creating` state.
+    let barrier = FakeBarrier::new();
+    *cluster
+        .worker_a
+        .provider
+        .create_gate
+        .lock()
+        .expect("lock gate") = Some(barrier.clone());
+    *cluster
+        .worker_b
+        .provider
+        .create_gate
+        .lock()
+        .expect("lock gate") = Some(barrier.clone());
 
     // Fire 3 concurrent creates simultaneously: exactly 2 must be placed (1 on node-a, 1 on node-b)
     // and the 3rd must be rejected with 409 capacity (no overcommit race!).
@@ -1080,8 +1097,19 @@ async fn loopback_ws_concurrent_placement_and_batch_spread_with_seed_spec() {
         post(&cluster.app, "/api/machines", ALICE, linux("conc-2")),
         post(&cluster.app, "/api/machines", ALICE, linux("conc-3")),
     );
-    *cluster.worker_a.provider.create_delay.lock().unwrap() = Duration::ZERO;
-    *cluster.worker_b.provider.create_delay.lock().unwrap() = Duration::ZERO;
+    *cluster
+        .worker_a
+        .provider
+        .create_gate
+        .lock()
+        .expect("lock gate") = None;
+    *cluster
+        .worker_b
+        .provider
+        .create_gate
+        .lock()
+        .expect("lock gate") = None;
+    barrier.release();
     let results = [r1, r2, r3];
     let accepted: Vec<_> = results
         .iter()
@@ -1268,45 +1296,22 @@ async fn loopback_ws_lazy_tcp_bridge_console_relay() {
         let n = sock.read(&mut buf).await.unwrap();
         let mut reply = b"VNC-ECHO:".to_vec();
         reply.extend_from_slice(&buf[..n]);
-        sock.write_all(&reply).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    });
-
-    // 2. Start a mock guacd server that dials labd's lazily bound TcpBridge.
-    let guacd_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let guacd_addr = guacd_listener.local_addr().unwrap();
-    let (echo_tx, echo_rx) = tokio::sync::oneshot::channel::<String>();
-    let guacd_task = tokio::spawn(async move {
-        let (mut sock, _) = guacd_listener.accept().await.unwrap();
-        let mut buf = vec![0u8; 4096];
-        let n = sock.read(&mut buf).await.unwrap();
-        assert!(String::from_utf8_lossy(&buf[..n]).contains("select"));
-        sock.write_all(b"4.args,8.hostname,4.port;").await.unwrap();
-
-        let mut connect_buf = String::new();
-        while !connect_buf.contains("7.connect,") {
-            let n = sock.read(&mut buf).await.unwrap();
+        sock.write_all(&reply).await.expect("write VNC echo");
+        // Hold socket open until peer closes or task aborts on drop.
+        while let Ok(n) = sock.read(&mut buf).await {
             if n == 0 {
                 break;
             }
-            connect_buf.push_str(&String::from_utf8_lossy(&buf[..n]));
         }
-        let after = connect_buf.split("7.connect,").nth(1).unwrap();
-        let parts: Vec<&str> = after.split(';').next().unwrap().split(',').collect();
-        let host = parts[0].split_once('.').unwrap().1;
-        let port: u16 = parts[1].split_once('.').unwrap().1.parse().unwrap();
-
-        let mut bridge_sock = tokio::net::TcpStream::connect((host, port)).await.unwrap();
-        bridge_sock.write_all(b"RFB 003.008\n").await.unwrap();
-        let mut resp = [0u8; 64];
-        let n = bridge_sock.read(&mut resp).await.unwrap();
-        let _ = echo_tx.send(String::from_utf8_lossy(&resp[..n]).into_owned());
-        sock.write_all(b"5.ready,7.test-id;").await.unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
     });
+    let vnc_guard = AbortOnDrop(vnc_task);
+
+    // 2. Start shared mock guacd server that dials labd's lazily bound TcpBridge.
+    let mut mock_guacd = spawn_mock_guacd_bridge(b"RFB 003.008\n").await;
+    let echo_rx = mock_guacd.bridge_echo.take().expect("bridge echo rx");
 
     let cluster = LoopbackCluster::start(ClusterOpts {
-        guacd_addr: Some(guacd_addr.to_string()),
+        guacd_addr: Some(mock_guacd.addr.clone()),
         ..ClusterOpts::default()
     })
     .await;
@@ -1342,7 +1347,7 @@ async fn loopback_ws_lazy_tcp_bridge_console_relay() {
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{ticket}");
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::task::yield_now().await;
     assert_eq!(
         vnc_accepts.load(Ordering::SeqCst),
         0,
@@ -1374,8 +1379,8 @@ async fn loopback_ws_lazy_tcp_bridge_console_relay() {
     assert_eq!(vnc_accepts.load(Ordering::SeqCst), 1);
 
     drop(ws);
-    let _ = tokio::time::timeout(Duration::from_secs(3), vnc_task).await;
-    let _ = tokio::time::timeout(Duration::from_secs(3), guacd_task).await;
+    drop(mock_guacd);
+    drop(vnc_guard);
 }
 
 // ===========================================================================
@@ -2016,8 +2021,24 @@ async fn loopback_ws_rpc_cancel_and_node_offline_reconnect_reconciliation() {
     assert_eq!(s, StatusCode::ACCEPTED, "{created}");
     let job_id = created["job"]["id"].as_str().unwrap().to_owned();
 
-    // Give the RPC a moment to enter worker_a's `create_remote` hook.
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    // Wait deterministically until worker_a's `create_remote` hook has actually been entered.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let notified = cluster.worker_a.hooks.create_entered.notified();
+        if cluster
+            .worker_a
+            .hooks
+            .create_entered_count
+            .load(Ordering::SeqCst)
+            >= 1
+        {
+            break;
+        }
+        assert!(
+            tokio::time::timeout_at(deadline, notified).await.is_ok(),
+            "timed out waiting for worker_a create_remote hook entry"
+        );
+    }
     let (s, _) = post(
         &cluster.app,
         &format!("/api/jobs/{job_id}/cancel"),

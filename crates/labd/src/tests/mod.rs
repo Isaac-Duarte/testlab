@@ -55,59 +55,27 @@ async fn call(
     user: Option<&str>,
     body: Option<Value>,
 ) -> (StatusCode, Value) {
-    let mut req = Request::builder().method(method).uri(uri);
-    if let Some(u) = user {
-        req = req.header(TEST_USER_HEADER, u);
-    }
-    let req = match body {
-        Some(b) => req
-            .header("content-type", "application/json")
-            .body(Body::from(b.to_string())),
-        None => req.body(Body::empty()),
-    }
-    .unwrap();
-    let resp = app.router.clone().oneshot(req).await.unwrap();
-    let status = resp.status();
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let v = if bytes.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_slice(&bytes)
-            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into()))
-    };
-    (status, v)
+    call_json(&app.router, method, uri, user, body).await
 }
 
 async fn get(app: &TestApp, uri: &str, user: &str) -> (StatusCode, Value) {
-    call(app, "GET", uri, Some(user), None).await
+    get_json(app, uri, user).await
 }
 
 async fn post(app: &TestApp, uri: &str, user: &str, body: Value) -> (StatusCode, Value) {
-    call(app, "POST", uri, Some(user), Some(body)).await
+    post_json(app, uri, user, body).await
 }
 
 async fn wait_job(app: &TestApp, id: &str) -> Job {
-    let id: Uuid = id.parse().unwrap();
-    for _ in 0..500 {
-        let j = db::get_job(&app.state.db, id).await.unwrap().unwrap();
-        if matches!(
-            j.state,
-            JobState::Succeeded | JobState::Failed | JobState::Cancelled
-        ) {
-            return j;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("job {id} didn't finish");
+    let id: Uuid = id.parse().expect("job uuid");
+    wait_job_db(&app.state.db, id, Duration::from_secs(10)).await
 }
 
 /// POST an action that answers 202 + Job, wait for the job and return it.
 async fn act(app: &TestApp, uri: &str, user: &str, body: Value) -> Job {
     let (s, v) = post(app, uri, user, body).await;
     assert_eq!(s, StatusCode::ACCEPTED, "{uri}: {v}");
-    wait_job(app, v["id"].as_str().unwrap()).await
+    wait_job(app, v["id"].as_str().expect("job id")).await
 }
 
 fn linux(name: &str) -> Value {
@@ -116,17 +84,7 @@ fn linux(name: &str) -> Value {
 
 /// Create a machine and wait for its job; returns the machine JSON (running).
 async fn create_ready(app: &TestApp, user: &str, name: &str) -> Value {
-    let (s, v) = post(app, "/api/machines", user, linux(name)).await;
-    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
-    let job = wait_job(app, v["job"]["id"].as_str().unwrap()).await;
-    assert_eq!(job.state, JobState::Succeeded, "{job:?}");
-    let (_, m) = get(
-        app,
-        &format!("/api/machines/{}", v["machine"]["id"].as_str().unwrap()),
-        user,
-    )
-    .await;
-    m
+    create_ready_machine(app, user, name).await
 }
 
 fn assert_api_error(v: &Value, code: &str) {
@@ -1205,78 +1163,4 @@ async fn new_contract_types_round_trip() {
     let (_, audit) = get(&app, "/api/audit", ALICE).await;
     let entries: Vec<lab_core::AuditEntry> = serde_json::from_value(audit).unwrap();
     assert_eq!(entries[0].action, "machine.create");
-}
-
-/// Real libvirt, read-only: the first sign-in adopts the host's pre-existing VMs as
-/// `imported` without touching them. Run with `./ci.sh --integration`.
-#[tokio::test]
-#[ignore = "needs libvirt on the host"]
-async fn real_libvirt_first_signin_imports_existing_vms_read_only() {
-    use lab_core::ProviderKind;
-    use std::sync::Arc;
-    let dir = tempfile::tempdir().unwrap();
-    let test_db = db::TestDb::create().await.unwrap();
-    let config = crate::config::Config {
-        data_dir: dir.path().to_owned(),
-        database_url: test_db.url.clone(),
-        libvirt_uri: "qemu:///system".into(),
-        import_existing_vms: true,
-        ..Default::default()
-    };
-    let db = test_db.pool.clone();
-    let instance = db::instance_id(&db).await.unwrap();
-    let nodes = crate::providers::build_nodes(&config, &db, &instance)
-        .await
-        .unwrap();
-    let libvirt = nodes
-        .first_for_provider(ProviderKind::Libvirt)
-        .expect("libvirt connected")
-        .provider();
-    let before = libvirt.list().await.unwrap();
-    let win_before = before
-        .iter()
-        .find(|d| d.backend_ref == "win11-legacy")
-        .expect("win11-legacy exists on this host");
-    assert!(!win_before.managed);
-
-    let state = crate::AppState::try_new(crate::Deps {
-        config,
-        db,
-        nodes,
-        auth: Arc::new(HeaderIdentity),
-        probe: Arc::new(crate::capacity::FixedProbe::new(roomy_host())),
-        images: Arc::new(NoImages),
-        secrets: std::sync::Arc::new(crate::secrets::SecretBox::ephemeral()),
-    })
-    .unwrap();
-    let router = crate::app(state.clone());
-    let req = |uri: &str| {
-        Request::get(uri)
-            .header(TEST_USER_HEADER, ALICE)
-            .body(Body::empty())
-            .unwrap()
-    };
-    let resp = router.clone().oneshot(req("/api/me")).await.unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let resp = router.clone().oneshot(req("/api/machines")).await.unwrap();
-    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let list: Vec<lab_core::Machine> = serde_json::from_slice(&body).unwrap();
-    let m = list
-        .iter()
-        .find(|m| m.backend_ref == "win11-legacy")
-        .expect("win11-legacy wasn't imported");
-    assert!(m.imported);
-    assert_eq!(m.notes, IMPORT_NOTE);
-    assert_eq!(m.owner_login, ALICE);
-    // Nothing changed on the host.
-    let after = libvirt.list().await.unwrap();
-    let state_of = |v: &[lab_core::DiscoveredMachine], n: &str| {
-        v.iter().find(|d| d.backend_ref == n).map(|d| d.state)
-    };
-    assert_eq!(
-        state_of(&before, "win11-legacy"),
-        state_of(&after, "win11-legacy")
-    );
 }

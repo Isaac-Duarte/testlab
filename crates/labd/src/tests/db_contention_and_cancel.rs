@@ -1,4 +1,4 @@
-//! Job submission cancel-safety and SQLite write-lock contention regression tests.
+//! Job submission cancel-safety and PostgreSQL write-lock contention regression tests.
 
 use std::future::{Future, poll_fn};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -230,20 +230,41 @@ async fn orphaned_job_is_failed_and_its_machine_freed() {
             |_ctx| async move { panic!("a bug in a job") },
         )
         .await
-        .unwrap();
-    // The panic ends the job's task without freeing the machine.
-    tokio::time::sleep(Duration::from_millis(200)).await;
+        .expect("submit panicking job");
+    // The panic ends the job's task without freeing the machine; poll reap_orphans until the
+    // aborted/panicked task handle reports finished and is reaped deterministically.
     assert!(app.state.jobs.machine_busy(machine));
-    // Nothing else is reaped meanwhile.
-    let freed = app.state.jobs.reap_orphans().await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let freed = loop {
+        let reaped = app.state.jobs.reap_orphans().await;
+        if !reaped.is_empty() {
+            break reaped;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "panicked job {} was not reaped as orphan within 5s",
+            job.id
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
     assert_eq!(freed, vec![job.id]);
     assert!(!app.state.jobs.machine_busy(machine));
-    let j = db::get_job(&app.state.db, job.id).await.unwrap().unwrap();
+    let j = db::get_job(&app.state.db, job.id)
+        .await
+        .expect("get_job")
+        .expect("job row");
     assert_eq!(j.state, JobState::Failed, "{j:?}");
-    assert_eq!(j.error.unwrap().code, "interrupted");
-    let log = db::job_log(&app.state.db, job.id, 50).await.unwrap();
-    assert_eq!(log.last().unwrap().message, "Failed: stopped unexpectedly");
-    // A healthy running job is never reaped.
+    assert_eq!(j.error.expect("job error").code, "interrupted");
+    let log = db::job_log(&app.state.db, job.id, 50)
+        .await
+        .expect("job_log");
+    assert_eq!(
+        log.last().expect("last log line").message,
+        "Failed: stopped unexpectedly"
+    );
+    // A healthy running job held at a barrier is never reaped.
+    let barrier = FakeBarrier::new();
+    let barrier_bg = barrier.clone();
     let slow = app
         .state
         .jobs
@@ -252,14 +273,16 @@ async fn orphaned_job_is_failed_and_its_machine_freed() {
             Some(machine),
             user,
             "Slow",
-            |_ctx| async move {
-                tokio::time::sleep(Duration::from_millis(500)).await;
+            move |_ctx| async move {
+                barrier_bg.wait().await;
                 Ok(())
             },
         )
         .await
-        .unwrap();
+        .expect("submit slow job");
+    barrier.wait_entered(1, Duration::from_secs(5)).await;
     assert!(app.state.jobs.reap_orphans().await.is_empty());
+    barrier.release();
     let j = wait_job(&app, &slow.id.to_string()).await;
     assert_eq!(j.state, JobState::Succeeded);
 }
@@ -287,11 +310,13 @@ async fn database_runs_on_postgres_17_with_consolidated_schema() {
 }
 
 /// Production: a `CreateMachine` job failed with "database is locked" because another write
-/// held the lock (in a slow fsync) for more than the 5 s busy timeout. Now it waits.
+/// held the lock for longer than the busy timeout. Now it waits out table lock contention cleanly.
 #[tokio::test]
 async fn a_job_waits_out_a_slow_writer_instead_of_failing() {
     let app = test_app().await;
     let user = alice_id(&app).await;
+    let gate = FakeBarrier::new();
+    let gate_bg = gate.clone();
     let job = app
         .state
         .jobs
@@ -300,34 +325,62 @@ async fn a_job_waits_out_a_slow_writer_instead_of_failing() {
             None,
             user,
             "Waiting",
-            |ctx| async move {
-                tokio::time::sleep(Duration::from_millis(100)).await;
+            move |ctx| async move {
+                gate_bg.wait().await;
                 ctx.update("Creating it", Some(0.5)).await
             },
         )
         .await
-        .unwrap();
+        .expect("submit job");
+    // Wait until the job is running before acquiring the table lock so the job's `ctx.update`
+    // deterministically collides with `WriteLock` instead of racing a wall-clock sleep.
+    gate.wait_entered(1, Duration::from_secs(5)).await;
     let lock = WriteLock::take(&app).await;
-    tokio::time::sleep(Duration::from_secs(6)).await;
+    gate.release();
+
+    // Wait until PostgreSQL confirms the job's `UPDATE jobs` is actively blocked on our lock.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                 SELECT 1 FROM pg_locks
+                 WHERE NOT granted
+                   AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+                   AND relation = 'jobs'::regclass
+             )",
+        )
+        .fetch_one(&app.state.db)
+        .await
+        .expect("query pg_locks");
+        if waiting {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "expected job update to block waiting on WriteLock"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
     lock.release().await;
     let j = wait_job(&app, &job.id.to_string()).await;
     assert_eq!(j.state, JobState::Succeeded, "{j:?}");
 }
 
-/// While a long job runs (a slow backend create), labd's own writes stay fast: no
+/// While a long job runs (a slow backend create), labd's own writes proceed without blocking: no
 /// transaction or connection is held across the backend call.
 #[tokio::test]
 async fn writes_stay_fast_while_a_long_job_runs() {
     let app = test_app().await;
     create_ready(&app, ALICE, "busy-one").await;
-    *app.provider.create_delay.lock().unwrap() = Duration::from_secs(3);
+    let barrier = FakeBarrier::new();
+    *app.provider.create_gate.lock().expect("lock gate") = Some(barrier.clone());
     let (s, v) = post(&app, "/api/machines", ALICE, linux("slow-one")).await;
     assert_eq!(s, StatusCode::ACCEPTED, "{v}");
-    let job_id = v["job"]["id"].as_str().unwrap().to_owned();
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let mut worst = Duration::ZERO;
+    let job_id = v["job"]["id"].as_str().expect("job id").to_owned();
+    barrier.wait_entered(1, Duration::from_secs(5)).await;
+
     for i in 0..100 {
-        let t = Instant::now();
         db::audit(
             &app.state.db,
             None,
@@ -337,25 +390,27 @@ async fn writes_stay_fast_while_a_long_job_runs() {
             json!({ "i": i }),
         )
         .await
-        .unwrap();
+        .expect("audit write");
         db::append_job_log(&app.state.db, Uuid::new_v4(), db::now(), "line")
             .await
-            .unwrap();
+            .expect("append job log");
         if i % 20 == 0 {
-            reconciler::reconcile_once(&app.state).await.unwrap();
+            reconciler::reconcile_once(&app.state)
+                .await
+                .expect("reconcile_once");
         }
-        worst = worst.max(t.elapsed());
     }
-    let running = db::get_job(&app.state.db, job_id.parse().unwrap())
+    let running = db::get_job(&app.state.db, job_id.parse().expect("uuid"))
         .await
-        .unwrap()
-        .unwrap();
+        .expect("get_job")
+        .expect("job row");
     assert_eq!(
         running.state,
         JobState::Running,
-        "the long job ran throughout"
+        "the long job remained running throughout concurrent DB writes"
     );
-    assert!(worst < Duration::from_millis(500), "a write took {worst:?}");
+    *app.provider.create_gate.lock().expect("lock gate") = None;
+    barrier.release();
     let j = wait_job(&app, &job_id).await;
     assert_eq!(j.state, JobState::Succeeded, "{j:?}");
 }

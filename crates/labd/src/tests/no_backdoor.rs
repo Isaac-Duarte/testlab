@@ -3,76 +3,26 @@
 //! Fake mode lives in `labd::e2e` (feature `e2e`, binary `labd-e2e`); `./ci.sh` also checks the
 //! `labd` binary for its markers.
 
-use std::collections::HashMap;
-
-use aws_lc_rs::signature::RsaKeyPair;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use lab_core::TokenScope;
 use time::OffsetDateTime;
 
 use super::*;
-use crate::auth::{CF_ACCESS_JWT_HEADER, CloudflareAccessAuth, CompositeAuth};
-use crate::capacity::FixedProbe;
-use crate::config::{AuthConfig, CloudflareAccessConfig, Config};
-use crate::providers::{NodeHandle, NodeRegistry};
-use crate::state::{AppState, Deps};
+use crate::auth::CF_ACCESS_JWT_HEADER;
+use crate::config::CloudflareAccessConfig;
 use crate::test_support::{sign_rs256_jwt as sign_jwt, test_rsa_keypair};
 
 /// What `main` builds: `CompositeAuth` (Bearer API tokens + Cloudflare Access RS256 JWKS).
-async fn production_app() -> (
-    axum::Router,
-    AppState,
-    RsaKeyPair,
-    (tempfile::TempDir, db::TestDb),
-) {
-    let dir = tempfile::tempdir().unwrap();
-    let test_db = db::TestDb::create().await.unwrap();
-    let (kp, jwk) = test_rsa_keypair();
-    let cf_cfg = CloudflareAccessConfig {
-        team_domain: "your-team.cloudflareaccess.com".into(),
-        aud: vec!["aud-prod-1".into()],
-        allowed_emails: vec!["owner@example.com".into()],
-    };
-    let config = Config {
-        data_dir: dir.path().to_owned(),
-        database_url: test_db.url.clone(),
-        auth: AuthConfig {
-            cloudflare_access: Some(cf_cfg.clone()),
-            ..AuthConfig::default()
-        },
-        ..Config::default()
-    };
-    let db = test_db.pool.clone();
-    db::ensure_local_node(
-        &db,
-        lab_core::ProviderKind::Libvirt,
-        config.memory_reserve_mib,
-    )
-    .await
-    .unwrap();
-    let nodes = Arc::new(NodeRegistry::new());
-    nodes.register(Arc::new(NodeHandle::local(
-        "local",
-        "Local",
-        Arc::new(FakeProvider::new()),
-        config.memory_reserve_mib,
-    )));
-    let mut keys = HashMap::new();
-    keys.insert("kid-1".to_owned(), jwk);
-    let cf = CloudflareAccessAuth::with_static_keys(cf_cfg, keys);
-    let auth = Arc::new(CompositeAuth::new(db.clone(), Some(cf)));
-    let state = AppState::try_new(Deps {
-        config,
-        db,
-        nodes,
-        auth,
-        probe: Arc::new(FixedProbe::new(roomy_host())),
-        images: Arc::new(FakeImages),
-        secrets: Arc::new(crate::secrets::SecretBox::ephemeral()),
+async fn production_app() -> CompositeTestApp {
+    composite_test_app(Arc::new(FakeImages), |c| {
+        c.auth.cloudflare_access = Some(CloudflareAccessConfig {
+            team_domain: "your-team.cloudflareaccess.com".into(),
+            aud: vec!["aud-prod-1".into()],
+            allowed_emails: vec!["owner@example.com".into()],
+        });
     })
-    .unwrap();
-    (crate::app(state.clone()), state, kp, (dir, test_db))
+    .await
 }
 
 async fn send_from(
@@ -101,7 +51,9 @@ async fn send_from(
 
 #[tokio::test]
 async fn production_app_ignores_e2e_and_forged_headers() {
-    let (router, state, _kp, _dir) = production_app().await;
+    let env = production_app().await;
+    let router = env.app.router.clone();
+    let state = &env.app.state;
     for (idx, (name, value)) in [
         ("x-testlab-test-user", "owner@example.com"),
         ("cookie", "testlab_test_user=owner@example.com"),
@@ -127,7 +79,10 @@ async fn production_app_ignores_e2e_and_forged_headers() {
 
 #[tokio::test]
 async fn production_app_rejects_bad_jwts_and_service_tokens() {
-    let (router, state, kp, _dir) = production_app().await;
+    let env = production_app().await;
+    let router = env.app.router.clone();
+    let state = &env.app.state;
+    let kp = env.rsa_keypair;
     let now = OffsetDateTime::now_utc().unix_timestamp();
 
     // 1. Cloudflare Service Token JWT (sub: "", no email, only common_name) must be rejected.
@@ -344,7 +299,9 @@ async fn production_app_rejects_bad_jwts_and_service_tokens() {
 
 #[tokio::test]
 async fn production_app_has_no_test_reset_route() {
-    let (router, state, _kp, _dir) = production_app().await;
+    let env = production_app().await;
+    let router = env.app.router.clone();
+    let state = &env.app.state;
     db::upsert_user(&state.db, "someone@example.com", "Someone")
         .await
         .unwrap();
@@ -368,55 +325,19 @@ async fn production_app_has_no_test_reset_route() {
 async fn track_a_csp_headers_cswsh_origin_www_authenticate_concurrency_and_ssrf() {
     use axum::http::header;
 
-    let dir = tempfile::tempdir().unwrap();
-    let test_db = db::TestDb::create().await.unwrap();
-    let (kp, jwk) = test_rsa_keypair();
-    let cf_cfg = CloudflareAccessConfig {
-        team_domain: "your-team.cloudflareaccess.com".into(),
-        aud: vec!["aud-prod-1".into()],
-        allowed_emails: vec!["owner@example.com".into()],
-    };
-    let config = Config {
-        data_dir: dir.path().to_owned(),
-        database_url: test_db.url.clone(),
-        allowed_hosts: vec!["testlab.example.com".into()],
-        public_origin: Some("https://testlab.example.com".into()),
-        auth: AuthConfig {
-            cloudflare_access: Some(cf_cfg.clone()),
-            ..AuthConfig::default()
-        },
-        ..Config::default()
-    };
-    let db = test_db.pool.clone();
-    db::ensure_local_node(
-        &db,
-        lab_core::ProviderKind::Libvirt,
-        config.memory_reserve_mib,
-    )
-    .await
-    .unwrap();
-    let nodes = Arc::new(NodeRegistry::new());
-    nodes.register(Arc::new(NodeHandle::local(
-        "local",
-        "Local",
-        Arc::new(FakeProvider::new()),
-        config.memory_reserve_mib,
-    )));
-    let mut keys = HashMap::new();
-    keys.insert("kid-1".to_owned(), jwk);
-    let cf = CloudflareAccessAuth::with_static_keys(cf_cfg, keys);
-    let auth = Arc::new(CompositeAuth::new(db.clone(), Some(cf)));
-    let state = AppState::try_new(Deps {
-        config,
-        db,
-        nodes,
-        auth,
-        probe: Arc::new(FixedProbe::new(roomy_host())),
-        images: Arc::new(FakeImages),
-        secrets: Arc::new(crate::secrets::SecretBox::ephemeral()),
+    let env = composite_test_app(Arc::new(FakeImages), |c| {
+        c.allowed_hosts = vec!["testlab.example.com".into()];
+        c.public_origin = Some("https://testlab.example.com".into());
+        c.auth.cloudflare_access = Some(CloudflareAccessConfig {
+            team_domain: "your-team.cloudflareaccess.com".into(),
+            aud: vec!["aud-prod-1".into()],
+            allowed_emails: vec!["owner@example.com".into()],
+        });
     })
-    .unwrap();
-    let router = crate::app(state.clone());
+    .await;
+    let router = env.app.router.clone();
+    let state = &env.app.state;
+    let kp = env.rsa_keypair;
 
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
     let valid_jwt = sign_jwt(

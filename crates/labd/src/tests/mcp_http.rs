@@ -1,111 +1,32 @@
 //! Tests for the native Streamable HTTP MCP endpoint (`POST /mcp`).
 
-use std::collections::HashMap;
-
 use aws_lc_rs::signature::RsaKeyPair;
 use axum::http::header;
 use lab_core::TokenScope;
-use time::OffsetDateTime;
 
 use super::*;
-use crate::auth::{CF_ACCESS_JWT_HEADER, CloudflareAccessAuth, CompositeAuth};
-use crate::capacity::FixedProbe;
-use crate::config::{AuthConfig, CloudflareAccessConfig, Config};
-use crate::providers::{NodeHandle, NodeRegistry};
-use crate::state::{AppState, Deps};
-use crate::test_support::{sign_rs256_jwt, test_rsa_keypair as make_cf_keys};
+use crate::auth::CF_ACCESS_JWT_HEADER;
+use crate::config::CloudflareAccessConfig;
 
 fn sign_human_jwt(kp: &RsaKeyPair, email: &str) -> String {
-    let now = OffsetDateTime::now_utc().unix_timestamp();
-    sign_rs256_jwt(
-        kp,
-        &json!({ "alg": "RS256", "kid": "k1" }),
-        &json!({
-            "iss": "https://your-team.cloudflareaccess.com",
-            "aud": ["aud-web"],
-            "exp": now + 300,
-            "iat": now - 10,
-            "type": "app",
-            "sub": "human-1",
-            "email": email,
-        }),
-    )
+    sign_cf_jwt(kp, "your-team.cloudflareaccess.com", "aud-web", email)
 }
 
-async fn mcp_app_with_provider() -> (
-    axum::Router,
-    AppState,
-    Arc<FakeProvider>,
-    RsaKeyPair,
-    (tempfile::TempDir, db::TestDb),
-) {
-    let dir = tempfile::tempdir().unwrap();
-    let test_db = db::TestDb::create().await.unwrap();
-    let (kp, jwk) = make_cf_keys();
-    let cf_cfg = CloudflareAccessConfig {
-        team_domain: "your-team.cloudflareaccess.com".into(),
-        aud: vec!["aud-web".into()],
-        allowed_emails: vec![ALICE.into()],
-    };
-    let config = Config {
-        data_dir: dir.path().to_owned(),
-        database_url: test_db.url.clone(),
-        allowed_hosts: vec!["testlab.example.com".into()],
-        public_origin: Some("https://testlab.example.com".into()),
-        auth: AuthConfig {
-            cloudflare_access: Some(cf_cfg.clone()),
-            ..AuthConfig::default()
-        },
-        ..Config::default()
-    };
-    let db = test_db.pool.clone();
-    db::ensure_local_node(
-        &db,
-        lab_core::ProviderKind::Libvirt,
-        config.memory_reserve_mib,
-    )
-    .await
-    .unwrap();
-    let provider = Arc::new(FakeProvider::new());
-    let nodes = Arc::new(NodeRegistry::new());
-    nodes.register(Arc::new(NodeHandle::local(
-        "local",
-        "Local",
-        provider.clone(),
-        config.memory_reserve_mib,
-    )));
-    let mut keys = HashMap::new();
-    keys.insert("k1".to_owned(), jwk);
-    let cf = CloudflareAccessAuth::with_static_keys(cf_cfg, keys);
-    let auth = Arc::new(CompositeAuth::new(db.clone(), Some(cf)));
-    let state = AppState::try_new(Deps {
-        config,
-        db,
-        nodes,
-        auth,
-        probe: Arc::new(FixedProbe::new(roomy_host())),
-        images: Arc::new(FakeImages),
-        secrets: Arc::new(crate::secrets::SecretBox::ephemeral()),
+async fn mcp_app_with_provider() -> CompositeTestApp {
+    composite_test_app(Arc::new(FakeImages), |c| {
+        c.allowed_hosts = vec!["testlab.example.com".into()];
+        c.public_origin = Some("https://testlab.example.com".into());
+        c.auth.cloudflare_access = Some(CloudflareAccessConfig {
+            team_domain: "your-team.cloudflareaccess.com".into(),
+            aud: vec!["aud-web".into()],
+            allowed_emails: vec![ALICE.into()],
+        });
     })
-    .unwrap();
-    crate::lifecycle::init(&state).await.unwrap();
-    (
-        crate::app(state.clone()),
-        state,
-        provider,
-        kp,
-        (dir, test_db),
-    )
+    .await
 }
 
-async fn mcp_app() -> (
-    axum::Router,
-    AppState,
-    RsaKeyPair,
-    (tempfile::TempDir, db::TestDb),
-) {
-    let (router, state, _provider, kp, dir) = mcp_app_with_provider().await;
-    (router, state, kp, dir)
+async fn mcp_app() -> CompositeTestApp {
+    mcp_app_with_provider().await
 }
 
 async fn mcp_post(
@@ -136,7 +57,9 @@ async fn mcp_post(
 
 #[tokio::test]
 async fn mcp_http_auth_methods_and_405() {
-    let (router, _state, kp, _dir) = mcp_app().await;
+    let env = mcp_app().await;
+    let router = env.app.router.clone();
+    let kp = env.rsa_keypair;
 
     // GET and DELETE /mcp -> 405 Method Not Allowed.
     for method in ["GET", "DELETE"] {
@@ -173,7 +96,9 @@ async fn mcp_http_auth_methods_and_405() {
 
 #[tokio::test]
 async fn mcp_http_rpc_scopes_prefix_and_sse_streaming() {
-    let (router, state, _kp, _dir) = mcp_app().await;
+    let env = mcp_app().await;
+    let router = env.app.router.clone();
+    let state = &env.app.state;
     let (alice, _) = db::upsert_user(&state.db, ALICE, "Alice").await.unwrap();
 
     // Mint a scoped, prefixed token (`lab:read` + `lab:vm`, prefix `ai-`, no `lab:guest`).
@@ -331,7 +256,11 @@ async fn mcp_http_rpc_scopes_prefix_and_sse_streaming() {
 async fn mcp_http_guest_unlock_and_send_keys_enforce_scope_and_prefix() {
     use lab_core::ExecOutput;
 
-    let (router, state, provider, kp, _dir) = mcp_app_with_provider().await;
+    let env = mcp_app_with_provider().await;
+    let router = env.app.router.clone();
+    let state = &env.app.state;
+    let provider = &env.app.provider;
+    let kp = env.rsa_keypair;
     let jwt = sign_human_jwt(&kp, ALICE);
 
     let mut ids = Vec::new();
@@ -357,18 +286,13 @@ async fn mcp_http_guest_unlock_and_send_keys_enforce_scope_and_prefix() {
             .await
             .unwrap();
         let v: Value = serde_json::from_slice(&bytes).unwrap();
-        let job_id: uuid::Uuid = v["job"]["id"].as_str().unwrap().parse().unwrap();
-        for _ in 0..100 {
-            let job = crate::db::get_job(&state.db, job_id)
-                .await
-                .unwrap()
-                .unwrap();
-            if job.state == JobState::Succeeded {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        ids.push(v["machine"]["id"].as_str().unwrap().to_owned());
+        let job_id: uuid::Uuid = v["job"]["id"]
+            .as_str()
+            .expect("job id")
+            .parse()
+            .expect("uuid");
+        wait_job_ok(&state.db, job_id).await;
+        ids.push(v["machine"]["id"].as_str().expect("machine id").to_owned());
     }
     let (ai_id, other_id) = (ids[0].clone(), ids[1].clone());
 
@@ -631,7 +555,11 @@ async fn mcp_http_guest_unlock_and_send_keys_enforce_scope_and_prefix() {
 
 #[tokio::test]
 async fn mcp_http_batch_lifecycle_cancel_and_progress_streaming() {
-    let (router, state, provider, kp, _dir) = mcp_app_with_provider().await;
+    let env = mcp_app_with_provider().await;
+    let router = env.app.router.clone();
+    let state = &env.app.state;
+    let provider = &env.app.provider;
+    let kp = env.rsa_keypair;
     let jwt = sign_human_jwt(&kp, ALICE);
 
     // Create one machine outside the `ai-` prefix as Alice via Cloudflare Access JWT.
@@ -657,17 +585,12 @@ async fn mcp_http_batch_lifecycle_cancel_and_progress_streaming() {
         .unwrap();
     let v: Value = serde_json::from_slice(&bytes).unwrap();
     let corp_id = v["machine"]["id"].as_str().unwrap().to_owned();
-    let corp_job_id: uuid::Uuid = v["job"]["id"].as_str().unwrap().parse().unwrap();
-    for _ in 0..100 {
-        let job = crate::db::get_job(&state.db, corp_job_id)
-            .await
-            .unwrap()
-            .unwrap();
-        if job.state == JobState::Succeeded {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
+    let corp_job_id: uuid::Uuid = v["job"]["id"]
+        .as_str()
+        .expect("job id")
+        .parse()
+        .expect("uuid");
+    wait_job_ok(&state.db, corp_job_id).await;
 
     let alice = crate::db::get_user_by_login(&state.db, ALICE)
         .await
@@ -928,9 +851,10 @@ async fn mcp_http_batch_lifecycle_cancel_and_progress_streaming() {
         assert_eq!(v["result"]["isError"], true, "{tool} must enforce prefix");
     }
 
-    // 5. `cancel_job`: start a slow create job inside `ai-` and cancel it via MCP; also verify
-    //    cancelling a job on `corp-box` is refused by prefix isolation.
-    *provider.create_delay.lock().unwrap() = std::time::Duration::from_secs(5);
+    // 5. `cancel_job`: start a create job blocked on a deterministic barrier inside `ai-`,
+    //    cancel it via MCP, and verify the job transitions to `JobState::Cancelled` in PostgreSQL.
+    let barrier = FakeBarrier::new();
+    *provider.create_gate.lock().expect("lock gate") = Some(barrier.clone());
     let (s, _, body) = mcp_post(
         &router,
         &vm_secret,
@@ -952,10 +876,13 @@ async fn mcp_http_batch_lifecycle_cancel_and_progress_streaming() {
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{body}");
-    let v: Value = serde_json::from_str(&body).unwrap();
+    let v: Value = serde_json::from_str(&body).expect("parse json");
     let queued: Value =
-        serde_json::from_str(v["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-    let cancel_id = queued["job"]["id"].as_str().unwrap().to_owned();
+        serde_json::from_str(v["result"]["content"][0]["text"].as_str().expect("text"))
+            .expect("queued json");
+    let cancel_id = queued["job"]["id"].as_str().expect("job id").to_owned();
+    let cancel_uuid: Uuid = cancel_id.parse().expect("cancel uuid");
+    barrier.wait_entered(1, Duration::from_secs(5)).await;
 
     let (s, _, body) = mcp_post(
         &router,
@@ -973,8 +900,16 @@ async fn mcp_http_batch_lifecycle_cancel_and_progress_streaming() {
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{body}");
-    let v: Value = serde_json::from_str(&body).unwrap();
+    let v: Value = serde_json::from_str(&body).expect("parse json");
     assert!(v["result"].get("isError").is_none(), "{body}");
+    let cancelled = wait_job_db(&state.db, cancel_uuid, Duration::from_secs(5)).await;
+    assert_eq!(
+        cancelled.state,
+        JobState::Cancelled,
+        "cancel_job must transition job to Cancelled in DB: {cancelled:?}"
+    );
+    *provider.create_gate.lock().expect("lock gate") = None;
+    barrier.release();
 
     // Cancelling a job belonging to `corp-box` (outside `ai-`) is refused.
     let (s, _, body) = mcp_post(
@@ -999,7 +934,11 @@ async fn mcp_http_batch_lifecycle_cancel_and_progress_streaming() {
 
 #[tokio::test]
 async fn mcp_http_guest_wait_clean_exec_interactive_and_reboot_wait() {
-    let (router, state, provider, kp, _dir) = mcp_app_with_provider().await;
+    let env = mcp_app_with_provider().await;
+    let router = env.app.router.clone();
+    let state = &env.app.state;
+    let provider = &env.app.provider;
+    let kp = env.rsa_keypair;
     let jwt = sign_human_jwt(&kp, ALICE);
 
     // Create one Windows machine inside `ai-` and one Linux machine outside `ai-`.
@@ -1029,15 +968,13 @@ async fn mcp_http_guest_wait_clean_exec_interactive_and_reboot_wait() {
             .await
             .unwrap();
         let v: Value = serde_json::from_slice(&bytes).unwrap();
-        let jid: uuid::Uuid = v["job"]["id"].as_str().unwrap().parse().unwrap();
-        for _ in 0..100 {
-            let job = crate::db::get_job(&state.db, jid).await.unwrap().unwrap();
-            if job.state == JobState::Succeeded {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        created_ids.push(v["machine"]["id"].as_str().unwrap().to_owned());
+        let jid: uuid::Uuid = v["job"]["id"]
+            .as_str()
+            .expect("job id")
+            .parse()
+            .expect("uuid");
+        wait_job_ok(&state.db, jid).await;
+        created_ids.push(v["machine"]["id"].as_str().expect("machine id").to_owned());
     }
     let corp_id = &created_ids[1];
 
@@ -1268,7 +1205,11 @@ async fn mcp_http_ui_tree_clipboard_and_screenshot_grid_crop() {
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD as B64;
 
-    let (router, state, provider, kp, _dir) = mcp_app_with_provider().await;
+    let env = mcp_app_with_provider().await;
+    let router = env.app.router.clone();
+    let state = &env.app.state;
+    let provider = &env.app.provider;
+    let kp = env.rsa_keypair;
     let jwt = sign_human_jwt(&kp, ALICE);
 
     let mut created_ids = Vec::new();
@@ -1297,15 +1238,13 @@ async fn mcp_http_ui_tree_clipboard_and_screenshot_grid_crop() {
             .await
             .unwrap();
         let v: Value = serde_json::from_slice(&bytes).unwrap();
-        let jid: uuid::Uuid = v["job"]["id"].as_str().unwrap().parse().unwrap();
-        for _ in 0..100 {
-            let job = crate::db::get_job(&state.db, jid).await.unwrap().unwrap();
-            if job.state == JobState::Succeeded {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        created_ids.push(v["machine"]["id"].as_str().unwrap().to_owned());
+        let jid: uuid::Uuid = v["job"]["id"]
+            .as_str()
+            .expect("job id")
+            .parse()
+            .expect("uuid");
+        wait_job_ok(&state.db, jid).await;
+        created_ids.push(v["machine"]["id"].as_str().expect("machine id").to_owned());
     }
     let corp_id = &created_ids[1];
 
@@ -1538,7 +1477,10 @@ async fn mcp_http_ui_tree_clipboard_and_screenshot_grid_crop() {
 
 #[tokio::test]
 async fn mcp_http_cua_profile_annotations_and_structured_content() {
-    let (router, state, provider, _kp, _dir) = mcp_app_with_provider().await;
+    let env = mcp_app_with_provider().await;
+    let router = env.app.router.clone();
+    let state = &env.app.state;
+    let provider = &env.app.provider;
     let (alice, _) = db::upsert_user(&state.db, ALICE, "Alice").await.unwrap();
 
     let (_, secret) = db::create_token(

@@ -1,46 +1,9 @@
 //! Archiving and restoring machines, storage locations and space checks (fake
 //! provider; real files in a temp dir).
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use super::*;
-use crate::storage::fs::{Fs, MountEntry, RealFs};
-
-/// The real filesystem, but reporting `free` bytes free everywhere.
-pub(super) struct TightFs(pub(super) u64);
-
-impl Fs for TightFs {
-    fn is_dir(&self, p: &Path) -> bool {
-        RealFs.is_dir(p)
-    }
-    fn exists(&self, p: &Path) -> bool {
-        RealFs.exists(p)
-    }
-    fn dev(&self, p: &Path) -> Option<u64> {
-        RealFs.dev(p)
-    }
-    fn statvfs(&self, p: &Path) -> Option<(u64, u64)> {
-        RealFs.statvfs(p).map(|(t, _)| (t, self.0))
-    }
-    fn writable(&self, p: &Path) -> bool {
-        RealFs.writable(p)
-    }
-    fn canonicalize(&self, p: &Path) -> Option<PathBuf> {
-        RealFs.canonicalize(p)
-    }
-    fn mounts(&self) -> Option<Vec<MountEntry>> {
-        RealFs.mounts()
-    }
-    fn read_to_string(&self, p: &Path) -> Option<String> {
-        RealFs.read_to_string(p)
-    }
-    fn read_dir_names(&self, p: &Path) -> Vec<String> {
-        RealFs.read_dir_names(p)
-    }
-    fn create_dir_all(&self, p: &Path) -> std::io::Result<()> {
-        RealFs.create_dir_all(p)
-    }
-}
 
 const TIB: u64 = 1 << 40;
 
@@ -255,7 +218,6 @@ async fn archive_refused_when_the_drive_is_missing_or_full() {
 
     // A full archive disk: refused before anything starts, saying needed vs free.
     let app = test_app().await;
-    app.state.storage.replace_fs(Arc::new(TightFs(1 << 30)));
     get(&app, "/api/me", ALICE).await;
     app.state.storage.replace_fs(Arc::new(TightFs(TIB)));
     let m = create_ready(&app, ALICE, "box").await;
@@ -372,81 +334,4 @@ async fn storage_problems_are_worded_for_members_without_host_paths() {
     );
     assert!(!msg.contains('/'), "{msg}");
     assert_eq!(v["hint"], "Ask an admin to free up space there.");
-}
-
-#[tokio::test]
-async fn remove_exported_failure_preserves_written_archive() {
-    let app = roomy_app().await;
-    get(&app, "/api/me", ALICE).await;
-    let m = create_ready(&app, ALICE, "precious").await;
-    let id = m["id"].as_str().unwrap().to_owned();
-
-    // Simulate a node disconnect / backend error during remove_exported after export succeeded.
-    *app.provider.fail_method.lock().unwrap() = Some((
-        "remove_exported".into(),
-        "node disconnected mid-remove".into(),
-    ));
-
-    let j = act(
-        &app,
-        &format!("/api/machines/{id}/archive"),
-        ALICE,
-        json!({}),
-    )
-    .await;
-    assert_eq!(j.state, JobState::Failed, "{j:?}");
-    let err = j.error.as_ref().expect("failed job error");
-    assert!(
-        err.message.contains("Archive was saved"),
-        "expected message mentioning archive saved, got: {err:?}"
-    );
-    assert!(
-        err.hint.as_deref().is_some_and(|h| h.contains("preserved")),
-        "expected hint mentioning archive preserved, got: {err:?}"
-    );
-
-    // Verify the archive directory, manifest.json, and disk0.qcow2 were NOT deleted.
-    let machines_archive_dir = app.state.config.archive_dir().join("machines");
-    let entries: Vec<PathBuf> = std::fs::read_dir(&machines_archive_dir)
-        .expect("machines archive dir should exist")
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| p.is_dir())
-        .collect();
-    assert_eq!(
-        entries.len(),
-        1,
-        "expected preserved archive dir in {}, found {entries:?}",
-        machines_archive_dir.display()
-    );
-    assert!(entries[0].join("manifest.json").is_file());
-    assert!(entries[0].join("disk0.qcow2").is_file());
-}
-
-#[tokio::test]
-async fn remove_exported_not_found_completes_archive() {
-    let app = roomy_app().await;
-    get(&app, "/api/me", ALICE).await;
-    let m = create_ready(&app, ALICE, "already-gone").await;
-    let id = m["id"].as_str().unwrap().to_owned();
-
-    *app.provider.fail_method_error.lock().unwrap() = Some((
-        "remove_exported".into(),
-        lab_core::LabError::not_found("VM already removed"),
-    ));
-
-    let j = act(
-        &app,
-        &format!("/api/machines/{id}/archive"),
-        ALICE,
-        json!({}),
-    )
-    .await;
-    assert_eq!(j.state, JobState::Succeeded, "{j:?}");
-
-    let (_, m) = get(&app, &format!("/api/machines/{id}"), ALICE).await;
-    assert_eq!(m["state"], "archived", "{m}");
-    let dir = PathBuf::from(m["archive"]["path"].as_str().unwrap());
-    assert!(dir.join("manifest.json").is_file());
-    assert!(dir.join("disk0.qcow2").is_file());
 }

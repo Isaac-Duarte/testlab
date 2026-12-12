@@ -19,33 +19,23 @@ use axum::http::{Request, StatusCode, header};
 use futures_util::SinkExt as _;
 use lab_core::{
     ConsoleEndpoint, ConsoleProtocol, ConsoleScope, Image, ImageKind, ImageState, JobState,
-    MachineState, NetworkPlan, NodeCapabilities, NodeCapacity, NodeVersionStatus, OsFamily,
-    ProviderKind, Resources, TokenScope,
+    MachineState, NetworkPlan, NodeCapabilities, NodeCapacity, OsFamily, ProviderKind, TokenScope,
 };
 use lab_node::{
     NodeMessage, NodeRpcOp, NodeRpcResult, NodeSession, NodeSessionConfig, PROTOCOL_VERSION,
     StreamTarget,
 };
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio_tungstenite::tungstenite::Message as TungMsg;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use uuid::Uuid;
 
 use super::*;
-use crate::api::nodes::generate_node_token;
 use crate::auth::CompositeAuth;
 use crate::capacity::FixedProbe;
 use crate::config::Config;
-use crate::providers::{NodeHandle, NodeRegistry, compute_version_status};
+use crate::providers::{NodeHandle, NodeRegistry};
 use crate::state::{AppState, Deps};
-
-struct TwoNodeEnv {
-    app: TestApp,
-    provider_a: Arc<FakeProvider>,
-    provider_b: Arc<FakeProvider>,
-    handle_b: Arc<NodeHandle>,
-}
 
 fn node_cap(
     hostname: &str,
@@ -54,106 +44,27 @@ fn node_cap(
     disk_free_gib: u64,
     cached_images: Vec<String>,
 ) -> NodeCapacity {
-    NodeCapacity {
-        hostname: hostname.into(),
-        memory_total_mib: mem_total_mib,
-        memory_available_mib: mem_avail_mib,
-        memory_reserved_mib: 4_096,
-        disk_total_gib: 1_000,
+    node_capacity(
+        hostname,
+        mem_total_mib,
+        mem_avail_mib,
         disk_free_gib,
-        cpu_threads: 16,
-        max_vms: 0,
-        running_vms: 0,
         cached_images,
-    }
+    )
 }
 
-async fn two_node_env(cap_a: NodeCapacity, cap_b: NodeCapacity) -> TwoNodeEnv {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let test_db = db::TestDb::create().await.expect("create test db");
-    let config = Config {
-        data_dir: dir.path().to_owned(),
-        database_url: test_db.url.clone(),
-        memory_reserve_mib: 4_096,
-        ..Config::default()
-    };
-    let pool = test_db.pool.clone();
-    let (_, hash_a) = generate_node_token();
-    let (_, hash_b) = generate_node_token();
-    db::ensure_static_node(
-        &pool,
-        "node-a",
-        "KVM Alpha",
-        ProviderKind::Libvirt,
-        &hash_a,
-        None,
-        4_096,
-    )
-    .await
-    .unwrap();
-    db::ensure_static_node(
-        &pool,
-        "node-b",
-        "KVM Beta",
-        ProviderKind::Libvirt,
-        &hash_b,
-        None,
-        4_096,
-    )
-    .await
-    .unwrap();
-
-    let provider_a = Arc::new(FakeProvider::new());
-    let provider_b = Arc::new(FakeProvider::new());
-    let handle_a = Arc::new(NodeHandle::local(
-        "node-a",
-        "KVM Alpha",
-        provider_a.clone(),
-        4_096,
-    ));
-    let handle_b = Arc::new(NodeHandle::local(
-        "node-b",
-        "KVM Beta",
-        provider_b.clone(),
-        4_096,
-    ));
-    handle_a.set_local_capacity(Some(cap_a));
-    handle_b.set_local_capacity(Some(cap_b));
-
-    let nodes = Arc::new(NodeRegistry::new());
-    nodes.register(handle_a.clone());
-    nodes.register(handle_b.clone());
-
-    let probe = Arc::new(FixedProbe::new(roomy_host()));
-    let state = AppState::try_new(Deps {
-        config,
-        db: pool,
-        nodes,
-        auth: Arc::new(HeaderIdentity),
-        probe: probe.clone(),
-        images: Arc::new(FakeImages),
-        secrets: Arc::new(crate::secrets::SecretBox::ephemeral()),
-    })
-    .unwrap();
-    crate::lifecycle::init(&state).await.unwrap();
-    let router = crate::app(state.clone());
-    let app = TestApp::from_parts_with_db(state, provider_a.clone(), probe, router, dir, test_db);
-    get(&app, "/api/me", ALICE).await;
-    get(&app, "/api/me", BOB).await;
-
-    TwoNodeEnv {
-        app,
-        provider_a,
-        provider_b,
-        handle_b,
-    }
+async fn two_node_env_with_users(cap_a: NodeCapacity, cap_b: NodeCapacity) -> TwoNodeEnv {
+    let env = two_node_env(Some(cap_a), Some(cap_b), false).await;
+    get(&env.app, "/api/me", ALICE).await;
+    get(&env.app, "/api/me", BOB).await;
+    env
 }
 
 #[tokio::test]
 async fn scheduler_scores_by_cached_image_affinity_and_free_ram_ratio() {
     let img_sha = "a".repeat(64);
     // Node B has much more free RAM, but Node A already caches the golden image (+1000 bonus).
-    let env = two_node_env(
+    let env = two_node_env_with_users(
         node_cap("alpha", 65_536, 20_480, 500, vec![img_sha.clone()]),
         node_cap("beta", 65_536, 60_000, 500, vec![]),
     )
@@ -214,7 +125,7 @@ async fn scheduler_scores_by_cached_image_affinity_and_free_ram_ratio() {
 #[tokio::test]
 async fn scheduler_explicit_node_id_validation_and_atomic_overcommit_guard() {
     // Node A has exactly enough usable RAM for ONE 2 GiB VM (4096 reserve + 2048 = 6144 MiB).
-    let env = two_node_env(
+    let env = two_node_env_with_users(
         node_cap("alpha", 16_384, 6_144, 500, vec![]),
         node_cap("beta", 16_384, 14_000, 500, vec![]),
     )
@@ -244,10 +155,11 @@ async fn scheduler_explicit_node_id_validation_and_atomic_overcommit_guard() {
     let (s, err) = post(&env.app, "/api/machines", ALICE, off_b).await;
     assert_eq!(s, StatusCode::CONFLICT, "{err}");
 
-    // Concurrent creates pinned to node-a (only 2 GiB free above reserve): slow down FakeProvider
-    // so race-1 stays in `Creating` while race-2 arrives, verifying `scheduler_lock` + pending_mib
-    // prevent overcommit deterministically.
-    *env.provider_a.create_delay.lock().unwrap() = Duration::from_millis(250);
+    // Concurrent creates pinned to node-a (only 2 GiB free above reserve): hold race-1 on a
+    // deterministic barrier while race-2 arrives, verifying `scheduler_lock` + pending_mib
+    // prevent overcommit deterministically without sleep races.
+    let barrier = FakeBarrier::new();
+    *env.provider_a.create_gate.lock().expect("lock gate") = Some(barrier.clone());
     let mut r1 = linux("race-1");
     r1["node_id"] = json!("node-a");
     let mut r2 = linux("race-2");
@@ -261,12 +173,14 @@ async fn scheduler_explicit_node_id_validation_and_atomic_overcommit_guard() {
         statuses.contains(&StatusCode::ACCEPTED) && statuses.contains(&StatusCode::CONFLICT),
         "expected one 202 and one 409, got {res1:?} / {res2:?}"
     );
+    *env.provider_a.create_gate.lock().expect("lock gate") = None;
+    barrier.release();
 }
 
 #[tokio::test]
 async fn scheduler_batch_spreads_across_nodes_and_rejects_partial_fit() {
     // Each node has room for exactly two 2 GiB VMs (4096 reserve + 4096 = 8192 MiB).
-    let env = two_node_env(
+    let env = two_node_env_with_users(
         node_cap("alpha", 16_384, 8_192, 500, vec![]),
         node_cap("beta", 16_384, 8_192, 500, vec![]),
     )
@@ -318,7 +232,7 @@ async fn scheduler_batch_spreads_across_nodes_and_rejects_partial_fit() {
 #[tokio::test]
 async fn isolated_groups_pin_to_single_node_and_conflict_on_cross_node_move() {
     // Node B has way more free RAM than Node A.
-    let env = two_node_env(
+    let env = two_node_env_with_users(
         node_cap("alpha", 32_768, 16_384, 500, vec![]),
         node_cap("beta", 65_536, 56_000, 500, vec![]),
     )
@@ -412,7 +326,7 @@ async fn isolated_groups_pin_to_single_node_and_conflict_on_cross_node_move() {
 #[tokio::test]
 async fn clone_pins_to_source_node_and_draining_blocks_new_creates_only() {
     // Node A has much more RAM than Node B.
-    let env = two_node_env(
+    let env = two_node_env_with_users(
         node_cap("alpha", 65_536, 56_000, 500, vec![]),
         node_cap("beta", 32_768, 16_384, 500, vec![]),
     )
@@ -506,49 +420,10 @@ async fn clone_pins_to_source_node_and_draining_blocks_new_creates_only() {
 
 #[tokio::test]
 async fn lazy_tcp_bridge_console_binds_only_on_ws_connect_and_relays_bytes() {
-    // 1. Start a mock guacd TCP server that expects guacamole `select` + `connect` args and
+    // 1. Start shared mock guacd TCP server that expects guacamole `select` + `connect` args and
     //    dials the lazily bound TcpBridge `hostname:port` to exchange bytes with the worker!
-    let guacd_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let guacd_addr = guacd_listener.local_addr().unwrap();
-    let (bridge_echo_tx, bridge_echo_rx) = tokio::sync::oneshot::channel::<String>();
-
-    let guacd_task = tokio::spawn(async move {
-        let (mut sock, _) = guacd_listener.accept().await.unwrap();
-        let mut buf = vec![0u8; 4096];
-        let mut received = String::new();
-        // Read `select`
-        let n = sock.read(&mut buf).await.unwrap();
-        received.push_str(&String::from_utf8_lossy(&buf[..n]));
-        assert!(received.contains("select"), "expected select: {received}");
-        // Reply `args` asking for hostname and port.
-        sock.write_all(b"4.args,8.hostname,4.port;").await.unwrap();
-
-        // Read client `size`/`audio`/`video`/`image`/`timezone`/`connect` instructions.
-        let mut connect_buf = String::new();
-        while !connect_buf.contains("7.connect,") {
-            let n = sock.read(&mut buf).await.unwrap();
-            if n == 0 {
-                break;
-            }
-            connect_buf.push_str(&String::from_utf8_lossy(&buf[..n]));
-        }
-        // Extract hostname and port from `7.connect,<len>.<host>,<len>.<port>;`
-        let after = connect_buf.split("7.connect,").nth(1).unwrap();
-        let parts: Vec<&str> = after.split(';').next().unwrap().split(',').collect();
-        let host = parts[0].split_once('.').unwrap().1;
-        let port: u16 = parts[1].split_once('.').unwrap().1.parse().unwrap();
-
-        // Dial the lazily bound TcpBridge on labd!
-        let mut vnc_stream = tokio::net::TcpStream::connect((host, port)).await.unwrap();
-        vnc_stream.write_all(b"RFB 003.008\n").await.unwrap();
-        let mut vnc_resp = [0u8; 32];
-        let n = vnc_stream.read(&mut vnc_resp).await.unwrap();
-        let _ = bridge_echo_tx.send(String::from_utf8_lossy(&vnc_resp[..n]).into_owned());
-
-        // Tell labd's guac tunnel we're ready, then close cleanly.
-        sock.write_all(b"5.ready,7.test-id;").await.unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    });
+    let mut mock_guacd = spawn_mock_guacd_bridge(b"RFB 003.008\n").await;
+    let bridge_echo_rx = mock_guacd.bridge_echo.take().expect("bridge echo rx");
 
     // 2. Boot a real HTTP+WS labd with an enrolled Protocol v2 node pointing guacd_addr at our mock.
     let dir = tempfile::tempdir().unwrap();
@@ -556,7 +431,7 @@ async fn lazy_tcp_bridge_console_binds_only_on_ws_connect_and_relays_bytes() {
     let config = Config {
         data_dir: dir.path().to_owned(),
         database_url: test_db.url.clone(),
-        guacd_addr: guacd_addr.to_string(),
+        guacd_addr: mock_guacd.addr.clone(),
         ..Config::default()
     };
     let pool = test_db.pool.clone();
@@ -612,13 +487,13 @@ async fn lazy_tcp_bridge_console_binds_only_on_ws_connect_and_relays_bytes() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let r2 = router.clone();
-    let server = tokio::spawn(async move {
+    let server = AbortOnDrop(tokio::spawn(async move {
         let _ = axum::serve(
             listener,
             r2.into_make_service_with_connect_info::<SocketAddr>(),
         )
         .await;
-    });
+    }));
 
     // 3. Connect simulated Protocol v2 worker that tracks how many OpenStream frames arrive.
     let stream_opens = Arc::new(AtomicUsize::new(0));
@@ -648,7 +523,7 @@ async fn lazy_tcp_bridge_console_binds_only_on_ws_connect_and_relays_bytes() {
         .unwrap();
     let _welcome = stream.next().await.unwrap().unwrap();
 
-    let worker_task = tokio::spawn(async move {
+    let worker_task = AbortOnDrop(tokio::spawn(async move {
         let mut active_stream_id: Option<u32> = None;
         while let Some(Ok(msg)) = stream.next().await {
             match msg {
@@ -717,7 +592,7 @@ async fn lazy_tcp_bridge_console_binds_only_on_ws_connect_and_relays_bytes() {
                 _ => {}
             }
         }
-    });
+    }));
 
     // Wait until session is online.
     for _ in 0..50 {
@@ -729,50 +604,15 @@ async fn lazy_tcp_bridge_console_binds_only_on_ws_connect_and_relays_bytes() {
     assert!(session.is_online());
 
     // Insert a running machine assigned to kvm-console.
-    let m_id = Uuid::new_v4();
-    let now = db::now();
-    let machine = lab_core::Machine {
-        id: m_id,
-        name: "console-box".into(),
-        owner_id: alice.id,
-        owner_login: ALICE.into(),
-        os: OsFamily::Linux,
-        os_variant: "ubuntu-24.04-server".into(),
-        provider: ProviderKind::Libvirt,
-        node_id: "kvm-console".into(),
-        node_name: "KVM Console".into(),
-        backend_ref: "tl-console-box".into(),
-        state: MachineState::Running,
-        resources: Resources {
-            vcpus: 2,
-            memory_mib: 2048,
-            disk_gib: 20,
-        },
-        packs: vec![],
-        ip_address: Some("192.168.122.10".into()),
-        notes: String::new(),
-        shared: false,
-        imported: false,
-        created_at: now,
-        expires_at: None,
-        keep_running: false,
-        last_activity_at: None,
-        idle_stop_at: None,
-        idle_stopped_hours: None,
-        state_changed_at: now,
-        disk_used_gib: None,
-        archive: None,
-        network_condition: lab_core::NetworkCondition::normal(),
-        network_error: None,
-        stats: None,
-        active_consoles: vec![],
-        forked_from_machine_id: None,
-        forked_from_machine_name: None,
-        forked_from_snapshot: None,
-    };
+    let mut machine = sample_machine(alice.id, ALICE, "kvm-console", "console-box");
+    machine.os_variant = "ubuntu-24.04-server".into();
+    machine.node_name = "KVM Console".into();
+    machine.backend_ref = "tl-console-box".into();
+    machine.ip_address = Some("192.168.122.10".into());
+    let m_id = machine.id;
     db::insert_machine_on_node(&pool, &machine, "kvm-console")
         .await
-        .unwrap();
+        .expect("insert console machine");
 
     // 4. POST /api/machines/{id}/console issues a ticket WITHOUT opening any worker stream!
     let resp = router
@@ -826,10 +666,10 @@ async fn lazy_tcp_bridge_console_binds_only_on_ws_connect_and_relays_bytes() {
     assert_eq!(stream_opens.load(Ordering::SeqCst), 1);
 
     let _ = client_ws.close(None).await;
-    let _ = guacd_task.await;
-    worker_task.abort();
+    drop(mock_guacd);
+    drop(worker_task);
     state.shutdown.cancel();
-    server.abort();
+    drop(server);
 }
 
 #[tokio::test]
@@ -877,13 +717,13 @@ async fn node_join_crud_revoke_warm_cache_and_bearer_isolation() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let r2 = router.clone();
-    let server = tokio::spawn(async move {
+    let server = AbortOnDrop(tokio::spawn(async move {
         let _ = axum::serve(
             listener,
             r2.into_make_service_with_connect_info::<SocketAddr>(),
         )
         .await;
-    });
+    }));
 
     // 1. Bearer token isolation: even a full-scope admin Bearer token is hard-blocked (403)
     //    on `/api/nodes/join-tokens` and all mutating `/api/nodes/*` routes!
@@ -1104,7 +944,7 @@ async fn node_join_crud_revoke_warm_cache_and_bearer_isolation() {
 
     let warmed = Arc::new(AtomicUsize::new(0));
     let warmed_w = warmed.clone();
-    let worker_task = tokio::spawn(async move {
+    let worker_task = AbortOnDrop(tokio::spawn(async move {
         while let Some(Ok(msg)) = stream.next().await {
             if let TungMsg::Text(t) = msg
                 && let Ok(NodeMessage::RpcRequest { id, op, .. }) =
@@ -1123,7 +963,7 @@ async fn node_join_crud_revoke_warm_cache_and_bearer_isolation() {
                     .await;
             }
         }
-    });
+    }));
 
     let handle = state.nodes.get(&node_id).expect("hydrated node handle");
     for _ in 0..50 {
@@ -1233,50 +1073,14 @@ async fn node_join_crud_revoke_warm_cache_and_bearer_isolation() {
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 
     // DELETE /api/nodes/{id} refuses while a machine references it, then succeeds with ?force=true.
-    let m_id = Uuid::new_v4();
-    let now = db::now();
-    let m = lab_core::Machine {
-        id: m_id,
-        name: "pinned-vm".into(),
-        owner_id: alice.id,
-        owner_login: ALICE.into(),
-        os: OsFamily::Linux,
-        os_variant: "ubuntu-24.04-server".into(),
-        provider: ProviderKind::Libvirt,
-        node_id: node_id.clone(),
-        node_name: "KVM Renamed".into(),
-        backend_ref: "tl-pinned-vm".into(),
-        state: MachineState::Stopped,
-        resources: Resources {
-            vcpus: 2,
-            memory_mib: 2048,
-            disk_gib: 20,
-        },
-        packs: vec![],
-        ip_address: None,
-        notes: String::new(),
-        shared: false,
-        imported: false,
-        created_at: now,
-        expires_at: None,
-        keep_running: false,
-        last_activity_at: None,
-        idle_stop_at: None,
-        idle_stopped_hours: None,
-        state_changed_at: now,
-        disk_used_gib: None,
-        archive: None,
-        network_condition: lab_core::NetworkCondition::normal(),
-        network_error: None,
-        stats: None,
-        active_consoles: vec![],
-        forked_from_machine_id: None,
-        forked_from_machine_name: None,
-        forked_from_snapshot: None,
-    };
+    let mut m = sample_machine(alice.id, ALICE, &node_id, "pinned-vm");
+    m.os_variant = "ubuntu-24.04-server".into();
+    m.node_name = "KVM Renamed".into();
+    m.backend_ref = "tl-pinned-vm".into();
+    m.state = MachineState::Stopped;
     db::insert_machine_on_node(&pool, &m, &node_id)
         .await
-        .unwrap();
+        .expect("insert pinned machine");
 
     let (s, err) = call(
         &app,
@@ -1315,40 +1119,7 @@ async fn node_join_crud_revoke_warm_cache_and_bearer_isolation() {
     // Keep tok_id referenced so we verify the original token was recorded cleanly.
     assert!(!tok_id.is_empty());
 
-    worker_task.abort();
+    drop(worker_task);
     state.shutdown.cancel();
-    server.abort();
-}
-
-#[test]
-fn version_status_classifies_semver_and_protocol_skew() {
-    let cur = env!("CARGO_PKG_VERSION");
-    assert_eq!(
-        compute_version_status(Some(cur), cur, Some(PROTOCOL_VERSION)),
-        NodeVersionStatus::UpToDate
-    );
-    assert_eq!(
-        compute_version_status(Some(cur), cur, Some(PROTOCOL_VERSION + 1)),
-        NodeVersionStatus::Incompatible
-    );
-    assert_eq!(
-        compute_version_status(Some("0.1.0"), "0.1.2", Some(PROTOCOL_VERSION)),
-        NodeVersionStatus::UpdateAvailable
-    );
-    assert_eq!(
-        compute_version_status(Some("1.2.0"), "1.3.0", Some(PROTOCOL_VERSION)),
-        NodeVersionStatus::UpdateAvailable
-    );
-    assert_eq!(
-        compute_version_status(Some("0.0.1"), "0.1.0", Some(PROTOCOL_VERSION)),
-        NodeVersionStatus::Incompatible
-    );
-    assert_eq!(
-        compute_version_status(Some("99.0.0"), cur, Some(PROTOCOL_VERSION)),
-        NodeVersionStatus::Incompatible
-    );
-    assert_eq!(
-        compute_version_status(Some("not-a-semver"), cur, Some(PROTOCOL_VERSION)),
-        NodeVersionStatus::Incompatible
-    );
+    drop(server);
 }

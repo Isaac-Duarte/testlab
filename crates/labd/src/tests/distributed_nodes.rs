@@ -21,7 +21,6 @@ use tokio_util::task::TaskTracker;
 use uuid::Uuid;
 
 use super::*;
-use crate::api::nodes::generate_node_token;
 use crate::capacity::FixedProbe;
 use crate::config::Config;
 use crate::db::{self, LEADER_LOCK_KEY, LeaderLock};
@@ -31,142 +30,21 @@ use crate::state::{AppState, Deps};
 
 /// Helper to assemble a multi-node `TestApp` with two independent local-transport fake nodes
 /// (`node-a` and `node-b`) backed by an isolated PostgreSQL database.
-struct MultiNodeEnv {
-    app: TestApp,
-    provider_a: Arc<FakeProvider>,
-    provider_b: Arc<FakeProvider>,
-    handle_a: Arc<NodeHandle>,
-    handle_b: Arc<NodeHandle>,
+async fn multi_node_env() -> TwoNodeEnv {
+    two_node_env(None, None, true).await
 }
 
-async fn multi_node_env() -> MultiNodeEnv {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let test_db = db::TestDb::create().await.expect("create test db");
-    let config = Config {
-        data_dir: dir.path().to_owned(),
-        database_url: test_db.url.clone(),
-        archive_dir: Some(dir.path().join("archive")),
-        ..Config::default()
-    };
-    std::fs::create_dir_all(dir.path().join("archive")).unwrap();
-    let pool = test_db.pool.clone();
-    db::ensure_local_node(&pool, ProviderKind::Libvirt, config.memory_reserve_mib)
-        .await
-        .unwrap();
-    let (_, hash_a) = generate_node_token();
-    let (_, hash_b) = generate_node_token();
-    db::ensure_static_node(
-        &pool,
-        "node-a",
-        "KVM Alpha",
-        ProviderKind::Libvirt,
-        &hash_a,
-        None,
-        config.memory_reserve_mib,
-    )
-    .await
-    .unwrap();
-    db::ensure_static_node(
-        &pool,
-        "node-b",
-        "KVM Beta",
-        ProviderKind::Libvirt,
-        &hash_b,
-        None,
-        config.memory_reserve_mib,
-    )
-    .await
-    .unwrap();
-
-    let provider_a = Arc::new(FakeProvider::new());
-    let provider_b = Arc::new(FakeProvider::new());
-    let handle_a = Arc::new(NodeHandle::local(
-        "node-a",
-        "KVM Alpha",
-        provider_a.clone(),
-        config.memory_reserve_mib,
-    ));
-    let handle_b = Arc::new(NodeHandle::local(
-        "node-b",
-        "KVM Beta",
-        provider_b.clone(),
-        config.memory_reserve_mib,
-    ));
-
-    let nodes = Arc::new(NodeRegistry::new());
-    nodes.register(handle_a.clone());
-    nodes.register(handle_b.clone());
-
-    let probe = Arc::new(FixedProbe::new(roomy_host()));
-    let state = AppState::try_new(Deps {
-        config,
-        db: pool,
-        nodes,
-        auth: Arc::new(HeaderIdentity),
-        probe: probe.clone(),
-        images: Arc::new(FakeImages),
-        secrets: Arc::new(crate::secrets::SecretBox::ephemeral()),
-    })
-    .unwrap();
-    crate::lifecycle::init(&state).await.unwrap();
-    let router = crate::app(state.clone());
-    let app = TestApp::from_parts_with_db(state, provider_a.clone(), probe, router, dir, test_db);
-    MultiNodeEnv {
-        app,
-        provider_a,
-        provider_b,
-        handle_a,
-        handle_b,
-    }
-}
-
-fn sample_machine(
+fn make_machine(
     owner_id: Uuid,
     owner_login: &str,
     name: &str,
     backend_ref: &str,
     state: MachineState,
 ) -> Machine {
-    let now = db::now();
-    Machine {
-        id: Uuid::new_v4(),
-        name: name.to_owned(),
-        owner_id,
-        owner_login: owner_login.to_owned(),
-        os: OsFamily::Linux,
-        os_variant: "debian-12".to_owned(),
-        provider: ProviderKind::Libvirt,
-        node_id: String::new(),
-        node_name: String::new(),
-        backend_ref: backend_ref.to_owned(),
-        state,
-        resources: Resources {
-            vcpus: 2,
-            memory_mib: 2048,
-            disk_gib: 20,
-        },
-        packs: Vec::new(),
-        ip_address: None,
-        notes: String::new(),
-        shared: false,
-        imported: false,
-        created_at: now,
-        expires_at: None,
-        keep_running: false,
-        last_activity_at: None,
-        idle_stop_at: None,
-        idle_stopped_hours: None,
-        state_changed_at: now,
-        disk_used_gib: None,
-        archive: None,
-        network_condition: lab_core::NetworkCondition::normal(),
-        network_error: None,
-        stats: None,
-        active_consoles: Vec::new(),
-        forked_from_machine_id: None,
-        forked_from_machine_name: None,
-        forked_from_snapshot: None,
-    }
+    let mut m = crate::test_support::sample_machine(owner_id, owner_login, "", name);
+    m.backend_ref = backend_ref.to_owned();
+    m.state = state;
+    m
 }
 
 #[tokio::test]
@@ -242,14 +120,14 @@ async fn reconciler_keys_by_node_id_and_skips_offline_nodes() {
 
     // Two distinct nodes hold VMs with the EXACT same backend_ref ("tl-shared-ref"):
     // node-a has it Running, node-b has it Stopped.
-    let m_a = sample_machine(
+    let m_a = make_machine(
         alice.id,
         "alice",
         "alpha-vm",
         "tl-shared-ref",
         MachineState::Stopped,
     );
-    let m_b = sample_machine(
+    let m_b = make_machine(
         alice.id,
         "alice",
         "beta-vm",
@@ -264,7 +142,7 @@ async fn reconciler_keys_by_node_id_and_skips_offline_nodes() {
         .unwrap();
 
     // Verify DB UNIQUE(node_id, backend_ref) blocks duplicates on the same node.
-    let dup = sample_machine(
+    let dup = make_machine(
         alice.id,
         "alice",
         "alpha-dup",
@@ -348,7 +226,7 @@ async fn disconnect_recovery_create_setup_incomplete_not_flipped_to_healthy() {
         .await
         .unwrap();
 
-    let m = sample_machine(
+    let m = make_machine(
         alice.id,
         "alice",
         "half-built",
@@ -386,7 +264,7 @@ async fn disconnect_recovery_delete_stays_deleting_and_reconciles_on_reconnect()
         .await
         .unwrap();
 
-    let m = sample_machine(
+    let m = make_machine(
         alice.id,
         "alice",
         "del-drop",
@@ -446,7 +324,7 @@ async fn disconnect_recovery_clone_preserves_child_owner_on_uncertain_disconnect
         .await
         .unwrap();
 
-    let src = sample_machine(
+    let src = make_machine(
         bob.id,
         "bob",
         "bob-src",
@@ -506,7 +384,7 @@ async fn disconnect_recovery_archive_remove_exported_not_found_and_error_preserv
         .unwrap();
 
     // Case 1: `remove_exported` returns NotFound (already deleted before WS blip) -> succeeds.
-    let m1 = sample_machine(
+    let m1 = make_machine(
         alice.id,
         "alice",
         "arch-nf",
@@ -542,7 +420,7 @@ async fn disconnect_recovery_archive_remove_exported_not_found_and_error_preserv
 
     // Case 2: `remove_exported` returns Backend disconnect error -> archive directory and DB
     // archive record are NEVER deleted!
-    let m2 = sample_machine(
+    let m2 = make_machine(
         alice.id,
         "alice",
         "arch-err",
@@ -607,7 +485,7 @@ async fn disconnect_recovery_restore_adopts_target_node_without_duplicate() {
 
     // Machine originally lived on node-a, was archived, and started restoring to node-b before
     // a WS disconnect interrupted the Restore job right after ImportFromArtifact created the VM.
-    let m = sample_machine(
+    let m = make_machine(
         alice.id,
         "alice",
         "restoring-vm",
@@ -766,13 +644,13 @@ async fn protocol_v2_node_session_ws_handshake_and_rpc_round_trip() {
         .unwrap();
     let addr = listener.local_addr().unwrap();
     let r2 = router.clone();
-    let server = tokio::spawn(async move {
+    let server = AbortOnDrop(tokio::spawn(async move {
         let _ = axum::serve(
             listener,
             r2.into_make_service_with_connect_info::<SocketAddr>(),
         )
         .await;
-    });
+    }));
 
     // Connect a Protocol v2 worker client to `/api/node/ws` with `Authorization: Bearer <token>`.
     let mut ws_req = format!("ws://{addr}/api/node/ws")
@@ -844,7 +722,7 @@ async fn protocol_v2_node_session_ws_handshake_and_rpc_round_trip() {
     }
 
     // Spawn worker loop to answer one `List` RPC over the live WebSocket.
-    let worker = tokio::spawn(async move {
+    let mut worker = AbortOnDrop(tokio::spawn(async move {
         while let Some(Ok(msg)) = ws.next().await {
             if let TungMsg::Text(txt) = msg
                 && let Ok(NodeMessage::RpcRequest {
@@ -875,7 +753,7 @@ async fn protocol_v2_node_session_ws_handshake_and_rpc_round_trip() {
                 break;
             }
         }
-    });
+    }));
 
     // Wait for node handle to report Online and verify live RPC via RemoteProvider.
     for _ in 0..50 {
@@ -891,9 +769,9 @@ async fn protocol_v2_node_session_ws_handshake_and_rpc_round_trip() {
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].backend_ref, "tl-v2-vm-1");
 
-    let _ = worker.await;
+    let _ = (&mut worker.0).await;
     state.shutdown.cancel();
-    server.abort();
+    drop(server);
 }
 
 #[tokio::test]
@@ -969,7 +847,7 @@ async fn disconnect_recovery_make_image_preserves_safety_snapshot_and_image_row(
     )
     .await
     .unwrap();
-    let mut m = sample_machine(
+    let mut m = make_machine(
         alice.id,
         "alice",
         "img-src",

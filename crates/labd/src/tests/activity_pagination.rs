@@ -341,9 +341,7 @@ async fn machine_audit_pagination_permissions_and_scoping() {
 #[tokio::test]
 async fn archived_machine_activity_pagination_works() {
     let app = test_app().await;
-    app.state
-        .storage
-        .replace_fs(Arc::new(super::archive::TightFs(1 << 40)));
+    app.state.storage.replace_fs(Arc::new(TightFs(1 << 40)));
     get(&app, "/api/me", ALICE).await;
     get(&app, "/api/me", BOB).await;
 

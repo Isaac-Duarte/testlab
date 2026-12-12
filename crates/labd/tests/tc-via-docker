@@ -1,8 +1,0 @@
-#!/bin/sh
-# Live tests only (network_conditions_live.rs and lab-libvirt's network test): the build user has no
-# CAP_NET_ADMIN, so this runs the host's own /usr/bin/tc in the host network namespace
-# through Docker, as a stand-in for labd.service's AmbientCapabilities=CAP_NET_ADMIN.
-# Only tc runs this way (labd stays unprivileged); point `tc_command` / LAB_TC_COMMAND at it.
-# Never used by production.
-exec docker run --rm --network host --cap-drop ALL --cap-add NET_ADMIN --cap-add SYS_CHROOT \
-  -v /:/host:ro debian:13 chroot /host /usr/bin/tc "$@"

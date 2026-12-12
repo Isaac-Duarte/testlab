@@ -247,6 +247,10 @@ pub(super) async fn dispatch_rpc(
             hooks.ensure_image(&image, ctx).await?;
             Ok(NodeRpcResult::Unit)
         }
+        NodeRpcOp::EvictImage { sha256 } => hooks
+            .evict_image(&sha256, ctx)
+            .await
+            .map(NodeRpcResult::Bool),
         NodeRpcOp::FlattenAndUpload {
             backend_ref,
             upload,

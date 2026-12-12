@@ -8,12 +8,14 @@ import type { NetworkMode } from "./NetworkMode.js";
  */
 export type NetworkCondition = { mode: NetworkMode, 
 /**
- * `slow` only: a preset id from `GET /api/network-conditions` (its values are used
- * and `shaping` may be left out). None with `shaping` = custom values.
+ * `slow` only: a preset id from `GET /api/network-conditions` (mutually exclusive with
+ * `shaping` on input; normalized responses include both `preset` and its effective
+ * `shaping`). None with `shaping` = custom values.
  */
 preset?: string, 
 /**
- * `slow` only: the values (required without `preset`).
+ * `slow` only: custom shaping values (required without `preset`; mutually exclusive with
+ * `preset` on input).
  */
 shaping?: NetShaping, 
 /**

@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::client::RpcContext;
 
-pub use evict::EvictionReport;
+pub use evict::{EvictionReport, SingleEvictionResult};
 pub use http::{
     ArtifactClientConfig, ArtifactHttpClients, build_control_client, is_loopback_host,
     validate_origin_url,

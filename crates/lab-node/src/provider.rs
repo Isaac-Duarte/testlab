@@ -222,6 +222,12 @@ impl RemoteProvider {
         }
     }
 
+    /// Best-effort targeted eviction of a single content-addressed image `sha256` from the
+    /// worker's local artifact cache.
+    pub async fn evict_image(&self, sha256: &str) -> LabResult<bool> {
+        self.session.evict_image(sha256, QUICK_RPC_TIMEOUT).await
+    }
+
     /// Flatten a stopped VM's system disk on the worker and upload it under `upload`.
     pub async fn flatten_and_upload(
         &self,

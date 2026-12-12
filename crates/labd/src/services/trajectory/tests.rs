@@ -380,3 +380,188 @@ async fn concurrent_append_event_allocates_strictly_unique_monotonic_seq_numbers
         "concurrent append_event calls must allocate strictly unique 1..=N seq values"
     );
 }
+
+#[tokio::test]
+async fn machine_trajectory_seq_is_monotonic_across_recording_boundaries_and_limit() {
+    use axum::http::StatusCode;
+    use lab_core::{ConsoleProtocol, ConsoleRecording};
+    use lab_guac::RecordingControl;
+
+    use crate::services::hitl::test_helpers::{ALICE, call, create_ready, get};
+    use crate::test_support::test_app;
+
+    let app = test_app().await;
+    get(&app, "/api/me", ALICE).await;
+    let m = create_ready(&app, ALICE, "traj-boundary").await;
+    let mid: Uuid = m["id"].as_str().unwrap().parse().unwrap();
+
+    let emit = |intent: &'static str| {
+        let st = app.state.clone();
+        async move {
+            append_event(
+                &st,
+                NewTrajectoryEvent {
+                    machine_id: mid,
+                    actor: ALICE.into(),
+                    tool: "guest_act".into(),
+                    intent: Some(intent.into()),
+                    args_redacted: serde_json::json!({ "intent": intent }),
+                    settled: Some(true),
+                    changed_ratio: Some(0.1),
+                    pre_hash: None,
+                    post_hash: None,
+                    error: None,
+                },
+            )
+            .await
+            .unwrap()
+        }
+    };
+
+    let make_rec = |rid: Uuid| {
+        let st = app.state.clone();
+        async move {
+            let rec_path = recording_file_path(&st, rid);
+            let rec_row = ConsoleRecording {
+                id: rid,
+                machine_id: mid,
+                machine_name: "traj-boundary".into(),
+                started_by: ALICE.into(),
+                started_at: db::now(),
+                ended_at: None,
+                duration_secs: None,
+                size_bytes: 0,
+                protocol: ConsoleProtocol::Vnc,
+                capped: false,
+            };
+            db::insert_recording(&st.db, &rec_row, &rec_path.to_string_lossy())
+                .await
+                .unwrap();
+        }
+    };
+
+    // 1. Pre-recording unrecorded events (stored seq 1, 2, 3).
+    assert_eq!(emit("pre-1").await.seq, 1);
+    assert_eq!(emit("pre-2").await.seq, 2);
+    assert_eq!(emit("pre-3").await.seq, 3);
+
+    // 2. Active recording 1 (stored per-recording seq 1, 2 with guac_offset_ms).
+    let rec1 = Uuid::new_v4();
+    make_rec(rec1).await;
+    {
+        let _guard1 = app.state.active_consoles.register_headless_recording(
+            mid,
+            rec1,
+            RecordingControl::new(),
+        );
+        let r1 = emit("rec1-1").await;
+        let r2 = emit("rec1-2").await;
+        assert_eq!(r1.seq, 1);
+        assert_eq!(r2.seq, 2);
+        assert!(r1.guac_offset_ms.is_some());
+        assert!(r2.guac_offset_ms.is_some());
+    }
+
+    // 3. Interleaved unrecorded event after recording 1 stops.
+    let mid_ev = emit("between").await;
+    assert!(mid_ev.guac_offset_ms.is_none());
+
+    // 4. Active recording 2 (stored per-recording seq 1, 2 with guac_offset_ms).
+    let rec2 = Uuid::new_v4();
+    make_rec(rec2).await;
+    {
+        let _guard2 = app.state.active_consoles.register_headless_recording(
+            mid,
+            rec2,
+            RecordingControl::new(),
+        );
+        let r1 = emit("rec2-1").await;
+        let r2 = emit("rec2-2").await;
+        assert_eq!(r1.seq, 1);
+        assert_eq!(r2.seq, 2);
+        assert!(r1.guac_offset_ms.is_some());
+        assert!(r2.guac_offset_ms.is_some());
+    }
+
+    // Machine trajectory merges all 8 events in chronological order with strictly monotonic seq 1..=8.
+    let (s, all) = get(&app, &format!("/api/machines/{mid}/trajectory"), ALICE).await;
+    assert_eq!(s, StatusCode::OK, "{all}");
+    let items = all.as_array().unwrap();
+    assert_eq!(items.len(), 8);
+    let seqs: Vec<u64> = items.iter().map(|e| e["seq"].as_u64().unwrap()).collect();
+    let intents: Vec<&str> = items
+        .iter()
+        .map(|e| e["intent"].as_str().unwrap())
+        .collect();
+    assert_eq!(seqs, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(
+        intents,
+        vec![
+            "pre-1", "pre-2", "pre-3", "rec1-1", "rec1-2", "between", "rec2-1", "rec2-2"
+        ]
+    );
+    assert!(items[0].get("guac_offset_ms").is_none());
+    assert!(items[3]["guac_offset_ms"].as_u64().is_some());
+    assert!(items[5].get("guac_offset_ms").is_none());
+    assert!(items[6]["guac_offset_ms"].as_u64().is_some());
+
+    // `?limit=4` returns the 4 most recent events with stable machine-wide ordinal seq 5..=8.
+    let (s, tail) = get(
+        &app,
+        &format!("/api/machines/{mid}/trajectory?limit=4"),
+        ALICE,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{tail}");
+    let tail_items = tail.as_array().unwrap();
+    let tail_seqs: Vec<u64> = tail_items
+        .iter()
+        .map(|e| e["seq"].as_u64().unwrap())
+        .collect();
+    let tail_intents: Vec<&str> = tail_items
+        .iter()
+        .map(|e| e["intent"].as_str().unwrap())
+        .collect();
+    assert_eq!(tail_seqs, vec![5, 6, 7, 8]);
+    assert_eq!(tail_intents, vec!["rec1-2", "between", "rec2-1", "rec2-2"]);
+
+    // Recording-scoped endpoints retain per-recording 1-based seq (matching `.jsonl` sidecar).
+    for (rid, expected_intents) in [
+        (rec1, vec!["rec1-1", "rec1-2"]),
+        (rec2, vec!["rec2-1", "rec2-2"]),
+    ] {
+        let (s, rec_traj) = get(&app, &format!("/api/recordings/{rid}/trajectory"), ALICE).await;
+        assert_eq!(s, StatusCode::OK, "{rec_traj}");
+        let rec_items = rec_traj.as_array().unwrap();
+        let rec_seqs: Vec<u64> = rec_items
+            .iter()
+            .map(|e| e["seq"].as_u64().unwrap())
+            .collect();
+        let rec_intents: Vec<&str> = rec_items
+            .iter()
+            .map(|e| e["intent"].as_str().unwrap())
+            .collect();
+        assert_eq!(rec_seqs, vec![1, 2]);
+        assert_eq!(rec_intents, expected_intents);
+    }
+
+    // Deleting rec1 cascades its rows; machine trajectory remains strictly monotonic 1..=6.
+    let (s, _) = call(
+        &app,
+        "DELETE",
+        &format!("/api/recordings/{rec1}"),
+        Some(ALICE),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (s, after_del) = get(&app, &format!("/api/machines/{mid}/trajectory"), ALICE).await;
+    assert_eq!(s, StatusCode::OK, "{after_del}");
+    let after_seqs: Vec<u64> = after_del
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["seq"].as_u64().unwrap())
+        .collect();
+    assert_eq!(after_seqs, vec![1, 2, 3, 4, 5, 6]);
+}

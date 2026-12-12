@@ -216,6 +216,31 @@ impl NodeHooks for ArtifactNodeHooks {
         }
     }
 
+    async fn evict_image(&self, sha256: &str, _ctx: &RpcContext) -> Result<bool, RpcError> {
+        let scanner = self.backing_scanner.clone();
+        let res = self
+            .cache
+            .evict_sha256(sha256, move || scanner())
+            .await
+            .map_err(RpcError::from)?;
+        if !res.evicted_files.is_empty() {
+            tracing::info!(
+                sha256,
+                evicted = res.evicted_files.len(),
+                freed_mib = res.freed_bytes / (1024 * 1024),
+                "evicted deleted image from local artifact cache"
+            );
+        } else if res.skipped_referenced || res.skipped_busy {
+            tracing::debug!(
+                sha256,
+                skipped_referenced = res.skipped_referenced,
+                skipped_busy = res.skipped_busy,
+                "skipped targeted image cache eviction"
+            );
+        }
+        Ok(res.absent_after())
+    }
+
     async fn create_remote(
         &self,
         spec: &RemoteCreateSpec,

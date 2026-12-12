@@ -53,6 +53,14 @@ async fn build_create_machine_request<T: ApiTransport + ?Sized>(
     client: &ApiClient<'_, T>,
     args: CreateMachineArgs,
 ) -> Result<CreateMachineRequest, CallToolResult> {
+    let network_condition = match args.network_condition {
+        Some(v) => match parse_network_condition_value(v)? {
+            c if c.is_normal() => None,
+            c => Some(c),
+        },
+        None => None,
+    };
+
     let base_image = match &args.base_image_id {
         Some(q) => {
             let images = client
@@ -133,14 +141,6 @@ async fn build_create_machine_request<T: ApiTransport + ?Sized>(
             });
         }
     }
-
-    let network_condition = match args.network_condition {
-        Some(v) => match parse_network_condition_value(v)? {
-            c if c.is_normal() => None,
-            c => Some(c),
-        },
-        None => None,
-    };
 
     Ok(CreateMachineRequest {
         name: args.name,
@@ -381,4 +381,96 @@ pub(super) async fn create_machines<T: ApiTransport + ?Sized>(
         }),
         any_failed,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use serde_json::{Value, json};
+
+    use super::{create_machine, create_machines};
+    use crate::McpConfig;
+    use crate::error::ClientResult;
+    use crate::protocol::ContentBlock;
+    use crate::transport::{ApiClient, ApiTransport, HttpMethod};
+
+    struct NoopTransport;
+
+    #[async_trait::async_trait]
+    impl ApiTransport for NoopTransport {
+        async fn request_json(
+            &self,
+            method: HttpMethod,
+            path: &str,
+            _body: Option<Value>,
+            _timeout: Option<Duration>,
+        ) -> ClientResult<Value> {
+            panic!("unexpected API call before network_condition validation: {method:?} {path}");
+        }
+
+        async fn get_bytes(
+            &self,
+            _path: &str,
+            _timeout: Option<Duration>,
+        ) -> ClientResult<Vec<u8>> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn create_machine_and_create_machines_reject_preset_with_custom_shaping() {
+        let transport = NoopTransport;
+        let client = ApiClient::new(&transport);
+        let cfg = McpConfig::default();
+
+        let single = create_machine(
+            &client,
+            &cfg,
+            json!({
+                "name": "net-test",
+                "os_variant": "ubuntu-24.04-server",
+                "network_condition": {
+                    "mode": "slow",
+                    "preset": "slow_wan",
+                    "shaping": { "delay_ms": 100 }
+                }
+            }),
+            None,
+        )
+        .await;
+        assert!(single.is_error, "{single:?}");
+        let ContentBlock::Text { text } = &single.content[0] else {
+            panic!("expected text error");
+        };
+        assert!(
+            text.contains("Specify either 'preset' or custom shaping parameters, not both."),
+            "{text}"
+        );
+
+        let batch = create_machines(
+            &client,
+            &cfg,
+            json!({
+                "name": "net-batch",
+                "count": 2,
+                "os_variant": "ubuntu-24.04-server",
+                "network_condition": {
+                    "mode": "slow",
+                    "preset": "slow_wan",
+                    "shaping": { "delay_ms": 100 }
+                }
+            }),
+            None,
+        )
+        .await;
+        assert!(batch.is_error, "{batch:?}");
+        let ContentBlock::Text { text } = &batch.content[0] else {
+            panic!("expected text error");
+        };
+        assert!(
+            text.contains("Specify either 'preset' or custom shaping parameters, not both."),
+            "{text}"
+        );
+    }
 }

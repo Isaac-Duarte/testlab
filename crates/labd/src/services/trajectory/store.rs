@@ -314,6 +314,11 @@ pub async fn list_recording_trajectory(
 /// List recent trajectory events for `machine_id` in chronological order
 /// (`GET /api/machines/{id}/trajectory`).
 ///
+/// Sequence numbers (`seq`) are numbered monotonically (`1..=N`) across the machine's combined
+/// stream (both unrecorded and recorded events) so `seq` never resets to `1` at recording
+/// boundaries. When `limit` truncates to the most recent `k` events, their machine-wide ordinal
+/// sequence numbers (`(N - k + 1)..=N`) are preserved in chronological order.
+///
 /// # Errors
 ///
 /// Returns `NotFound` if the machine does not exist, or `Forbidden` if token restrictions deny access.
@@ -333,7 +338,9 @@ pub async fn list_machine_trajectory(
         "SELECT seq, ts_ms, guac_offset_ms, actor, tool, intent, args_redacted,
                 settled, changed_ratio, pre_hash, post_hash, error
          FROM (
-             SELECT id, seq, ts_ms, guac_offset_ms, actor, tool, intent, args_redacted,
+             SELECT id,
+                    ROW_NUMBER() OVER (ORDER BY id ASC) AS seq,
+                    ts_ms, guac_offset_ms, actor, tool, intent, args_redacted,
                     settled, changed_ratio, pre_hash, post_hash, error
              FROM cua_trajectory_events
              WHERE machine_id = $1

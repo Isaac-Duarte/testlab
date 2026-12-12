@@ -21,6 +21,7 @@ pub mod store;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use lab_core::{
@@ -185,6 +186,51 @@ fn catalog_media(c: &Catalog) -> Vec<CatalogMedia> {
             downloadable: m.source.downloadable(),
         })
         .collect()
+}
+
+/// Per-node RPC timeout for best-effort worker cache eviction after `delete_image`.
+const NODE_EVICT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Best-effort eviction of a deleted image's `sha256` from all currently online remote
+/// compute nodes. Non-fatal if a node is offline, running an older worker without
+/// `EvictImage`, or skips eviction because a VM backing chain still references the file.
+async fn evict_image_from_nodes(st: &AppState, sha256: &str) {
+    let sessions: Vec<(String, Arc<lab_node::NodeSession>)> = st
+        .nodes
+        .online_nodes()
+        .into_iter()
+        .filter_map(|n| n.v2_session().map(|s| (n.id.clone(), s)))
+        .collect();
+    if sessions.is_empty() {
+        return;
+    }
+    let futs = sessions.into_iter().map(|(node_id, session)| async move {
+        match session.evict_image(sha256, NODE_EVICT_TIMEOUT).await {
+            Ok(true) => {
+                tracing::debug!(
+                    node = %node_id,
+                    sha256,
+                    "evicted deleted image from node cache"
+                );
+            }
+            Ok(false) => {
+                tracing::debug!(
+                    node = %node_id,
+                    sha256,
+                    "skipped node cache eviction (still in use or locked)"
+                );
+            }
+            Err(e) => {
+                tracing::debug!(
+                    node = %node_id,
+                    sha256,
+                    error = %e,
+                    "best-effort node cache eviction did not complete"
+                );
+            }
+        }
+    });
+    futures_util::future::join_all(futs).await;
 }
 
 fn no_image(os_variant: &str) -> LabError {
@@ -1134,6 +1180,11 @@ impl ImageLibrary {
                 }
             }
         }
+        if !deleted.sha256_still_referenced
+            && let Some(sha) = img.sha256.as_deref().filter(|s| !s.is_empty())
+        {
+            evict_image_from_nodes(st, sha).await;
+        }
         Ok(img)
     }
 
@@ -1578,5 +1629,243 @@ mod tests {
             &[r2_key],
             "R2 object must be deleted once the final referencing row is deleted"
         );
+    }
+
+    #[tokio::test]
+    async fn delete_image_evicts_unreferenced_sha_from_connected_nodes_non_fatally() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        use futures_util::{Sink, Stream};
+        use lab_core::{NodeCapacity, ProviderKind};
+        use lab_node::{
+            NodeCapabilities, NodeMessage, NodeRpcOp, NodeRpcResult, NodeSession,
+            NodeSessionConfig, PROTOCOL_VERSION, RpcError, WsFrame,
+        };
+        use tokio::sync::mpsc;
+        use tokio_util::sync::CancellationToken;
+
+        struct ChannelWs {
+            rx: mpsc::UnboundedReceiver<WsFrame>,
+            tx: mpsc::UnboundedSender<WsFrame>,
+        }
+
+        impl Stream for ChannelWs {
+            type Item = Result<WsFrame, &'static str>;
+            fn poll_next(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<Option<Self::Item>> {
+                self.rx.poll_recv(cx).map(|opt| opt.map(Ok))
+            }
+        }
+
+        impl Sink<WsFrame> for ChannelWs {
+            type Error = &'static str;
+            fn poll_ready(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                Poll::Ready(Ok(()))
+            }
+            fn start_send(self: Pin<&mut Self>, item: WsFrame) -> Result<(), Self::Error> {
+                self.tx.send(item).map_err(|_| "closed")
+            }
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_close(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        async fn spawn_remote_node(
+            id: &str,
+            cached: Vec<String>,
+            reply_ok: bool,
+            shutdown: CancellationToken,
+        ) -> (
+            Arc<crate::providers::NodeHandle>,
+            Arc<std::sync::Mutex<Vec<String>>>,
+        ) {
+            let (srv_tx, mut cli_rx) = mpsc::unbounded_channel::<WsFrame>();
+            let (cli_tx, srv_rx) = mpsc::unbounded_channel::<WsFrame>();
+            let session = Arc::new(NodeSession::new(NodeSessionConfig::new(
+                id,
+                id,
+                "inst-test",
+            )));
+            let sess_clone = Arc::clone(&session);
+            let sd = shutdown.clone();
+            tokio::spawn(async move {
+                let _ = sess_clone
+                    .accept_session(
+                        ChannelWs {
+                            rx: srv_rx,
+                            tx: srv_tx,
+                        },
+                        sd,
+                    )
+                    .await;
+            });
+
+            // Send Protocol v2 Hello so NodeSession transitions Online with cached_images.
+            let hello = NodeMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                node_id: id.into(),
+                node_name: id.into(),
+                node_version: "0.1.0-test".into(),
+                provider: ProviderKind::Libvirt,
+                arch: "x86_64".into(),
+                supported_os: vec![OsFamily::Linux],
+                capabilities: NodeCapabilities::default(),
+                capacity: NodeCapacity {
+                    hostname: id.into(),
+                    memory_total_mib: 16384,
+                    memory_available_mib: 8192,
+                    memory_reserved_mib: 2048,
+                    disk_total_gib: 500,
+                    disk_free_gib: 200,
+                    cpu_threads: 8,
+                    max_vms: 4,
+                    running_vms: 0,
+                    cached_images: cached,
+                },
+            };
+            cli_tx
+                .send(WsFrame::Text(serde_json::to_string(&hello).unwrap()))
+                .unwrap();
+
+            // Wait for Welcome frame from controller.
+            let welcome_frame = cli_rx.recv().await.expect("welcome");
+            assert!(matches!(welcome_frame, WsFrame::Text(_)));
+
+            let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen_clone = Arc::clone(&seen);
+            tokio::spawn(async move {
+                while let Some(frame) = cli_rx.recv().await {
+                    let WsFrame::Text(txt) = frame else { continue };
+                    let Ok(NodeMessage::RpcRequest { id, op, .. }) = serde_json::from_str(&txt)
+                    else {
+                        continue;
+                    };
+                    if let NodeRpcOp::EvictImage { sha256 } = op {
+                        crate::lock_unpoison(&seen_clone).push(sha256);
+                        let resp = NodeMessage::RpcResponse {
+                            id,
+                            result: if reply_ok {
+                                Ok(NodeRpcResult::Bool(true))
+                            } else {
+                                Err(RpcError::unsupported("old worker", None))
+                            },
+                        };
+                        let _ = cli_tx.send(WsFrame::Text(serde_json::to_string(&resp).unwrap()));
+                    }
+                }
+            });
+
+            let rec = crate::db::NodeRecord {
+                id: id.into(),
+                name: id.into(),
+                provider: ProviderKind::Libvirt,
+                arch: "x86_64".into(),
+                token_prefix: "p".into(),
+                token_hash: "h".into(),
+                draining: false,
+                schedulable: true,
+                memory_reserve_mib: 0,
+                max_vms: None,
+                labels: vec![],
+                capabilities: NodeCapabilities::default(),
+                version: Some("0.1.0-test".into()),
+                last_seen_at: None,
+                created_at: time::OffsetDateTime::now_utc(),
+            };
+            (
+                Arc::new(crate::providers::NodeHandle::remote_v2(&rec, session, 30)),
+                seen,
+            )
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().to_path_buf();
+        let lib = Arc::new(ImageLibrary::new(Catalog::embedded().clone(), data.clone()));
+        let data_for_cfg = data.clone();
+        let app = crate::test_support::test_app_custom(lib.clone(), move |c| {
+            c.data_dir = data_for_cfg;
+        })
+        .await;
+        let fs = Arc::new(crate::storage::fs::FakeFs::default());
+        fs.mount("/", 1, "/dev/test", "8:1", 2 << 40, 1 << 40);
+        fs.dir(&data.to_string_lossy());
+        app.state.storage.replace_fs(fs);
+
+        let sha = "e".repeat(64);
+        let other_sha = "f".repeat(64);
+        let shutdown = CancellationToken::new();
+
+        let (node_ok, seen_ok) = spawn_remote_node(
+            "node-ok",
+            vec![sha.clone(), other_sha.clone()],
+            true,
+            shutdown.clone(),
+        )
+        .await;
+        let (node_old, seen_old) =
+            spawn_remote_node("node-old", vec![sha.clone()], false, shutdown.clone()).await;
+        app.state.nodes.register(node_ok.clone());
+        app.state.nodes.register(node_old.clone());
+
+        let img_a = Uuid::new_v4();
+        let img_b = Uuid::new_v4();
+        let p_a = lib.images_dir().join("golden").join("a.qcow2");
+        let p_b = lib.images_dir().join("golden").join("b.qcow2");
+        std::fs::create_dir_all(p_a.parent().unwrap()).unwrap();
+        std::fs::write(&p_a, b"bytes").unwrap();
+        std::fs::write(&p_b, b"bytes").unwrap();
+
+        store::insert_image(
+            &app.state.db,
+            &ready_golden(img_a, "Copy A", p_a.to_string_lossy().into_owned(), &sha),
+        )
+        .await
+        .unwrap();
+        store::insert_image(
+            &app.state.db,
+            &ready_golden(img_b, "Copy B", p_b.to_string_lossy().into_owned(), &sha),
+        )
+        .await
+        .unwrap();
+
+        // Deleting first of two rows sharing `sha` must NOT evict from nodes.
+        lib.delete(&app.state, img_a).await.unwrap();
+        assert!(crate::lock_unpoison(&seen_ok).is_empty());
+        assert_eq!(
+            node_ok.capacity().unwrap().cached_images,
+            vec![sha.clone(), other_sha.clone()]
+        );
+
+        // Deleting final row referencing `sha` triggers eviction on all online remote nodes,
+        // immediately removes `sha` from `node_ok.capacity().cached_images`, and ignores the
+        // older worker's unsupported error non-fatally.
+        lib.delete(&app.state, img_b).await.unwrap();
+        assert_eq!(
+            crate::lock_unpoison(&seen_ok).as_slice(),
+            std::slice::from_ref(&sha)
+        );
+        assert_eq!(
+            crate::lock_unpoison(&seen_old).as_slice(),
+            std::slice::from_ref(&sha)
+        );
+        assert_eq!(node_ok.capacity().unwrap().cached_images, vec![other_sha]);
+        assert_eq!(node_old.capacity().unwrap().cached_images, vec![sha]);
+
+        shutdown.cancel();
     }
 }

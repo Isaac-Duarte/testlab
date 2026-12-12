@@ -394,6 +394,9 @@ pub struct DeletedImage {
     /// `true` if another remaining `images` row still references the same R2 object key or
     /// content-addressed `(kind, sha256)`.
     pub r2_still_referenced: bool,
+    /// `true` if any remaining `images` row still references the same `sha256` digest
+    /// (across any kind/path), meaning worker node caches must retain the cached file.
+    pub sha256_still_referenced: bool,
     /// Canonical R2 object key for this image, if computable.
     pub r2_key: Option<String>,
 }
@@ -498,6 +501,23 @@ pub async fn delete_image_checked(
         .map_err(internal)?
     };
 
+    let sha256_still_referenced: bool = match img.sha256.as_deref() {
+        Some(sha) if !sha.is_empty() => sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1 FROM images
+                WHERE id != $1
+                  AND sha256 IS NOT NULL
+                  AND LOWER(sha256) = LOWER($2)
+            )",
+        )
+        .bind(id)
+        .bind(sha)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(internal)?,
+        _ => false,
+    };
+
     pre_delete_check(&img, path_still_referenced)?;
 
     sqlx::query("DELETE FROM images WHERE id = $1")
@@ -512,6 +532,7 @@ pub async fn delete_image_checked(
         image: img,
         path_still_referenced,
         r2_still_referenced,
+        sha256_still_referenced,
         r2_key,
     })
 }

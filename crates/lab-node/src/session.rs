@@ -361,6 +361,49 @@ impl NodeSession {
         })
     }
 
+    /// Remove `sha256` (case-insensitive) from this session's in-memory `capacity.cached_images`
+    /// immediately after a confirmed eviction so `GET /api/nodes` and the scheduler don't wait
+    /// for the next worker heartbeat.
+    pub fn remove_cached_image(&self, sha256: &str) {
+        let mut st = write_unpoison(&self.state);
+        if let Some(cap) = st.capacity.as_mut() {
+            cap.cached_images
+                .retain(|c| !c.eq_ignore_ascii_case(sha256));
+        }
+    }
+
+    /// Best-effort targeted eviction of `sha256` from this worker's local artifact cache.
+    ///
+    /// Returns `Ok(true)` when the worker confirms no cache entry remains for `sha256`
+    /// (evicted or already absent) and immediately removes `sha256` from this session's
+    /// in-memory `capacity.cached_images`. Returns `Ok(false)` if the worker skipped eviction
+    /// because the file is locked or still referenced by a VM backing chain.
+    pub async fn evict_image(&self, sha256: &str, timeout: Duration) -> LabResult<bool> {
+        match self
+            .call(
+                NodeRpcOp::EvictImage {
+                    sha256: sha256.to_owned(),
+                },
+                timeout,
+            )
+            .await?
+        {
+            NodeRpcResult::Bool(absent) => {
+                if absent {
+                    self.remove_cached_image(sha256);
+                }
+                Ok(absent)
+            }
+            other => Err(LabError::backend(
+                format!(
+                    "Node '{}' returned an unexpected reply to evict_image: {:?}",
+                    self.config.node_id, other
+                ),
+                None,
+            )),
+        }
+    }
+
     /// Latest runtime capabilities reported by the node.
     pub fn capabilities(&self) -> NodeCapabilities {
         read_unpoison(&self.state).capabilities.clone()
@@ -1672,5 +1715,69 @@ mod tests {
         };
         let close_msg: NodeMessage = serde_json::from_str(&close_txt).unwrap();
         assert!(matches!(close_msg, NodeMessage::StreamClose { .. }));
+    }
+
+    #[tokio::test]
+    async fn evict_image_updates_cached_images_only_when_confirmed_absent() {
+        let (ns, active, mut control_rx, _data_rx) = make_active_session(16, 16, 64);
+        let sha_keep = "a".repeat(64);
+        let sha_evict = "b".repeat(64);
+        {
+            let mut st = write_unpoison(&ns.state);
+            st.capacity = Some(NodeCapacity {
+                hostname: "node-1".into(),
+                memory_total_mib: 16384,
+                memory_available_mib: 8192,
+                memory_reserved_mib: 2048,
+                disk_total_gib: 500,
+                disk_free_gib: 200,
+                cpu_threads: 8,
+                max_vms: 4,
+                running_vms: 0,
+                cached_images: vec![sha_keep.clone(), sha_evict.clone()],
+            });
+        }
+
+        // Case 1: worker skips eviction (`Bool(false)`) -> cached_images stays intact.
+        let ns_ref = &ns;
+        let active_ref = &active;
+        let (res_skip, ()) = tokio::join!(
+            ns_ref.evict_image(&sha_evict, Duration::from_secs(5)),
+            async {
+                let WsFrame::Text(txt) = control_rx.recv().await.unwrap() else {
+                    panic!("expected RpcRequest");
+                };
+                let NodeMessage::RpcRequest { id, op, .. } = serde_json::from_str(&txt).unwrap()
+                else {
+                    panic!("expected RpcRequest");
+                };
+                assert!(matches!(op, NodeRpcOp::EvictImage { ref sha256 } if sha256 == &sha_evict));
+                let slot = lock_unpoison(&active_ref.pending_rpcs).remove(&id).unwrap();
+                let _ = slot.reply_tx.send(Ok(NodeRpcResult::Bool(false)));
+            }
+        );
+        assert!(!res_skip.unwrap());
+        assert_eq!(
+            ns.capacity().unwrap().cached_images,
+            vec![sha_keep.clone(), sha_evict.clone()]
+        );
+
+        // Case 2: worker confirms eviction (`Bool(true)`) -> sha_evict immediately removed.
+        let sha_evict_upper = sha_evict.to_uppercase();
+        let (res_evict, ()) = tokio::join!(
+            ns_ref.evict_image(&sha_evict_upper, Duration::from_secs(5)),
+            async {
+                let WsFrame::Text(txt) = control_rx.recv().await.unwrap() else {
+                    panic!("expected RpcRequest");
+                };
+                let NodeMessage::RpcRequest { id, .. } = serde_json::from_str(&txt).unwrap() else {
+                    panic!("expected RpcRequest");
+                };
+                let slot = lock_unpoison(&active_ref.pending_rpcs).remove(&id).unwrap();
+                let _ = slot.reply_tx.send(Ok(NodeRpcResult::Bool(true)));
+            }
+        );
+        assert!(res_evict.unwrap());
+        assert_eq!(ns.capacity().unwrap().cached_images, vec![sha_keep]);
     }
 }

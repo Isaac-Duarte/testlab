@@ -417,6 +417,79 @@ async fn safe_lru_eviction_skips_referenced_backing_files_and_busy_locks() {
 }
 
 #[tokio::test]
+async fn targeted_evict_sha256_evicts_unreferenced_skips_in_use_or_busy_and_handles_absent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = NodeArtifactCache::new(ArtifactCacheConfig::new(tmp.path()));
+    std::fs::create_dir_all(cache.cache_dir()).unwrap();
+
+    let sha_evict = "a".repeat(64);
+    let sha_ref = "b".repeat(64);
+    let sha_busy = "c".repeat(64);
+    let sha_missing = "d".repeat(64);
+
+    let p_evict = cache.artifact_path(&sha_evict, "qcow2").unwrap();
+    let p_ref = cache.artifact_path(&sha_ref, "qcow2").unwrap();
+    let p_busy = cache.artifact_path(&sha_busy, "qcow2").unwrap();
+    for p in [&p_evict, &p_ref, &p_busy] {
+        std::fs::write(p, [7u8; 2048]).unwrap();
+    }
+
+    // 1. Unreferenced cached image -> evicted cleanly and absent_after() == true.
+    let res = cache
+        .evict_sha256(&sha_evict.to_uppercase(), || {
+            Ok((HashSet::new(), HashSet::new()))
+        })
+        .await
+        .unwrap();
+    assert!(res.absent_after());
+    assert_eq!(res.evicted_files, vec![p_evict.clone()]);
+    assert_eq!(res.freed_bytes, 2048);
+    assert!(!p_evict.exists());
+
+    // 2. Referenced backing file -> refused/skipped, file preserved, absent_after() == false.
+    let ref_path = p_ref.clone();
+    let res_ref = cache
+        .evict_sha256(&sha_ref, move || {
+            let mut paths = HashSet::new();
+            paths.insert(ref_path.clone());
+            Ok((paths, HashSet::new()))
+        })
+        .await
+        .unwrap();
+    assert!(!res_ref.absent_after());
+    assert!(res_ref.skipped_referenced);
+    assert!(res_ref.evicted_files.is_empty());
+    assert!(p_ref.exists());
+
+    // 3. Busy single-flight lock -> skipped without blocking, file preserved.
+    let _busy_guard = cache.lock_sha256(&sha_busy).await.unwrap();
+    let res_busy = cache
+        .evict_sha256(&sha_busy, || Ok((HashSet::new(), HashSet::new())))
+        .await
+        .unwrap();
+    assert!(!res_busy.absent_after());
+    assert!(res_busy.skipped_busy);
+    assert!(p_busy.exists());
+
+    // 4. Absent sha256 -> clean no-op with absent_after() == true.
+    let res_missing = cache
+        .evict_sha256(&sha_missing, || Ok((HashSet::new(), HashSet::new())))
+        .await
+        .unwrap();
+    assert!(res_missing.absent_after());
+    assert!(res_missing.evicted_files.is_empty());
+    assert_eq!(res_missing.freed_bytes, 0);
+
+    // 5. Invalid sha256 (path traversal) -> rejected.
+    assert!(
+        cache
+            .evict_sha256("../escape", || Ok((HashSet::new(), HashSet::new())))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn pack_artifact_cache_pull_and_lru_eviction() {
     let p1 = b"pack-installer-v1".to_vec();
     let sha1 = hex::encode(Sha256::digest(&p1));

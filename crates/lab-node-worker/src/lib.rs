@@ -31,9 +31,9 @@ pub use archive::{
 pub use artifacts::{ArtifactNodeHooks, BackingScanner, sweep_orphaned_staging};
 pub use cache::{
     ArtifactCacheConfig, ArtifactClientConfig, ArtifactHttpClients, EvictionReport,
-    LocalCloneMethod, NodeArtifactCache, SingleFlightLocks, TransferObserver, build_control_client,
-    clone_local_artifact, copy_sparse, is_loopback_host, normalize_sha256, sha256_file,
-    sha256_file_blocking, validate_origin_url,
+    LocalCloneMethod, NodeArtifactCache, SingleEvictionResult, SingleFlightLocks, TransferObserver,
+    build_control_client, clone_local_artifact, copy_sparse, is_loopback_host, normalize_sha256,
+    sha256_file, sha256_file_blocking, validate_origin_url,
 };
 pub use client::{
     ConsoleDialer, DefaultNodeHooks, NodeClient, NodeClientConfig, NodeHooks, NodeMetricsProbe,

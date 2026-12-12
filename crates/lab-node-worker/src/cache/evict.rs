@@ -21,6 +21,26 @@ pub struct EvictionReport {
     pub remaining_bytes: u64,
 }
 
+/// Summary returned by [`NodeArtifactCache::evict_sha256`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SingleEvictionResult {
+    pub evicted_files: Vec<PathBuf>,
+    pub freed_bytes: u64,
+    /// `true` if another task held the single-flight lock for this digest.
+    pub skipped_busy: bool,
+    /// `true` if an active VM disk backing chain still references this digest.
+    pub skipped_referenced: bool,
+}
+
+impl SingleEvictionResult {
+    /// `true` when no cache file for the requested `sha256` remains on disk (either removed
+    /// now or already absent).
+    #[must_use]
+    pub const fn absent_after(&self) -> bool {
+        !self.skipped_busy && !self.skipped_referenced
+    }
+}
+
 impl NodeArtifactCache {
     /// Race-free LRU eviction over `<data_dir>/cache/sha256/` (§6.2).
     ///
@@ -109,6 +129,79 @@ impl NodeArtifactCache {
 
         report.remaining_bytes = total;
         Ok(report)
+    }
+
+    /// Race-free targeted eviction of a single content-addressed image `sha256` from
+    /// `<data_dir>/cache/sha256/`.
+    ///
+    /// Acquires the per-`sha256` single-flight lock (non-blocking), verifies under that lock
+    /// that no active VM backing chain references the file (via `scan_active_backing`), and
+    /// unlinks matching cache files. Returns `absent_after() == true` when the file was
+    /// removed or already absent, and `absent_after() == false` when skipped because locked
+    /// or still referenced.
+    pub async fn evict_sha256<F>(
+        &self,
+        sha256: &str,
+        scan_active_backing: F,
+    ) -> LabResult<SingleEvictionResult>
+    where
+        F: Fn() -> LabResult<(HashSet<PathBuf>, HashSet<String>)> + Send + Sync + 'static,
+    {
+        let hex = normalize_sha256(sha256)?;
+        let Some(_guard) = self.locks.try_lock(&hex) else {
+            return Ok(SingleEvictionResult {
+                skipped_busy: true,
+                ..SingleEvictionResult::default()
+            });
+        };
+
+        let cache_dir = self.cache_dir.clone();
+        let hex_filter = hex.clone();
+        let matching: Vec<CacheEntry> = tokio::task::spawn_blocking(move || {
+            Ok::<_, LabError>(
+                list_cache_entries(&cache_dir)?
+                    .into_iter()
+                    .filter(|e| e.sha256 == hex_filter)
+                    .collect(),
+            )
+        })
+        .await
+        .map_err(|e| LabError::backend(format!("cache listing task panicked: {e}"), None))??;
+
+        if matching.is_empty() {
+            return Ok(SingleEvictionResult::default());
+        }
+
+        let (active_paths, active_shas) = tokio::task::spawn_blocking(scan_active_backing)
+            .await
+            .map_err(|e| {
+            LabError::backend(format!("backing-file scan task panicked: {e}"), None)
+        })??;
+
+        let mut result = SingleEvictionResult::default();
+        for entry in matching {
+            if is_referenced(&entry, &active_paths, &active_shas) {
+                result.skipped_referenced = true;
+                continue;
+            }
+            match tokio::fs::remove_file(&entry.path).await {
+                Ok(()) => {
+                    result.freed_bytes = result.freed_bytes.saturating_add(entry.size_bytes);
+                    result.evicted_files.push(entry.path);
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(LabError::backend(
+                        format!(
+                            "failed to evict cached artifact {}: {e}",
+                            entry.path.display()
+                        ),
+                        None,
+                    ));
+                }
+            }
+        }
+        Ok(result)
     }
 
     /// Evict oldest entries from `<data_dir>/cache/packs/sha256/` until total size `<= max_bytes`.

@@ -330,6 +330,21 @@ struct Progress {
     snapshot: bool,
 }
 
+/// Format a job elapsed duration cleanly (`45s`, `1m`, `2m 5s`) instead of rounding up to
+/// whole minutes with `div_ceil(60)`.
+fn format_duration(d: Duration) -> String {
+    let total_secs = d.as_secs();
+    let mins = total_secs / 60;
+    let secs = total_secs % 60;
+    if mins == 0 {
+        format!("{secs}s")
+    } else if secs == 0 {
+        format!("{mins}m")
+    } else {
+        format!("{mins}m {secs}s")
+    }
+}
+
 async fn run(st: AppState, ctx: JobCtx, p: Plan) -> LabResult<()> {
     let node = match node_for_machine(&st, &p.m).await {
         Ok(node) => node,
@@ -365,9 +380,9 @@ async fn run(st: AppState, ctx: JobCtx, p: Plan) -> LabResult<()> {
     match result {
         Ok(()) => {
             ctx.log(format!(
-                "Base image \"{}\" ready after {} min",
+                "Base image \"{}\" ready after {}",
                 p.name,
-                started.elapsed().as_secs().div_ceil(60)
+                format_duration(started.elapsed()),
             ))
             .await?;
             db::audit(
@@ -824,8 +839,8 @@ async fn generalize_windows(
         tokio::time::sleep(p.timeouts.poll).await;
     }
     ctx.log(format!(
-        "sysprep shut Windows down after {} min",
-        started.elapsed().as_secs().div_ceil(60)
+        "sysprep shut Windows down after {}",
+        format_duration(started.elapsed()),
     ))
     .await
 }
@@ -1593,5 +1608,14 @@ mod tests {
                 .is_none(),
             "cancelled custom image should be cleaned up after revert"
         );
+    }
+
+    #[test]
+    fn format_duration_renders_seconds_and_minutes() {
+        assert_eq!(format_duration(Duration::from_secs(0)), "0s");
+        assert_eq!(format_duration(Duration::from_secs(45)), "45s");
+        assert_eq!(format_duration(Duration::from_secs(60)), "1m");
+        assert_eq!(format_duration(Duration::from_millis(125_180)), "2m 5s");
+        assert_eq!(format_duration(Duration::from_secs(3661)), "61m 1s");
     }
 }

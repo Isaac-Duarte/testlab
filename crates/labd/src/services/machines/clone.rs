@@ -405,6 +405,46 @@ async fn submit_clone(
 /// Upper bound on waiting for a cloned guest's agent after boot (Linux: 3 min, Windows/macOS: 5 min).
 const CLONE_WAIT_CAP_LINUX_SECS: u64 = 180;
 const CLONE_WAIT_CAP_OTHER_SECS: u64 = 300;
+/// Bounded wait for DHCP IP acquisition right after a cloned guest's agent comes up.
+const CLONE_IP_WAIT_SECS: u64 = 5;
+const CLONE_IP_POLL_MS: u64 = 250;
+
+/// Refresh machine state and, when the cloned VM is `Running` without an IP yet (e.g. QGA came
+/// up slightly ahead of `systemd-networkd` DHCP), briefly poll `provider.ip_address` up to
+/// `max_wait` so the completed clone payload already carries the machine's IP address.
+async fn refresh_clone_state_with_ip(
+    st: &AppState,
+    ctx: &JobCtx,
+    provider: &Arc<dyn Provider>,
+    child: &Machine,
+    max_wait: Duration,
+    poll: Duration,
+) {
+    let Ok(mut updated) = refresh_state(st, provider, child, MachineState::Running).await else {
+        return;
+    };
+    if updated.state != MachineState::Running || updated.ip_address.is_some() || max_wait.is_zero()
+    {
+        return;
+    }
+    let deadline = tokio::time::Instant::now() + max_wait;
+    while tokio::time::Instant::now() < deadline {
+        let sleep_for = poll.min(deadline.saturating_duration_since(tokio::time::Instant::now()));
+        if sleep_for.is_zero() {
+            break;
+        }
+        tokio::select! {
+            () = tokio::time::sleep(sleep_for) => {}
+            () = ctx.cancellation().cancelled() => break,
+        }
+        if let Ok(m) = refresh_state(st, provider, child, MachineState::Running).await {
+            updated = m;
+            if updated.state != MachineState::Running || updated.ip_address.is_some() {
+                break;
+            }
+        }
+    }
+}
 
 #[expect(
     clippy::too_many_arguments,
@@ -539,7 +579,6 @@ async fn run_clone(
     let limit = Duration::from_secs(st.config.ready_timeout_secs.min(wait_cap));
     if !limit.is_zero() && crate::guest::expects_agent(&st, &child).await {
         let took = crate::guest::wait_up(&ctx, &provider, &child, limit, None, 0.85).await?;
-        let _ = refresh_state(&st, &provider, &child, MachineState::Running).await;
         ctx.log(format!(
             "{} answered after {} s",
             crate::guest::os_word(child.os),
@@ -567,6 +606,15 @@ async fn run_clone(
                 );
             }
         }
+        refresh_clone_state_with_ip(
+            &st,
+            &ctx,
+            &provider,
+            &child,
+            Duration::from_secs(CLONE_IP_WAIT_SECS).min(limit),
+            Duration::from_millis(CLONE_IP_POLL_MS),
+        )
+        .await;
     }
     let done_msg = if cold_boot_from_hibernated {
         format!(
@@ -614,6 +662,8 @@ mod tests {
         snap_entered: Option<Arc<Notify>>,
         snap_release: Option<Arc<Notify>>,
         recorded_specs: std::sync::Mutex<Vec<CloneSpec>>,
+        /// When non-zero, decrements on each `ip_address()` call and returns `Ok(None)` until 0.
+        none_ip_remaining: std::sync::atomic::AtomicUsize,
     }
 
     impl WarmBarrierProvider {
@@ -627,6 +677,7 @@ mod tests {
                 snap_entered,
                 snap_release,
                 recorded_specs: std::sync::Mutex::new(Vec::new()),
+                none_ip_remaining: std::sync::atomic::AtomicUsize::new(0),
             }
         }
     }
@@ -661,7 +712,21 @@ mod tests {
             self.inner.consoles(r).await
         }
         async fn ip_address(&self, r: &str) -> LabResult<Option<String>> {
+            if self
+                .none_ip_remaining
+                .try_update(
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                    |n| n.checked_sub(1),
+                )
+                .is_ok()
+            {
+                return Ok(None);
+            }
             self.inner.ip_address(r).await
+        }
+        fn as_guest(&self) -> Option<&dyn lab_core::GuestProvider> {
+            self.inner.as_guest()
         }
         fn as_snapshots(&self) -> Option<&dyn lab_core::SnapshotProvider> {
             Some(self)
@@ -1044,5 +1109,59 @@ mod tests {
         );
         gate.notify_one();
         wait_job_succeeded(&st, blocker.id).await;
+    }
+
+    #[tokio::test]
+    async fn clone_start_polls_briefly_so_delayed_dhcp_ip_is_present_on_completion() {
+        let (st, user, src, provider, _guard) = setup_clone_env(None, None).await;
+        // Seed a `machine_guest` row on the source so the cloned child expects QGA and runs the
+        // `wait_up` -> `hostnamectl` -> `refresh_clone_state_with_ip` path.
+        crate::images::store::insert_guest(
+            &st.db,
+            &st.secrets,
+            &crate::images::store::GuestRecord {
+                machine_id: src.id,
+                image_id: None,
+                hostname: "hib-src".into(),
+                username: "ubuntu".into(),
+                password: "secret".into(),
+                seed_path: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        // Simulate DHCP finishing slightly after QGA comes up: the first 2 `ip_address()` calls
+        // (immediately after `start()` and first poll after `wait_up()`) return `None`, and the
+        // 3rd call returns the VM's assigned IP.
+        provider
+            .none_ip_remaining
+            .store(2, std::sync::atomic::Ordering::SeqCst);
+
+        let resp = clone_machine(
+            &st,
+            &user,
+            src.id,
+            &CloneMachineRequest {
+                name: "fast-dhcp-clone".into(),
+                start: Some(true),
+                warm_checkpoint: true,
+                from_snapshot: Some("clean".into()),
+                ..CloneMachineRequest::default()
+            },
+        )
+        .await
+        .expect("clone should succeed");
+        wait_job_succeeded(&st, resp.job.id).await;
+
+        let finished = db::get_machine(&st.db, resp.machine.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(finished.state, MachineState::Running);
+        assert!(
+            finished.ip_address.is_some(),
+            "completed clone machine must carry its DHCP ip_address immediately after job completion"
+        );
     }
 }

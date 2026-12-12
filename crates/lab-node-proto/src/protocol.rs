@@ -524,6 +524,9 @@ pub enum NodeRpcOp {
     EnsureImage {
         image: ImageRef,
     },
+    EvictImage {
+        sha256: String,
+    },
     FlattenAndUpload {
         backend_ref: String,
         upload: UploadGrant,
@@ -584,6 +587,7 @@ impl NodeRpcOp {
             Self::Nic { .. } => "nic",
             Self::ApplyNetwork { .. } => "apply_network",
             Self::EnsureImage { .. } => "ensure_image",
+            Self::EvictImage { .. } => "evict_image",
             Self::FlattenAndUpload { .. } => "flatten_and_upload",
             Self::ExportAndUpload { .. } => "export_and_upload",
             Self::ImportFromArtifact { .. } => "import_from_artifact",
@@ -631,7 +635,9 @@ impl NodeRpcOp {
             Self::ImportFromArtifact { export, .. } | Self::DiscardExport { export } => {
                 Some(&export.backend_ref)
             }
-            Self::List | Self::DomainStats | Self::EnsureImage { .. } => None,
+            Self::List | Self::DomainStats | Self::EnsureImage { .. } | Self::EvictImage { .. } => {
+                None
+            }
         }
     }
 }
@@ -1048,6 +1054,13 @@ mod tests {
                         size_bytes: 1024,
                         format: "qcow2".into(),
                     },
+                },
+            },
+            NodeMessage::RpcRequest {
+                id: 9,
+                timeout_ms: 10_000,
+                op: NodeRpcOp::EvictImage {
+                    sha256: "deadbeef".into(),
                 },
             },
         ] {

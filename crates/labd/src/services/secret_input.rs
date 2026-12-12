@@ -972,13 +972,22 @@ script = "true"
         };
 
         // 3a. Unrestricted token (allowed_secret_refs = None) can inject opted-in pack & runbook
-        // secrets, and is still rejected on allow_type_secret = false.
+        // secrets, is rejected on allow_type_secret = false, and gets an actionable packs/runbooks
+        // hint (never browser "Refresh the page.") on a missing secret_ref.
         let (s, b) = bearer_type_secret(&secret_unrestricted, "pack:app-auth/login_pass").await;
         assert_eq!(s, StatusCode::OK, "{b}");
         let (s, b) = bearer_type_secret(&secret_unrestricted, "runbook:sso-rb/totp_pin").await;
         assert_eq!(s, StatusCode::OK, "{b}");
         let (s, b) = bearer_type_secret(&secret_unrestricted, "pack:app-auth/internal_key").await;
         assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+        let (s, b) = bearer_type_secret(&secret_unrestricted, "pack:does-not-exist/secret").await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{b}");
+        let missing_hint = b["hint"].as_str().expect("missing secret_ref has hint");
+        assert!(
+            missing_hint.contains("software packs and runbooks"),
+            "{missing_hint}"
+        );
+        assert!(!missing_hint.contains("Refresh the page"), "{missing_hint}");
 
         // 3b. Narrowed token allows listed + opted-in ref, rejects unlisted runbook ref with 403,
         // rejects nonexistent unlisted ref with 403 BEFORE lookup (never 404!), and STILL rejects

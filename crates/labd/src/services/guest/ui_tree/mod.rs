@@ -672,6 +672,7 @@ mod tests {
         assert!(lin.contains("WINDOW_COORDS"));
         assert!(lin.contains("_GTK_FRAME_EXTENTS"));
         assert!(lin.contains("xwininfo"));
+        assert!(lin.contains("resolve_proc_name"));
         assert!(lin.contains("hyprctl"));
         assert!(lin.contains("MAX_RAW_DEPTH = 32"));
         assert!(lin.contains("emitted_depth"));
@@ -1027,5 +1028,184 @@ Registry = _Registry
             (130, 120, 80, 28)
         );
         assert!(new_tab.enabled);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linux_ui_tree_and_focus_window_resolve_long_process_names_beyond_15_char_comm() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        use std::process::Command;
+
+        if Command::new("python3").arg("--version").output().is_err() {
+            return;
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let bin_dir = tmp.path().join("bin");
+        let py_dir = tmp.path().join("py");
+        let proc_dir = tmp.path().join("proc");
+        let activated_log = tmp.path().join("activated.log");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&py_dir).unwrap();
+
+        // Stub pyatspi so the unit test never talks to the host D-Bus / AT-SPI bus.
+        std::fs::write(
+            py_dir.join("pyatspi.py"),
+            "class _Registry:\n    @staticmethod\n    def getDesktop(_idx):\n        return []\nRegistry = _Registry\n",
+        )
+        .unwrap();
+
+        // PID 4242: >15-char name `gnome-text-editor` truncated in `/proc/<pid>/comm` to `gnome-text-edit`.
+        let p4242 = proc_dir.join("4242");
+        std::fs::create_dir_all(&p4242).unwrap();
+        std::fs::write(p4242.join("comm"), "gnome-text-edit\n").unwrap();
+        std::fs::write(
+            p4242.join("cmdline"),
+            b"/usr/bin/gnome-text-editor\0--new-window\0",
+        )
+        .unwrap();
+
+        // PID 4343: empty `cmdline`, falls back to `/proc/<pid>/exe` symlink basename (stripping ` (deleted)`).
+        let p4343 = proc_dir.join("4343");
+        std::fs::create_dir_all(&p4343).unwrap();
+        std::fs::write(p4343.join("comm"), "very-long-helpe\n").unwrap();
+        std::fs::write(p4343.join("cmdline"), b"").unwrap();
+        symlink(
+            "/usr/libexec/very-long-helper-daemon (deleted)",
+            p4343.join("exe"),
+        )
+        .unwrap();
+
+        // PID 4444: only `/proc/<pid>/comm` readable.
+        let p4444 = proc_dir.join("4444");
+        std::fs::create_dir_all(&p4444).unwrap();
+        std::fs::write(p4444.join("comm"), "short-app\n").unwrap();
+
+        let wmctrl = bin_dir.join("wmctrl");
+        std::fs::write(
+            &wmctrl,
+            format!(
+                "#!/bin/sh\n\
+                 if [ \"$1\" = \"-lGp\" ]; then\n\
+                   printf '0x01a00003  0 4242 261  59   822  642  host Text Editor\\n'\n\
+                   printf '0x01b00004  0 4343 100  80   600  400  host Helper Window\\n'\n\
+                   printf '0x01c00005  0 4444 10   20   300  200  host Short Window\\n'\n\
+                 elif [ \"$1\" = \"-lp\" ]; then\n\
+                   printf '0x01a00003  0 4242 host Text Editor\\n'\n\
+                   printf '0x01b00004  0 4343 host Helper Window\\n'\n\
+                   printf '0x01c00005  0 4444 host Short Window\\n'\n\
+                 elif [ \"$1\" = \"-i\" ] && [ \"$2\" = \"-a\" ]; then\n\
+                   printf '%s\\n' \"$3\" >> '{}'\n\
+                 fi\n",
+                activated_log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&wmctrl, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let orig_path = std::env::var("PATH").unwrap_or_default();
+        let new_path = format!("{}:{orig_path}", bin_dir.display());
+
+        // 1. `guest_ui_tree` reports full untruncated names from cmdline -> exe -> comm.
+        let tree_script = linux::build_ui_tree_script(None, 3, 150);
+        let out = Command::new("sh")
+            .arg("-c")
+            .arg(&tree_script)
+            .env("DISPLAY", ":0")
+            .env("PATH", &new_path)
+            .env("PYTHONPATH", &py_dir)
+            .env("TESTLAB_PROC_ROOT", &proc_dir)
+            .output()
+            .expect("run ui tree script");
+        assert!(out.status.success(), "{out:?}");
+        let tree = parse_ui_tree_output(
+            &String::from_utf8_lossy(&out.stdout),
+            &String::from_utf8_lossy(&out.stderr),
+            0,
+        )
+        .expect("parse ui tree");
+        let procs: Vec<Option<&str>> = tree
+            .windows
+            .iter()
+            .map(|w| w.process_name.as_deref())
+            .collect();
+        assert_eq!(
+            procs,
+            vec![
+                Some("gnome-text-editor"),
+                Some("very-long-helper-daemon"),
+                Some("short-app"),
+            ]
+        );
+
+        // 2. `guest_focus_window` matches BOTH full `gnome-text-editor` AND 15-char `comm` `gnome-text-edit`,
+        //    plus `exe` fallback `very-long-helper-daemon`, while rejecting non-matching names.
+        for (title_flt, proc_flt, expect_focused, expect_proc) in [
+            (
+                Some("Text Editor"),
+                Some("gnome-text-editor"),
+                true,
+                Some("gnome-text-editor"),
+            ),
+            (
+                Some("Text Editor"),
+                Some("gnome-text-edit"),
+                true,
+                Some("gnome-text-editor"),
+            ),
+            (
+                None,
+                Some("very-long-helper-daemon"),
+                true,
+                Some("very-long-helper-daemon"),
+            ),
+            (
+                None,
+                Some("very-long-helpe"),
+                true,
+                Some("very-long-helper-daemon"),
+            ),
+            (None, Some("short-app"), true, Some("short-app")),
+            (None, Some("nonexistent-app"), false, None),
+        ] {
+            let focus_script = linux::build_focus_window_script(title_flt, proc_flt);
+            let out = Command::new("sh")
+                .arg("-c")
+                .arg(&focus_script)
+                .env("DISPLAY", ":0")
+                .env("PATH", &new_path)
+                .env("PYTHONPATH", &py_dir)
+                .env("TESTLAB_PROC_ROOT", &proc_dir)
+                .output()
+                .expect("run focus script");
+            assert!(out.status.success(), "{out:?}");
+            let resp = parse_focus_window_output(
+                &String::from_utf8_lossy(&out.stdout),
+                &String::from_utf8_lossy(&out.stderr),
+                0,
+            )
+            .expect("parse focus response");
+            assert_eq!(
+                resp.focused, expect_focused,
+                "title={title_flt:?} proc={proc_flt:?} -> {resp:?}"
+            );
+            assert_eq!(
+                resp.process_name.as_deref(),
+                expect_proc,
+                "title={title_flt:?} proc={proc_flt:?} -> {resp:?}"
+            );
+        }
+
+        let activated = std::fs::read_to_string(&activated_log).unwrap();
+        assert_eq!(
+            activated.lines().collect::<Vec<_>>(),
+            vec![
+                "0x01a00003",
+                "0x01a00003",
+                "0x01b00004",
+                "0x01b00004",
+                "0x01c00005",
+            ]
+        );
     }
 }

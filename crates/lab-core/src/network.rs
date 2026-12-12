@@ -49,12 +49,14 @@ api_type! {
     #[derive(Default)]
     pub struct NetworkCondition {
         pub mode: NetworkMode,
-        /// `slow` only: a preset id from `GET /api/network-conditions` (its values are used
-        /// and `shaping` may be left out). None with `shaping` = custom values.
+        /// `slow` only: a preset id from `GET /api/network-conditions` (mutually exclusive with
+        /// `shaping` on input; normalized responses include both `preset` and its effective
+        /// `shaping`). None with `shaping` = custom values.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         pub preset: Option<String>,
-        /// `slow` only: the values (required without `preset`).
+        /// `slow` only: custom shaping values (required without `preset`; mutually exclusive with
+        /// `preset` on input).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         pub shaping: Option<NetShaping>,
@@ -360,7 +362,16 @@ pub fn normalize(c: &NetworkCondition) -> LabResult<NetworkCondition> {
         }
         NetworkMode::Slow => {
             let (preset, shaping) = match (&c.preset, &c.shaping) {
-                (Some(id), _) => {
+                (Some(_), Some(_)) => {
+                    return Err(LabError::invalid(
+                        "Specify either 'preset' or custom shaping parameters, not both.",
+                        Some(
+                            "Omit 'preset' to use custom shaping values, or omit 'shaping' to use the preset.",
+                        ),
+                    )
+                    .on_field("preset"));
+                }
+                (Some(id), None) => {
                     let p = preset(id).ok_or_else(|| {
                         LabError::invalid(
                             format!("There's no network preset \"{id}\""),
@@ -470,6 +481,17 @@ mod tests {
             ..NetworkCondition::of(NetworkMode::Slow)
         });
         assert_eq!(e.field(), Some("preset"));
+        let e = err(NetworkCondition {
+            preset: Some("slow_wan".into()),
+            shaping: Some(shaping(100, 0, 0.0, None)),
+            ..NetworkCondition::of(NetworkMode::Slow)
+        });
+        assert_eq!(e.field(), Some("preset"));
+        assert!(
+            e.to_string()
+                .contains("Specify either 'preset' or custom shaping parameters, not both."),
+            "{e}"
+        );
         err(NetworkCondition::of(NetworkMode::Slow));
         assert_eq!(
             err(slow(shaping(5001, 0, 0.0, None))).field(),

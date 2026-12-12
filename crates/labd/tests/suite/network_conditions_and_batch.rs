@@ -641,3 +641,77 @@ async fn bulk_create_runs_a_few_at_a_time_and_leaves_workers_free() {
     );
     assert_eq!(names_of(&app).await.len(), 7);
 }
+
+#[tokio::test]
+async fn create_batch_and_put_network_reject_preset_with_custom_shaping() {
+    let app = app().await;
+    let ambiguous = json!({
+        "mode": "slow",
+        "preset": "slow_wan",
+        "shaping": { "delay_ms": 100 }
+    });
+
+    // POST /api/machines rejects preset + shaping with 400.
+    let (s, v) = post(
+        &app,
+        "/api/machines",
+        BOB,
+        json!({
+            "name": "bad-net-single",
+            "os": "linux",
+            "os_variant": "ubuntu-24.04-server",
+            "size": "small",
+            "network_condition": ambiguous
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["code"], "invalid");
+    assert!(
+        v["message"]
+            .as_str()
+            .unwrap()
+            .contains("Specify either 'preset' or custom shaping parameters, not both."),
+        "{v}"
+    );
+
+    // POST /api/machines/batch rejects preset + shaping with 400.
+    let (s, v) = post(
+        &app,
+        "/api/machines/batch",
+        BOB,
+        json!({
+            "machine": {
+                "name": "bad-net-batch",
+                "os": "linux",
+                "os_variant": "ubuntu-24.04-server",
+                "size": "small",
+                "network_condition": ambiguous
+            },
+            "count": 2
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["code"], "invalid");
+    assert!(
+        v["message"]
+            .as_str()
+            .unwrap()
+            .contains("Specify either 'preset' or custom shaping parameters, not both."),
+        "{v}"
+    );
+
+    // PUT /api/machines/{id}/network also rejects preset + shaping with 400.
+    let m = create_ready(&app, BOB, "net-target").await;
+    let (s, v) = put_net(&app, &id_of(&m), BOB, ambiguous).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["code"], "invalid");
+    assert!(
+        v["message"]
+            .as_str()
+            .unwrap()
+            .contains("Specify either 'preset' or custom shaping parameters, not both."),
+        "{v}"
+    );
+}

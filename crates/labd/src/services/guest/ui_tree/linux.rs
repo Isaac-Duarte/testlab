@@ -27,6 +27,36 @@ flt = base64.b64decode(os.environ.get("FILTER_B64", "")).decode("utf-8", "replac
 max_depth = int(os.environ.get("MAX_DEPTH", "3"))
 max_elements = int(os.environ.get("MAX_ELEMENTS", "150"))
 MAX_COORD = {MAX_VALID_UI_COORD}
+PROC_ROOT = os.environ.get("TESTLAB_PROC_ROOT") or "/proc"
+
+def resolve_proc_name(pid):
+    if pid is None or pid <= 0:
+        return None
+    base = f"{{PROC_ROOT}}/{{pid}}"
+    try:
+        with open(f"{{base}}/cmdline", "rb") as f:
+            raw = f.read()
+        if raw:
+            arg0 = raw.split(b"\x00", 1)[0].decode("utf-8", "replace").strip()
+            name = os.path.basename(arg0.rstrip("/")).lstrip("-")
+            if name:
+                return name
+    except Exception:
+        pass
+    try:
+        target = os.readlink(f"{{base}}/exe")
+        if target.endswith(" (deleted)"):
+            target = target[:-10]
+        name = os.path.basename(target.rstrip("/"))
+        if name:
+            return name
+    except Exception:
+        pass
+    try:
+        with open(f"{{base}}/comm", "r") as f:
+            return f.read().strip() or None
+    except Exception:
+        return None
 
 def valid_rect(x, y, w, h):
     return (
@@ -101,8 +131,7 @@ if shutil.which("wmctrl") and os.environ.get("DISPLAY"):
         proc = None
         try:
             pid = int(pid_s)
-            with open(f"/proc/{{pid}}/comm", "r") as f:
-                proc = f.read().strip() or None
+            proc = resolve_proc_name(pid)
         except Exception:
             pass
         is_act = (active_wid is not None and wid == active_wid)
@@ -142,8 +171,7 @@ elif shutil.which("xdotool") and os.environ.get("DISPLAY"):
         proc = None
         try:
             pid = int(run(["xdotool", "getwindowpid", wid_s]).strip())
-            with open(f"/proc/{{pid}}/comm", "r") as f:
-                proc = f.read().strip() or None
+            proc = resolve_proc_name(pid)
         except Exception:
             pass
         is_act = (active_wid is not None and wid == active_wid)
@@ -524,6 +552,7 @@ import base64, json, os, shutil, subprocess
 
 title_flt = base64.b64decode(os.environ.get("TITLE_B64", "")).decode("utf-8", "replace").strip().lower()
 proc_flt = base64.b64decode(os.environ.get("PROC_B64", "")).decode("utf-8", "replace").strip().lower()
+PROC_ROOT = os.environ.get("TESTLAB_PROC_ROOT") or "/proc"
 
 def run(cmd):
     try:
@@ -532,11 +561,51 @@ def run(cmd):
     except Exception:
         return 1, ""
 
-def matches(title, proc):
+def resolve_proc_info(pid):
+    if pid is None or pid <= 0:
+        return None, []
+    base = f"{{PROC_ROOT}}/{{pid}}"
+    cands = []
+    try:
+        with open(f"{{base}}/cmdline", "rb") as f:
+            raw = f.read()
+        if raw:
+            arg0 = raw.split(b"\x00", 1)[0].decode("utf-8", "replace").strip()
+            name = os.path.basename(arg0.rstrip("/")).lstrip("-")
+            if name and name not in cands:
+                cands.append(name)
+    except Exception:
+        pass
+    try:
+        target = os.readlink(f"{{base}}/exe")
+        if target.endswith(" (deleted)"):
+            target = target[:-10]
+        name = os.path.basename(target.rstrip("/"))
+        if name and name not in cands:
+            cands.append(name)
+    except Exception:
+        pass
+    try:
+        with open(f"{{base}}/comm", "r") as f:
+            comm = f.read().strip()
+        if comm and comm not in cands:
+            cands.append(comm)
+    except Exception:
+        pass
+    return (cands[0] if cands else None), cands
+
+def matches(title, proc_cands):
     if title_flt and title_flt not in (title or "").lower():
         return False
-    if proc_flt and proc_flt not in (proc or "").lower():
-        return False
+    if proc_flt:
+        if isinstance(proc_cands, str):
+            cands = [proc_cands]
+        elif proc_cands:
+            cands = list(proc_cands)
+        else:
+            cands = []
+        if not any(proc_flt in (p or "").lower() for p in cands):
+            return False
     return True
 
 # 1. X11 wmctrl
@@ -549,12 +618,12 @@ if shutil.which("wmctrl") and os.environ.get("DISPLAY"):
                 continue
             wid, _desk, pid_s, _host, title = parts
             proc = None
+            cands = []
             try:
-                with open(f"/proc/{{int(pid_s)}}/comm", "r") as f:
-                    proc = f.read().strip() or None
+                proc, cands = resolve_proc_info(int(pid_s))
             except Exception:
                 pass
-            if matches(title, proc):
+            if matches(title, cands):
                 rc2, _ = run(["wmctrl", "-i", "-a", wid])
                 if rc2 == 0:
                     print("{FOCUS_JSON_PREFIX}" + json.dumps({{"focused": True, "title": title, "process_name": proc}}))
@@ -572,12 +641,12 @@ if shutil.which("xdotool") and os.environ.get("DISPLAY"):
             title = title.strip()
             _, pid_s = run(["xdotool", "getwindowpid", wid])
             proc = None
+            cands = []
             try:
-                with open(f"/proc/{{int(pid_s.strip())}}/comm", "r") as f:
-                    proc = f.read().strip() or None
+                proc, cands = resolve_proc_info(int(pid_s.strip()))
             except Exception:
                 pass
-            if matches(title, proc):
+            if matches(title, cands):
                 rc2, _ = run(["xdotool", "windowactivate", "--sync", wid])
                 if rc2 == 0:
                     print("{FOCUS_JSON_PREFIX}" + json.dumps({{"focused": True, "title": title, "process_name": proc}}))
@@ -592,8 +661,15 @@ if os.environ.get("WAYLAND_DISPLAY"):
                 for c in json.loads(raw or "[]"):
                     title = (c.get("title") or "").strip()
                     proc = c.get("initialClass") or c.get("class") or None
+                    cands = [p for p in (proc, c.get("class")) if p]
+                    pid_proc, pid_cands = resolve_proc_info(c.get("pid"))
+                    for p in pid_cands:
+                        if p not in cands:
+                            cands.append(p)
+                    if not proc:
+                        proc = pid_proc
                     addr = c.get("address")
-                    if addr and matches(title, proc):
+                    if addr and matches(title, cands):
                         rc2, _ = run(["hyprctl", "dispatch", "focuswindow", f"address:{{addr}}"])
                         if rc2 == 0:
                             print("{FOCUS_JSON_PREFIX}" + json.dumps({{"focused": True, "title": title, "process_name": proc}}))
@@ -611,7 +687,14 @@ if os.environ.get("WAYLAND_DISPLAY"):
                     if n.get("type") in ("con", "floating_con") and n.get("name") and n.get("id"):
                         t = n["name"].strip()
                         p = n.get("app_id") or None
-                        if matches(t, p):
+                        cands = [p] if p else []
+                        pid_proc, pid_cands = resolve_proc_info(n.get("pid"))
+                        for cand in pid_cands:
+                            if cand not in cands:
+                                cands.append(cand)
+                        if not p:
+                            p = pid_proc
+                        if matches(t, cands):
                             found[0] = (n["id"], t, p)
                             return
                     for ch in (n.get("nodes") or []) + (n.get("floating_nodes") or []):
@@ -634,11 +717,22 @@ try:
         if app is None:
             continue
         app_name = (app.name or "").strip() or None
+        cands = [app_name] if app_name else []
+        try:
+            pid = int(app.get_process_id())
+        except Exception:
+            pid = None
+        pid_proc, pid_cands = resolve_proc_info(pid)
+        for cand in pid_cands:
+            if cand not in cands:
+                cands.append(cand)
+        if not app_name:
+            app_name = pid_proc
         for win in app:
             if win is None:
                 continue
             wname = (win.name or "").strip()
-            if matches(wname, app_name):
+            if matches(wname, cands):
                 try:
                     win.queryComponent().grabFocus()
                     print("{FOCUS_JSON_PREFIX}" + json.dumps({{"focused": True, "title": wname, "process_name": app_name}}))

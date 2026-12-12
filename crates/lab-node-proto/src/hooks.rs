@@ -251,6 +251,14 @@ pub trait NodeHooks: Send + Sync {
         Err(RpcError::unsupported("Image cache pre-warming", None))
     }
 
+    /// Best-effort eviction of a single content-addressed image `sha256` from the worker's
+    /// local artifact cache. Returns `Ok(true)` when no cache file for `sha256` remains on disk
+    /// (evicted now or already absent), or `Ok(false)` when skipped because the entry is locked
+    /// or still referenced by a VM backing chain.
+    async fn evict_image(&self, _sha256: &str, _ctx: &RpcContext) -> Result<bool, RpcError> {
+        Err(RpcError::unsupported("Targeted image cache eviction", None))
+    }
+
     async fn flatten_and_upload(
         &self,
         _backend_ref: &str,

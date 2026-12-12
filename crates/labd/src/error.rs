@@ -65,6 +65,13 @@ pub fn api_error(e: &LabError) -> ApiError {
             ),
             field: None,
         },
+        LabError::NotFound { what } if what.starts_with("Secret reference ") => ApiError {
+            hint: Some(
+                "Check available software packs and runbooks, and verify the secret_ref ('pack:<pack_slug>/<param_key>' or 'runbook:<runbook_slug>/<param_key>') has a configured secret value."
+                    .into(),
+            ),
+            ..ApiError::from(e)
+        },
         LabError::NotFound { .. } => ApiError {
             hint: Some("It may have been deleted. Refresh the page.".into()),
             ..ApiError::from(e)
@@ -311,5 +318,23 @@ where
         parse_body_no_echo(&bytes)
             .map(Self)
             .map_err(|e| AppError::from(e).into_response())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use lab_core::LabError;
+
+    use super::api_error;
+
+    #[test]
+    fn missing_secret_ref_hint_references_packs_and_runbooks_not_browser_refresh() {
+        let err = api_error(&LabError::not_found(
+            "Secret reference 'pack:missing-pack/api_key'",
+        ));
+        assert_eq!(err.code, "not_found");
+        let hint = err.hint.as_deref().expect("missing secret_ref has hint");
+        assert!(hint.contains("software packs and runbooks"), "{hint}");
+        assert!(!hint.contains("Refresh the page"), "{hint}");
     }
 }

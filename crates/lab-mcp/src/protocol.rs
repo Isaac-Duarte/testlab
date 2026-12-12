@@ -346,7 +346,8 @@ impl CallToolResult {
             let effective_code = effective_error_code(&error.code, &error.message);
             if let Some(recovery) = cua_recovery_guidance(*status, effective_code) {
                 let mut msg = error.message.clone();
-                if let Some(ref hint) = error.hint {
+                let sanitized_hint = error.hint.as_deref().and_then(mcp_hint);
+                if let Some(hint) = sanitized_hint {
                     msg.push_str("\nHint: ");
                     msg.push_str(hint);
                 }
@@ -359,12 +360,7 @@ impl CallToolResult {
                 structured.insert("recoverable".into(), Value::Bool(true));
                 structured.insert(
                     "hint".into(),
-                    Value::String(
-                        error
-                            .hint
-                            .clone()
-                            .unwrap_or_else(|| recovery.instruction.to_owned()),
-                    ),
+                    Value::String(sanitized_hint.unwrap_or(recovery.instruction).to_owned()),
                 );
                 structured.insert(
                     "recovery".into(),
@@ -381,16 +377,17 @@ impl CallToolResult {
             }
 
             let mut msg = error.message.clone();
-            if let Some(ref hint) = error.hint {
+            let sanitized_hint = error.hint.as_deref().and_then(mcp_hint);
+            if let Some(hint) = sanitized_hint {
                 msg.push_str("\nHint: ");
-                msg.push_str(mcp_hint(hint));
+                msg.push_str(hint);
             }
             let mut structured = serde_json::Map::new();
             structured.insert("code".into(), Value::String(effective_code.to_owned()));
             structured.insert("status".into(), json!(status));
             structured.insert("recoverable".into(), Value::Bool(false));
-            if let Some(ref hint) = error.hint {
-                structured.insert("hint".into(), Value::String(mcp_hint(hint).to_owned()));
+            if let Some(hint) = sanitized_hint {
+                structured.insert("hint".into(), Value::String(hint.to_owned()));
             }
             if let Some(ref field) = error.field {
                 structured.insert("field".into(), Value::String(field.clone()));
@@ -399,25 +396,35 @@ impl CallToolResult {
         }
 
         let mut msg = err.message();
-        if let Some(hint) = err.hint() {
+        if let Some(hint) = err.hint().as_deref().and_then(mcp_hint) {
             msg.push_str("\nHint: ");
-            msg.push_str(mcp_hint(&hint));
+            msg.push_str(hint);
         }
         Self::error(msg)
     }
 }
 
 /// Translate shared transport-neutral resource-listing hints into explicit MCP tool names
-/// (mirroring `labctl`'s CLI hint translation in `crates/labctl/src/cli/mod.rs`).
-fn mcp_hint(hint: &str) -> &str {
+/// (mirroring `labctl`'s CLI hint translation in `crates/labctl/src/cli/mod.rs`) and rewrite
+/// or strip browser-only hints such as `"Refresh the page."`.
+fn mcp_hint(hint: &str) -> Option<&str> {
     match hint {
         crate::helpers::LIST_MACHINES_HINT => {
-            "Call list_machines to see available machine names and IDs."
+            Some("Call list_machines to see available machine names and IDs.")
         }
         crate::helpers::LIST_IMAGES_HINT => {
-            "Call list_images to see available image names and IDs."
+            Some("Call list_images to see available image names and IDs.")
         }
-        other => other,
+        "It may have been deleted. Refresh the page." => {
+            Some("The resource may have been deleted; re-list resources to verify its ID.")
+        }
+        other => {
+            let stripped = other
+                .trim_end_matches(" Refresh the page.")
+                .trim_end_matches("Refresh the page.")
+                .trim();
+            (!stripped.is_empty()).then_some(stripped)
+        }
     }
 }
 
@@ -518,5 +525,79 @@ mod tests {
         };
         assert!(text.contains("list_images"), "{text}");
         assert!(!text.contains("labctl"), "{text}");
+    }
+
+    #[test]
+    fn from_client_error_never_leaks_web_ui_refresh_page_hint() {
+        let not_found = ClientError::Api {
+            status: 404,
+            error: lab_core::ApiError {
+                code: "not_found".into(),
+                message: "That machine was not found".into(),
+                hint: Some("It may have been deleted. Refresh the page.".into()),
+                field: None,
+            },
+        };
+        let res = CallToolResult::from_client_error(&not_found);
+        assert!(res.is_error);
+        let ContentBlock::Text { text } = &res.content[0] else {
+            panic!("expected text content");
+        };
+        assert!(!text.contains("Refresh the page"), "{text}");
+        assert!(text.contains("re-list resources"), "{text}");
+        let structured_hint = res
+            .structured_content
+            .as_ref()
+            .and_then(|v| v.get("hint"))
+            .and_then(Value::as_str)
+            .expect("structured hint");
+        assert!(
+            !structured_hint.contains("Refresh the page"),
+            "{structured_hint}"
+        );
+
+        let only_refresh = ClientError::Api {
+            status: 404,
+            error: lab_core::ApiError {
+                code: "not_found".into(),
+                message: "Missing item".into(),
+                hint: Some("Refresh the page.".into()),
+                field: None,
+            },
+        };
+        let res = CallToolResult::from_client_error(&only_refresh);
+        let ContentBlock::Text { text } = &res.content[0] else {
+            panic!("expected text content");
+        };
+        assert_eq!(text, "Missing item");
+        assert!(
+            res.structured_content
+                .as_ref()
+                .and_then(|v| v.get("hint"))
+                .is_none()
+        );
+
+        let trailing_refresh = ClientError::Api {
+            status: 409,
+            error: lab_core::ApiError {
+                code: "conflict".into(),
+                message: "State changed".into(),
+                hint: Some("Check current status. Refresh the page.".into()),
+                field: None,
+            },
+        };
+        let res = CallToolResult::from_client_error(&trailing_refresh);
+        let ContentBlock::Text { text } = &res.content[0] else {
+            panic!("expected text content");
+        };
+        assert!(!text.contains("Refresh the page"), "{text}");
+        assert!(text.contains("Check current status."), "{text}");
+        let structured_hint = res
+            .structured_content
+            .as_ref()
+            .and_then(|v| v.get("hint"))
+            .and_then(Value::as_str)
+            .expect("structured hint");
+        assert_eq!(structured_hint, "Check current status.");
     }
 }

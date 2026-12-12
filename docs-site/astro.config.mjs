@@ -3,6 +3,7 @@
 // Pagefind's static index, and no page loads anything from the internet.
 import starlight from '@astrojs/starlight';
 import { defineConfig } from 'astro/config';
+import scrollableTables from './src/scrollable-tables-plugin.mjs';
 
 export default defineConfig({
 	base: '/docs',
@@ -10,6 +11,7 @@ export default defineConfig({
 	// No telemetry, no prefetching from other origins, no image service that needs sharp.
 	image: { service: { entrypoint: 'astro/assets/services/noop' } },
 	integrations: [
+		scrollableTables(),
 		starlight({
 			title: 'Testlab',
 			description:

@@ -6,4 +6,8 @@ export type User = { id: string,
 /**
  * User email / login name, e.g. alice@example.com
  */
-login: string, display_name: string, role: Role, quota: Quota, created_at: string, };
+login: string, display_name: string, role: Role, quota: Quota, created_at: string, 
+/**
+ * `true` when an admin has disabled this account (blocks sign-in and revokes sessions/tokens).
+ */
+disabled: boolean, };

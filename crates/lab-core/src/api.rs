@@ -16,9 +16,11 @@ use crate::{
 pub use crate::cua::{
     CropRegion, DisplayGeometry, FocusWindowRequest, GuestActRequest, GuestActResponse,
     GuestActStep, GuestTypeSecretRequest, GuestWaitCondition, GuestWaitForRequest,
-    GuestWaitForResponse, HitlApproval, HitlRequest, HitlStatus, McpProfile, ScreenshotFormat,
-    ScreenshotMeta, ScreenshotQuery, SettleOptions, SettleReport, TrajectoryEvent, UiElement,
-    UiTreeFormat, UiTreeRequest, UiTreeResponse, UiWindow,
+    GuestWaitForResponse, HitlApproval, HitlMachineState, HitlRequest, HitlResumeRequest,
+    HitlStatus, McpProfile, ScreenshotFormat, ScreenshotMeta, ScreenshotQuery, SettleOptions,
+    SettleReport, StartHeadlessRecordingRequest, StartHeadlessRecordingResponse,
+    StopHeadlessRecordingResponse, TrajectoryEvent, UiElement, UiTreeFormat, UiTreeRequest,
+    UiTreeResponse, UiWindow,
 };
 
 api_type! {
@@ -163,7 +165,6 @@ api_type! {
         pub notes: Option<String>,
         /// Optional RFC 3339 automatic deletion timestamp (1..=365 days in the future).
         #[ts(type = "string | null", optional)]
-        #[schema(value_type = Option<String>)]
         #[serde(default, with = "time::serde::rfc3339::option")]
         pub expires_at: Option<OffsetDateTime>,
         /// When `true`, clone a warm/hibernated checkpoint (including saved RAM state when supported).
@@ -235,7 +236,7 @@ api_type_no_debug! {
         #[serde(default)]
         pub recording: bool,
         /// Recording id if `recording` is true.
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         pub recording_id: Option<Uuid>,
         /// `true` if this read-only session is joining an already-active console session.
@@ -392,8 +393,7 @@ api_type! {
         pub value: String,
         /// None until an admin first saves it.
         #[ts(type = "string | null")]
-        #[schema(value_type = Option<String>)]
-        #[serde(with = "time::serde::rfc3339::option")]
+        #[serde(default, with = "time::serde::rfc3339::option")]
         pub updated_at: Option<OffsetDateTime>,
         /// Login of the admin who last saved it.
         pub updated_by: Option<String>,
@@ -498,7 +498,6 @@ api_type! {
     pub struct AuditEntry {
         pub id: i64,
         #[ts(type = "string")]
-        #[schema(value_type = String)]
         #[serde(with = "time::serde::rfc3339")]
         pub at: OffsetDateTime,
         /// None for system actions (e.g. the reconciler importing a VM).
@@ -809,7 +808,7 @@ api_type! {
         /// Action performed.
         pub action: ClipboardAction,
         /// Clipboard text returned for `get` (omitted on `set`).
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         pub text: Option<String>,
         /// `true` if `Ctrl+V` was delivered after writing the clipboard.
@@ -855,7 +854,7 @@ api_type! {
         pub token_prefix: String,
         pub scopes: Vec<TokenScope>,
         /// Optional server-enforced machine-name prefix (e.g. `ai-`).
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         pub machine_prefix: Option<String>,
         /// Optional server-enforced allowlist of `secret_ref`s (`pack:<slug>/<key>` or
@@ -869,15 +868,12 @@ api_type! {
         #[serde(with = "time::serde::rfc3339")]
         pub created_at: OffsetDateTime,
         #[ts(type = "string | null")]
-        #[schema(value_type = Option<String>)]
         #[serde(default, with = "time::serde::rfc3339::option")]
         pub expires_at: Option<OffsetDateTime>,
         #[ts(type = "string | null")]
-        #[schema(value_type = Option<String>)]
         #[serde(default, with = "time::serde::rfc3339::option")]
         pub last_used_at: Option<OffsetDateTime>,
         #[ts(type = "string | null")]
-        #[schema(value_type = Option<String>)]
         #[serde(default, with = "time::serde::rfc3339::option")]
         pub revoked_at: Option<OffsetDateTime>,
     }
@@ -1095,5 +1091,209 @@ mod exec_shell_tests {
             Some(ExecShell::Sh)
         );
         assert!(sh.shell.resolve(OsFamily::Windows).is_err());
+    }
+
+    #[test]
+    fn ts_optional_response_fields_omit_none_and_user_disabled_defaults() {
+        use utoipa::PartialSchema as _;
+
+        let now = OffsetDateTime::UNIX_EPOCH;
+        let id = Uuid::nil();
+
+        // 1. OpenConsoleResponse.recording_id
+        let console = serde_json::to_value(OpenConsoleResponse {
+            token: "tok".into(),
+            protocol: ConsoleProtocol::Vnc,
+            ws_url: "/ws".into(),
+            expires_in_secs: 60,
+            read_only: false,
+            recording: false,
+            recording_id: None,
+            joined: false,
+        })
+        .unwrap();
+        assert!(console.get("recording_id").is_none());
+
+        // 2. ClipboardResponse.text
+        let clip = serde_json::to_value(ClipboardResponse {
+            action: ClipboardAction::Set,
+            text: None,
+            pasted: true,
+        })
+        .unwrap();
+        assert!(clip.get("text").is_none());
+
+        // 3. ApiToken.machine_prefix
+        let token = serde_json::to_value(ApiToken {
+            id,
+            user_id: id,
+            name: "ci".into(),
+            token_prefix: "lab_12345678".into(),
+            scopes: vec![TokenScope::Read],
+            machine_prefix: None,
+            allowed_secret_refs: None,
+            created_at: now,
+            expires_at: None,
+            last_used_at: None,
+            revoked_at: None,
+        })
+        .unwrap();
+        assert!(token.get("machine_prefix").is_none());
+        assert!(token.get("allowed_secret_refs").is_none());
+
+        // 4-6. AuthStatusResponse & LoginResponse
+        let auth_status = serde_json::to_value(crate::AuthStatusResponse {
+            modes: vec!["local".into()],
+            local_enabled: true,
+            oidc_enabled: false,
+            oidc_provider_name: None,
+            cloudflare_access_enabled: false,
+            bootstrap_required: false,
+            allow_insecure_lan_cookie: false,
+        })
+        .unwrap();
+        assert!(auth_status.get("oidc_provider_name").is_none());
+
+        let login = serde_json::to_value(crate::LoginResponse {
+            user: None,
+            totp_required: true,
+            challenge_token: None,
+        })
+        .unwrap();
+        assert!(login.get("user").is_none());
+        assert!(login.get("challenge_token").is_none());
+
+        // 7. CatalogOs.min
+        let catalog_os = serde_json::to_value(crate::CatalogOs {
+            id: "ubuntu-24.04".into(),
+            os: OsFamily::Linux,
+            name: "Ubuntu".into(),
+            description: "desc".into(),
+            available: true,
+            reason: None,
+            minutes: 2,
+            variant: String::new(),
+            setup: crate::ImageSetup::Download,
+            needs: vec![],
+            downloadable: true,
+            source_page: None,
+            build_minutes: None,
+            min: None,
+            build_from: None,
+            ready: crate::Estimate::default(),
+            build: None,
+            snapshot: crate::Estimate::default(),
+            make_image: None,
+        })
+        .unwrap();
+        assert!(catalog_os.get("min").is_none());
+
+        // 8-11. NetShaping & NetworkCondition
+        let shaping = serde_json::to_value(crate::NetShaping {
+            delay_ms: 100,
+            jitter_ms: 0,
+            loss_pct: 0.0,
+            rate_kbit: None,
+        })
+        .unwrap();
+        assert!(shaping.get("rate_kbit").is_none());
+
+        let cond = serde_json::to_value(crate::NetworkCondition::normal()).unwrap();
+        assert!(cond.get("preset").is_none());
+        assert!(cond.get("shaping").is_none());
+        assert!(cond.get("group").is_none());
+
+        // 12-14. UiWindow & UiElement
+        let win = serde_json::to_value(UiWindow {
+            title: "Main".into(),
+            class_name: None,
+            process_name: None,
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 100,
+            center_x: 50,
+            center_y: 50,
+            active: true,
+        })
+        .unwrap();
+        assert!(win.get("class_name").is_none());
+        assert!(win.get("process_name").is_none());
+
+        let el = serde_json::to_value(UiElement {
+            ref_id: None,
+            name: "OK".into(),
+            control_type: "Button".into(),
+            automation_id: None,
+            value: None,
+            x: 0,
+            y: 0,
+            width: 50,
+            height: 20,
+            center_x: 25,
+            center_y: 10,
+            enabled: true,
+            focused: false,
+            checked: None,
+            selected: None,
+            expanded: None,
+            children: vec![],
+        })
+        .unwrap();
+        assert!(el.get("automation_id").is_none());
+
+        // Setting.updated_at and User.disabled deserialize cleanly when omitted.
+        let setting: Setting =
+            serde_json::from_str(r#"{"key":"team_contact","value":"","updated_by":null}"#).unwrap();
+        assert!(setting.updated_at.is_none());
+
+        let user: crate::User = serde_json::from_str(
+            r#"{
+                "id":"00000000-0000-0000-0000-000000000000",
+                "login":"alice@example.com",
+                "display_name":"Alice",
+                "role":"member",
+                "quota":{"max_vcpus":4,"max_memory_mib":8192,"max_disk_gib":100,"max_running":2},
+                "created_at":"1970-01-01T00:00:00Z"
+            }"#,
+        )
+        .unwrap();
+        assert!(!user.disabled);
+
+        // Machine.expires_at deserializes cleanly when omitted.
+        let machine_json = serde_json::json!({
+            "id": id,
+            "name": "vm-1",
+            "owner_id": id,
+            "owner_login": "alice@example.com",
+            "os": "linux",
+            "os_variant": "ubuntu-24.04",
+            "provider": "libvirt",
+            "backend_ref": "testlab-vm-1",
+            "state": "stopped",
+            "resources": { "vcpus": 2, "memory_mib": 2048, "disk_gib": 24 },
+            "ip_address": null,
+            "notes": "",
+            "shared": false,
+            "imported": false,
+            "created_at": "1970-01-01T00:00:00Z",
+            "state_changed_at": "1970-01-01T00:00:00Z"
+        });
+        let machine: Machine = serde_json::from_value(machine_json).unwrap();
+        assert!(machine.expires_at.is_none());
+
+        // OpenAPI OffsetDateTime fields retain native `format: date-time`.
+        let audit_schema = serde_json::to_value(AuditEntry::schema()).unwrap();
+        assert_eq!(audit_schema["properties"]["at"]["format"], "date-time");
+        let token_schema = serde_json::to_value(ApiToken::schema()).unwrap();
+        assert_eq!(
+            token_schema["properties"]["created_at"]["format"],
+            "date-time"
+        );
+        let expires_str = token_schema["properties"]["expires_at"].to_string();
+        assert!(
+            expires_str.contains("date-time"),
+            "expected date-time format on optional OffsetDateTime schema, got {expires_str}"
+        );
     }
 }

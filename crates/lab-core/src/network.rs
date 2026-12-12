@@ -39,7 +39,7 @@ api_type! {
         #[serde(default)]
         pub loss_pct: f32,
         /// Bandwidth cap each way in kbit/s (64-1000000); None = no cap.
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         pub rate_kbit: Option<u32>,
     }
@@ -51,16 +51,16 @@ api_type! {
         pub mode: NetworkMode,
         /// `slow` only: a preset id from `GET /api/network-conditions` (its values are used
         /// and `shaping` may be left out). None with `shaping` = custom values.
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         pub preset: Option<String>,
         /// `slow` only: the values (required without `preset`).
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         pub shaping: Option<NetShaping>,
         /// `isolated` only: machines with the same group reach each other, whoever owns
         /// them. None = the owner's other isolated machines without a group.
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         pub group: Option<String>,
     }

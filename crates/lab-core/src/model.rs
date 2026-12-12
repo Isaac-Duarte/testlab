@@ -83,7 +83,6 @@ api_type! {
         pub started_at: OffsetDateTime,
         /// When the recorded session ended (`None` while still recording).
         #[ts(type = "string | null")]
-        #[schema(value_type = Option<String>)]
         #[serde(default, with = "time::serde::rfc3339::option")]
         pub ended_at: Option<OffsetDateTime>,
         /// Duration in seconds (`None` while still recording).
@@ -107,6 +106,9 @@ api_type! {
         #[ts(type = "string")]
         #[serde(with = "time::serde::rfc3339")]
         pub created_at: OffsetDateTime,
+        /// `true` when an admin has disabled this account (blocks sign-in and revokes sessions/tokens).
+        #[serde(default)]
+        pub disabled: bool,
     }
 
     pub struct Quota {
@@ -157,7 +159,7 @@ api_type! {
         /// ever delete themselves, and only while automatic deletion is enabled
         /// (`GET /api/host/lifecycle`).
         #[ts(type = "string | null")]
-        #[serde(with = "time::serde::rfc3339::option")]
+        #[serde(default, with = "time::serde::rfc3339::option")]
         pub expires_at: Option<OffsetDateTime>,
         /// Never stopped for being idle, e.g. for long-running tests. Owner or admin
         /// (`PUT /api/machines/{id}/keep-running`).
@@ -166,14 +168,12 @@ api_type! {
         /// Last time someone did something with it through Testlab (an API action, a
         /// console session ending, a job finishing). None until then.
         #[ts(type = "string | null")]
-        #[schema(value_type = Option<String>)]
         #[serde(default, with = "time::serde::rfc3339::option")]
         pub last_activity_at: Option<OffsetDateTime>,
         /// When labd stops or hibernates it for being idle if nothing happens before then. None
         /// when idle action cannot trigger: idle stop is off, Keep running is on, it isn't
         /// running, labd didn't create it, or a console is open or a job is running on it.
         #[ts(type = "string | null")]
-        #[schema(value_type = Option<String>)]
         #[serde(default, with = "time::serde::rfc3339::option")]
         pub idle_stop_at: Option<OffsetDateTime>,
         /// Set while stopped or hibernated because labd automatically stopped/hibernated it

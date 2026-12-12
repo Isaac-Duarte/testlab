@@ -44,8 +44,6 @@
 	let draft = $state<Draft>({ role: 'member', vcpus: 0, ramGb: 0, diskGb: 0, running: 0 });
 	let saving = $state(false);
 
-	// Track users toggled disabled/enabled in this session so badges update immediately.
-	let disabledMap = $state<Record<string, boolean>>({});
 	let confirmDisable = $state<User | null>(null);
 	let confirmResetTotp = $state<User | null>(null);
 	let actionBusy = $state(false);
@@ -90,7 +88,6 @@
 		);
 		actionBusy = false;
 		if (res) {
-			disabledMap[u.id] = true;
 			confirmDisable = null;
 			toasts.success(`${u.display_name} disabled`, 'Sessions and API tokens were revoked.');
 			void refresh(keys.users);
@@ -101,7 +98,6 @@
 	async function doEnable(u: User) {
 		const res = await attempt(() => authApi.enableUser(u.id), `Couldn’t enable ${u.display_name}`);
 		if (res) {
-			disabledMap[u.id] = false;
 			toasts.success(`${u.display_name} enabled`);
 			void refresh(keys.users);
 			void refresh(['audit']);
@@ -143,19 +139,21 @@
 			{ label: 'Reset 2FA…', run: () => (confirmResetTotp = u) }
 		];
 		if (!self) {
-			items.push(
-				{
+			if (u.disabled) {
+				items.push({
+					label: 'Enable account',
+					sep: true,
+					run: () => void doEnable(u)
+				});
+			} else {
+				items.push({
 					label: 'Disable account…',
 					aside: 'revokes sessions',
 					red: true,
 					sep: true,
 					run: () => (confirmDisable = u)
-				},
-				{
-					label: 'Enable account',
-					run: () => void doEnable(u)
-				}
-			);
+				});
+			}
 		}
 		return items;
 	}
@@ -240,8 +238,8 @@
 								<div class="semi row g-6">
 									{u.display_name}
 									{#if self}<span class="chip">You</span>{/if}
-									{#if disabledMap[u.id]}<span class="chip warn">Disabled</span>{/if}
-									{#if isNew(u) && !disabledMap[u.id]}<span class="chip accent">New</span>{/if}
+									{#if u.disabled}<span class="chip warn">Disabled</span>{/if}
+									{#if isNew(u) && !u.disabled}<span class="chip accent">New</span>{/if}
 								</div>
 								<div class="xs muted wrap-any">{u.login}</div>
 							</div>

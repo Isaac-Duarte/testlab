@@ -1181,6 +1181,7 @@ ID        KIND            STATE    PROGRESS  UPDATED            MESSAGE
                 max_running: 3,
             },
             created_at: OffsetDateTime::UNIX_EPOCH,
+            disabled: false,
         };
         assert_eq!(
             user(&u),

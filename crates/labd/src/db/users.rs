@@ -18,6 +18,7 @@ struct UserRow {
     quota_max_memory_mib: i64,
     quota_max_disk_gib: i64,
     quota_max_running: i64,
+    disabled_at: Option<OffsetDateTime>,
     created_at: OffsetDateTime,
 }
 
@@ -36,6 +37,7 @@ impl TryFrom<UserRow> for User {
                 max_running: r.quota_max_running as u32,
             },
             created_at: r.created_at,
+            disabled: r.disabled_at.is_some(),
         })
     }
 }

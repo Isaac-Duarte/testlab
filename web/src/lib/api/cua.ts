@@ -1,45 +1,25 @@
 // Typed API client for Computer-Use Automation (HITL takeover gates, trajectories,
-// and headless background recordings). Core domain types come from ./types (ts-rs).
+// and headless background recordings). All domain types come from ./types (ts-rs).
 import { queryString, request } from './client.js';
-import type { ConsoleProtocol } from './types/ConsoleProtocol.js';
 import type { HitlApproval } from './types/HitlApproval.js';
+import type { HitlMachineState } from './types/HitlMachineState.js';
+import type { HitlResumeRequest } from './types/HitlResumeRequest.js';
 import type { HitlStatus } from './types/HitlStatus.js';
+import type { StartHeadlessRecordingRequest } from './types/StartHeadlessRecordingRequest.js';
+import type { StartHeadlessRecordingResponse } from './types/StartHeadlessRecordingResponse.js';
+import type { StopHeadlessRecordingResponse } from './types/StopHeadlessRecordingResponse.js';
 import type { TrajectoryEvent } from './types/TrajectoryEvent.js';
 
-export type { HitlApproval, HitlStatus, TrajectoryEvent };
-
-/** Response body for `GET /api/machines/{id}/hitl`. */
-export interface HitlMachineState {
-	paused: boolean;
-	active_approval_id?: string | null;
-	verifier_locked: boolean;
-	approvals: HitlApproval[];
-}
-
-/** Request body for `POST /api/machines/{id}/hitl/{approval_id}/resume`. */
-export interface HitlResumeRequest {
-	approved: boolean;
-	note?: string;
-}
-
-/** Optional request body for `POST /api/machines/{id}/recordings/headless/start`. */
-export interface StartHeadlessRecordingRequest {
-	protocol?: ConsoleProtocol;
-}
-
-/** Response body for `POST /api/machines/{id}/recordings/headless/start`. */
-export interface StartHeadlessRecordingResponse {
-	recording_id: string;
-	machine_id: string;
-	protocol: ConsoleProtocol;
-	started_at: string;
-}
-
-/** Response body for `POST /api/machines/{id}/recordings/headless/stop`. */
-export interface StopHeadlessRecordingResponse {
-	stopped: boolean;
-	recording_id?: string | null;
-}
+export type {
+	HitlApproval,
+	HitlMachineState,
+	HitlResumeRequest,
+	HitlStatus,
+	StartHeadlessRecordingRequest,
+	StartHeadlessRecordingResponse,
+	StopHeadlessRecordingResponse,
+	TrajectoryEvent
+};
 
 const enc = encodeURIComponent;
 

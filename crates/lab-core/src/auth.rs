@@ -31,7 +31,7 @@ api_type! {
         /// Whether OIDC login is configured.
         pub oidc_enabled: bool,
         /// Optional human-friendly label for the OIDC button (e.g. `"Authentik"`, `"Okta"`).
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         pub oidc_provider_name: Option<String>,
         /// Whether Cloudflare Access JWT authentication is configured.
@@ -67,14 +67,14 @@ api_type_no_debug! {
     /// Response of `POST /api/auth/login` and `POST /api/auth/totp/verify`.
     pub struct LoginResponse {
         /// Authenticated user once login is complete (`None` while awaiting TOTP verification).
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         pub user: Option<User>,
         /// `true` when the user must complete a second factor via `POST /api/auth/totp/verify`.
         pub totp_required: bool,
         /// Short-lived pre-2FA challenge token (only valid at `POST /api/auth/totp/verify`;
         /// cannot satisfy any protected `/api/*` endpoint).
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         pub challenge_token: Option<String>,
     }
@@ -146,7 +146,6 @@ api_type! {
         #[serde(with = "time::serde::rfc3339")]
         pub expires_at: OffsetDateTime,
         #[ts(type = "string | null")]
-        #[schema(value_type = Option<String>)]
         #[serde(default, with = "time::serde::rfc3339::option")]
         pub used_at: Option<OffsetDateTime>,
     }
@@ -206,7 +205,6 @@ api_type! {
         pub totp_enabled: bool,
         pub recovery_codes_remaining: u32,
         #[ts(type = "string | null")]
-        #[schema(value_type = Option<String>)]
         #[serde(default, with = "time::serde::rfc3339::option")]
         pub disabled_at: Option<OffsetDateTime>,
     }

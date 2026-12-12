@@ -33,11 +33,9 @@ api_type! {
         #[ts(optional)]
         pub download_url: Option<String>,
         #[ts(type = "string")]
-        #[schema(value_type = String)]
         #[serde(with = "time::serde::rfc3339")]
         pub fetched_at: OffsetDateTime,
         #[ts(type = "string")]
-        #[schema(value_type = String)]
         #[serde(with = "time::serde::rfc3339")]
         pub created_at: OffsetDateTime,
     }
@@ -63,11 +61,9 @@ api_type! {
         #[serde(default)]
         pub machine_count: u32,
         #[ts(type = "string")]
-        #[schema(value_type = String)]
         #[serde(with = "time::serde::rfc3339")]
         pub created_at: OffsetDateTime,
         #[ts(type = "string")]
-        #[schema(value_type = String)]
         #[serde(with = "time::serde::rfc3339")]
         pub updated_at: OffsetDateTime,
     }
@@ -93,11 +89,9 @@ api_type! {
         #[serde(default)]
         pub machine_count: u32,
         #[ts(type = "string")]
-        #[schema(value_type = String)]
         #[serde(with = "time::serde::rfc3339")]
         pub created_at: OffsetDateTime,
         #[ts(type = "string")]
-        #[schema(value_type = String)]
         #[serde(with = "time::serde::rfc3339")]
         pub updated_at: OffsetDateTime,
     }
@@ -195,11 +189,9 @@ api_type! {
         #[serde(default)]
         pub machine_count: u32,
         #[ts(type = "string")]
-        #[schema(value_type = String)]
         #[serde(with = "time::serde::rfc3339")]
         pub created_at: OffsetDateTime,
         #[ts(type = "string")]
-        #[schema(value_type = String)]
         #[serde(with = "time::serde::rfc3339")]
         pub updated_at: OffsetDateTime,
     }
@@ -316,7 +308,6 @@ api_type! {
         pub job_id: Uuid,
         pub size_bytes: u64,
         #[ts(type = "string")]
-        #[schema(value_type = String)]
         #[serde(with = "time::serde::rfc3339")]
         pub collected_at: OffsetDateTime,
         /// Relative URL to download the scrubbed zip bundle.
@@ -335,7 +326,6 @@ api_type! {
         #[ts(optional)]
         pub done_by: Option<String>,
         #[ts(type = "string | null")]
-        #[schema(value_type = Option<String>)]
         #[serde(default, with = "time::serde::rfc3339::option")]
         pub done_at: Option<OffsetDateTime>,
     }
@@ -363,7 +353,6 @@ api_type! {
         #[ts(optional)]
         pub summary: Option<String>,
         #[ts(type = "string | null")]
-        #[schema(value_type = Option<String>)]
         #[serde(default, with = "time::serde::rfc3339::option")]
         pub checked_at: Option<OffsetDateTime>,
     }
@@ -404,11 +393,9 @@ api_type! {
         #[serde(default)]
         pub steps: Vec<PackGuidedStepState>,
         #[ts(type = "string | null")]
-        #[schema(value_type = Option<String>)]
         #[serde(default, with = "time::serde::rfc3339::option")]
         pub installed_at: Option<OffsetDateTime>,
         #[ts(type = "string | null")]
-        #[schema(value_type = Option<String>)]
         #[serde(default, with = "time::serde::rfc3339::option")]
         pub checked_at: Option<OffsetDateTime>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -418,7 +405,6 @@ api_type! {
         #[serde(default)]
         pub in_clean_snapshot: bool,
         #[ts(type = "string")]
-        #[schema(value_type = String)]
         #[serde(with = "time::serde::rfc3339")]
         pub updated_at: OffsetDateTime,
     }
@@ -525,11 +511,9 @@ api_type! {
         #[serde(default)]
         pub secret_keys_set: Vec<String>,
         #[ts(type = "string")]
-        #[schema(value_type = String)]
         #[serde(with = "time::serde::rfc3339")]
         pub created_at: OffsetDateTime,
         #[ts(type = "string")]
-        #[schema(value_type = String)]
         #[serde(with = "time::serde::rfc3339")]
         pub updated_at: OffsetDateTime,
     }

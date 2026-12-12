@@ -3,14 +3,15 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use lab_core::{ConsoleProtocol, ConsoleRecording, LabError, LabResult, StorageKind};
+use lab_core::{ConsoleRecording, LabError, LabResult, StorageKind};
 use lab_guac::{ClientInfo, HeadlessRecordingConfig, RecordingControl, RecordingTarget};
-use serde::{Deserialize, Serialize};
-use time::OffsetDateTime;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
-use utoipa::ToSchema;
 use uuid::Uuid;
+
+pub use lab_core::{
+    StartHeadlessRecordingRequest, StartHeadlessRecordingResponse, StopHeadlessRecordingResponse,
+};
 
 use super::store::has_trajectory_events;
 use super::{HeadlessSessionHandle, actor_label};
@@ -30,39 +31,6 @@ const HEADLESS_GUACD_TIMEOUT: Duration = Duration::from_secs(15);
 const HEADLESS_BRIDGE_ACCEPT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Maximum time `stop_headless_recording` waits for the background task to flush & finalize.
 const HEADLESS_STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Optional request body for `POST /api/machines/{id}/recordings/headless/start`.
-#[derive(Debug, Default, Clone, Serialize, Deserialize, ToSchema)]
-pub struct StartHeadlessRecordingRequest {
-    /// Preferred console protocol (defaults to VNC in read-only watch order).
-    #[serde(default)]
-    pub protocol: Option<ConsoleProtocol>,
-}
-
-/// Response body for `POST /api/machines/{id}/recordings/headless/start`.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct StartHeadlessRecordingResponse {
-    /// Identifier of the newly started `.guac` recording (also used for trajectory queries).
-    pub recording_id: Uuid,
-    /// Target machine identifier.
-    pub machine_id: Uuid,
-    /// Negotiated console protocol.
-    pub protocol: ConsoleProtocol,
-    /// Start timestamp (`RFC 3339`).
-    #[schema(value_type = String)]
-    #[serde(with = "time::serde::rfc3339")]
-    pub started_at: OffsetDateTime,
-}
-
-/// Response body for `POST /api/machines/{id}/recordings/headless/stop`.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct StopHeadlessRecordingResponse {
-    /// `true` if an active headless recording was stopped, `false` if none was running.
-    pub stopped: bool,
-    /// Identifier of the stopped recording, if one was running.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub recording_id: Option<Uuid>,
-}
 
 /// Start a headless background read-only `.guac` recording on `machine_id` and synchronize
 /// subsequent [`lab_core::TrajectoryEvent`] writes with its monotonic `elapsed_ms()` clock.

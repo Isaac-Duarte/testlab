@@ -38,11 +38,11 @@ api_type! {
         /// Window title text.
         pub title: String,
         /// Platform window class name when available.
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         pub class_name: Option<String>,
         /// Owning process name when available.
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         pub process_name: Option<String>,
         /// Left edge in framebuffer pixels.
@@ -72,7 +72,7 @@ api_type! {
         /// Control role/type (e.g. `"Button"`, `"Edit"`, `"MenuItem"`, `"CheckBox"`).
         pub control_type: String,
         /// Platform automation identifier when available.
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         pub automation_id: Option<String>,
         /// Current control value (e.g. text-input content or slider value) when available.

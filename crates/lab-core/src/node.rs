@@ -133,7 +133,6 @@ api_type! {
         pub version_status: NodeVersionStatus,
         /// Last time `labd` received a handshake, heartbeat, or frame from this node (UTC).
         #[ts(type = "string | null")]
-        #[schema(value_type = Option<String>)]
         #[serde(default, with = "time::serde::rfc3339::option")]
         pub last_seen_at: Option<OffsetDateTime>,
         /// Latest hardware capacity snapshot reported by the node (omitted while never connected).
@@ -250,15 +249,12 @@ api_type! {
         #[ts(optional)]
         pub created_by_login: Option<String>,
         #[ts(type = "string")]
-        #[schema(value_type = String)]
         #[serde(with = "time::serde::rfc3339")]
         pub created_at: OffsetDateTime,
         #[ts(type = "string")]
-        #[schema(value_type = String)]
         #[serde(with = "time::serde::rfc3339")]
         pub expires_at: OffsetDateTime,
         #[ts(type = "string | null")]
-        #[schema(value_type = Option<String>)]
         #[serde(default, with = "time::serde::rfc3339::option")]
         pub used_at: Option<OffsetDateTime>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -451,7 +447,6 @@ api_type! {
         /// Fixed uniform part/chunk size in bytes (64 MiB).
         pub part_size_bytes: u64,
         #[ts(type = "string")]
-        #[schema(value_type = String)]
         #[serde(with = "time::serde::rfc3339")]
         pub expires_at: OffsetDateTime,
     }
@@ -472,7 +467,6 @@ api_type_no_debug! {
         pub part_number: u32,
         pub url: String,
         #[ts(type = "string")]
-        #[schema(value_type = String)]
         #[serde(with = "time::serde::rfc3339")]
         pub expires_at: OffsetDateTime,
     }

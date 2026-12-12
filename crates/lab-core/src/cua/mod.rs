@@ -27,11 +27,17 @@ pub use act::{
     GuestActStep, SettleOptions, SettleReport,
 };
 pub use act_exec::execute_guest_act_default;
-pub use hitl::{GuestTypeSecretRequest, HitlApproval, HitlRequest, HitlStatus};
+pub use hitl::{
+    GuestTypeSecretRequest, HitlApproval, HitlMachineState, HitlRequest, HitlResumeRequest,
+    HitlStatus,
+};
 pub use input::{DisplayGeometry, KeyAction, KeyChordStep, MouseStep, UnicodeMode};
 pub use profile::McpProfile;
 pub use screenshot::{CropRegion, ScreenshotFormat, ScreenshotMeta, ScreenshotQuery};
-pub use trajectory::TrajectoryEvent;
+pub use trajectory::{
+    StartHeadlessRecordingRequest, StartHeadlessRecordingResponse, StopHeadlessRecordingResponse,
+    TrajectoryEvent,
+};
 pub use ui_tree::{
     FocusWindowRequest, UiElement, UiTreeFormat, UiTreeRequest, UiTreeResponse, UiWindow,
 };

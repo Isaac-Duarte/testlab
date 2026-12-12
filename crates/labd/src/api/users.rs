@@ -215,14 +215,45 @@ mod tests {
         };
         assert_eq!(err.into_response().status(), StatusCode::FORBIDDEN);
 
-        // Admin human session succeeds and sees unredacted quotas for all users.
+        // Admin human session succeeds and sees unredacted quotas and authoritative disabled state.
         let admin = CurrentUser::new(admin_user, AuthMethod::Dev);
-        let ApiJson(users) = list_users(State(st), admin).await.unwrap();
+        let ApiJson(users) = list_users(State(st.clone()), admin.clone()).await.unwrap();
         assert_eq!(users.len(), 2);
         let member_row = users
             .iter()
             .find(|u| u.id == member_user.id)
             .expect("member present for admin");
         assert_eq!(member_row.quota.max_vcpus, member_user.quota.max_vcpus);
+        assert!(!member_row.disabled);
+
+        // Disabling and re-enabling a user propagates authoritatively onto `User.disabled`.
+        db::set_user_disabled_checked(&tdb, member_user.id, true)
+            .await
+            .unwrap();
+        let ApiJson(users_after_disable) =
+            list_users(State(st.clone()), admin.clone()).await.unwrap();
+        let disabled_row = users_after_disable
+            .iter()
+            .find(|u| u.id == member_user.id)
+            .expect("member present after disable");
+        assert!(disabled_row.disabled);
+        assert!(
+            db::get_user_auth_record(&tdb, member_user.id)
+                .await
+                .unwrap()
+                .expect("auth record")
+                .user
+                .disabled
+        );
+
+        db::set_user_disabled_checked(&tdb, member_user.id, false)
+            .await
+            .unwrap();
+        let ApiJson(users_after_enable) = list_users(State(st), admin).await.unwrap();
+        let enabled_row = users_after_enable
+            .iter()
+            .find(|u| u.id == member_user.id)
+            .expect("member present after enable");
+        assert!(!enabled_row.disabled);
     }
 }

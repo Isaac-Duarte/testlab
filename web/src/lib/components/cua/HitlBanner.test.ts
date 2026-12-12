@@ -30,7 +30,6 @@ const PAUSED_STATE: HitlMachineState = {
 
 const IDLE_STATE: HitlMachineState = {
 	paused: false,
-	active_approval_id: null,
 	verifier_locked: false,
 	approvals: []
 };

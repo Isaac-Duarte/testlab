@@ -46,18 +46,40 @@ api_type! {
         pub console_url: String,
         /// When this HITL request was created (RFC 3339).
         #[ts(type = "string")]
-        #[schema(value_type = String)]
         #[serde(with = "time::serde::rfc3339")]
         pub created_at: OffsetDateTime,
         /// When a human resolved (or the server expired) this gate (RFC 3339).
         #[ts(type = "string | null")]
-        #[schema(value_type = Option<String>)]
         #[serde(default, with = "time::serde::rfc3339::option")]
         pub resolved_at: Option<OffsetDateTime>,
         /// Login of the human operator who resolved this gate, if resolved by a person.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         pub resolved_by: Option<String>,
+    }
+
+    /// Request body for `POST /api/machines/{id}/hitl/{approval_id}/resume`.
+    pub struct HitlResumeRequest {
+        /// `true` to mark the gate `approved`, `false` to mark it `denied`.
+        pub approved: bool,
+        /// Optional human operator note recorded in PostgreSQL and the audit log.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub note: Option<String>,
+    }
+
+    /// Response body for `GET /api/machines/{id}/hitl`.
+    pub struct HitlMachineState {
+        /// Whether agent input is currently paused on this machine (`HITL` gate or verifier lock).
+        pub paused: bool,
+        /// Active pending `HITL` approval identifier pausing this machine, if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub active_approval_id: Option<Uuid>,
+        /// Whether an out-of-band verifier Runbook currently holds the agent input lock.
+        pub verifier_locked: bool,
+        /// Recent `HITL` approval records for this machine, newest first.
+        pub approvals: Vec<HitlApproval>,
     }
 
     /// `POST /api/machines/{id}/type-secret`: inject an admin-managed vault/pack secret into a
@@ -100,5 +122,25 @@ mod tests {
             serde_json::from_str(r#"{"secret_ref":"pack:app/password"}"#).unwrap();
         assert!(!secret_req.submit_enter);
         assert!(secret_req.intent.is_none());
+
+        let state = HitlMachineState {
+            paused: false,
+            active_approval_id: None,
+            verifier_locked: false,
+            approvals: vec![],
+        };
+        let state_val = serde_json::to_value(&state).unwrap();
+        assert!(state_val.get("active_approval_id").is_none());
+        let state_back: HitlMachineState = serde_json::from_value(state_val).unwrap();
+        assert_eq!(state_back, state);
+
+        let resume = HitlResumeRequest {
+            approved: true,
+            note: None,
+        };
+        let resume_val = serde_json::to_value(&resume).unwrap();
+        assert!(resume_val.get("note").is_none());
+        let resume_back: HitlResumeRequest = serde_json::from_value(resume_val).unwrap();
+        assert_eq!(resume_back, resume);
     }
 }

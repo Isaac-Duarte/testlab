@@ -1,4 +1,9 @@
-//! Intent-annotated JSONL trajectory event schema paired with `.guac` session recordings.
+//! Intent-annotated JSONL trajectory event schema and headless recording contracts paired with `.guac` session recordings.
+
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::ConsoleProtocol;
 
 api_type! {
     /// One append-only JSONL trajectory event synchronized with a `.guac` session recording.
@@ -44,6 +49,39 @@ api_type! {
         #[ts(optional)]
         pub error: Option<String>,
     }
+
+    /// Optional request body for `POST /api/machines/{id}/recordings/headless/start`.
+    #[derive(Default)]
+    pub struct StartHeadlessRecordingRequest {
+        /// Preferred console protocol (defaults to VNC in read-only watch order).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub protocol: Option<ConsoleProtocol>,
+    }
+
+    /// Response body for `POST /api/machines/{id}/recordings/headless/start`.
+    pub struct StartHeadlessRecordingResponse {
+        /// Identifier of the newly started `.guac` recording (also used for trajectory queries).
+        pub recording_id: Uuid,
+        /// Target machine identifier.
+        pub machine_id: Uuid,
+        /// Negotiated console protocol.
+        pub protocol: ConsoleProtocol,
+        /// Start timestamp (`RFC 3339`).
+        #[ts(type = "string")]
+        #[serde(with = "time::serde::rfc3339")]
+        pub started_at: OffsetDateTime,
+    }
+
+    /// Response body for `POST /api/machines/{id}/recordings/headless/stop`.
+    pub struct StopHeadlessRecordingResponse {
+        /// `true` if an active headless recording was stopped, `false` if none was running.
+        pub stopped: bool,
+        /// Identifier of the stopped recording, if one was running.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub recording_id: Option<Uuid>,
+    }
 }
 
 #[cfg(test)]
@@ -70,5 +108,32 @@ mod tests {
         assert!(!line.contains('\n'));
         let decoded: TrajectoryEvent = serde_json::from_str(&line).unwrap();
         assert_eq!(decoded, ev);
+
+        let start_req = StartHeadlessRecordingRequest::default();
+        let start_req_val = serde_json::to_value(&start_req).unwrap();
+        assert!(start_req_val.get("protocol").is_none());
+
+        let start_resp = StartHeadlessRecordingResponse {
+            recording_id: Uuid::nil(),
+            machine_id: Uuid::nil(),
+            protocol: ConsoleProtocol::Vnc,
+            started_at: OffsetDateTime::UNIX_EPOCH,
+        };
+        let start_resp_json = serde_json::to_string(&start_resp).unwrap();
+        assert_eq!(
+            serde_json::from_str::<StartHeadlessRecordingResponse>(&start_resp_json).unwrap(),
+            start_resp
+        );
+
+        let stop_resp = StopHeadlessRecordingResponse {
+            stopped: false,
+            recording_id: None,
+        };
+        let stop_resp_val = serde_json::to_value(&stop_resp).unwrap();
+        assert!(stop_resp_val.get("recording_id").is_none());
+        assert_eq!(
+            serde_json::from_value::<StopHeadlessRecordingResponse>(stop_resp_val).unwrap(),
+            stop_resp
+        );
     }
 }

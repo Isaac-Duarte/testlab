@@ -76,6 +76,7 @@ export function user(p: Partial<User> = {}): User {
 		role: 'member',
 		quota: { max_vcpus: 16, max_memory_mib: 32 * GIB, max_disk_gib: 400, max_running: 3 },
 		created_at: '2026-12-01T09:00:00Z',
+		disabled: false,
 		...p
 	};
 }

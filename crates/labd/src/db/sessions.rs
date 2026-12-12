@@ -84,6 +84,7 @@ impl TryFrom<UserAuthRow> for UserAuthRecord {
                     max_running: r.quota_max_running as u32,
                 },
                 created_at: r.created_at,
+                disabled: r.disabled_at.is_some(),
             },
             password_hash: r.password_hash,
             totp_secret_sealed: r.totp_secret_sealed,

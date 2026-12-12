@@ -98,7 +98,7 @@ api_type! {
         #[serde(default)]
         pub build_minutes: Option<u32>,
         /// Minimum machine resources labd accepts for this OS (`min` in `catalog.toml`).
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         pub min: Option<Resources>,
         /// `build` only: catalog id of the downloaded cloud image the base image is built on

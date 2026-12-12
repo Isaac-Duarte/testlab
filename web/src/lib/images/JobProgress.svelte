@@ -6,6 +6,7 @@
 	import type { Job } from '#lib/api/types/Job.js';
 	import { cancelJob } from '#lib/data/actions.js';
 	import { jobs } from '#lib/data/jobs.svelte.js';
+	import { jobLogQuery } from '#lib/data/queries.svelte.js';
 	import { timeLeft } from '#lib/domain/format.js';
 	import Dialog from '#lib/ui/Dialog.svelte';
 	import Icon from '#lib/ui/Icon.svelte';
@@ -36,12 +37,26 @@
 	const job: Job | undefined = $derived(jobs.byId[jobId] ?? fetched.data);
 	const steps = $derived(job?.steps ?? []);
 	const at = $derived(job?.state === 'succeeded' ? steps.length : (job?.step_index ?? 0));
-	const log = createQuery(() => ({
-		queryKey: ['job-log', jobId, job?.updated_at],
-		queryFn: () => api.jobLog(jobId, { limit: 40 }),
-		enabled: !!job,
-		placeholderData: (prev) => prev
-	}));
+	const log = jobLogQuery(
+		() => jobId,
+		40,
+		() => !!job
+	);
+	let lastLogJobId: string | undefined;
+	let lastLogTick: string | undefined;
+	$effect(() => {
+		const jid = job?.id;
+		const tick = job?.updated_at;
+		if (jid !== lastLogJobId) {
+			lastLogJobId = jid;
+			lastLogTick = tick;
+			return;
+		}
+		if (tick && lastLogTick !== undefined && tick !== lastLogTick) {
+			void log.refetch();
+		}
+		lastLogTick = tick;
+	});
 	const lines = $derived((log.data ?? []).slice(-12));
 	const isBuild = $derived(job?.kind === 'build_golden');
 	const clock = (iso: string) =>

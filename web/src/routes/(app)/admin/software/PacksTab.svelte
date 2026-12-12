@@ -242,7 +242,7 @@
 		<div class="row g-8">
 			<label class="btn btn-sec btn-sm" style="cursor:pointer">
 				<Icon name="upload" size={14} />Choose .pack.toml file
-				<input type="file" accept=".toml,text/plain" style="display:none" onchange={loadTomlFile} />
+				<input type="file" accept=".toml,text/plain" class="sr-only" onchange={loadTomlFile} />
 			</label>
 		</div>
 		<div class="field">
@@ -317,5 +317,8 @@
 		align-items: flex-start;
 		gap: 16px;
 		flex-wrap: wrap;
+	}
+	.pack-row > .grow {
+		flex: 1 1 220px;
 	}
 </style>

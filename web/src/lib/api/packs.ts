@@ -1,12 +1,5 @@
 // Typed API client for ADR-0008 Generic Software Packs, Profiles, Artifacts, Machine Packs, and Runbooks.
-import {
-	errorFromResponse,
-	LabApiError,
-	NETWORK_ERROR,
-	queryString,
-	request,
-	requestText
-} from './client.js';
+import { fetchChecked, queryString, request, requestText } from './client.js';
 import type { CreatePackProfileRequest } from './types/CreatePackProfileRequest.js';
 import type { CreatePackRequest } from './types/CreatePackRequest.js';
 import type { CreateRunbookRequest } from './types/CreateRunbookRequest.js';
@@ -200,22 +193,14 @@ export async function uploadPackOrProfileArtifact(opts: {
 		phase: 'uploading'
 	});
 	const path = profileId
-		? `/api/pack-profiles/${enc(profileId)}/artifacts/${enc(os)}?file_name=${enc(file.name)}`
-		: `/api/packs/${enc(packId)}/artifacts/${enc(os)}?file_name=${enc(file.name)}`;
-	let res: Response;
-	try {
-		res = await fetch(path, {
-			method: 'PUT',
-			headers: { 'content-type': 'application/octet-stream' },
-			body: file,
-			redirect: 'manual',
-			signal
-		});
-	} catch (e) {
-		if (e instanceof DOMException && e.name === 'AbortError') throw e;
-		throw new LabApiError(0, { ...NETWORK_ERROR });
-	}
-	if (!res.ok) throw await errorFromResponse(res);
+		? `/pack-profiles/${enc(profileId)}/artifacts/${enc(os)}?file_name=${enc(file.name)}`
+		: `/packs/${enc(packId)}/artifacts/${enc(os)}?file_name=${enc(file.name)}`;
+	const res = await fetchChecked(path, {
+		method: 'PUT',
+		headers: { 'content-type': 'application/octet-stream' },
+		body: file,
+		signal
+	});
 	onProgress?.({
 		loaded: file.size,
 		total: file.size,

@@ -132,15 +132,15 @@ test('managed Windows and Linux machines of yours offer Make base image; importe
 	await expect(page.getByRole('button', { name: 'More actions' })).toHaveCount(0);
 });
 
-test('the Agent tab explains Start on first boot and links to Make base image', async ({
+test('the Software tab renders cleanly and offers Make base image via More actions', async ({
 	page
 }) => {
 	await loginAs(page, 'member');
-	await page.goto(`/machines/${ids.machines['max-win']}?tab=agent`);
-	const group = page.getByRole('group', { name: 'For a base image' });
-	await expect(group.getByRole('checkbox', { name: /Start on first boot/ })).toBeVisible();
-	await expect(group.getByText(/registers as its own device on its first boot/)).toBeVisible();
-	await group.getByRole('button', { name: 'Make base image…' }).click();
+	await page.goto(`/machines/${ids.machines['max-win']}?tab=software`);
+	await expect(page.getByRole('tabpanel', { name: 'Software' })).toBeVisible();
+	await expect(page.getByRole('heading', { name: 'Software packs' })).toBeVisible();
+	await page.getByRole('button', { name: 'More actions' }).click();
+	await page.getByRole('menuitem', { name: /Make base image…/ }).click();
 	await expect(page.getByRole('dialog', { name: 'Make a base image from max-win' })).toBeVisible();
 });
 
@@ -150,7 +150,6 @@ test('images: the creator edits their own, others only see it', async ({ page })
 	const made = page.getByRole('region', { name: 'Made from machines' });
 	await expect(made.getByText('Win11 with Office', { exact: true })).toBeVisible();
 	await expect(made.getByText(/from max-win, by Max Member/)).toBeVisible();
-	await expect(made.getByText(/Endpoint agent 9\.1\.0\.517/)).toBeVisible();
 	// The admin's image: no edit or delete for a member.
 	await expect(made.getByRole('button', { name: 'Edit Win11 dev tools' })).toHaveCount(0);
 
@@ -174,9 +173,8 @@ test('new machine from a base image made from a machine', async ({ page }) => {
 	await expect(from.getByRole('radio', { name: /^Fresh Windows 11/ })).toBeChecked();
 	await from.getByRole('radio', { name: /^Win11 with Office/ }).click();
 	await page.getByRole('button', { name: 'Next: size' }).click();
-	await page.getByRole('button', { name: 'Next: agent' }).click();
-	await expect(page.getByText(/already has the endpoint agent/)).toBeVisible();
-	await expect(page.getByRole('radio', { name: /^No agent/ })).toBeChecked();
+	await page.getByRole('button', { name: 'Next: software' }).click();
+	await expect(page.getByRole('heading', { name: 'Software packs' })).toBeVisible();
 	await page.getByRole('button', { name: 'Next: review and name' }).click();
 	await expect(
 		page.getByText('Windows 11, from the base image Win11 with Office').first()
@@ -231,8 +229,8 @@ for (const width of WIDTHS) {
 		await expectNoOverflow(page, dialog);
 		await dialog.getByRole('button', { name: 'Cancel' }).click();
 
-		await page.goto(`/machines/${ids.machines['max-win']}?tab=agent`);
-		await expect(page.getByRole('group', { name: 'For a base image' })).toBeVisible();
+		await page.goto(`/machines/${ids.machines['max-win']}?tab=software`);
+		await expect(page.getByRole('tabpanel', { name: 'Software' })).toBeVisible();
 		await expectNoOverflow(page, page.getByRole('main'));
 
 		await page.goto('/machines/new');
@@ -243,7 +241,7 @@ for (const width of WIDTHS) {
 			.click();
 		await expectNoOverflow(page, page.getByRole('main'));
 		await page.getByRole('button', { name: 'Next: size' }).click();
-		await page.getByRole('button', { name: 'Next: agent' }).click();
+		await page.getByRole('button', { name: 'Next: software' }).click();
 		await page.getByRole('button', { name: 'Next: review and name' }).click();
 		await expect(
 			page.getByText('Windows 11, from the base image Win11 with Office').first()
@@ -252,7 +250,7 @@ for (const width of WIDTHS) {
 	});
 }
 
-test.describe('first-boot agent and base image registration state', () => {
+test.describe('custom base images and software tab accessibility', () => {
 	const TAGS = ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'];
 
 	async function noAxeViolations(page: Page) {
@@ -262,128 +260,27 @@ test.describe('first-boot agent and base image registration state', () => {
 		).toEqual([]);
 	}
 
-	async function baseId(page: Page, name: string): Promise<string> {
-		const imgs = (await (await page.request.get('/api/images')).json()) as {
-			id: string;
-			name: string;
-		}[];
-		return imgs.find((i) => i.name === name)!.id;
-	}
-
 	let stateIds: Seeded;
 	test.beforeEach(async ({ request }) => {
 		stateIds = await resetFixture(request, 'machine-states');
 	});
 
-	test('Restart now asks first and explains the choice; Make base image is the main way on', async ({
-		page
-	}) => {
-		await loginAs(page, 'member');
-		await page.goto(`/machines/${stateIds.machines['max-win']}?tab=agent`);
-		const panel = page.getByRole('tabpanel', { name: 'Agent' });
-		const status = panel.getByRole('status').filter({ hasText: 'Starts on the next restart.' });
-		await expect(status).toBeVisible();
-		await expect(status).toContainText('For a base image, make it before restarting.');
-		const make = status.getByRole('button', { name: 'Make base image…' });
-		const restart = status.getByRole('button', { name: 'Restart now…' });
-		// Make base image comes first and looks like the main action; Restart is the quiet one.
-		const [mb, rb] = [await make.boundingBox(), await restart.boundingBox()];
-		expect(mb!.x).toBeLessThan(rb!.x);
-		await expect(make).toHaveClass(/btn-sec/);
-		await expect(restart).toHaveClass(/btn-gh/);
-
-		// Changing your mind restarts nothing.
-		await restart.click();
-		const dialog = page.getByRole('alertdialog', { name: 'Restart max-win now?' });
-		await expect(dialog).toContainText(
-			'Restarting starts the agent, which registers this machine with the tenant as a device.'
-		);
-		await expect(dialog).toContainText('Make it first, without restarting.');
-		await noAxeViolations(page);
-		await dialog.getByRole('button', { name: 'Cancel' }).click();
-		await expect(dialog).toBeHidden();
-		await expect(status).toBeVisible();
-
-		// From the dialog straight to Make base image.
-		await restart.click();
-		await dialog.getByRole('button', { name: 'Make base image…' }).click();
-		await expect(
-			page.getByRole('dialog', { name: 'Make a base image from max-win' })
-		).toBeVisible();
-		await page
-			.getByRole('dialog', { name: 'Make a base image from max-win' })
-			.getByRole('button', { name: 'Cancel' })
-			.click();
-
-		// Restarting on purpose.
-		await restart.click();
-		await dialog.getByRole('button', { name: 'Restart and register' }).click();
-		await expect(toast(page, 'max-win is restarting')).toBeVisible({
-			timeout: 10_000
-		});
-		await page.reload();
-		await expect(
-			page.getByRole('tabpanel', { name: 'Agent' }).getByText('Starts on the next restart.')
-		).toHaveCount(0);
-	});
-
-	test('the restart dialog fits a phone', async ({ page }) => {
-		await page.setViewportSize({ width: 390, height: 844 });
-		await loginAs(page, 'member');
-		await page.goto(`/machines/${stateIds.machines['max-win']}?tab=agent`);
-		await page.getByRole('button', { name: 'Restart now…' }).click();
-		const dialog = page.getByRole('alertdialog', { name: 'Restart max-win now?' });
-		await expect(dialog).toBeVisible();
-		await expectNoOverflow(page, dialog);
-		await noAxeViolations(page);
-	});
-
-	test('base images say whether their agent starts on first boot; the wizard warns when it doesn’t', async ({
+	test('custom base images list cleanly and legacy ?tab=agent maps to Software tab', async ({
 		page
 	}) => {
 		await loginAs(page, 'member');
 		await page.goto('/images');
 		const made = page.getByRole('region', { name: 'Made from machines' });
-		const row = (name: string) =>
-			made.getByRole('listitem').filter({ has: page.getByText(name, { exact: true }) });
-		await expect(row('Win11 first boot')).toContainText(
-			'Endpoint agent 2.18.1 (starts on first boot)'
-		);
-		await expect(row('Win11 registered')).toContainText(
-			'Endpoint agent 2.18.1 (already started on max-win)'
-		);
-		await expect(row('Win11 registered')).not.toContainText('starts on first boot');
+		await expect(made.getByText('Win11 first boot', { exact: true })).toBeVisible();
+		await expect(made.getByText('Win11 registered', { exact: true })).toBeVisible();
+		await noAxeViolations(page);
 
-		// An admin (no quota; Max already runs 3) starts a machine from it.
-		await loginAs(page, 'admin');
-		await page.goto(`/machines/new?base=${await baseId(page, 'Win11 registered')}`);
-		await page.getByRole('button', { name: 'Next: size' }).click();
-		await page.getByRole('button', { name: 'Next: agent' }).click();
-		await expect(
-			page.getByRole('note').filter({ hasText: 'had already started on max-win' })
-		).toContainText('It may not register as a new device.');
-	});
-
-	test('the Agent tab: checkbox beside its label, no “Agent profile: None”, short install message', async ({
-		page
-	}) => {
-		await loginAs(page, 'member');
-		await page.goto(`/machines/${stateIds.machines['max-win-plain']}?tab=agent`);
-		const panel = page.getByRole('tabpanel', { name: 'Agent' });
-		await expect(panel.getByLabel('Agent profile')).toBeVisible();
-		// The picker says which profile; the facts above it don't repeat "None".
-		await expect(panel.locator('dl').getByText('Agent profile', { exact: true })).toHaveCount(0);
-		// Start on first boot: the box sits on the first line of its label, to its left.
-		const box = await panel.getByRole('checkbox', { name: /Start on first boot/ }).boundingBox();
-		const label = await panel.getByText('Start on first boot', { exact: true }).boundingBox();
-		expect(box!.x + box!.width).toBeLessThanOrEqual(label!.x);
-		expect(Math.abs(box!.y + box!.height / 2 - (label!.y + label!.height / 2))).toBeLessThan(8);
-
-		// An installed agent's message is one short line from what was found.
-		// With a profile, the facts name it.
 		await page.goto(`/machines/${stateIds.machines['max-win']}?tab=agent`);
-		await expect(page.getByRole('tabpanel', { name: 'Agent' }).locator('dl')).toContainText(
-			'Lab tenant'
+		await expect(page.getByRole('tab', { name: /^Software/ })).toHaveAttribute(
+			'aria-selected',
+			'true'
 		);
+		await expect(page.getByRole('tabpanel', { name: 'Software' })).toBeVisible();
+		await noAxeViolations(page);
 	});
 });

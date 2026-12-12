@@ -215,7 +215,8 @@
 	{:else if !invites.data || invites.data.length === 0}
 		<p class="sm muted pad" style="padding-top:0">No invites yet. Create one to add people.</p>
 	{:else}
-		<div class="scroll">
+		<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+		<div class="scroll" tabindex="0" role="region" aria-label="Invites and password resets table">
 			<div role="table" aria-label="Invites and password resets" style="min-width:640px">
 				<div role="row" class="trow head inv-cols">
 					<span role="columnheader">Email</span>

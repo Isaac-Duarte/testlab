@@ -33,7 +33,7 @@ test('a lower RAM quota disables the sizes that no longer fit, with the reason',
 
 	// Max runs max-server (2 GB). The admin allows 4 GB.
 	await loginAs(page, 'admin');
-	await page.goto('/team');
+	await page.goto('/admin/team');
 	await setQuota(page, 'Max Member', 'RAM limit in GB', '4');
 	await expect(row(page, 'Max Member')).toContainText('4 GB');
 	await expect(row(page, 'Max Member')).toContainText('2 GB in use');
@@ -50,7 +50,7 @@ test('a lower RAM quota disables the sizes that no longer fit, with the reason',
 	await expect(page.getByRole('radio', { name: /^Medium/ })).toHaveAccessibleDescription(
 		/Your running machines would use 6 GB of your 4 GB quota\./
 	);
-	await expect(page.getByRole('button', { name: 'Next: agent' })).toBeEnabled();
+	await expect(page.getByRole('button', { name: 'Next: software' })).toBeEnabled();
 
 	// Custom, bigger than the quota: explained, and Next is off.
 	await page.getByRole('button', { name: /Advanced options/ }).click();
@@ -58,7 +58,7 @@ test('a lower RAM quota disables the sizes that no longer fit, with the reason',
 	await expect(
 		page.getByRole('main').getByText('Over your quota. Stop a machine or ask an admin for more.')
 	).toBeVisible();
-	await expect(page.getByRole('button', { name: 'Next: agent' })).toBeDisabled();
+	await expect(page.getByRole('button', { name: 'Next: software' })).toBeDisabled();
 });
 
 test('one running machine at most: every size is over quota until one is stopped', async ({
@@ -66,7 +66,7 @@ test('one running machine at most: every size is over quota until one is stopped
 	seeded
 }) => {
 	await loginAs(page, 'admin');
-	await page.goto('/team');
+	await page.goto('/admin/team');
 	await setQuota(page, 'Max Member', 'Running machines limit', '1');
 	await expect(row(page, 'Max Member')).toContainText('1 running');
 
@@ -78,7 +78,7 @@ test('one running machine at most: every size is over quota until one is stopped
 			'true'
 		);
 	}
-	await expect(page.getByRole('button', { name: 'Next: agent' })).toBeDisabled();
+	await expect(page.getByRole('button', { name: 'Next: software' })).toBeDisabled();
 	await expect(
 		page
 			.getByRole('radio', { name: /^Small/ })
@@ -94,12 +94,12 @@ test('one running machine at most: every size is over quota until one is stopped
 	).toBeVisible({ timeout: 10_000 });
 	await sizeStep(page);
 	await expect(page.getByRole('radio', { name: /^Small/ })).toBeEnabled();
-	await expect(page.getByRole('button', { name: 'Next: agent' })).toBeEnabled();
+	await expect(page.getByRole('button', { name: 'Next: software' })).toBeEnabled();
 });
 
 test('an admin changes the default quota; the audit log says so in words', async ({ page }) => {
 	await loginAs(page, 'admin');
-	await page.goto('/team');
+	await page.goto('/admin/team');
 	const card = page.getByRole('region', { name: 'Team defaults' });
 	await expect(card.getByText('Audit log kept:')).toBeVisible();
 	await expect(card).toContainText('1 year');
@@ -118,6 +118,6 @@ test('an admin changes the default quota; the audit log says so in words', async
 
 	// Members see the defaults but can't change them.
 	await loginAs(page, 'member');
-	await page.goto('/team');
+	await page.goto('/admin/team');
 	await expect(page.getByRole('button', { name: 'Change team defaults' })).toHaveCount(0);
 });

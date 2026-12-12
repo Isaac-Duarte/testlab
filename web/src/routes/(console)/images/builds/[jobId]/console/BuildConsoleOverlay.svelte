@@ -5,6 +5,7 @@
 	import type { Job } from '#lib/api/types/Job.js';
 	import type { ConsoleProblem } from '#lib/console/rules.js';
 	import type { ConsolePhase } from '#lib/console/session.svelte.js';
+	import { dialogFocus } from '#lib/ui/dialog-focus.js';
 	import Icon from '#lib/ui/Icon.svelte';
 	import Progress from '#lib/ui/Progress.svelte';
 	import Spinner from '#lib/ui/Spinner.svelte';
@@ -185,11 +186,21 @@
 	</div>
 {:else if phase === 'idle'}
 	<div class="overlay-c translucent">
-		<div class="panel" role="alertdialog" aria-modal="true" aria-labelledby="idle-t">
+		<div
+			class="panel"
+			role="alertdialog"
+			aria-modal="true"
+			tabindex="-1"
+			aria-labelledby="idle-t"
+			aria-describedby="idle-d"
+			use:dialogFocus
+		>
 			<h1 id="idle-t" class="ptitle lg">
 				{idleMessage || 'Disconnected due to inactivity'}
 			</h1>
-			<p class="phint">The build continues on the server. Reconnect to keep watching.</p>
+			<p id="idle-d" class="phint">
+				The build continues on the server. Reconnect to keep watching.
+			</p>
 			<div class="row action-row">
 				<button type="button" class="btn btn-pri" onclick={onreconnect}>Reconnect</button>
 				<a class="btn btn-gh" href="/images">Back to images</a>
@@ -215,9 +226,17 @@
 	</div>
 {:else if phase === 'lost' || phase === 'closed'}
 	<div class="overlay-c translucent">
-		<div class="panel" role="alertdialog" aria-modal="true" aria-labelledby="dc-t">
+		<div
+			class="panel"
+			role="alertdialog"
+			aria-modal="true"
+			tabindex="-1"
+			aria-labelledby="dc-t"
+			aria-describedby="dc-d"
+			use:dialogFocus
+		>
 			<h1 id="dc-t" class="ptitle lg">Disconnected. The build continues on the server.</h1>
-			<p class="phint">
+			<p id="dc-d" class="phint">
 				{phase === 'closed'
 					? 'You closed the build screen.'
 					: `${lostReason} Reconnect to keep watching.`}

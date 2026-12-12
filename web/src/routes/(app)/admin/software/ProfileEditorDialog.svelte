@@ -462,7 +462,7 @@
 							<Icon name="upload" size={14} />Upload artifact
 							<input
 								type="file"
-								style="display:none"
+								class="sr-only"
 								disabled={artBusy}
 								onchange={uploadOverrideArtifact}
 							/>

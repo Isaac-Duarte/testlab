@@ -1,13 +1,11 @@
 <script lang="ts">
 	// A machine being created: labd's steps for its create job, the job's log (from labd,
 	// so it's there after a reload or from another tab), and what to expect.
-	import { createQuery } from '@tanstack/svelte-query';
-	import { api } from '#lib/api/client.js';
 	import type { Job } from '#lib/api/types/Job.js';
 	import type { Machine } from '#lib/api/types/Machine.js';
 	import { cancelJob } from '#lib/data/actions.js';
 	import { jobs } from '#lib/data/jobs.svelte.js';
-	import { catalogQuery, getSession } from '#lib/data/queries.svelte.js';
+	import { catalogQuery, getSession, jobLogQuery } from '#lib/data/queries.svelte.js';
 	import { choiceFrom, kindOf, opensTerminal, osLabel } from '#lib/domain/catalog.js';
 	import { gb, timeLeft } from '#lib/domain/format.js';
 	import Dialog from '#lib/ui/Dialog.svelte';
@@ -42,13 +40,27 @@
 				? `About ${choice.minutes} min in total`
 				: ''
 	);
-	// The server's log; refetched whenever the job reports something new.
-	const log = createQuery(() => ({
-		queryKey: ['job-log', job?.id, job?.updated_at],
-		queryFn: () => api.jobLog(job!.id, { limit: 50 }),
-		enabled: !!job,
-		placeholderData: (prev) => prev
-	}));
+	// The server's log; refetched under a stable query key whenever the job reports something new.
+	const log = jobLogQuery(
+		() => job?.id,
+		50,
+		() => !!job
+	);
+	let lastLogJobId: string | undefined;
+	let lastLogTick: string | undefined;
+	$effect(() => {
+		const jid = job?.id;
+		const tick = job?.updated_at;
+		if (jid !== lastLogJobId) {
+			lastLogJobId = jid;
+			lastLogTick = tick;
+			return;
+		}
+		if (tick && lastLogTick !== undefined && tick !== lastLogTick) {
+			void log.refetch();
+		}
+		lastLogTick = tick;
+	});
 	const lines = $derived((log.data ?? (job ? (jobs.log[job.id] ?? []) : [])).slice(-8));
 	const openLabel = $derived(opensTerminal(m) ? 'Open terminal' : 'Open desktop');
 	const clock = (iso: string) =>
@@ -142,10 +154,12 @@
 				</h3>
 				<span class="xs muted">Server progress</span>
 			</div>
+			<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
 			<div
 				class="cmd"
 				role="log"
 				aria-live="polite"
+				tabindex="0"
 				aria-label="Creation log"
 				style="white-space:pre-wrap;max-height:180px;overflow:auto"
 			>

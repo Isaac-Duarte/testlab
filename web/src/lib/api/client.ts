@@ -97,6 +97,10 @@ export function setFetch(f: Fetch) {
 	fetchImpl = f;
 }
 
+export function getFetch(): Fetch {
+	return fetchImpl;
+}
+
 type Query = Record<string, string | number | boolean | undefined>;
 
 export function queryString(q: Query | undefined): string {
@@ -146,53 +150,44 @@ export async function errorFromResponse(res: Response): Promise<LabApiError> {
 	return new LabApiError(res.status, body);
 }
 
+/** Shared `/api` fetch wrapper enforcing `redirect: 'manual'`, abort passthrough, and `LabApiError` mapping. */
+export async function fetchChecked(path: string, init: RequestInit = {}): Promise<Response> {
+	let res: Response;
+	try {
+		res = await fetchImpl(`/api${path}`, { redirect: 'manual', ...init });
+	} catch (e) {
+		if (e instanceof DOMException && e.name === 'AbortError') throw e;
+		throw new LabApiError(0, { ...NETWORK_ERROR });
+	}
+	if (!res.ok) throw await errorFromResponse(res);
+	return res;
+}
+
 export async function request<TRes, TReq = undefined>(
 	method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
 	path: string,
 	body?: TReq,
 	signal?: AbortSignal
 ): Promise<TRes> {
-	let res: Response;
-	try {
-		res = await fetchImpl(`/api${path}`, {
-			method,
-			signal,
-			redirect: 'manual',
-			headers: body === undefined ? undefined : { 'content-type': 'application/json' },
-			body: body === undefined ? undefined : JSON.stringify(body)
-		});
-	} catch (e) {
-		if (e instanceof DOMException && e.name === 'AbortError') throw e;
-		throw new LabApiError(0, { ...NETWORK_ERROR });
-	}
-	if (!res.ok) throw await errorFromResponse(res);
+	const res = await fetchChecked(path, {
+		method,
+		signal,
+		headers: body === undefined ? undefined : { 'content-type': 'application/json' },
+		body: body === undefined ? undefined : JSON.stringify(body)
+	});
 	if (res.status === 204) return undefined as TRes;
 	return (await res.json()) as TRes;
 }
 
 /** GET a plain-text body (e.g. a build log). */
 export async function requestText(path: string, signal?: AbortSignal): Promise<string> {
-	let res: Response;
-	try {
-		res = await fetchImpl(`/api${path}`, { signal, redirect: 'manual' });
-	} catch (e) {
-		if (e instanceof DOMException && e.name === 'AbortError') throw e;
-		throw new LabApiError(0, { ...NETWORK_ERROR });
-	}
-	if (!res.ok) throw await errorFromResponse(res);
+	const res = await fetchChecked(path, { signal });
 	return res.text();
 }
 
 /** GET a binary Blob body (e.g. a `.guac` session recording). */
 export async function requestBlob(path: string, signal?: AbortSignal): Promise<Blob> {
-	let res: Response;
-	try {
-		res = await fetchImpl(`/api${path}`, { signal, redirect: 'manual' });
-	} catch (e) {
-		if (e instanceof DOMException && e.name === 'AbortError') throw e;
-		throw new LabApiError(0, { ...NETWORK_ERROR });
-	}
-	if (!res.ok) throw await errorFromResponse(res);
+	const res = await fetchChecked(path, { signal });
 	return res.blob();
 }
 

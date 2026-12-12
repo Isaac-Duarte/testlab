@@ -199,23 +199,32 @@
 			items.push({
 				label: 'Record session',
 				aside: 'opens console',
+				disabled: nodeOffline,
 				run: () => void goto(`/machines/${m.id}/console?record=1`)
 			});
 			items.push({
 				label: 'Watch and record',
 				aside: 'read-only',
+				disabled: nodeOffline,
 				run: () => void goto(`/machines/${m.id}/console?watch=1&record=1`)
 			});
-			items.push({ label: 'Restart', sep: true, run: () => void rebootMachine(m) });
+			items.push({
+				label: 'Restart',
+				sep: true,
+				disabled: nodeOffline,
+				run: () => void rebootMachine(m)
+			});
 			items.push({
 				label: 'Force stop',
 				aside: 'when Stop hangs',
+				disabled: nodeOffline,
 				run: () => (forceStopOpen = true)
 			});
 		} else if (m.state === 'error' || m.state === 'unknown' || m.state === 'paused') {
 			items.push({
 				label: 'Force stop',
 				aside: 'pulls the plug',
+				disabled: nodeOffline,
 				run: () => (forceStopOpen = true)
 			});
 		}
@@ -228,12 +237,17 @@
 			items.push({
 				label: 'Clone / Fork…',
 				aside: m.state === 'hibernated' ? 'resume or force stop first' : 'independent copy',
-				disabled: m.state === 'hibernated',
+				disabled: m.state === 'hibernated' || nodeOffline,
 				run: () => openClone(null)
 			});
 		}
 		if (!canManage) return items;
-		if (clean) items.push({ label: 'Reset to clean…', run: () => (resetOpen = true) });
+		if (clean)
+			items.push({
+				label: 'Reset to clean…',
+				disabled: nodeOffline,
+				run: () => (resetOpen = true)
+			});
 		items.push({
 			label: m.shared ? 'Stop sharing' : 'Share',
 			aside: m.shared ? 'shared now' : undefined,
@@ -243,12 +257,14 @@
 			items.push({
 				label: 'Resize…',
 				aside: 'CPU, RAM, disk',
+				disabled: nodeOffline,
 				run: () => (resizeOpen = true)
 			});
 		if (canMakeImage)
 			items.push({
 				label: 'Make base image…',
 				aside: about(makeImageSecs),
+				disabled: nodeOffline,
 				run: () => (makeImageOpen = true)
 			});
 		if (!archiveBlocker(m))
@@ -256,6 +272,7 @@
 				label: 'Archive…',
 				aside: 'frees disk space',
 				sep: true,
+				disabled: nodeOffline,
 				run: () => (archiveOpen = true)
 			});
 		if (m.imported)
@@ -355,18 +372,24 @@
 								{#if canManage}<button
 										type="button"
 										class="btn btn-pri btn-lg"
+										disabled={nodeOffline}
 										onclick={() => (restoreOpen = true)}
 									>
 										<Icon name="undo" size={18} />Restore…
 									</button>{/if}
 							{:else if m.state === 'running'}
-								<button type="button" class="btn btn-gh" onclick={takeSnapshot}>
+								<button
+									type="button"
+									class="btn btn-gh"
+									disabled={nodeOffline}
+									onclick={takeSnapshot}
+								>
 									<Icon name="snapshot" />Take snapshot
 								</button>
 								<button
 									type="button"
 									class="btn btn-sec"
-									disabled={powerBusy}
+									disabled={powerBusy || nodeOffline}
 									onclick={() => void runPower(() => hibernateMachine(m))}
 								>
 									<Icon name="moon" />Hibernate
@@ -374,24 +397,35 @@
 								<button
 									type="button"
 									class="btn btn-sec"
-									disabled={powerBusy}
+									disabled={powerBusy || nodeOffline}
 									onclick={() => void runPower(() => stopMachine(m))}
 								>
 									<Icon name="stop" />Stop
 								</button>
-								<a class="btn btn-sec" href="/machines/{m.id}/console?watch=1">
-									<Icon name="eye" />Watch (read-only)
-								</a>
-								<a class="btn btn-pri btn-lg" href="/machines/{m.id}/console">
-									<Icon name={terminal ? 'terminal' : 'desktop'} size={18} />{terminal
-										? 'Open terminal'
-										: 'Open desktop'}
-								</a>
+								{#if nodeOffline}
+									<button type="button" class="btn btn-sec" disabled>
+										<Icon name="eye" />Watch (read-only)
+									</button>
+									<button type="button" class="btn btn-pri btn-lg" disabled>
+										<Icon name={terminal ? 'terminal' : 'desktop'} size={18} />{terminal
+											? 'Open terminal'
+											: 'Open desktop'}
+									</button>
+								{:else}
+									<a class="btn btn-sec" href="/machines/{m.id}/console?watch=1">
+										<Icon name="eye" />Watch (read-only)
+									</a>
+									<a class="btn btn-pri btn-lg" href="/machines/{m.id}/console">
+										<Icon name={terminal ? 'terminal' : 'desktop'} size={18} />{terminal
+											? 'Open terminal'
+											: 'Open desktop'}
+									</a>
+								{/if}
 							{:else if m.state === 'hibernated'}
 								<button
 									type="button"
 									class="btn btn-sec"
-									disabled={powerBusy}
+									disabled={powerBusy || nodeOffline}
 									onclick={() => (discardStateOpen = true)}
 								>
 									<Icon name="stop" />Discard saved state
@@ -399,19 +433,24 @@
 								<button
 									type="button"
 									class="btn btn-pri btn-lg"
-									disabled={powerBusy}
+									disabled={powerBusy || nodeOffline}
 									onclick={() => void runPower(() => startMachine(m))}
 								>
 									<Icon name="play" size={18} />Resume
 								</button>
 							{:else if m.state === 'stopped'}
-								<button type="button" class="btn btn-gh" onclick={takeSnapshot}>
+								<button
+									type="button"
+									class="btn btn-gh"
+									disabled={nodeOffline}
+									onclick={takeSnapshot}
+								>
 									<Icon name="snapshot" />Take snapshot
 								</button>
 								<button
 									type="button"
 									class="btn btn-pri btn-lg"
-									disabled={powerBusy}
+									disabled={powerBusy || nodeOffline}
 									onclick={() => void runPower(() => startMachine(m))}
 								>
 									<Icon name="play" size={18} />Start
@@ -420,7 +459,7 @@
 								<button
 									type="button"
 									class="btn btn-pri btn-lg"
-									disabled={powerBusy}
+									disabled={powerBusy || nodeOffline}
 									onclick={() => void runPower(() => startMachine(m))}
 								>
 									<Icon name="play" size={18} />Try starting it
@@ -533,6 +572,7 @@
 							{m}
 							{canUse}
 							{canManage}
+							{nodeOffline}
 							query={snapshots}
 							bind:formOpen={snapFormOpen}
 							onfork={(snap: string) => openClone(snap)}

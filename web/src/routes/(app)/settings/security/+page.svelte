@@ -178,13 +178,16 @@
 		const others = (sessions.data ?? []).filter((s) => !s.current);
 		if (others.length === 0) return;
 		revokingAll = true;
-		const ok = await attempt(async () => {
-			await Promise.all(others.map((s) => authApi.revokeSession(s.id)));
-			return true;
-		}, 'Couldn’t sign out other sessions');
-		revokingAll = false;
-		if (ok) {
-			toasts.success('Other sessions signed out');
+		try {
+			const ok = await attempt(async () => {
+				const results = await Promise.allSettled(others.map((s) => authApi.revokeSession(s.id)));
+				const failed = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+				if (failed) throw failed.reason;
+				return true;
+			}, 'Couldn’t sign out other sessions');
+			if (ok) toasts.success('Other sessions signed out');
+		} finally {
+			revokingAll = false;
 			void refresh(keys.sessions);
 		}
 	}
@@ -463,7 +466,8 @@
 		{:else if !sessions.data || sessions.data.length === 0}
 			<p class="sm muted pad" style="padding-top:0">No local browser sessions.</p>
 		{:else}
-			<div class="scroll">
+			<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+			<div class="scroll" tabindex="0" role="region" aria-label="Active sessions table">
 				<div role="table" aria-label="Active sessions" style="min-width:560px">
 					<div role="row" class="trow head session-cols">
 						<span role="columnheader">Session</span>

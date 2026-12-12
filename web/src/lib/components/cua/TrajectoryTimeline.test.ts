@@ -1,6 +1,7 @@
 import { render } from 'svelte/server';
 import { describe, expect, it, vi } from 'vitest';
 import type { TrajectoryEvent } from '#lib/api/cua.js';
+import QueryTestWrapper from '#lib/test-query-wrapper.svelte';
 import TrajectoryTimeline from './TrajectoryTimeline.svelte';
 import {
 	dispatchTrajectorySeek,
@@ -78,15 +79,21 @@ describe('TrajectoryTimeline helpers & SSR render', () => {
 	});
 
 	it('collapses cleanly (renders nothing) when a recording has 0 trajectory events', () => {
-		const { body } = render(TrajectoryTimeline, {
-			props: { recordingId: 'rec-legacy', initialEvents: [] }
+		const { body } = render(QueryTestWrapper, {
+			props: {
+				component: TrajectoryTimeline,
+				props: { recordingId: 'rec-legacy', initialEvents: [] }
+			}
 		});
 		expect(body.replace(/<!--[\s\S]*?-->/g, '').trim()).toBe('');
 	});
 
 	it('renders timestamps, tools, intents, status badges, changed %, and active step highlight', () => {
-		const { body } = render(TrajectoryTimeline, {
-			props: { recordingId: 'rec-1', currentMs: 10_000, initialEvents: EVENTS }
+		const { body } = render(QueryTestWrapper, {
+			props: {
+				component: TrajectoryTimeline,
+				props: { recordingId: 'rec-1', currentMs: 10_000, initialEvents: EVENTS }
+			}
 		});
 		expect(body).toContain('Trajectory');
 		expect(body).toContain('00:01');
@@ -103,6 +110,21 @@ describe('TrajectoryTimeline helpers & SSR render', () => {
 		expect(body).toContain('3.2% changed');
 		expect(body).toContain('Timed out waiting for confirmation window');
 		expect(body).toContain('aria-current="step"');
+	});
+
+	it('renders duplicate seq events cleanly without throwing each_key_duplicate', () => {
+		const duplicateEvents: TrajectoryEvent[] = [
+			EVENT_1,
+			{ ...EVENT_2, seq: EVENT_1.seq, intent: 'Concurrent second step with colliding seq' }
+		];
+		const { body } = render(QueryTestWrapper, {
+			props: {
+				component: TrajectoryTimeline,
+				props: { recordingId: 'rec-dup', currentMs: 1_200, initialEvents: duplicateEvents }
+			}
+		});
+		expect(body).toContain('Bring the billing browser window to the front');
+		expect(body).toContain('Concurrent second step with colliding seq');
 	});
 
 	it('dispatches click-to-seek callback with the event guac_offset_ms', () => {

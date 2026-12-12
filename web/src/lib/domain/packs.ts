@@ -205,6 +205,7 @@ export function beforePackSnapshots(snapshots: Snapshot[]): { snapshot: Snapshot
 		if (
 			match?.[1] &&
 			snapshot.name !== 'before-reset' &&
+			!snapshot.name.startsWith('before-reset-') &&
 			snapshot.name !== 'before-change' &&
 			snapshot.name !== 'before-base-image' &&
 			!snapshot.name.startsWith('before-run-')

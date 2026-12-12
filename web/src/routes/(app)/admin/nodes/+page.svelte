@@ -435,7 +435,8 @@
 			{:else if !joinTokens.data || joinTokens.data.length === 0}
 				<p class="sm muted pad" style="padding-top:0">No join tokens yet.</p>
 			{:else}
-				<div class="scroll">
+				<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+				<div class="scroll" tabindex="0" role="region" aria-label="Node join tokens table">
 					<div role="table" aria-label="Node join tokens" style="min-width:640px">
 						<div role="row" class="trow head jt-cols">
 							<span role="columnheader">Token prefix</span>

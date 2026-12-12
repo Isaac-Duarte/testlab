@@ -22,6 +22,7 @@
 	import { summarizeMachinePacks } from '#lib/domain/packs.js';
 	import { machineStatus, TRANSIENT_STATES } from '#lib/domain/status.js';
 	import type { MenuItem } from '#lib/ui/menu.js';
+	import Dialog from '#lib/ui/Dialog.svelte';
 	import Icon from '#lib/ui/Icon.svelte';
 	import OsIcon from '#lib/ui/OsIcon.svelte';
 	import Progress from '#lib/ui/Progress.svelte';
@@ -70,8 +71,14 @@
 	let archiveOpen = $state(false);
 	let restoreOpen = $state(false);
 	let deleteOpen = $state(false);
+	let discardStateOpen = $state(false);
+	let discarding = $state(false);
 	let cleanSnap = $state<Snapshot | null>(null);
 	let resetOpen = $state(false);
+
+	const lifecycle = lifecycleQuery();
+	const cap = capacityQuery();
+	const nodeOffline = $derived(isNodeOffline(cap.data?.nodes, m.node_id));
 
 	async function openReset() {
 		const clean = await findCleanSnapshot(m);
@@ -80,31 +87,53 @@
 		resetOpen = true;
 	}
 
+	async function confirmDiscardState() {
+		if (discarding) return;
+		discarding = true;
+		discardStateOpen = false;
+		try {
+			await stopMachine(m, true);
+		} finally {
+			discarding = false;
+		}
+	}
+
 	const menu: MenuItem[] = $derived.by(() => {
 		const items: MenuItem[] = [];
 		if (m.state === 'running') {
-			items.push({ label: 'Hibernate', run: () => void hibernateMachine(m) });
-			items.push({ label: 'Stop', run: () => void stopMachine(m) });
-			items.push({ label: 'Restart', run: () => void rebootMachine(m) });
+			items.push({
+				label: 'Hibernate',
+				disabled: nodeOffline,
+				run: () => void hibernateMachine(m)
+			});
+			items.push({ label: 'Stop', disabled: nodeOffline, run: () => void stopMachine(m) });
+			items.push({ label: 'Restart', disabled: nodeOffline, run: () => void rebootMachine(m) });
 		} else if (m.state === 'hibernated') {
 			items.push({
-				label: 'Discard saved state',
+				label: 'Discard saved state…',
 				aside: 'force stop',
-				run: () => void stopMachine(m, true)
+				disabled: nodeOffline,
+				run: () => (discardStateOpen = true)
 			});
 		}
-		if (canManage) items.push({ label: 'Reset to clean…', run: () => void openReset() });
+		if (canManage)
+			items.push({
+				label: 'Reset to clean…',
+				disabled: nodeOffline,
+				run: () => void openReset()
+			});
 		if (canManage && !archiveBlocker(m))
-			items.push({ label: 'Archive…', run: () => (archiveOpen = true) });
+			items.push({
+				label: 'Archive…',
+				disabled: nodeOffline,
+				run: () => (archiveOpen = true)
+			});
 		items.push({ label: 'Snapshots and more', run: () => void goto(`${href}?tab=snapshots`) });
 		return items;
 	});
 	const hasMenu = $derived(
 		canAct && !busy && (m.state === 'running' || m.state === 'stopped' || m.state === 'hibernated')
 	);
-	const lifecycle = lifecycleQuery();
-	const cap = capacityQuery();
-	const nodeOffline = $derived(isNodeOffline(cap.data?.nodes, m.node_id));
 	const packBadge = $derived(summarizeMachinePacks(m.packs ?? []));
 	const expiry = $derived(expiryChip(m, lifecycle.data, clock.now));
 	const idleSoon = $derived(
@@ -128,7 +157,7 @@
 		{kind}
 		{pct}
 		machineId={m.id}
-		live={!m.imported && canAct && m.state === 'running' && !busy}
+		live={!m.imported && canAct && m.state === 'running' && !busy && !nodeOffline}
 	/>
 
 	<div class="head-row">
@@ -219,6 +248,7 @@
 		{terminal}
 		{canAct}
 		{canManage}
+		{nodeOffline}
 		{ownerName}
 		{hasMenu}
 		{menu}
@@ -232,6 +262,28 @@
 		<DeleteDialog bind:open={deleteOpen} {m} snapshots={undefined} ondeleted={() => {}} />
 	{:else if canManage && archiveOpen}
 		<ArchiveDialog bind:open={archiveOpen} {m} snapshots={undefined} />
+	{/if}
+	{#if canAct && m.state === 'hibernated'}
+		<Dialog
+			bind:open={discardStateOpen}
+			alert
+			title="Discard saved state for {m.name}?"
+			description="This discards the hibernated memory state and leaves the machine stopped. Open apps and unsaved work from before hibernation will be lost."
+		>
+			{#snippet actions()}
+				<button type="button" class="btn btn-gh" onclick={() => (discardStateOpen = false)}>
+					Cancel
+				</button>
+				<button
+					type="button"
+					class="btn btn-des"
+					disabled={discarding || nodeOffline}
+					onclick={() => void confirmDiscardState()}
+				>
+					Discard saved state
+				</button>
+			{/snippet}
+		</Dialog>
 	{/if}
 </article>
 

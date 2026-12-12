@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import type { CreateQueryResult } from '@tanstack/svelte-query';
 	import type { Machine } from '#lib/api/types/Machine.js';
 	import type { Snapshot } from '#lib/api/types/Snapshot.js';
@@ -26,6 +27,7 @@
 		m,
 		canUse,
 		canManage,
+		nodeOffline = false,
 		query,
 		formOpen = $bindable(false),
 		onfork
@@ -33,6 +35,7 @@
 		m: Machine;
 		canUse: boolean;
 		canManage: boolean;
+		nodeOffline?: boolean;
 		query: CreateQueryResult<Snapshot[]>;
 		formOpen?: boolean;
 		onfork?: (snapshotName: string) => void;
@@ -57,11 +60,13 @@
 	const current = $derived(list.find((s) => s.is_current));
 	const blocked = $derived(m.state === 'creating' || m.state === 'deleting');
 	const blockedReason = $derived(
-		blocked
-			? 'Available once setup finishes.'
-			: m.state === 'hibernated'
-				? 'Resume or discard saved state before taking a snapshot.'
-				: ''
+		nodeOffline
+			? 'Node is offline.'
+			: blocked
+				? 'Available once setup finishes.'
+				: m.state === 'hibernated'
+					? 'Resume or discard saved state before taking a snapshot.'
+					: ''
 	);
 	const working = $derived(!!jobs.activeFor(m.id));
 	const packSnaps = $derived(beforePackSnapshots(list));
@@ -75,13 +80,18 @@
 	let nameInput = $state<HTMLInputElement>();
 	const check = $derived(checkSnapshotName(name, names));
 
+	let wasOpen = false;
 	$effect(() => {
-		if (formOpen) {
-			name = firstFree('before-change', names);
+		if (formOpen && !wasOpen) {
+			name = firstFree(
+				'before-change',
+				untrack(() => names)
+			);
 			desc = '';
 			touched = false;
 			queueMicrotask(() => nameInput?.select());
 		}
+		wasOpen = formOpen;
 	});
 
 	async function save(e: SubmitEvent) {
@@ -243,7 +253,7 @@
 											<button
 												type="button"
 												class="btn btn-sec btn-sm"
-												disabled={working || blocked}
+												disabled={working || blocked || nodeOffline}
 												onclick={() => onfork(s.name)}
 											>
 												<Icon name="fork" size={14} />Fork
@@ -254,7 +264,7 @@
 										<button
 											type="button"
 											class="btn btn-sec btn-sm"
-											disabled={working || blocked}
+											disabled={working || blocked || nodeOffline}
 											onclick={() => ((revertTo = s), (revertOpen = true))}
 										>
 											{clean ? 'Reset to clean' : 'Go back to this'}
@@ -264,8 +274,12 @@
 												type="button"
 												class="btn btn-gh btn-sm btn-icon"
 												aria-label={delLabel}
-												aria-disabled={clean || working}
-												onclick={() => !clean && !working && ((deleting = s), (deleteOpen = true))}
+												aria-disabled={clean || working || nodeOffline}
+												onclick={() =>
+													!clean &&
+													!working &&
+													!nodeOffline &&
+													((deleting = s), (deleteOpen = true))}
 											>
 												<Icon name="trash" size={15} />
 											</button>
@@ -322,14 +336,13 @@
 			</div>
 			{#each packSnaps as ps (ps.snapshot.name)}
 				<div class="note info" style="flex-direction:column;gap:8px">
-					<span>
+					<span class="wrap-any">
 						To test installing <b class="mono" style="font-weight:600">{ps.slug}</b> again, go back
 						to <b class="mono" style="font-weight:600">{ps.snapshot.name}</b>.
 					</span>
 					<button
 						type="button"
-						class="btn btn-sec btn-sm"
-						style="align-self:flex-start"
+						class="btn btn-sec btn-sm pack-revert-btn"
 						disabled={working}
 						onclick={() => ((revertTo = ps.snapshot), (revertOpen = true))}
 					>
@@ -429,5 +442,14 @@
 	}
 	.timeline li:last-child .body {
 		border-bottom: 0;
+	}
+	.pack-revert-btn {
+		align-self: flex-start;
+		max-width: 100%;
+		height: auto;
+		white-space: normal;
+		text-align: left;
+		overflow-wrap: anywhere;
+		padding-block: 5px;
 	}
 </style>

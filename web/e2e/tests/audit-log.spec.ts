@@ -58,7 +58,7 @@ test('audit log paginates, keeps header sticky while scrolling, resets on filter
 	);
 
 	await loginAs(page, 'admin');
-	await page.goto('/team');
+	await page.goto('/admin/team');
 
 	const section = page.getByRole('region', { name: 'Audit log' });
 	const scroller = page.getByRole('region', {

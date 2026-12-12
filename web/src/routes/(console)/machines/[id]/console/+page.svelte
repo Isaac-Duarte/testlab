@@ -37,12 +37,18 @@
 	});
 	const session = $derived(controller.session);
 
+	let lastMachineId: string | undefined;
 	let lastMachineState: MachineState | undefined;
 	// Stop retrying immediately if the machine transitions out of running/starting or disappears.
 	$effect(() => {
+		const currentId = id;
 		const s = session;
 		const err = machine.isError;
 		const state = m?.state;
+		if (currentId !== lastMachineId) {
+			lastMachineId = currentId;
+			lastMachineState = undefined;
+		}
 		const prev = lastMachineState;
 		lastMachineState = state;
 		if (!s) return;
@@ -183,6 +189,7 @@
 		--ring: var(--console-ring);
 		--foreground: var(--console-foreground);
 		height: 100vh;
+		height: 100dvh;
 		display: flex;
 		flex-direction: column;
 		background: var(--console-background);

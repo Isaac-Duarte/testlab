@@ -123,9 +123,7 @@
 		}
 	}
 
-	async function confirmRevoke() {
-		const target = revoking;
-		if (!target) return;
+	async function revokeToken(target: ApiToken) {
 		revokeBusy = true;
 		const ok = await attempt(
 			async () => {
@@ -133,16 +131,20 @@
 				return true;
 			},
 			`Couldn’t revoke “${target.name}”`,
-			() => void confirmRevoke()
+			() => void revokeToken(target)
 		);
 		revokeBusy = false;
 		if (ok) {
-			revoking = null;
+			if (revoking?.id === target.id) revoking = null;
 			if (minted?.token.id === target.id) minted = null;
 			toasts.success(`API token “${target.name}” revoked`);
 			void refresh(keys.tokens);
 			void refresh(['audit']);
 		}
+	}
+
+	function confirmRevoke() {
+		if (revoking) void revokeToken(revoking);
 	}
 
 	// Column minimums + gaps (4 × 12) + horizontal padding (2 × 16) so Revoke never clips.

@@ -5,6 +5,7 @@
 	import type { HostCapacity } from '#lib/api/types/HostCapacity.js';
 	import type { NetShaping } from '#lib/api/types/NetShaping.js';
 	import type { NetworkOptions } from '#lib/api/types/NetworkOptions.js';
+	import type { ProviderKind } from '#lib/api/types/ProviderKind.js';
 	import type { SizePreset } from '#lib/api/types/SizePreset.js';
 	import { tartNode, type Cost } from '#lib/domain/capacity.js';
 	import { CUSTOM_LIMITS, PRESETS, presetBlurb, type OsChoice } from '#lib/domain/catalog.js';
@@ -72,14 +73,21 @@
 
 	const isMac = $derived(os.os === 'mac_os');
 	const macNode = $derived(tartNode(capacity));
+	const selectedNode = $derived(nodeId ? capacity?.nodes.find((n) => n.id === nodeId) : undefined);
+	const targetNode = $derived(selectedNode ?? (isMac ? macNode : undefined));
+	const providerLabel = (provider: ProviderKind) => (provider === 'tart' ? 'macOS' : 'Linux KVM');
 </script>
 
 <div>
 	<h2 id="wizard-step" tabindex="-1" class="step-heading">Choose a size</h2>
 	<p class="sm muted step-sub">
-		{isMac
-			? `RAM and VM slots come from ${macNode?.name ?? 'the connected Mac node'}.`
-			: 'RAM comes from the shared host.'} Each bar shows what the size would take. <LearnMore
+		{targetNode
+			? isMac
+				? `RAM and VM slots come from ${targetNode.name}.`
+				: `RAM comes from ${targetNode.name}.`
+			: isMac
+				? 'RAM and VM slots come from the connected Mac node.'
+				: 'RAM comes from the shared host.'} Each bar shows what the size would take. <LearnMore
 			page="sizes"
 			about="sizes and quotas"
 		/>
@@ -117,9 +125,11 @@
 
 <div class="row legend">
 	<span>
-		<span class="key m-used"></span>Already in use on {isMac
-			? (macNode?.name ?? 'the Mac node')
-			: 'the host'}
+		<span class="key m-used"></span>Already in use on {targetNode
+			? targetNode.name
+			: isMac
+				? 'the Mac node'
+				: 'the host'}
 	</span>
 	<span><span class="key m-add stripes"></span>This machine would add</span>
 	<span><span class="key free"></span>Free</span>
@@ -134,7 +144,7 @@
 			<option value="">Automatic placement (best available node)</option>
 			{#each nodeOptions as opt (opt.node.id)}
 				<option value={opt.node.id} disabled={!opt.compatible}>
-					{opt.node.name} ({opt.node.provider}, {opt.node.arch}){opt.compatible
+					{opt.node.name} ({providerLabel(opt.node.provider)}, {opt.node.arch}){opt.compatible
 						? ''
 						: ` — ${opt.reason}`}
 				</option>
@@ -205,10 +215,8 @@
 					{customProblem ||
 						[
 							minimum,
-							isMac
-								? macNode?.capacity
-									? `${macNode.name} has ${macNode.capacity.cpu_threads} CPU threads.`
-									: ''
+							targetNode?.capacity
+								? `${targetNode.name} has ${targetNode.capacity.cpu_threads} CPU threads.`
 								: capacity
 									? `The host has ${capacity.cpu_threads} CPU threads, shared by all machines. 8 vCPU or less is a good limit.`
 									: ''

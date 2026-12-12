@@ -102,25 +102,33 @@ export const SCREENS: Screen[] = [
 		}
 	},
 	{
-		name: 'agent-profiles',
-		fixture: 'default',
-		who: 'member',
-		open: async (page) => {
-			await page.goto('/agents');
-			await h1(page, 'Agent profiles');
-			await expect(page.getByText('Lab tenant')).toBeVisible();
-		}
-	},
-	{
-		name: 'agent-profile-form',
+		name: 'admin-software',
 		fixture: 'default',
 		who: 'admin',
 		open: async (page) => {
-			await page.goto('/agents');
-			await page.getByRole('button', { name: /Lab tenant/ }).click();
+			await page.goto('/admin/software');
+			await h1(page, 'Software');
 			await expect(
-				page.getByRole('region', { name: 'Edit “Lab tenant”' }).getByLabel('Tenant')
-			).toHaveValue('lab.example.com');
+				page.getByRole('tablist', { name: 'Software management sections' })
+			).toBeVisible();
+		}
+	},
+	{
+		name: 'admin-nodes',
+		fixture: 'default',
+		who: 'admin',
+		open: async (page) => {
+			await page.goto('/admin/nodes');
+			await h1(page, 'Compute nodes');
+		}
+	},
+	{
+		name: 'settings-security',
+		fixture: 'default',
+		who: 'member',
+		open: async (page) => {
+			await page.goto('/settings/security');
+			await h1(page, 'Security');
 		}
 	},
 	{
@@ -128,8 +136,8 @@ export const SCREENS: Screen[] = [
 		fixture: 'default',
 		who: 'admin',
 		open: async (page) => {
-			await page.goto('/team');
-			await h1(page, 'Team and capacity');
+			await page.goto('/admin/team');
+			await h1(page, 'Team and invites');
 			await expect(page.getByRole('table', { name: 'Audit log' })).toBeVisible();
 			await expect(page.getByRole('meter', { name: /: space used$/ })).toHaveCount(3);
 		},
@@ -150,7 +158,8 @@ export const SCREENS: Screen[] = [
 		who: null,
 		open: async (page) => {
 			await page.goto('/');
-			await h1(page, 'Couldn’t identify you');
+			await expect(page).toHaveURL('/login');
+			await h1(page, 'Sign in');
 		}
 	},
 
@@ -185,26 +194,12 @@ export const SCREENS: Screen[] = [
 		}
 	},
 	{
-		name: 'long-agent-profile-form',
-		fixture: 'long-values',
-		who: LONG.admin,
-		open: async (page) => {
-			await page.goto('/agents');
-			await page.getByRole('button', { name: /^Customer escalation repro/ }).click();
-			await expect(
-				page
-					.getByRole('region', { name: `Edit “${LONG.profile}”` })
-					.getByRole('textbox', { name: /^Proxy \(optional\)/ })
-			).toHaveValue(/^proxy-egress-01/);
-		}
-	},
-	{
 		name: 'long-team',
 		fixture: 'long-values',
 		who: LONG.admin,
 		open: async (page) => {
-			await page.goto('/team');
-			await h1(page, 'Team and capacity');
+			await page.goto('/admin/team');
+			await h1(page, 'Team and invites');
 			await expect(page.getByRole('table', { name: 'Audit log' })).toBeVisible();
 			await expect(page.getByRole('meter', { name: /: space used$/ })).toHaveCount(3);
 		},
@@ -292,7 +287,7 @@ export const SCREENS: Screen[] = [
 			await page.goto('/machines/new');
 			await page.getByRole('button', { name: 'Next: size' }).click();
 			await page.getByRole('radio', { name: /^Small/ }).click();
-			await page.getByRole('button', { name: 'Next: agent' }).click();
+			await page.getByRole('button', { name: 'Next: software' }).click();
 			await page.getByRole('button', { name: 'Next: review and name' }).click();
 			await page.getByLabel('Machine name').fill('agent');
 			await page.getByLabel('How many').fill('2');

@@ -11,7 +11,7 @@
 
 	type Step = { title: string; body: string; anchor?: string; art?: 'actions' };
 	const session = getSession();
-	const cat = catalogQuery();
+	const cat = catalogQuery(() => tour.open && session.isAdmin);
 	// Fresh install, nothing creatable yet: an admin's next step is a base image on Images,
 	// not the New machine button (which isn't there). Members still hear about New machine.
 	const noImageYet = $derived(
@@ -116,18 +116,22 @@
 		return () => cancelAnimationFrame(id);
 	});
 
-	onMount(() => {
-		void tour.startIfNew();
+	// Keep the spotlight and card aligned while the tour is open; stop completely when closed.
+	$effect(() => {
+		if (!tour.open) return;
 		const on = () => place();
 		window.addEventListener('resize', on);
 		window.addEventListener('scroll', on, true);
-		// Pages render and shift after loading; cheap enough to follow while it's open.
-		const t = setInterval(() => tour.open && place(), 400);
+		const t = setInterval(place, 400);
 		return () => {
 			window.removeEventListener('resize', on);
 			window.removeEventListener('scroll', on, true);
 			clearInterval(t);
 		};
+	});
+
+	onMount(() => {
+		void tour.startIfNew();
 	});
 
 	let nextBtn = $state<HTMLButtonElement | null>(null);
@@ -171,7 +175,7 @@
 			{#if step}
 				<p class="xs muted tour-count">Step {tour.step + 1} of {STEPS.length}</p>
 				<Dialog.Title class="tour-title">{step.title}</Dialog.Title>
-				<Dialog.Description class="sm tour-body">{step.body}</Dialog.Description>
+				<Dialog.Description class="sm">{step.body}</Dialog.Description>
 				{#if step.art === 'actions'}
 					<!-- An illustration, not controls: labelled as one, no button shapes, nothing to click. -->
 					<figure class="tour-art" aria-hidden="true">

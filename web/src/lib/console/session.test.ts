@@ -649,4 +649,46 @@ describe('ConsoleSession', () => {
 		expect(mocks.clients).toHaveLength(1);
 		stop();
 	});
+
+	it('constructs Guacamole.Keyboard once per mount across reconnect, toggleRecording, and setReadOnly cycles', async () => {
+		const s = new ConsoleSession('m1', 'win11');
+		const stop = s.mount(makeHost());
+		await flush();
+		expect(mocks.keyboards).toHaveLength(1);
+		const kb = mocks.keyboards[0]!;
+		expect(kb.onkeydown).toBeTypeOf('function');
+
+		// Reconnect reuses the same keyboard and binds it to the new client.
+		s.reconnect();
+		await flush();
+		expect(mocks.keyboards).toHaveLength(1);
+		expect(kb.reset).toHaveBeenCalled();
+		kb.onkeydown?.(0x61);
+		expect(mocks.clients[0]!.sendKeyEvent).not.toHaveBeenCalled();
+		expect(mocks.clients[1]!.sendKeyEvent).toHaveBeenCalledWith(1, 0x61);
+
+		// toggleRecording reuses the same keyboard.
+		s.toggleRecording();
+		await flush();
+		expect(mocks.keyboards).toHaveLength(1);
+
+		// Switching to read-only clears handlers and resets without constructing another keyboard.
+		s.setReadOnly(true);
+		await flush();
+		expect(mocks.keyboards).toHaveLength(1);
+		expect(kb.onkeydown).toBeNull();
+		expect(kb.onkeyup).toBeNull();
+
+		// Switching back to interactive re-attaches handlers on the same single keyboard instance.
+		s.setReadOnly(false);
+		await flush();
+		expect(mocks.keyboards).toHaveLength(1);
+		expect(kb.onkeydown).toBeTypeOf('function');
+		kb.onkeyup?.(0x61);
+		expect(mocks.clients.at(-1)!.sendKeyEvent).toHaveBeenCalledWith(0, 0x61);
+
+		stop();
+		expect(kb.onkeydown).toBeNull();
+		expect(kb.onkeyup).toBeNull();
+	});
 });

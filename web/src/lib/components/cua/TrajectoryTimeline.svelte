@@ -50,7 +50,7 @@
 
 		<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
 		<ol class="plain traj-list" tabindex="0" aria-label="Trajectory steps">
-			{#each events as ev (ev.seq)}
+			{#each events as ev, i (`${ev.seq}-${ev.ts_ms}-${i}`)}
 				{@const isActive = activeSeq === ev.seq}
 				{@const look = trajectoryStatusLook(ev)}
 				{@const changePct = formatChangedRatio(ev.changed_ratio)}

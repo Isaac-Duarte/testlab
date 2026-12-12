@@ -212,4 +212,112 @@ describe('resumable 64 MiB uploadArtifact client', () => {
 		]);
 		expect(completeBody).toEqual({ sha256: expectedSha });
 	});
+
+	it('recovers from 409 offset conflict on LocalFS chunked PATCH via HEAD probe', async () => {
+		const payload = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
+		const file = new Blob([payload]) as Blob & { name?: string };
+		file.name = 'tool.msi';
+		const expectedSha = sha256Hex(payload);
+
+		const patches: string[] = [];
+		let conflicted = false;
+
+		setFetch((input, init) => {
+			const url = urlOf(input);
+			const method = init?.method ?? 'GET';
+			if (url === '/api/packs/uploads' && method === 'POST') {
+				return Promise.resolve(
+					jsonRes({
+						upload_id: 'up-409',
+						mode: 'chunked',
+						part_size_bytes: 4,
+						expires_at: '2026-12-12T00:00:00Z'
+					})
+				);
+			}
+			if (url === '/api/packs/uploads/up-409/complete' && method === 'POST') {
+				return Promise.resolve(jsonRes({ id: 'art-409', sha256: expectedSha }));
+			}
+			return Promise.reject(new Error(`Unexpected API call: ${method} ${url}`));
+		});
+
+		const res = await uploadArtifact<{ id: string }>({
+			endpoint: '/packs/uploads',
+			file,
+			start: { purpose: 'pack_artifact', pack_id: 'p1', os: 'windows' },
+			retryDelayMs: 0,
+			fetchImpl: (input, init) => {
+				const url = urlOf(input);
+				const method = init?.method ?? 'GET';
+				if (method === 'HEAD') {
+					return Promise.resolve(
+						new Response(null, { status: 200, headers: { 'x-upload-offset': '4' } })
+					);
+				}
+				if (method === 'PATCH') {
+					const offset = new URL(url, 'https://lab.example.com').searchParams.get('offset') ?? '0';
+					patches.push(offset);
+					if (offset === '0' && !conflicted) {
+						conflicted = true;
+						return Promise.resolve(
+							jsonRes({ code: 'conflict', message: 'offset mismatch', hint: null }, 409)
+						);
+					}
+					return Promise.resolve(new Response(null, { status: 204 }));
+				}
+				return Promise.reject(new Error(`Unexpected fetch: ${method} ${url}`));
+			}
+		});
+
+		expect(res.id).toBe('art-409');
+		// First chunk got 409, HEAD reported offset 4 (chunk 1 already committed), then chunk 2 sent at offset 4.
+		expect(patches).toEqual(['0', '4']);
+	});
+
+	it('rethrows AbortError during HEAD resume probe instead of continuing into PATCH', async () => {
+		const payload = new Uint8Array([1, 2, 3, 4]);
+		const file = new Blob([payload]);
+		const controller = new AbortController();
+		let patchCalls = 0;
+
+		setFetch((input, init) => {
+			const url = urlOf(input);
+			const method = init?.method ?? 'GET';
+			if (url === '/api/packs/uploads' && method === 'POST') {
+				return Promise.resolve(
+					jsonRes({
+						upload_id: 'up-abort',
+						mode: 'chunked',
+						part_size_bytes: 4,
+						expires_at: '2026-12-12T00:00:00Z'
+					})
+				);
+			}
+			return Promise.reject(new Error(`Unexpected API call: ${method} ${url}`));
+		});
+
+		await expect(
+			uploadArtifact({
+				endpoint: '/packs/uploads',
+				file,
+				start: { purpose: 'pack_artifact', pack_id: 'p1', os: 'windows' },
+				signal: controller.signal,
+				retryDelayMs: 0,
+				fetchImpl: (_input, init) => {
+					const method = init?.method ?? 'GET';
+					if (method === 'PATCH') {
+						patchCalls += 1;
+						return Promise.resolve(new Response('transient', { status: 502 }));
+					}
+					if (method === 'HEAD') {
+						controller.abort();
+						return Promise.reject(new DOMException('Aborted', 'AbortError'));
+					}
+					return Promise.reject(new Error(`Unexpected fetch: ${method}`));
+				}
+			})
+		).rejects.toMatchObject({ name: 'AbortError' });
+
+		expect(patchCalls).toBe(1);
+	});
 });

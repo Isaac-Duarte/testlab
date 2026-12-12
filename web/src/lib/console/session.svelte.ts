@@ -124,6 +124,8 @@ export class ConsoleSession {
 		this.#idleTimer = undefined;
 		window.removeEventListener('resize', this.#onResize);
 		this.#teardown(true);
+		this.#keyboard = null;
+		this.#host = null;
 	}
 
 	disconnect() {
@@ -351,12 +353,11 @@ export class ConsoleSession {
 		this.#userClosed = userClosed;
 		clearTimeout(this.#idleTimer);
 		this.#idleTimer = undefined;
-		this.#keyboard?.reset();
 		if (this.#keyboard) {
+			this.#keyboard.reset();
 			this.#keyboard.onkeydown = null;
 			this.#keyboard.onkeyup = null;
 		}
-		this.#keyboard = null;
 		const t = this.#tunnel;
 		this.#tunnel = null;
 		if (t) {
@@ -468,7 +469,7 @@ export class ConsoleSession {
 				this.#bumpLocalActivity();
 				c.sendMouseState((e as Mouse.Event).state, true);
 			});
-			const kb = new Guacamole.Keyboard(host);
+			const kb = (this.#keyboard ??= new Guacamole.Keyboard(host));
 			kb.onkeydown = (k) => {
 				this.#bumpLocalActivity();
 				c.sendKeyEvent(1, k);
@@ -478,7 +479,6 @@ export class ConsoleSession {
 				this.#bumpLocalActivity();
 				c.sendKeyEvent(0, k);
 			};
-			this.#keyboard = kb;
 		}
 
 		c.connect('token=' + encodeURIComponent(res.token));

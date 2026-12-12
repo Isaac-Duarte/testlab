@@ -10,15 +10,11 @@
 		{ "catalog_id": "win11-24h2" },
 		{ "catalog_id": "ubuntu-24.04-desktop", "failed": "the build was cancelled" }
 	],
-	"agent_profiles": [
-		{ "name": "Lab tenant", "tenant": "lab.example.com", "code": "E2E-CODE-0001" }
-	],
 	"machines": [
 		{
 			"owner": "member@example.com",
 			"name": "max-win",
-			"os_variant": "win11-24h2",
-			"agent": { "profile": "Lab tenant", "version": "2.18.1", "start_on_first_boot": true }
+			"os_variant": "win11-24h2"
 		},
 		{ "owner": "member@example.com", "name": "max-win-plain", "os_variant": "win11-24h2" },
 		{
@@ -32,16 +28,12 @@
 		{
 			"name": "Win11 first boot",
 			"creator": "member@example.com",
-			"machine": "max-win",
-			"agent_version": "2.18.1",
-			"agent_first_boot": true
+			"machine": "max-win"
 		},
 		{
 			"name": "Win11 registered",
 			"creator": "member@example.com",
-			"machine": "max-win",
-			"agent_version": "2.18.1",
-			"agent_first_boot": false
+			"machine": "max-win"
 		}
 	],
 	"lifecycle": { "expiry_enabled": true, "idle_stop_hours": 4 }

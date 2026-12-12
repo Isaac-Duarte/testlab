@@ -3,7 +3,7 @@
 //   - `presigned_multipart`: Direct Cloudflare R2 PUTs with `ETag` capture
 //   - `chunked`: Controller-proxied `LocalFS` PATCH chunks with `X-Chunk-Sha256` & `HEAD` resume
 
-import { errorFromResponse, LabApiError, NETWORK_ERROR, request } from './client.js';
+import { errorFromResponse, getFetch, LabApiError, NETWORK_ERROR, request } from './client.js';
 import type { CompletedPart } from './types/CompletedPart.js';
 import type { CompleteUploadRequest } from './types/CompleteUploadRequest.js';
 import type { SignPartsRequest } from './types/SignPartsRequest.js';
@@ -84,7 +84,7 @@ export async function uploadArtifact<TRes = unknown>(opts: UploadArtifactOptions
 		start,
 		onProgress,
 		signal,
-		fetchImpl = (...args) => fetch(...args),
+		fetchImpl = getFetch(),
 		retryDelayMs = 400
 	} = opts;
 	const enc = encodeURIComponent;
@@ -269,7 +269,8 @@ export async function uploadArtifact<TRes = unknown>(opts: UploadArtifactOptions
 						serverOffset = parseResumeOffset(headRes.headers);
 						if (serverOffset >= endByte) break;
 					}
-				} catch {
+				} catch (e) {
+					if (e instanceof DOMException && e.name === 'AbortError') throw e;
 					// Continue retry attempt
 				}
 			}
@@ -296,7 +297,7 @@ export async function uploadArtifact<TRes = unknown>(opts: UploadArtifactOptions
 				continue;
 			}
 			if (!res.ok) {
-				if (res.status >= 500 && attempt < MAX_PART_RETRIES) continue;
+				if ((res.status >= 500 || res.status === 409) && attempt < MAX_PART_RETRIES) continue;
 				throw await errorFromResponse(res);
 			}
 			serverOffset = endByte;

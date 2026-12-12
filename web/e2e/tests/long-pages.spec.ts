@@ -18,7 +18,6 @@ const ADMIN = LONG.admin;
 const MEMBER = LONG.owner;
 const SHARED = LONG.shared;
 const STOPPED = LONG.unbroken;
-const PROFILE = LONG.profile;
 
 let seeded: Seeded;
 test.beforeEach(async ({ request }) => {
@@ -64,7 +63,7 @@ for (const width of WIDTHS) {
 			await page.goto(`/machines/${id}`);
 			await expect(page.getByRole('heading', { level: 1, name: SHARED })).toBeVisible();
 			await expectNoOverflow(page);
-			for (const tab of ['Snapshots', 'Agent', 'Activity']) {
+			for (const tab of ['Snapshots', 'Software', 'Activity']) {
 				await page.getByRole('tab', { name: new RegExp(`^${tab}`) }).click();
 				await expect(page.getByRole('tab', { name: new RegExp(`^${tab}`) })).toHaveAttribute(
 					'aria-selected',
@@ -89,12 +88,8 @@ for (const width of WIDTHS) {
 			await expectNoOverflow(page);
 			await page.getByRole('button', { name: 'Next: size' }).click();
 			await expectNoOverflow(page);
-			await page.getByRole('button', { name: 'Next: agent' }).click();
+			await page.getByRole('button', { name: 'Next: software' }).click();
 			await expect(page.getByRole('heading', { name: 'Software packs' })).toBeVisible();
-			// The long profile has no Linux method: its tile is shown, disabled, with the name.
-			await expect(
-				page.getByRole('radio', { name: new RegExp(`^${PROFILE.replace(/[()]/g, '\\$&')}`) })
-			).toHaveAttribute('aria-disabled', 'true');
 			await expectNoOverflow(page);
 			await page.getByRole('button', { name: 'Next: review and name' }).click();
 			await page
@@ -103,26 +98,24 @@ for (const width of WIDTHS) {
 			await expectNoOverflow(page);
 		});
 
-		test('Agent profiles: list and editor (admin), list (member)', async ({ page }) => {
+		test('Admin Software and Nodes pages fit without overflow', async ({ page }) => {
 			await loginAs(page, ADMIN);
-			await page.goto('/agents');
-			await expect(page.getByRole('heading', { name: `Edit “${PROFILE}”` })).toBeVisible();
+			await page.goto('/admin/software');
+			await expect(page.getByRole('heading', { level: 1, name: 'Software' })).toBeVisible();
 			await expectNoOverflow(page);
-			await page.getByRole('button', { name: 'Show' }).click();
-			await expect(page.getByRole('textbox', { name: 'Registration code' })).toHaveValue(
-				/^E2E-FAKE-CODE-/
-			);
+			await page.goto('/admin/nodes');
+			await expect(page.getByRole('heading', { level: 1, name: 'Compute nodes' })).toBeVisible();
 			await expectNoOverflow(page);
 
 			await loginAs(page, MEMBER);
-			await page.reload();
-			await expect(page.getByRole('list', { name: 'Profiles' }).getByText(PROFILE)).toBeVisible();
+			await page.goto('/settings/security');
+			await expect(page.getByRole('heading', { level: 1, name: 'Security' })).toBeVisible();
 			await expectNoOverflow(page);
 		});
 
-		test('Team and capacity: people, quotas, audit log', async ({ page }) => {
+		test('Team and invites: people, quotas, audit log', async ({ page }) => {
 			await loginAs(page, ADMIN);
-			await page.goto('/team');
+			await page.goto('/admin/team');
 			await expect(page.getByRole('table', { name: 'People and quotas' })).toBeVisible();
 			await expect(page.getByRole('table', { name: 'Audit log' })).toBeVisible();
 			await expectNoOverflow(page);

@@ -88,7 +88,7 @@ test('change the network live from the machine page, then back to normal', async
 
 	// The audit log says who changed it, from what to what.
 	const admin = await pageAs('admin');
-	await admin.goto('/team');
+	await admin.goto('/admin/team');
 	const log = admin.getByRole('table', { name: 'Audit log' });
 	await expect(
 		log.getByRole('row').filter({ hasText: 'Custom (250 ms, 512 kbit/s) to Normal' })
@@ -137,7 +137,7 @@ test('create several at once: names, network, quota, and the batch on the machin
 	await expect(
 		page.getByText('Like an unplugged cable. The desktop and terminal still work.')
 	).toBeVisible();
-	await page.getByRole('button', { name: 'Next: agent' }).click();
+	await page.getByRole('button', { name: 'Next: software' }).click();
 	await page.getByRole('button', { name: 'Next: review and name' }).click();
 
 	await page.getByLabel('Machine name').fill('agent');
@@ -176,7 +176,7 @@ test('How many takes 1 to 10', async ({ page, request }) => {
 	await page.goto('/machines/new');
 	await page.getByRole('button', { name: 'Next: size' }).click();
 	await page.getByRole('radio', { name: /^Small/ }).click();
-	await page.getByRole('button', { name: 'Next: agent' }).click();
+	await page.getByRole('button', { name: 'Next: software' }).click();
 	await page.getByRole('button', { name: 'Next: review and name' }).click();
 	await page.getByLabel('Machine name').fill('max');
 	await page.getByLabel('How many').fill('11');

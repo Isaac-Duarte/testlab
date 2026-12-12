@@ -160,6 +160,11 @@
 			</button>
 			{#if checksExpanded}
 				<div class="checks-table" role="table" aria-label="Health checks for {pack.pack_name}">
+					<div role="row" class="check-row check-head">
+						<span role="columnheader">Check</span>
+						<span role="columnheader">Status</span>
+						<span role="columnheader">Detail</span>
+					</div>
 					{#each checks as chk (chk.name)}
 						{@const cLook = healthCheckItemLook(chk.status)}
 						<div role="row" class="check-row">
@@ -245,6 +250,14 @@
 	}
 	.check-row:first-child {
 		border-top: 0;
+	}
+	.check-head {
+		background: var(--muted);
+		font-size: 11px;
+		font-weight: 600;
+		letter-spacing: 0.03em;
+		text-transform: uppercase;
+		color: var(--muted-foreground);
 	}
 	@media (max-width: 600px) {
 		.check-row {

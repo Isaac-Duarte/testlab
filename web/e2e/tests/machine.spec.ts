@@ -34,11 +34,14 @@ test('start and stop', async ({ page, seeded }) => {
 test('clean says the agent is in it when the base image brought it', async ({ page, seeded }) => {
 	// Fake mode can't finish a Windows clone from a base image (the guest never reports its
 	// new name), so labd's answer for such a machine is stubbed; labd's side is covered
-	// by its integration test for cloning a base image with the agent installed.
-	await page.route('**/api/machines/*/agent', async (route) => {
+	// by its integration test for cloning a base image with baked-in packs.
+	await page.route('**/api/machines/*/snapshots', async (route) => {
 		const r = await route.fetch();
-		const body = (await r.json()) as Record<string, unknown>;
-		await route.fulfill({ response: r, json: { ...body, clean_has_agent: true } });
+		const body = (await r.json()) as Array<Record<string, unknown>>;
+		const snapshots = body.map((s) =>
+			s.name === 'clean' ? { ...s, clean_packs: ['demo-pack'] } : s
+		);
+		await route.fulfill({ response: r, json: snapshots });
 	});
 	await loginAs(page, 'admin');
 	await open(page, seeded, 'ada-server');

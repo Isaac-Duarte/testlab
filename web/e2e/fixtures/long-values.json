@@ -22,17 +22,6 @@
 		{ "catalog_id": "ubuntu-24.04-server" },
 		{ "catalog_id": "win11-24h2", "kind": "iso" }
 	],
-	"agent_profiles": [
-		{
-			"name": "Customer escalation repro: EMEA production tenant with proxy (2)",
-			"tenant": "dex-0123456789abcdef0123456789abcdef.sip.customer-escalations-emea-production.example.com",
-			"code": "E2E-FAKE-CODE-0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF",
-			"group": "Testlab / EMEA / Customer escalations / Windows 11 Intune and GPO regression machines (keep until fixed)",
-			"proxy": "proxy-egress-01.emea-datacenter-frankfurt.corp.example.com:3128",
-			"proxy_test_ip": "192.0.2.254"
-		},
-		{ "name": "Lab", "tenant": "lab.example.com", "code": "E2E-CODE-0002" }
-	],
 	"machines": [
 		{
 			"owner": "maximiliane.alexandra.von-hohenzollern-sigmaringen@engineering.subsidiary-holdings.example.com",

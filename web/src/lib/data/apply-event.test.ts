@@ -51,14 +51,18 @@ describe('applyEvent', () => {
 		expect(inv).not.toHaveBeenCalled();
 	});
 
-	it('machine_deleted: removes it, drops its snapshots, tells the sink', () => {
+	it('machine_deleted: removes it, drops its cached sub-queries, tells the sink', () => {
 		const qc = client();
 		qc.setQueryData<Machine[]>(keys.machines, [machine(), machine({ id: 'm2', name: 'other' })]);
 		qc.setQueryData(keys.snapshots('m1'), []);
+		qc.setQueryData(keys.machinePacks('m1'), []);
+		qc.setQueryData(keys.machineHitl('m1'), { status: 'idle' });
 		const machineDeleted = vi.fn();
 		applyEvent(qc, { type: 'machine_deleted', data: { id: 'm1' } }, { machineDeleted });
 		expect(qc.getQueryData<Machine[]>(keys.machines)?.map((m) => m.id)).toEqual(['m2']);
 		expect(qc.getQueryData(keys.snapshots('m1'))).toBeUndefined();
+		expect(qc.getQueryData(keys.machinePacks('m1'))).toBeUndefined();
+		expect(qc.getQueryData(keys.machineHitl('m1'))).toBeUndefined();
 		expect(machineDeleted).toHaveBeenCalledWith('m1');
 	});
 

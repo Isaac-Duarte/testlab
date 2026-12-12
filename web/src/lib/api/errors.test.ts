@@ -109,6 +109,9 @@ describe('toUiError', () => {
 		expect(
 			toUiError(new LabApiError(403, { code: 'forbidden', message: 'x', hint: 'ask Dana' })).hint
 		).toBe('Ask Dana.');
+		expect(
+			toUiError(new LabApiError(401, { code: 'unauthenticated', message: 'x', hint: null })).hint
+		).toBe('Sign in again to continue.');
 	});
 	it('keeps the field a validation error is about', () => {
 		const u = toUiError(

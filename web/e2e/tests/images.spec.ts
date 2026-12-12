@@ -64,9 +64,11 @@ test('the three states: ready, installer but no base image, not automated', asyn
 
 	// Not automated: listed with the reason, no actions.
 	const later = page.getByRole('region', { name: 'Not automated yet' });
-	await expect(later.getByText('macOS 15')).toBeVisible();
+	await expect(later.getByText('macOS 26', { exact: true })).toBeVisible();
 	await expect(
-		later.getByText('Not available yet: the Mac node arrives in a later release.')
+		later.getByText(
+			'No Mac node is enrolled on this controller. Join a macOS lab-node worker to create macOS 26 machines.'
+		)
 	).toBeVisible();
 	await expect(later.getByRole('button')).toHaveCount(0);
 
@@ -202,7 +204,10 @@ test('delete an installer: asks first, then the step is open again', async ({ pa
 	await expect(files.getByRole('row')).toHaveCount(2);
 	await expect(step(page, 'Windows 11', 'Installer ISO')).toContainText('Not added yet');
 	await expect(
-		step(page, 'Windows 11', 'Installer ISO').getByRole('button', { name: 'Add the file…' })
+		step(page, 'Windows 11', 'Installer ISO').getByRole('button', { name: 'Upload ISO…' })
+	).toBeVisible();
+	await expect(
+		step(page, 'Windows 11', 'Installer ISO').getByRole('button', { name: 'Use host file…' })
 	).toBeVisible();
 	await expect(card(page, 'Windows 11').getByText('0 of 3 steps done.')).toBeVisible();
 });

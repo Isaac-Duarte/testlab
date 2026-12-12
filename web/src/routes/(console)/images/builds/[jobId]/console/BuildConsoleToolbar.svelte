@@ -209,8 +209,8 @@
 		<span class="confirm-copy">
 			<Icon name="warning" size={15} class="warn-icon" />
 			<span>
-				Unattended install in progress. Accidental keys (Enter, Space, Esc) can cancel Windows
-				Setup.
+				Unattended install in progress. Accidental keys (Enter, Space, Esc) can interrupt automated
+				setup.
 			</span>
 		</span>
 		<span class="confirm-actions">

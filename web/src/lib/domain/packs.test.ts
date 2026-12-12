@@ -81,6 +81,7 @@ describe('before-<pack_slug> snapshots & revert reinstall diff', () => {
 		const res = beforePackSnapshots([
 			snap('clean'),
 			snap('before-reset'),
+			snap('before-reset-1212-0516'),
 			snap('before-base-image'),
 			snap('before-run-netdiag'),
 			snap('before-sysmon'),

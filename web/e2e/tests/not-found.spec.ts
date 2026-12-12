@@ -34,8 +34,11 @@ test('obvious aliases go to the real page; API and docs paths stay real 404s', a
 }) => {
 	await loginAs(page, 'admin');
 	await page.goto('/agent-profiles');
-	await expect(page).toHaveURL('/agents');
-	await expect(page.getByRole('heading', { level: 1, name: 'Agent profiles' })).toBeVisible();
+	await expect(page).toHaveURL('/admin/software');
+	await expect(page.getByRole('heading', { level: 1, name: 'Software' })).toBeVisible();
+	await page.goto('/team');
+	await expect(page).toHaveURL('/admin/team');
+	await expect(page.getByRole('heading', { level: 1, name: 'Team and invites' })).toBeVisible();
 	await page.goto('/new-machine');
 	await expect(page).toHaveURL('/machines/new');
 	await page.goto(`/machine/${seeded.machines['max-server']}`);

@@ -212,7 +212,7 @@
 	<form id="import-rb-form" class="stack g-12" onsubmit={submitImport}>
 		<label class="btn btn-sec btn-sm" style="cursor:pointer;align-self:flex-start">
 			<Icon name="upload" size={14} />Choose .runbook.toml file
-			<input type="file" accept=".toml,text/plain" style="display:none" onchange={loadTomlFile} />
+			<input type="file" accept=".toml,text/plain" class="sr-only" onchange={loadTomlFile} />
 		</label>
 		<div class="field">
 			<label class="label" for="imp-rb-toml">TOML manifest</label>
@@ -281,5 +281,8 @@
 		align-items: flex-start;
 		gap: 16px;
 		flex-wrap: wrap;
+	}
+	.rb-row > .grow {
+		flex: 1 1 220px;
 	}
 </style>

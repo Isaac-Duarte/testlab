@@ -157,7 +157,7 @@
 			{/if}
 			<label class="btn btn-sec btn-sm" style="cursor:pointer">
 				<Icon name="upload" size={14} />Upload file
-				<input type="file" style="display:none" disabled={artBusy} onchange={handleFileUpload} />
+				<input type="file" class="sr-only" disabled={artBusy} onchange={handleFileUpload} />
 			</label>
 			{#if artAbort}
 				<button type="button" class="btn btn-gh btn-sm" onclick={() => artAbort?.abort()}>

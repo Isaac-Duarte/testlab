@@ -192,4 +192,7 @@
 		gap: 16px;
 		flex-wrap: wrap;
 	}
+	.prof-row > .grow {
+		flex: 1 1 220px;
+	}
 </style>

@@ -70,16 +70,17 @@
 	});
 
 	let host = $state<HTMLDivElement>();
-	let session = $state<ConsoleSession | null>(null);
+	let session = $state.raw<ConsoleSession | null>(null);
 	let fullscreen = $state(false);
 
 	// Mount once the stage container, admin check, and active build job are ready.
-	const canMountSession = $derived(
-		!!host && !!jobId && isAdmin && !!job && !notBuildJob && !buildEnded
-	);
+	// Keep the session mounted when `buildEnded` flips truthy so the second effect can run
+	// `stopForBuildEnded` cleanly instead of racing teardown.
+	const canMountSession = $derived(!!host && !!jobId && isAdmin && !!job && !notBuildJob);
 
 	$effect(() => {
 		if (!canMountSession) return;
+		if (untrack(() => !!buildEnded)) return;
 		const el = host!;
 		const id = jobId;
 		const stop = untrack(() => {
@@ -209,6 +210,7 @@
 		--ring: var(--console-ring);
 		--foreground: var(--console-foreground);
 		height: 100vh;
+		height: 100dvh;
 		display: flex;
 		flex-direction: column;
 		background: var(--console-background);

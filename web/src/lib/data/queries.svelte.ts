@@ -220,12 +220,29 @@ export function networkOptionsQuery() {
 	}));
 }
 
-export function catalogQuery() {
+export function catalogQuery(enabled: () => boolean = () => true) {
 	return createQuery(() => ({
 		queryKey: keys.catalog,
 		queryFn: ({ signal }) => api.catalog(signal),
-		staleTime: 60_000
+		staleTime: 60_000,
+		enabled: enabled()
 	}));
+}
+
+export function jobLogQuery(
+	id: () => string | undefined,
+	limit: number,
+	enabled: () => boolean = () => true
+) {
+	return createQuery(() => {
+		const jid = id();
+		return {
+			queryKey: keys.jobLog(jid ?? ''),
+			queryFn: ({ signal }) => api.jobLog(jid!, { limit }, signal),
+			enabled: !!jid && enabled(),
+			placeholderData: (prev) => prev
+		};
+	});
 }
 
 /**
@@ -311,19 +328,16 @@ export function recordingsQuery(id: () => string, enabled: () => boolean = () =>
 
 /** Active HITL takeover / approval pause state for a machine (polled while running). */
 export function machineHitlQuery(id: () => string, enabled: () => boolean = () => true) {
-	return createQuery(
-		() => {
-			const mid = id();
-			return {
-				queryKey: keys.machineHitl(mid),
-				queryFn: ({ signal }: { signal: AbortSignal }) => cuaApi.getMachineHitl(mid, signal),
-				refetchInterval: 5_000,
-				staleTime: 2_000,
-				enabled: !!mid && enabled()
-			};
-		},
-		() => queryClient
-	);
+	return createQuery(() => {
+		const mid = id();
+		return {
+			queryKey: keys.machineHitl(mid),
+			queryFn: ({ signal }: { signal: AbortSignal }) => cuaApi.getMachineHitl(mid, signal),
+			refetchInterval: 5_000,
+			staleTime: 2_000,
+			enabled: !!mid && enabled()
+		};
+	});
 }
 
 /** Chronological trajectory events synchronized with a `.guac` recording. */
@@ -331,19 +345,16 @@ export function recordingTrajectoryQuery(
 	recordingId: () => string,
 	enabled: () => boolean = () => true
 ) {
-	return createQuery(
-		() => {
-			const rid = recordingId();
-			return {
-				queryKey: keys.recordingTrajectory(rid),
-				queryFn: ({ signal }: { signal: AbortSignal }) =>
-					cuaApi.getRecordingTrajectory(rid, undefined, signal),
-				staleTime: 60_000,
-				enabled: !!rid && enabled()
-			};
-		},
-		() => queryClient
-	);
+	return createQuery(() => {
+		const rid = recordingId();
+		return {
+			queryKey: keys.recordingTrajectory(rid),
+			queryFn: ({ signal }: { signal: AbortSignal }) =>
+				cuaApi.getRecordingTrajectory(rid, undefined, signal),
+			staleTime: 60_000,
+			enabled: !!rid && enabled()
+		};
+	});
 }
 
 /** Admin audit log (newest first). */

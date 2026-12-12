@@ -123,19 +123,21 @@
 	let draft = $state<string | null>(null);
 	let savingNotes = $state(false);
 	const notesDirty = $derived(draft !== null && draft !== m.notes);
-	async function saveNotes() {
-		if (draft === null) return;
+	async function submitNotes(nextNotes: string) {
 		savingNotes = true;
 		const r = await attempt(
-			() => api.updateMachine(m.id, { notes: draft ?? '' }),
+			() => api.updateMachine(m.id, { notes: nextNotes }),
 			'Couldn’t save the notes',
-			() => void saveNotes()
+			() => void submitNotes(nextNotes)
 		);
 		savingNotes = false;
 		if (r) {
-			draft = null;
+			if (draft === nextNotes) draft = null;
 			toasts.success('Notes saved');
 		}
+	}
+	function saveNotes() {
+		if (draft !== null) void submitNotes(draft);
 	}
 	let sharingBusy = $state(false);
 	async function toggleShared(e: Event & { currentTarget: HTMLInputElement }) {

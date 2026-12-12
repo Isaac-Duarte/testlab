@@ -3,6 +3,7 @@
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { isUnauthenticated, LabApiError, SESSION_EXPIRED_ERROR } from '#lib/api/client.js';
+	import { signedOutRedirectTarget } from '#lib/data/auth-redirect.js';
 	import { live } from '#lib/data/live.svelte.js';
 	import { authStatusQuery, meQuery } from '#lib/data/queries.svelte.js';
 	import Shell from '#lib/shell/Shell.svelte';
@@ -19,20 +20,12 @@
 			(me.error instanceof LabApiError && me.error.body.message === SESSION_EXPIRED_ERROR.message)
 	);
 	const signedOut = $derived(sessionExpired || isUnauthenticated(me.error));
+	const redirectTarget = $derived(signedOutRedirectTarget(authStatus.data, page.url));
 
 	// When built-in local or OIDC auth is active, send signed-out visitors to /bootstrap or /login.
 	$effect(() => {
-		if (!signedOut || !authStatus.data) return;
-		const cfg = authStatus.data;
-		if (cfg.bootstrap_required) {
-			void goto('/bootstrap', { replaceState: true });
-			return;
-		}
-		if (cfg.local_enabled || cfg.oidc_enabled) {
-			const next = `${page.url.pathname}${page.url.search}`;
-			const target = next && next !== '/' ? `/login?next=${encodeURIComponent(next)}` : '/login';
-			void goto(target, { replaceState: true });
-		}
+		if (!signedOut || !redirectTarget) return;
+		void goto(redirectTarget, { replaceState: true });
 	});
 </script>
 
@@ -45,15 +38,15 @@
 			{sessionExpired ? 'Session expired' : 'Sign in required'}
 		</h1>
 		<p style="font-size:16px;line-height:24px" class="muted">
-			{#if authStatus.data?.local_enabled || authStatus.data?.oidc_enabled}
+			{#if redirectTarget}
 				Sign in to continue.
 			{:else}
 				Sign in required. Open Testlab through Cloudflare Access, or reload to sign in again.
 			{/if}
 		</p>
 		<div class="row g-8">
-			{#if authStatus.data?.local_enabled || authStatus.data?.oidc_enabled}
-				<a class="btn btn-pri" href="/login">Sign in</a>
+			{#if redirectTarget}
+				<a class="btn btn-pri" href={redirectTarget}>Sign in</a>
 			{:else}
 				<button type="button" class="btn btn-pri" onclick={() => window.location.reload()}>
 					Sign in

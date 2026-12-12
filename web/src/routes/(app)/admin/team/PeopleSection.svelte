@@ -61,23 +61,24 @@
 		};
 	}
 
-	async function save(u: User) {
+	async function saveRequest(u: User, req: Parameters<typeof updateTeamUser>[1]) {
 		saving = true;
-		const r = await updateTeamUser(
-			u,
-			{
-				role: u.id === session.me.id ? undefined : draft.role,
-				quota: {
-					max_vcpus: Math.round(draft.vcpus),
-					max_memory_mib: Math.round(draft.ramGb * 1024),
-					max_disk_gib: Math.round(draft.diskGb),
-					max_running: Math.round(draft.running)
-				}
-			},
-			() => void save(u)
-		);
+		const r = await updateTeamUser(u, req, () => void saveRequest(u, req));
 		saving = false;
-		if (r) editing = null;
+		if (r && editing === u.id) editing = null;
+	}
+
+	function save(u: User) {
+		const req = {
+			role: u.id === session.me.id ? undefined : draft.role,
+			quota: {
+				max_vcpus: Math.round(draft.vcpus),
+				max_memory_mib: Math.round(draft.ramGb * 1024),
+				max_disk_gib: Math.round(draft.diskGb),
+				max_running: Math.round(draft.running)
+			}
+		};
+		void saveRequest(u, req);
 	}
 
 	async function doDisable(u: User) {
@@ -228,7 +229,8 @@
 			/>
 		</div>
 	{:else}
-		<div class="scroll">
+		<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+		<div class="scroll" tabindex="0" role="region" aria-label="People and quotas table">
 			<div role="table" aria-label="People and quotas" style:min-width="{peopleMinWidth}px">
 				<div role="row" class="trow head people-cols">
 					<span role="columnheader">Person</span>

@@ -143,6 +143,8 @@ export function applyEvent(qc: QueryClient, ev: Event, sinks: EventSinks = {}): 
 			qc.setQueryData<Machine[]>(keys.machines, (list) => removeById(list, id));
 			qc.removeQueries({ queryKey: keys.snapshots(id) });
 			qc.removeQueries({ queryKey: keys.recordings(id) });
+			qc.removeQueries({ queryKey: keys.machinePacks(id) });
+			qc.removeQueries({ queryKey: keys.machineHitl(id) });
 			qc.removeQueries({ queryKey: keys.machineJobs(id) });
 			qc.removeQueries({ queryKey: keys.audit(id) });
 			sinks.machineDeleted?.(id);

@@ -2,6 +2,7 @@
 	// Runbooks runner section on the Machine → Software tab: pick a curated script, fill typed
 	// parameters, confirm when required, run, inspect structured JSON/stdout/stderr, and download
 	// any diagnostic bundle zip.
+	import { untrack } from 'svelte';
 	import { packsApi } from '#lib/api/packs.js';
 	import type { Machine } from '#lib/api/types/Machine.js';
 	import type { RunbookRunResult } from '#lib/api/types/RunbookRunResult.js';
@@ -46,8 +47,11 @@
 	);
 
 	$effect(() => {
-		if (!selectedRunbookId && compatibleRunbooks[0]) {
-			selectedRunbookId = compatibleRunbooks[0].id;
+		const first = compatibleRunbooks[0];
+		if (!first) return;
+		const stillValid = compatibleRunbooks.some((r) => r.id === selectedRunbookId);
+		if (!selectedRunbookId || !stillValid) {
+			untrack(() => selectRunbook(first.id));
 		}
 	});
 
@@ -100,6 +104,12 @@
 
 	{#if allRunbooks.isPending}
 		<Skeleton h="64px" r="8px" />
+	{:else if allRunbooks.isError}
+		<ErrorNote
+			error={allRunbooks.error}
+			context="Couldn’t load runbooks"
+			onretry={() => allRunbooks.refetch()}
+		/>
 	{:else if compatibleRunbooks.length === 0}
 		<p class="sm muted">
 			No runbooks configured for this operating system.{#if session.isAdmin}
@@ -233,19 +243,34 @@
 					{#if result.result !== undefined && result.result !== null}
 						<div class="stack g-4">
 							<span class="xs muted">Structured result</span>
-							<pre class="out-pre">{JSON.stringify(result.result, null, 2)}</pre>
+							<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+							<pre
+								class="out-pre"
+								tabindex="0"
+								role="region"
+								aria-label="Structured result">{JSON.stringify(result.result, null, 2)}</pre>
 						</div>
 					{/if}
 					{#if result.stdout}
 						<div class="stack g-4">
 							<span class="xs muted">Standard output</span>
-							<pre class="out-pre">{result.stdout}</pre>
+							<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+							<pre
+								class="out-pre"
+								tabindex="0"
+								role="region"
+								aria-label="Standard output">{result.stdout}</pre>
 						</div>
 					{/if}
 					{#if result.stderr}
 						<div class="stack g-4">
 							<span class="xs err-text">Standard error</span>
-							<pre class="out-pre">{result.stderr}</pre>
+							<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+							<pre
+								class="out-pre"
+								tabindex="0"
+								role="region"
+								aria-label="Standard error">{result.stderr}</pre>
 						</div>
 					{/if}
 				</div>

@@ -77,7 +77,7 @@ test('a member can stop their machine', async ({ page, seeded }) => {
   `getByLabel`, `getByText`. No CSS classes or test ids. Layout checks (like
   `layout.spec.ts`) are the exception: they measure elements, so they may select them by class.
 - `seeded` holds the ids the reset created: `seeded.machines['ada-server']`,
-  `seeded.users['member@example.com']`, `seeded.agent_profiles['Lab tenant']`.
+  `seeded.users['member@example.com']`, `seeded.machines['max-server']`.
 - Some text appears more than once (progress bars in the jobs panel, toasts and the page).
   Scope with `page.getByRole('main')`, the `Notifications` region (toasts) or a dialog
   (`page.getByRole('alertdialog', { name: … })`).
@@ -125,10 +125,6 @@ audit log.
 		// ready files in the image library
 		{ "catalog_id": "ubuntu-24.04-server" }, // golden (default): can be created
 		{ "catalog_id": "win11-24h2", "kind": "iso" } // installer only: Windows needs setup
-	],
-	"agent_profiles": [
-		// POST /api/agent-profiles bodies, as the first admin
-		{ "name": "Lab tenant", "tenant": "lab.example.com", "code": "E2E-CODE-0001" }
 	],
 	"machines": [
 		{
@@ -251,7 +247,7 @@ There is no Cloudflare Access in fake mode. `labd-e2e` takes the login from:
 
 1. the header `X-Testlab-Test-User: member@example.com`, else
 2. the cookie `testlab_test_user=member@example.com`, else
-3. nobody: the API answers 401 and the SPA shows "Couldn’t identify you".
+3. nobody: the API answers 401 and the SPA shows "Sign in required".
 
 The role and display name come from the fixture (an unknown login becomes a member;
 the very first one an admin if the fixture has no users).
@@ -291,7 +287,7 @@ it and what to wait for). Two specs use that list:
 - `tests/screenshots.spec.ts`: a full-page golden of every screen at desktop (1280×800)
   and phone (390×844) width, dark theme: Machines (Team view: running, stopped, shared,
   someone else's unshared), Machines empty, New machine (system and size steps), machine
-  page, Images, Agent profiles (member list, admin form), Team, Help, signed out, plus the
+  page, Images, Software, Compute nodes, Security, Team, Help, signed out, plus the
   `long-*` screens from the `long-values` fixture.
 - `tests/a11y.spec.ts`: axe (`@axe-core/playwright`, WCAG 2.0/2.1 A and AA tags) on the same
   screens, desktop and phone, dark and light theme. One test per theme and width; it lists
@@ -358,7 +354,7 @@ the console toolbar, all through `expectNoOverflow` at 1280 and 390 px.
   	test(`fits at ${width}px`, async ({ page }) => {
   		await page.setViewportSize({ width, height: 900 });
   		await loginAs(page, 'admin');
-  		await page.goto('/team');
+  		await page.goto('/admin/team');
   		await expectNoOverflow(page);
   	});
   ```

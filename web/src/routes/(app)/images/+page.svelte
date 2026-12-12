@@ -101,8 +101,15 @@
 	// Arriving from the wizard ("Build the Windows 11 base image first"): scroll to that OS.
 	$effect(() => {
 		const hash = page.url.hash;
-		if (hash && setups.length)
-			void tick().then(() => document.querySelector(hash)?.scrollIntoView({ block: 'start' }));
+		if (hash.length > 1 && setups.length) {
+			let targetId = hash.slice(1);
+			try {
+				targetId = decodeURIComponent(targetId);
+			} catch {
+				// Invalid percent-encoding: fall back to raw fragment id.
+			}
+			void tick().then(() => document.getElementById(targetId)?.scrollIntoView({ block: 'start' }));
+		}
 	});
 
 	const cols = $derived(

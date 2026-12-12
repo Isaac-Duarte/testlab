@@ -1,6 +1,7 @@
 import { render } from 'svelte/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cuaApi, type HitlApproval, type HitlMachineState } from '#lib/api/cua.js';
+import QueryTestWrapper from '#lib/test-query-wrapper.svelte';
 import HitlBanner from './HitlBanner.svelte';
 import {
 	activePendingApproval,
@@ -59,19 +60,22 @@ describe('HitlBanner helpers & SSR render', () => {
 	});
 
 	it('renders nothing when there is no active pending HITL approval or verifier lock', () => {
-		const { body } = render(HitlBanner, {
-			props: { machineId: 'm-cua-1', initialState: IDLE_STATE }
+		const { body } = render(QueryTestWrapper, {
+			props: { component: HitlBanner, props: { machineId: 'm-cua-1', initialState: IDLE_STATE } }
 		});
 		expect(body.replace(/<!--[\s\S]*?-->/g, '').trim()).toBe('');
 	});
 
 	it('renders the takeover banner with StatusBadge, reason, summary, and action buttons', () => {
-		const { body } = render(HitlBanner, {
+		const { body } = render(QueryTestWrapper, {
 			props: {
-				machineId: 'm-cua-1',
-				machineName: 'win11-cua',
-				initialState: PAUSED_STATE,
-				actionSummary: 'Next step: submit payment form in Chrome'
+				component: HitlBanner,
+				props: {
+					machineId: 'm-cua-1',
+					machineName: 'win11-cua',
+					initialState: PAUSED_STATE,
+					actionSummary: 'Next step: submit payment form in Chrome'
+				}
 			}
 		});
 		expect(body).toContain('Awaiting human');
@@ -84,10 +88,13 @@ describe('HitlBanner helpers & SSR render', () => {
 	});
 
 	it('renders a compact verifier notice when verifier_locked is true without a HITL approval', () => {
-		const { body } = render(HitlBanner, {
+		const { body } = render(QueryTestWrapper, {
 			props: {
-				machineId: 'm-cua-1',
-				initialState: { ...IDLE_STATE, paused: true, verifier_locked: true }
+				component: HitlBanner,
+				props: {
+					machineId: 'm-cua-1',
+					initialState: { ...IDLE_STATE, paused: true, verifier_locked: true }
+				}
 			}
 		});
 		expect(body).toContain('Verifying');

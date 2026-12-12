@@ -27,7 +27,6 @@ export interface Seeded {
 	fixture: string;
 	users: Record<string, string>;
 	machines: Record<string, string>;
-	agent_profiles: Record<string, string>;
 }
 
 function baseURLOf(ctx: { baseURL?: string }): string {
@@ -96,7 +95,7 @@ export async function showTour(
 	if (!r.ok()) throw new Error(`showTour(${login}) failed: ${r.status()} ${await r.text()}`);
 }
 
-/** Back to "nobody": the "Couldn't identify you" screen. */
+/** Back to "nobody": the "Sign in required" screen. */
 export async function logout(page: Page): Promise<void> {
 	await page.context().clearCookies({ name: IDENTITY_COOKIE });
 }

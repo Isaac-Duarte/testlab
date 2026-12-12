@@ -13,6 +13,7 @@ import type { Machine } from '#lib/api/types/Machine.js';
 import type { ResizeMachineRequest } from '#lib/api/types/ResizeMachineRequest.js';
 import type { Snapshot } from '#lib/api/types/Snapshot.js';
 import { stampedName } from '#lib/domain/names.js';
+import { upsertById } from './apply-event.js';
 import { jobs } from './jobs.svelte.js';
 import { snapshotsQueryOptions } from './queries.svelte.js';
 import { keys, queryClient } from './query.js';
@@ -271,8 +272,9 @@ export async function revertToSnapshot(
 ): Promise<Job | undefined> {
 	const what = isClean ? `reset ${m.name} to clean` : `go back to “${snapshot}”`;
 	const failed = `Couldn’t ${what}`;
+	let saveName: string | undefined;
 	if (keepNow) {
-		const saveName = stampedName('before-reset');
+		saveName = stampedName('before-reset');
 		const saving = await takeSnapshot(
 			m,
 			saveName,
@@ -301,7 +303,7 @@ export async function revertToSnapshot(
 			done: isClean ? `${m.name} is clean again` : `${m.name} is back at “${snapshot}”`,
 			doneBody:
 				[
-					keepNow ? `The previous state is saved as “${'before-reset'}…”.` : '',
+					saveName ? `The previous state is saved as “${saveName}”.` : '',
 					isClean &&
 					(m.packs?.some((p) => p.state === 'installed' || p.state === 'degraded') ?? false)
 						? 'Software packs installed after clean were removed.'
@@ -351,6 +353,7 @@ export async function setShared(m: M, shared: boolean): Promise<boolean> {
 	);
 	if (r) {
 		queryClient.setQueryData(keys.machine(m.id), r);
+		queryClient.setQueryData<Machine[]>(keys.machines, (list) => upsertById(list, r));
 		toasts.success(shared ? `${m.name} is shared` : `${m.name} is no longer shared`);
 	}
 	return !!r;

@@ -9,8 +9,9 @@ test('a member has no admin navigation', async ({ page }) => {
 		nav.getByRole('navigation', { name: 'Main' }).getByRole('link', { name: /^Machines/ })
 	).toBeVisible();
 	await expect(nav.getByText('Member', { exact: true })).toBeVisible();
-	await expect(nav.getByRole('link', { name: 'Agent profiles' })).toHaveCount(0);
-	await expect(nav.getByRole('link', { name: 'Team and capacity' })).toHaveCount(0);
+	await expect(nav.getByRole('link', { name: 'Nodes' })).toHaveCount(0);
+	await expect(nav.getByRole('link', { name: 'Software' })).toHaveCount(0);
+	await expect(nav.getByRole('link', { name: 'Team and invites' })).toHaveCount(0);
 });
 
 test('an admin has admin navigation', async ({ page }) => {
@@ -18,8 +19,9 @@ test('an admin has admin navigation', async ({ page }) => {
 	await page.goto('/');
 	const nav = page.getByRole('complementary', { name: 'Testlab navigation' });
 	await expect(nav.getByText('Admin', { exact: true }).first()).toBeVisible();
-	await expect(nav.getByRole('link', { name: 'Agent profiles' })).toBeVisible();
-	await expect(nav.getByRole('link', { name: 'Team and capacity' })).toBeVisible();
+	await expect(nav.getByRole('link', { name: 'Nodes' })).toBeVisible();
+	await expect(nav.getByRole('link', { name: 'Software' })).toBeVisible();
+	await expect(nav.getByRole('link', { name: 'Team and invites' })).toBeVisible();
 });
 
 test('Images: actions are for admins only', async ({ page }) => {
@@ -44,30 +46,25 @@ test('Images: actions are for admins only', async ({ page }) => {
 	await expect(main.getByRole('button', { name: /^Delete / })).toHaveCount(0);
 });
 
-test('Agent profiles: codes and editing are for admins only', async ({ page }) => {
+test('Software management is for admins only', async ({ page }) => {
 	await loginAs(page, 'admin');
-	await page.goto('/agents');
-	await expect(page.getByRole('button', { name: 'New profile' })).toBeVisible();
-	await page.getByRole('button', { name: /Lab tenant/ }).click();
-	await expect(page.getByRole('textbox', { name: 'Registration code, hidden' })).toBeVisible();
-	await page.getByRole('button', { name: 'Show' }).click();
-	await expect(page.getByRole('textbox', { name: 'Registration code' })).toHaveValue(
-		'E2E-CODE-0001'
-	);
+	await page.goto('/admin/software');
+	await expect(page.getByRole('heading', { level: 1, name: 'Software' })).toBeVisible();
+	await expect(page.getByRole('tab', { name: /^Packs/ })).toBeVisible();
+	await expect(page.getByRole('tab', { name: /^Profiles/ })).toBeVisible();
+	await expect(page.getByRole('tab', { name: /^Runbooks/ })).toBeVisible();
 
 	await loginAs(page, 'member');
 	await page.reload();
-	await expect(page.getByRole('list', { name: 'Profiles' }).getByText('Lab tenant')).toBeVisible();
-	await expect(page.getByRole('button', { name: 'New profile' })).toHaveCount(0);
-	await expect(page.getByRole('textbox', { name: /Registration code/ })).toHaveCount(0);
-	await expect(page.getByRole('button', { name: 'Show' })).toHaveCount(0);
-	await expect(page.getByText('E2E-CODE-0001')).toHaveCount(0);
-	await expect(page.getByText('lab.example.com')).toHaveCount(0);
+	await expect(
+		page.getByText('Admins only. Ask an admin to add software packs, profiles, or runbooks.')
+	).toBeVisible();
+	await expect(page.getByRole('tab', { name: /^Packs/ })).toHaveCount(0);
 });
 
 test('Team: quotas are edited by admins only', async ({ page }) => {
 	await loginAs(page, 'admin');
-	await page.goto('/team');
+	await page.goto('/admin/team');
 	await expect(page.getByRole('table', { name: 'People and quotas' })).toBeVisible();
 	await page.getByRole('button', { name: 'Edit Max Member’s role and quota' }).click();
 	await expect(

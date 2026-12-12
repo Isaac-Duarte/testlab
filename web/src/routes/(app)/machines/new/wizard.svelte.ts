@@ -344,19 +344,28 @@ export class MachineWizard {
 		}
 	]);
 	oneFits = $derived(this.n === 1 ? this.cost.fits : sizeCost(this.resources, this.ctx).fits);
+	packsValid = $derived(
+		!this.selectedPacks.some((s) => {
+			const pack = this.availablePacks.find((p) => p.id === s.packId);
+			return !!pack?.requires_profile && !s.profileId;
+		})
+	);
 	canNext = $derived(
 		this.step === 1
 			? !this.os.unavailable
 			: this.step === 2
 				? this.oneFits && !this.customProblem && !this.expiryProblem && !this.netProblem
-				: this.step === 4
-					? this.nameCheck.ok &&
-						this.cost.fits &&
-						!this.expiryProblem &&
-						!this.netProblem &&
-						!this.countProblem &&
-						!this.submitting
-					: true
+				: this.step === 3
+					? this.packsValid
+					: this.step === 4
+						? this.nameCheck.ok &&
+							this.cost.fits &&
+							this.packsValid &&
+							!this.expiryProblem &&
+							!this.netProblem &&
+							!this.countProblem &&
+							!this.submitting
+						: true
 	);
 	said = $derived(
 		planSentence([
@@ -403,7 +412,7 @@ export class MachineWizard {
 	};
 
 	submit = async () => {
-		if (this.os.unavailable) return;
+		if (this.os.unavailable || !this.packsValid) return;
 		if (!this.nameCheck.ok) {
 			this.nameTouched = true;
 			this.name = this.finalName;

@@ -75,7 +75,7 @@ test('editing Advanced switches to Custom; out-of-range values block Next', asyn
 	await page.getByRole('button', { name: 'Next: size' }).click();
 	await page.getByRole('radio', { name: /^Small/ }).click();
 	await page.getByRole('button', { name: /Advanced options/ }).click();
-	const next = page.getByRole('button', { name: 'Next: agent' });
+	const next = page.getByRole('button', { name: 'Next: software' });
 
 	await page.getByLabel('vCPU').fill('3');
 	const custom = page.getByRole('radio', { name: /^Custom/ });
@@ -102,7 +102,7 @@ test('review shows the chosen size, and create shows progress then the finished 
 }) => {
 	await page.getByRole('button', { name: 'Next: size' }).click();
 	await page.getByRole('radio', { name: /^Large/ }).click();
-	await page.getByRole('button', { name: 'Next: agent' }).click();
+	await page.getByRole('button', { name: 'Next: software' }).click();
 	await expect(page.getByRole('heading', { name: 'Software packs' })).toBeVisible();
 	await page.getByRole('button', { name: 'Next: review and name' }).click();
 	await expect(page.getByRole('heading', { name: 'Review and name' })).toBeVisible();
@@ -144,7 +144,7 @@ test('the wizard names the minimum size, and a custom size below it blocks Next'
 		page.getByText('Ubuntu Server 24.04 needs at least 1 vCPU, 1 GB RAM and 8 GB disk.')
 	).toBeVisible();
 	await page.getByLabel('RAM (GB)').fill('0.5');
-	await expect(page.getByRole('button', { name: 'Next: agent' })).toBeDisabled();
+	await expect(page.getByRole('button', { name: 'Next: software' })).toBeDisabled();
 });
 
 test('the step indicator is one compact row on a phone', async ({ page }) => {
@@ -176,7 +176,7 @@ test('automatic deletion with labd’s 1–365 day limits, reflected in the revi
 	await expect(page.locator('.field').filter({ has: exp })).not.toContainText('Coming soon');
 	await exp.selectOption('custom');
 	const days = page.getByLabel('Days until it deletes itself');
-	const next = page.getByRole('button', { name: 'Next: agent' });
+	const next = page.getByRole('button', { name: 'Next: software' });
 	for (const bad of ['0', '366']) {
 		await days.fill(bad);
 		await expect(page.getByText('Pick a whole number of days from 1 to 365.')).toBeVisible();
@@ -205,7 +205,7 @@ test('automatic deletion with labd’s 1–365 day limits, reflected in the revi
 	expect(Math.abs(at - days10)).toBeLessThan(10 * 60_000);
 });
 
-test('size wording fits the system; the only profile is said to be preselected', async ({
+test('size wording fits the system and software step offers clean snapshot', async ({
 	page,
 	request
 }) => {
@@ -218,9 +218,11 @@ test('size wording fits the system; the only profile is said to be preselected',
 	await expect(sizes.getByRole('radio', { name: /Small/ })).toContainText(
 		'Light use: one app, short tests.'
 	);
-	await page.getByRole('button', { name: 'Next: agent' }).click();
-	await expect(page.getByText('Using Lab tenant, the only profile for Windows 11.')).toBeVisible();
-	await expect(page.getByRole('radio', { name: /^Lab tenant/ })).toBeChecked();
+	await page.getByRole('button', { name: 'Next: software' }).click();
+	await expect(page.getByRole('heading', { name: 'Software packs' })).toBeVisible();
+	await expect(
+		page.getByRole('checkbox', { name: /Take a “clean” snapshot right after setup/ })
+	).toBeChecked();
 
 	await page.goto('/machines/new?os=ubuntu-24.04-server');
 	await page.getByRole('button', { name: 'Next: size' }).click();

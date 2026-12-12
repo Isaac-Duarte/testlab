@@ -30,6 +30,7 @@ export const keys = {
 	machineJobsPage: (id: string, limit: number, offset: number) =>
 		['jobs', id, { limit, offset }] as const,
 	job: (id: string) => ['job', id] as const,
+	jobLog: (id: string) => ['job-log', id] as const,
 	audit: (targetId?: string) => ['audit', targetId ?? 'all'] as const,
 	machineAuditPage: (id: string, limit: number, offset: number) =>
 		['audit', id, { limit, offset }] as const,

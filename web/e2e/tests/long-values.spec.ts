@@ -99,7 +99,7 @@ test('Team storage: on a phone the free space wraps below instead of squeezing t
 }) => {
 	await page.setViewportSize({ width: 390, height: 844 });
 	await loginAs(page, 'admin');
-	await page.goto('/team');
+	await page.goto('/admin/team');
 	const rows = page.locator('ul.locs > li');
 	await expect(rows).toHaveCount(3);
 	for (const row of await rows.all()) {
@@ -114,8 +114,8 @@ test('Team storage: on a phone the free space wraps below instead of squeezing t
 test('phone top bar keeps its height on a short page', async ({ page }) => {
 	await page.setViewportSize({ width: 390, height: 844 });
 	await loginAs(page, 'member');
-	await page.goto('/agents');
-	await expect(page.getByRole('heading', { level: 1, name: 'Agent profiles' })).toBeVisible();
+	await page.goto('/admin/software');
+	await expect(page.getByRole('heading', { level: 1, name: 'Software' })).toBeVisible();
 	// The page is shorter than the viewport; the bar used to take a share of the spare height.
 	const m = await page.evaluate(() => ({
 		rail: document.querySelector('.side-rail')!.getBoundingClientRect().height,

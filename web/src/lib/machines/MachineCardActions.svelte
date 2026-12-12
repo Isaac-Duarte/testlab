@@ -18,6 +18,7 @@
 		terminal,
 		canAct,
 		canManage,
+		nodeOffline = false,
 		ownerName,
 		hasMenu,
 		menu,
@@ -32,6 +33,7 @@
 		terminal: boolean;
 		canAct: boolean;
 		canManage: boolean;
+		nodeOffline?: boolean;
 		ownerName: string;
 		hasMenu: boolean;
 		menu: MenuItem[];
@@ -51,7 +53,7 @@
 <div class="card-actions">
 	{#if archived && !busy}
 		{#if canManage}
-			<button type="button" class="btn btn-sec btn-sm" onclick={onrestore}>
+			<button type="button" class="btn btn-sec btn-sm" disabled={nodeOffline} onclick={onrestore}>
 				<Icon name="undo" />Restore…
 			</button>
 			<button type="button" class="btn btn-gh btn-sm" onclick={ondelete}>Delete…</button>
@@ -63,15 +65,25 @@
 	{:else if busy}
 		<a class="btn btn-sec btn-sm" {href}>Watch progress</a>
 	{:else if tone === 'run'}
-		<a class="btn btn-pri btn-sm" href="{href}/console">
-			<Icon name={terminal ? 'terminal' : 'desktop'} />{terminal ? 'Open terminal' : 'Open desktop'}
-		</a>
+		{#if nodeOffline}
+			<button type="button" class="btn btn-pri btn-sm" disabled>
+				<Icon name={terminal ? 'terminal' : 'desktop'} />{terminal
+					? 'Open terminal'
+					: 'Open desktop'}
+			</button>
+		{:else}
+			<a class="btn btn-pri btn-sm" href="{href}/console">
+				<Icon name={terminal ? 'terminal' : 'desktop'} />{terminal
+					? 'Open terminal'
+					: 'Open desktop'}
+			</a>
+		{/if}
 		<a class="btn btn-gh btn-sm" {href}>Details</a>
 	{:else if tone === 'err'}
 		<button
 			type="button"
 			class="btn btn-sec btn-sm"
-			disabled={starting}
+			disabled={starting || nodeOffline}
 			onclick={() => void start()}
 		>
 			Try again
@@ -81,7 +93,7 @@
 		<button
 			type="button"
 			class="btn btn-pri btn-sm"
-			disabled={starting}
+			disabled={starting || nodeOffline}
 			onclick={() => void start()}
 		>
 			<Icon name="play" />Resume
@@ -91,7 +103,7 @@
 		<button
 			type="button"
 			class="btn btn-pri btn-sm"
-			disabled={starting}
+			disabled={starting || nodeOffline}
 			onclick={() => void start()}
 		>
 			<Icon name="play" />Start

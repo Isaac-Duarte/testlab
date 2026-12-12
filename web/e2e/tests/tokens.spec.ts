@@ -70,7 +70,7 @@ test('a user can create, view once, list, and revoke a scoped API token', async 
 	expect(listed[0]?.secret).toBeUndefined();
 
 	// Audit log shows both actions in plain words.
-	await page.goto('/team');
+	await page.goto('/admin/team');
 	const audit = page.getByRole('table', { name: 'Audit log' });
 	await expect(audit.getByText('Created API token')).toBeVisible();
 	await expect(audit.getByText('Revoked API token')).toBeVisible();

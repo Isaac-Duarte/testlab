@@ -1,47 +1,24 @@
-// Layout regressions that unit tests can't see.
-import { expect, loginAs, test } from '../support';
-import type { Locator } from '@playwright/test';
+// Layout regressions that unit tests can't see: forms, dialogs, and help text fit at desktop and phone widths.
+import { expect, expectNoOverflow, loginAs, test, WIDTHS } from '../support';
 
-/** Elements under `root` wider than their box (scrollWidth > clientWidth), or sticking out of `root`. */
-async function overflowing(root: Locator): Promise<string[]> {
-	return root.evaluate((form) => {
-		const bad: string[] = [];
-		const name = (el: Element) =>
-			`${el.tagName.toLowerCase()}${el.id ? '#' + el.id : ''}${el.className && typeof el.className === 'string' ? '.' + el.className.trim().split(/\s+/).join('.') : ''} "${(el.textContent ?? '').trim().slice(0, 40)}"`;
-		const right = form.getBoundingClientRect().right + 0.5;
-		// The form itself and every help text must fit its own box.
-		for (const el of [form, ...form.querySelectorAll('.help')]) {
-			if (el.scrollWidth > el.clientWidth)
-				bad.push(`${name(el)}: scrollWidth ${el.scrollWidth} > clientWidth ${el.clientWidth}`);
-		}
-		// Nothing may stick out of the form on the right (text fields scroll inside themselves).
-		for (const el of form.querySelectorAll('*')) {
-			const r = el.getBoundingClientRect();
-			if (r.width && r.right > right)
-				bad.push(`${name(el)}: right edge ${Math.round(r.right)} > form ${Math.round(right)}`);
-		}
-		return bad;
-	});
-}
-
-for (const width of [1280, 390]) {
-	test(`agent profile form: nothing overflows at ${width}px (help text wraps)`, async ({
+for (const width of WIDTHS) {
+	test(`software pack editor dialog: nothing overflows at ${width}px (help text wraps)`, async ({
 		page
 	}) => {
 		await page.setViewportSize({ width, height: 900 });
 		await loginAs(page, 'admin');
-		await page.goto('/agents');
-		await page.getByRole('button', { name: /Lab tenant/ }).click();
-		const form = page.getByRole('region', { name: 'Edit “Lab tenant”' });
-		await expect(form.getByLabel('Tenant')).toHaveValue('lab.example.com');
-		// Help texts are there (and long ones too: the command placeholders, the Markdown hint).
-		await expect(form.locator('.help').first()).toBeVisible();
-		expect(await form.locator('.help').count()).toBeGreaterThan(5);
-		expect(await overflowing(form)).toEqual([]);
+		await page.goto('/admin/software');
+		await expect(page.getByRole('heading', { level: 1, name: 'Software' })).toBeVisible();
+		await expectNoOverflow(page);
 
-		// The bug was in how .help lays out (a flex row), shown by a long tenant example: give
-		// every help text a long unbreakable value, as copy or user data may, and check again.
-		await form.locator('.help').evaluateAll((els) => {
+		await page.getByRole('button', { name: 'New pack' }).first().click();
+		const dialog = page.getByRole('dialog', { name: 'New software pack' });
+		await expect(dialog).toBeVisible();
+		await expect(dialog.locator('.help').first()).toBeVisible();
+		await expectNoOverflow(page, dialog);
+
+		// Inject a long unbreakable value into every help text to verify wrapping never overflows.
+		await dialog.locator('.help').evaluateAll((els) => {
 			for (const el of els) {
 				const code = document.createElement('code');
 				code.className = 'mono';
@@ -50,12 +27,6 @@ for (const width of [1280, 390]) {
 				el.append(' e.g. ', code, '.');
 			}
 		});
-		expect(await overflowing(form)).toEqual([]);
-
-		// The new-profile form has the same fields, empty.
-		await page.getByRole('button', { name: 'New profile' }).click();
-		const fresh = page.getByRole('region', { name: 'New profile' });
-		await expect(fresh.getByLabel('Profile name')).toBeVisible();
-		expect(await overflowing(fresh)).toEqual([]);
+		await expectNoOverflow(page, dialog);
 	});
 }

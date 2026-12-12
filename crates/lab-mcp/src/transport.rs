@@ -888,23 +888,29 @@ impl<'a, T: ApiTransport + ?Sized> ApiClient<'a, T> {
             .await
     }
 
-    pub async fn machine_trajectory(&self, id: Uuid) -> ClientResult<Vec<TrajectoryEvent>> {
-        self.decode(
-            HttpMethod::Get,
-            &format!("/api/machines/{id}/trajectory"),
-            None,
-            Some(Duration::from_secs(30)),
-        )
-        .await
+    pub async fn machine_trajectory(
+        &self,
+        id: Uuid,
+        limit: Option<u32>,
+    ) -> ClientResult<Vec<TrajectoryEvent>> {
+        let path = match limit {
+            Some(n) => format!("/api/machines/{id}/trajectory?limit={n}"),
+            None => format!("/api/machines/{id}/trajectory"),
+        };
+        self.decode(HttpMethod::Get, &path, None, Some(Duration::from_secs(30)))
+            .await
     }
 
-    pub async fn recording_trajectory(&self, id: Uuid) -> ClientResult<Vec<TrajectoryEvent>> {
-        self.decode(
-            HttpMethod::Get,
-            &format!("/api/recordings/{id}/trajectory"),
-            None,
-            Some(Duration::from_secs(30)),
-        )
-        .await
+    pub async fn recording_trajectory(
+        &self,
+        id: Uuid,
+        limit: Option<u32>,
+    ) -> ClientResult<Vec<TrajectoryEvent>> {
+        let path = match limit {
+            Some(n) => format!("/api/recordings/{id}/trajectory?limit={n}"),
+            None => format!("/api/recordings/{id}/trajectory"),
+        };
+        self.decode(HttpMethod::Get, &path, None, Some(Duration::from_secs(30)))
+            .await
     }
 }

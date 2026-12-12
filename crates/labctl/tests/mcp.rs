@@ -917,11 +917,18 @@ async fn prefix_isolation_and_imported_machine_refusal() {
         .collect();
     assert_eq!(names, vec!["e2e-linux-1"]);
 
-    // Opting out of in_prefix_only shows all machines read-only.
+    // Opting out of in_prefix_only shows all non-imported machines (imported machines are always excluded).
     let all = mcp
         .call_tool_json("list_machines", json!({ "in_prefix_only": false }))
         .await;
-    assert_eq!(all["count"], 3);
+    assert_eq!(all["count"], 2);
+    assert!(
+        all["machines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m["name"] != "e2e-imported")
+    );
 
     // Non-prefixed machine is refused on guest_exec, delete_machine, and get_machine
     // (both by existing name, by nonexistent non-prefixed name, and by UUID).

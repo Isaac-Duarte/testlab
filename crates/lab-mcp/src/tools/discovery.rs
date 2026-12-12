@@ -102,10 +102,12 @@ pub(super) async fn list_machines<T: ApiTransport + ?Sized>(
         };
         machines.retain(|m| m.owner_id == me.id);
     }
+    // Imported machines are never targetable through MCP, regardless of prefix settings.
+    machines.retain(|m| !m.imported);
     if let Some(prefix) = config.prefix()
         && (args.in_prefix_only || config.enforce_prefix_on_list())
     {
-        machines.retain(|m| m.name.starts_with(prefix) && !m.imported);
+        machines.retain(|m| m.name.starts_with(prefix));
     }
     if let Some(state) = args.state {
         machines.retain(|m| m.state == state);

@@ -293,7 +293,32 @@ where
         }
 
         let response = match parse_jsonrpc_frame(trimmed) {
-            Ok(req) => handle_request(transport, &config, req).await,
+            Ok(req) => {
+                if let Some(tok) = extract_progress_token(req.params.as_ref()) {
+                    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                    let sink = ProgressSink::new(tx);
+                    let fut = handle_request_with_progress(transport, &config, req, Some(sink));
+                    tokio::pin!(fut);
+                    loop {
+                        tokio::select! {
+                            biased;
+                            maybe_ev = rx.recv() => {
+                                if let Some(ev) = maybe_ev {
+                                    write_json_value(&mut writer, &progress_notification_json(&tok, &ev)).await?;
+                                }
+                            }
+                            resp = &mut fut => {
+                                while let Ok(ev) = rx.try_recv() {
+                                    write_json_value(&mut writer, &progress_notification_json(&tok, &ev)).await?;
+                                }
+                                break resp;
+                            }
+                        }
+                    }
+                } else {
+                    handle_request(transport, &config, req).await
+                }
+            }
             Err(err_resp) => Some(*err_resp),
         };
 
@@ -302,6 +327,16 @@ where
         }
     }
     Ok(())
+}
+
+async fn write_json_value<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    val: &Value,
+) -> std::io::Result<()> {
+    let mut encoded = serde_json::to_vec(val).map_err(std::io::Error::other)?;
+    encoded.push(b'\n');
+    writer.write_all(&encoded).await?;
+    writer.flush().await
 }
 
 async fn write_response<W: AsyncWrite + Unpin>(
@@ -334,21 +369,26 @@ pub async fn handle_request_with_progress<T: ApiTransport + ?Sized>(
     progress: Option<ProgressSink>,
 ) -> Option<JsonRpcResponse> {
     if req.jsonrpc != "2.0" {
-        return req.id.map(|id| {
-            let err_id = if is_valid_request_id(&id) {
-                id
-            } else {
-                Value::Null
-            };
-            JsonRpcResponse::err(
-                err_id,
-                INVALID_REQUEST,
-                format!(
-                    "Unsupported jsonrpc version '{}'; expected '2.0'",
-                    req.jsonrpc
-                ),
-            )
-        });
+        let err_id = req.id.filter(is_valid_request_id).unwrap_or(Value::Null);
+        return Some(JsonRpcResponse::err(
+            err_id,
+            INVALID_REQUEST,
+            format!(
+                "Unsupported jsonrpc version '{}'; expected '2.0'",
+                req.jsonrpc
+            ),
+        ));
+    }
+
+    if let Some(ref params) = req.params
+        && !(params.is_object() || params.is_array() || params.is_null())
+    {
+        let err_id = req.id.filter(is_valid_request_id).unwrap_or(Value::Null);
+        return Some(JsonRpcResponse::err(
+            err_id,
+            INVALID_REQUEST,
+            "Invalid Request: 'params' must be an object or array",
+        ));
     }
 
     // Notifications carry no `id` and must never receive a response.
@@ -357,7 +397,7 @@ pub async fn handle_request_with_progress<T: ApiTransport + ?Sized>(
         return Some(JsonRpcResponse::err(
             Value::Null,
             INVALID_REQUEST,
-            "Invalid Request: 'id' must be a string or number (not null)",
+            "Invalid Request: 'id' must be a string or number (not null, boolean, array, or object)",
         ));
     }
 

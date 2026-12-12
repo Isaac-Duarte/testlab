@@ -164,6 +164,16 @@ pub fn cloudflare(f: &Facts) -> CheckResult {
     const T: &str = "Cloudflare Access & Tunnel";
 
     let Some(domain) = f.cf_team_domain.as_deref() else {
+        if let Some(ref err) = f.config_error {
+            return warn(
+                ID,
+                T,
+                format!(
+                    "Skipped Cloudflare Access check because labd config couldn't be read ({err})."
+                ),
+                "Run `sudo labctl doctor` or grant read access to labd.toml",
+            );
+        }
         return warn(
             ID,
             T,

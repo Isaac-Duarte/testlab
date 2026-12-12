@@ -23,10 +23,11 @@ pub fn label<T: Serialize>(v: &T) -> String {
 pub fn table(headers: &[&str], rows: &[Vec<String>]) -> String {
     let mut widths: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
     for row in rows {
+        if row.len() > widths.len() {
+            widths.resize(row.len(), 0);
+        }
         for (i, cell) in row.iter().enumerate() {
-            if let Some(w) = widths.get_mut(i) {
-                *w = (*w).max(cell.chars().count());
-            }
+            widths[i] = widths[i].max(cell.chars().count());
         }
     }
     let line = |cells: Vec<&str>| {
@@ -37,7 +38,12 @@ pub fn table(headers: &[&str], rows: &[Vec<String>]) -> String {
             }
             s.push_str(c);
             if i + 1 < cells.len() {
-                s.push_str(&" ".repeat(widths[i] - c.chars().count()));
+                let pad = widths
+                    .get(i)
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_sub(c.chars().count());
+                s.push_str(&" ".repeat(pad));
             }
         }
         s.trim_end().to_owned() + "\n"
@@ -65,6 +71,11 @@ pub fn kv(pairs: &[(&str, String)]) -> String {
 
 pub fn short_id(id: &uuid::Uuid) -> String {
     id.to_string()[..8].to_owned()
+}
+
+/// First 12 Unicode scalar values of a digest string (UTF-8 safe, never slices mid-codepoint).
+pub fn short_sha(s: &str) -> String {
+    s.chars().take(12).collect()
 }
 
 pub fn mib(m: u64) -> String {
@@ -1290,5 +1301,33 @@ Member since: 1970-01-01 00:00Z
         assert_eq!(label(&JobKind::InstallPack), "install pack");
         assert_eq!(mib(1536), "1.5 GiB");
         assert_eq!(mib(512), "512 MiB");
+    }
+
+    #[test]
+    fn table_handles_ragged_rows_without_panicking() {
+        let rows = vec![
+            vec!["short".to_owned()],
+            vec![
+                "alpha".to_owned(),
+                "beta".to_owned(),
+                "extra-col-wider-than-nothing".to_owned(),
+                "col4".to_owned(),
+            ],
+            vec![],
+        ];
+        let out = table(&["H1", "H2"], &rows);
+        assert!(out.contains("H1     H2"));
+        assert!(out.contains("short\n"));
+        assert!(out.contains("alpha  beta  extra-col-wider-than-nothing  col4\n"));
+    }
+
+    #[test]
+    fn short_sha_handles_multibyte_utf8_without_panicking() {
+        assert_eq!(short_sha("0123456789abcdef"), "0123456789ab");
+        assert_eq!(short_sha("abc"), "abc");
+        // 3-byte UTF-8 characters straddling byte index 12 must not panic.
+        let non_ascii = "日本語テスト文字列あいうえおかき";
+        assert_eq!(short_sha(non_ascii).chars().count(), 12);
+        assert_eq!(short_sha(non_ascii), "日本語テスト文字列あいう");
     }
 }

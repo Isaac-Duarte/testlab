@@ -27,7 +27,7 @@ pub(crate) async fn run(ctx: &mut Context<'_>, command: ImageCommand) -> Result<
             let sha = img
                 .sha256
                 .as_deref()
-                .map_or("unknown", |s| &s[..s.len().min(12)]);
+                .map_or_else(|| "unknown".to_owned(), render::short_sha);
             ctx.emit(
                 &raw,
                 format!(

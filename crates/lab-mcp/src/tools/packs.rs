@@ -410,7 +410,11 @@ pub(super) async fn check_pack_health<T: ApiTransport + ?Sized>(
     };
 
     if args.cached {
-        let pack_state = fetch_machine_pack(client, m.id, pack.id).await;
+        let list = match client.machine_packs(m.id).await {
+            Ok(v) => v,
+            Err(e) => return CallToolResult::from_client_error(&e),
+        };
+        let pack_state = list.into_iter().find(|p| p.pack_id == pack.id);
         return CallToolResult::json(&json!({
             "machine_id": m.id,
             "pack_id": pack.id,
@@ -562,6 +566,9 @@ pub(super) async fn run_pack_action<T: ApiTransport + ?Sized>(
         Ok(a) => a,
         Err(r) => return r,
     };
+    if args.action.trim().is_empty() {
+        return CallToolResult::error("'action' must not be empty.");
+    }
     let timeout = match wait_timeout(config, args.timeout_secs, 300) {
         Ok(t) => t,
         Err(r) => return r,

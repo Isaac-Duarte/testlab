@@ -13,7 +13,10 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::polling::{DEFAULT_GUEST_WAIT_SECS, MAX_GUEST_WAIT_SECS, wait_for_guest_with_progress};
-use super::{decode_utf8_prefix, default_true, parse_args, parse_uuid, resolve_target_machine};
+use super::{
+    decode_utf8_prefix, default_true, parse_args, parse_uuid, reject_unknown_keys,
+    resolve_target_machine, validate_settle_options_value,
+};
 use crate::McpConfig;
 use crate::error::ClientError;
 use crate::protocol::{CallToolResult, ContentBlock, ProgressSink};
@@ -521,6 +524,32 @@ pub(super) async fn guest_focus_window<T: ApiTransport + ?Sized>(
     }
 }
 
+fn validate_wait_condition_fields(raw: &Value) -> Result<(), CallToolResult> {
+    let Some(cond) = raw.get("condition").and_then(Value::as_object) else {
+        return Ok(());
+    };
+    let Some(kind) = cond.get("kind").and_then(Value::as_str) else {
+        return Ok(());
+    };
+    let allowed: &[&str] = match kind {
+        "screen_change" => &["kind", "threshold"],
+        "screen_settle" => &["kind", "settle"],
+        "ui_element" => &["kind", "name", "control_type", "window"],
+        "window" => &["kind", "title"],
+        "port" => &["kind", "port", "host"],
+        "process" => &["kind", "name"],
+        _ => return Ok(()),
+    };
+    reject_unknown_keys(&format!("condition (kind='{kind}')"), cond, allowed)?;
+    if kind == "screen_settle"
+        && let Some(settle) = cond.get("settle")
+        && !settle.is_null()
+    {
+        validate_settle_options_value("condition.settle", settle)?;
+    }
+    Ok(())
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GuestWaitForArgs {
@@ -536,10 +565,26 @@ pub(super) async fn guest_wait_for<T: ApiTransport + ?Sized>(
     config: &McpConfig,
     args: Value,
 ) -> CallToolResult {
+    if let Err(r) = validate_wait_condition_fields(&args) {
+        return r;
+    }
     let args: GuestWaitForArgs = match parse_args(args) {
         Ok(a) => a,
         Err(r) => return r,
     };
+    if let GuestWaitCondition::UiElement {
+        ref name,
+        ref control_type,
+        ref window,
+    } = args.condition
+        && name.as_deref().is_none_or(|s| s.trim().is_empty())
+        && control_type.as_deref().is_none_or(|s| s.trim().is_empty())
+        && window.as_deref().is_none_or(|s| s.trim().is_empty())
+    {
+        return CallToolResult::error(
+            "condition (kind='ui_element') requires at least one non-empty filter: 'name', 'control_type', or 'window'.",
+        );
+    }
     let mut timeout_ms = args.timeout_ms;
     if let Some(cap_secs) = config.max_sync_wait_secs() {
         let cap_ms = u32::try_from(cap_secs.saturating_mul(1000)).unwrap_or(u32::MAX);
@@ -604,12 +649,14 @@ async fn enforce_recording_access<T: ApiTransport + ?Sized>(
     Err(CallToolResult::error(msg))
 }
 
+const MAX_TRAJECTORY_LIMIT: u32 = 2000;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GetTrajectoryArgs {
     machine: Option<String>,
     recording_id: Option<String>,
-    limit: Option<usize>,
+    limit: Option<u32>,
 }
 
 pub(super) async fn get_trajectory<T: ApiTransport + ?Sized>(
@@ -621,13 +668,20 @@ pub(super) async fn get_trajectory<T: ApiTransport + ?Sized>(
         Ok(a) => a,
         Err(r) => return r,
     };
+    if let Some(limit) = args.limit
+        && !(1..=MAX_TRAJECTORY_LIMIT).contains(&limit)
+    {
+        return CallToolResult::error(format!(
+            "limit must be between 1 and {MAX_TRAJECTORY_LIMIT} (got {limit})."
+        ));
+    }
     let mut events = match (args.machine, args.recording_id) {
         (Some(machine_query), None) => {
             let m = match resolve_target_machine(client, config, &machine_query).await {
                 Ok(m) => m,
                 Err(r) => return r,
             };
-            match client.machine_trajectory(m.id).await {
+            match client.machine_trajectory(m.id, args.limit).await {
                 Ok(evs) => evs,
                 Err(e) => return CallToolResult::from_client_error(&e),
             }
@@ -640,7 +694,7 @@ pub(super) async fn get_trajectory<T: ApiTransport + ?Sized>(
             if let Err(r) = enforce_recording_access(client, config, rec_id).await {
                 return r;
             }
-            match client.recording_trajectory(rec_id).await {
+            match client.recording_trajectory(rec_id, args.limit).await {
                 Ok(evs) => evs,
                 Err(e) => return CallToolResult::from_client_error(&e),
             }
@@ -654,9 +708,9 @@ pub(super) async fn get_trajectory<T: ApiTransport + ?Sized>(
     };
     let total = events.len();
     if let Some(limit) = args.limit
-        && events.len() > limit
+        && events.len() > limit as usize
     {
-        let start = events.len() - limit;
+        let start = events.len() - limit as usize;
         events.drain(..start);
     }
     CallToolResult::json_structured(&json!({

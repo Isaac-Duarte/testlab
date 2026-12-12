@@ -6,9 +6,12 @@
 use std::io::{IsTerminal as _, Read as _, Write};
 use std::path::{Path, PathBuf};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::client::{Client, ClientAuth, ClientError, ClientResult};
+
+/// Maximum bytes read from `--token-stdin` (4 KiB; API tokens are ~50 bytes).
+const MAX_TOKEN_STDIN_BYTES: u64 = 4096;
 
 /// Parameters for `labctl login <url>`.
 #[derive(Debug, Clone)]
@@ -51,18 +54,65 @@ pub fn default_config_path() -> ClientResult<PathBuf> {
     Ok(base.join("labctl").join("config.toml"))
 }
 
-/// Validate a target server URL (`http://` or `https://`).
+/// Existing `config.toml` fields read before overwriting so re-login preserves saved settings.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct ExistingConfig {
+    url: Option<String>,
+    cf_access_client_id: Option<String>,
+    cf_access_client_secret: Option<String>,
+    ca_cert: Option<PathBuf>,
+}
+
+/// Validate and normalize a target server URL (`http://` or `https://`).
 pub fn normalize_server_url(raw: &str) -> ClientResult<String> {
-    let trimmed = raw.trim().trim_end_matches('/');
-    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
-        return Err(ClientError::local(
+    let trimmed = raw.trim();
+    let invalid = || {
+        ClientError::local(
             format!("Invalid Testlab URL {raw:?}"),
             Some(
-                "Pass a full http:// or https:// URL, e.g. `labctl login https://testlab.example.com`.",
+                "Pass a full http:// or https:// URL with a host, e.g. `labctl login https://testlab.example.com`.",
             ),
+        )
+    };
+    let parsed = reqwest::Url::parse(trimmed).map_err(|_| invalid())?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err(invalid());
+    }
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(ClientError::local(
+            format!("Invalid Testlab URL {raw:?}"),
+            Some("Omit embedded credentials, query strings, and fragments from the server URL."),
         ));
     }
-    Ok(trimmed.to_owned())
+    Ok(parsed.as_str().trim_end_matches('/').to_owned())
+}
+
+/// Read an API token from a reader with an upper byte bound.
+fn read_token_from_reader(reader: impl std::io::Read) -> ClientResult<String> {
+    let mut buf = String::new();
+    reader
+        .take(MAX_TOKEN_STDIN_BYTES + 1)
+        .read_to_string(&mut buf)
+        .map_err(|e| ClientError::local(format!("Failed reading token from stdin: {e}"), None))?;
+    if buf.len() as u64 > MAX_TOKEN_STDIN_BYTES {
+        return Err(ClientError::local(
+            format!("API token on stdin exceeds maximum length ({MAX_TOKEN_STDIN_BYTES} bytes)"),
+            Some("Pipe only the `lab_...` API token to stdin."),
+        ));
+    }
+    let tok = buf.trim().to_owned();
+    if tok.is_empty() {
+        return Err(ClientError::local(
+            "No API token received on stdin",
+            Some("Pipe a `lab_...` API token to stdin, or pass `--token`."),
+        ));
+    }
+    Ok(tok)
 }
 
 /// Read the API token from `--token`, `--token-stdin`, or an interactive `rpassword` prompt.
@@ -74,18 +124,7 @@ fn resolve_token(explicit: Option<String>, token_stdin: bool) -> ClientResult<St
         return Ok(t);
     }
     if token_stdin {
-        let mut buf = String::new();
-        std::io::stdin().read_to_string(&mut buf).map_err(|e| {
-            ClientError::local(format!("Failed reading token from stdin: {e}"), None)
-        })?;
-        let tok = buf.trim().to_owned();
-        if tok.is_empty() {
-            return Err(ClientError::local(
-                "No API token received on stdin",
-                Some("Pipe a `lab_...` API token to stdin, or pass `--token`."),
-            ));
-        }
-        return Ok(tok);
+        return read_token_from_reader(std::io::stdin());
     }
     if std::io::stdin().is_terminal() {
         let tok = rpassword::prompt_password("API token (lab_...): ")
@@ -260,6 +299,35 @@ pub fn write_config_0600(path: &Path, cfg: &SavedConfig) -> ClientResult<()> {
     Ok(())
 }
 
+/// Load existing `cf_access_*` / `ca_cert` settings from `config_path` when re-logging into
+/// the same normalized origin, so token rotation never wipes previously saved access config.
+fn preserve_existing_origin_settings(
+    config_path: &Path,
+    new_url: &str,
+    cf_client_id: Option<String>,
+    cf_client_secret: Option<String>,
+    ca_cert: Option<PathBuf>,
+) -> (Option<String>, Option<String>, Option<PathBuf>) {
+    let existing = std::fs::read_to_string(config_path)
+        .ok()
+        .and_then(|text| toml::from_str::<ExistingConfig>(&text).ok());
+    let Some(existing) = existing else {
+        return (cf_client_id, cf_client_secret, ca_cert);
+    };
+    let same_origin = existing
+        .url
+        .as_deref()
+        .is_some_and(|saved_url| crate::cli::origins_match(new_url, saved_url));
+    if !same_origin {
+        return (cf_client_id, cf_client_secret, ca_cert);
+    }
+    (
+        cf_client_id.or(existing.cf_access_client_id),
+        cf_client_secret.or(existing.cf_access_client_secret),
+        ca_cert.or(existing.ca_cert),
+    )
+}
+
 /// Execute `labctl login <url>`: verify `/api/me` and persist `0600` config.
 pub async fn run_login(args: LoginArgs, out: &mut dyn Write) -> ClientResult<i32> {
     let url = normalize_server_url(&args.url)?;
@@ -268,14 +336,21 @@ pub async fn run_login(args: LoginArgs, out: &mut dyn Write) -> ClientResult<i32
         Some(p) => p,
         None => default_config_path()?,
     };
+    let (cf_client_id, cf_client_secret, ca_cert) = preserve_existing_origin_settings(
+        &config_path,
+        &url,
+        args.cf_client_id,
+        args.cf_client_secret,
+        args.ca_cert,
+    );
 
     let client = Client::with_auth(
         &url,
         ClientAuth {
             token: Some(token.clone()),
-            cf_client_id: args.cf_client_id.clone(),
-            cf_client_secret: args.cf_client_secret.clone(),
-            ca_cert: args.ca_cert.clone(),
+            cf_client_id: cf_client_id.clone(),
+            cf_client_secret: cf_client_secret.clone(),
+            ca_cert: ca_cert.clone(),
         },
     )?;
 
@@ -285,9 +360,9 @@ pub async fn run_login(args: LoginArgs, out: &mut dyn Write) -> ClientResult<i32
     let saved = SavedConfig {
         url: url.clone(),
         token,
-        cf_access_client_id: args.cf_client_id,
-        cf_access_client_secret: args.cf_client_secret,
-        ca_cert: args.ca_cert,
+        cf_access_client_id: cf_client_id,
+        cf_access_client_secret: cf_client_secret,
+        ca_cert,
     };
     write_config_0600(&config_path, &saved)?;
 
@@ -302,8 +377,9 @@ pub async fn run_login(args: LoginArgs, out: &mut dyn Write) -> ClientResult<i32
     } else {
         let _ = writeln!(
             out,
-            "Logged in as {} ({:?}) on {url}.",
-            user.login, user.role
+            "Logged in as {} ({}) on {url}.",
+            user.login,
+            crate::render::label(&user.role)
         );
         let _ = writeln!(
             out,
@@ -387,5 +463,164 @@ mod tests {
             std::fs::read_to_string(&victim).unwrap(),
             "original-content"
         );
+    }
+
+    #[test]
+    fn normalize_server_url_validates_host_scheme_and_rejects_bare_scheme() {
+        assert_eq!(
+            normalize_server_url("HTTPS://TestLab.Example.COM/").unwrap(),
+            "https://testlab.example.com"
+        );
+        assert_eq!(
+            normalize_server_url("  http://127.0.0.1:7610/  ").unwrap(),
+            "http://127.0.0.1:7610"
+        );
+        assert!(normalize_server_url("https://").is_err());
+        assert!(normalize_server_url("http://").is_err());
+        assert!(normalize_server_url("ftp://example.com").is_err());
+        assert!(normalize_server_url("https://user:pass@example.com").is_err());
+        assert!(normalize_server_url("https://example.com?foo=bar").is_err());
+        assert!(normalize_server_url("https://example.com#frag").is_err());
+    }
+
+    #[test]
+    fn read_token_from_reader_bounds_size_and_trims() {
+        assert_eq!(
+            read_token_from_reader("  lab_abc123\n".as_bytes()).unwrap(),
+            "lab_abc123"
+        );
+        assert!(read_token_from_reader("   \n".as_bytes()).is_err());
+        let huge = "a".repeat((MAX_TOKEN_STDIN_BYTES as usize) + 10);
+        let err = read_token_from_reader(huge.as_bytes()).unwrap_err();
+        assert!(err.message().contains("exceeds maximum length"), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn relogin_preserves_existing_cf_access_and_ca_cert_and_prints_lowercase_role() {
+        use std::sync::{Arc, Mutex};
+
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::{Router, routing::get};
+
+        let seen_cf = Arc::new(Mutex::new(Vec::<(Option<String>, Option<String>)>::new()));
+        let seen_cf_srv = Arc::clone(&seen_cf);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/api/me",
+            get(move |headers: HeaderMap| {
+                let seen_cf = Arc::clone(&seen_cf_srv);
+                async move {
+                    let id = headers
+                        .get("cf-access-client-id")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    let sec = headers
+                        .get("cf-access-client-secret")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    seen_cf.lock().unwrap().push((id, sec));
+                    (
+                        StatusCode::OK,
+                        serde_json::json!({
+                            "id": uuid::Uuid::nil(),
+                            "login": "alice@example.com",
+                            "display_name": "Alice",
+                            "role": "admin",
+                            "quota": {
+                                "max_vcpus": 16,
+                                "max_memory_mib": 32768,
+                                "max_disk_gib": 500,
+                                "max_running": 10
+                            },
+                            "created_at": "2026-01-01T00:00:00Z"
+                        })
+                        .to_string(),
+                    )
+                }
+            }),
+        );
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        // Write a valid self-signed CA file so Client::with_auth accepts `ca_cert`.
+        let ca_path = dir.path().join("ca.pem");
+        std::fs::write(&ca_path, crate::client::tests::TEST_ROOT_CA_PEM).unwrap();
+
+        let base_url = format!("http://{addr}");
+
+        // 1. Initial login with CF Access headers + CA cert.
+        let mut out = Vec::new();
+        let code = run_login(
+            LoginArgs {
+                url: base_url.clone(),
+                token: Some("lab_token_v1".into()),
+                token_stdin: false,
+                cf_client_id: Some("cf-id-1".into()),
+                cf_client_secret: Some("cf-sec-1".into()),
+                ca_cert: Some(ca_path.clone()),
+                config_path: Some(cfg_path.clone()),
+                json: false,
+            },
+            &mut out,
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, 0);
+        let stdout = String::from_utf8(out).unwrap();
+        assert!(
+            stdout.contains("(admin)"),
+            "expected human-readable lowercase role, got: {stdout}"
+        );
+        assert!(
+            !stdout.contains("(Admin)"),
+            "must not print Debug role: {stdout}"
+        );
+
+        // 2. Re-login to the SAME origin rotating only the token (uppercase scheme).
+        let mut out2 = Vec::new();
+        let code2 = run_login(
+            LoginArgs {
+                url: format!("HTTP://{addr}/"),
+                token: Some("lab_token_v2".into()),
+                token_stdin: false,
+                cf_client_id: None,
+                cf_client_secret: None,
+                ca_cert: None,
+                config_path: Some(cfg_path.clone()),
+                json: false,
+            },
+            &mut out2,
+        )
+        .await
+        .unwrap();
+        assert_eq!(code2, 0);
+
+        // Second `/api/me` call must have sent the preserved CF Access headers.
+        let calls = seen_cf.lock().unwrap().clone();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1], (Some("cf-id-1".into()), Some("cf-sec-1".into())));
+
+        // Persisted config must preserve cf_access_* and ca_cert while updating token.
+        let saved_text = std::fs::read_to_string(&cfg_path).unwrap();
+        assert!(
+            saved_text.contains("token = \"lab_token_v2\""),
+            "{saved_text}"
+        );
+        assert!(
+            saved_text.contains("cf_access_client_id = \"cf-id-1\""),
+            "{saved_text}"
+        );
+        assert!(
+            saved_text.contains("cf_access_client_secret = \"cf-sec-1\""),
+            "{saved_text}"
+        );
+        assert!(saved_text.contains("ca_cert ="), "{saved_text}");
+
+        srv.abort();
     }
 }

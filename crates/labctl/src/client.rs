@@ -69,7 +69,9 @@ fn extra_ca_paths(explicit: Option<&PathBuf>) -> Vec<PathBuf> {
     paths
 }
 
-fn load_extra_ca_certs(explicit: Option<&PathBuf>) -> ClientResult<Vec<reqwest::Certificate>> {
+pub(crate) fn load_extra_ca_certs(
+    explicit: Option<&PathBuf>,
+) -> ClientResult<Vec<reqwest::Certificate>> {
     let mut certs = Vec::new();
     for path in extra_ca_paths(explicit) {
         let pem = std::fs::read(&path).map_err(|e| {
@@ -1188,25 +1190,61 @@ impl Client {
         resolve_machine(&list, query).cloned()
     }
 
-    /// Poll a job until it finishes (or `timeout` passes).
+    /// Poll a job until it finishes (or `timeout` passes), retrying transient gateway/network blips.
     pub async fn wait_job(&self, id: Uuid, timeout: Duration) -> ClientResult<Job> {
+        const MAX_CONSECUTIVE_TRANSIENT: u32 = 5;
         let deadline = tokio::time::Instant::now() + timeout;
+        let mut consecutive_transient: u32 = 0;
+        let mut polls: u32 = 0;
         loop {
-            let (job, _) = self.job(id).await?;
-            if is_finished(&job) {
-                return Ok(job);
+            match self.job(id).await {
+                Ok((job, _)) => {
+                    consecutive_transient = 0;
+                    if is_finished(&job) {
+                        return Ok(job);
+                    }
+                    let now = tokio::time::Instant::now();
+                    if now >= deadline {
+                        return Err(ClientError::local(
+                            format!(
+                                "job {id} is still {} after {}s",
+                                crate::render::label(&job.state),
+                                timeout.as_secs()
+                            ),
+                            Some("It keeps running in labd; follow it with `labctl jobs`."),
+                        ));
+                    }
+                    polls = polls.saturating_add(1);
+                    let delay = if polls <= 4 {
+                        Duration::from_millis(500)
+                    } else if polls <= 12 {
+                        Duration::from_secs(1)
+                    } else {
+                        Duration::from_secs(2)
+                    };
+                    tokio::time::sleep(delay.min(deadline.saturating_duration_since(now))).await;
+                }
+                Err(err)
+                    if matches!(
+                        err,
+                        ClientError::Unreachable { .. }
+                            | ClientError::Api {
+                                status: 429 | 502 | 503 | 504,
+                                ..
+                            }
+                    ) =>
+                {
+                    consecutive_transient += 1;
+                    let now = tokio::time::Instant::now();
+                    if consecutive_transient >= MAX_CONSECUTIVE_TRANSIENT || now >= deadline {
+                        return Err(err);
+                    }
+                    let backoff = Duration::from_millis(200 * u64::from(consecutive_transient))
+                        .min(deadline.saturating_duration_since(now));
+                    tokio::time::sleep(backoff).await;
+                }
+                Err(err) => return Err(err),
             }
-            if tokio::time::Instant::now() >= deadline {
-                return Err(ClientError::local(
-                    format!(
-                        "job {id} is still {} after {}s",
-                        crate::render::label(&job.state),
-                        timeout.as_secs()
-                    ),
-                    Some("It keeps running in labd; follow it with `labctl jobs`."),
-                ));
-            }
-            tokio::time::sleep(Duration::from_millis(500)).await;
         }
     }
 }
@@ -1714,7 +1752,7 @@ pub(crate) mod tests {
     }
 
     // Minimal valid self-signed ECDSA P-256 test CA certificate (ephemeral public test fixture; private key discarded).
-    const TEST_ROOT_CA_PEM: &str = "\
+    pub(crate) const TEST_ROOT_CA_PEM: &str = "\
 -----BEGIN CERTIFICATE-----
 MIIBijCCAS+gAwIBAgIUXqddljxpkk3lutUWIeH6oNOY2pIwCgYIKoZIzj0EAwIw
 GjEYMBYGA1UEAwwPVGVzdGxhYiBUZXN0IENBMB4XDTI2MTIxMDA0NDcwOVoXDTM2
@@ -1727,4 +1765,95 @@ kwXxczDJjRmIWShvjgLlWqv5hj01iS6nemZJAiEAuqZUVKxQTpSLpSP75dxANCzL
 seHYILQzmBGncHf8j/o=
 -----END CERTIFICATE-----
 ";
+
+    #[tokio::test]
+    async fn wait_job_retries_transient_502_503_504_and_fails_fast_on_404() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse as _;
+        use axum::{Router, routing::get};
+
+        let job_ok = Uuid::new_v4();
+        let job_missing = Uuid::new_v4();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_srv = Arc::clone(&attempts);
+        let missing_attempts = Arc::new(AtomicUsize::new(0));
+        let missing_srv = Arc::clone(&missing_attempts);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/api/jobs/{id}",
+            get(move |axum::extract::Path(id): axum::extract::Path<Uuid>| {
+                let attempts = Arc::clone(&attempts_srv);
+                let missing = Arc::clone(&missing_srv);
+                async move {
+                    if id == job_missing {
+                        missing.fetch_add(1, Ordering::SeqCst);
+                        return (
+                            StatusCode::NOT_FOUND,
+                            r#"{"code":"not_found","message":"job not found"}"#,
+                        )
+                            .into_response();
+                    }
+                    let n = attempts.fetch_add(1, Ordering::SeqCst);
+                    match n {
+                        0 => (
+                            StatusCode::BAD_GATEWAY,
+                            r#"{"code":"backend","message":"bad gateway"}"#,
+                        )
+                            .into_response(),
+                        1 => (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            r#"{"code":"backend","message":"restarting"}"#,
+                        )
+                            .into_response(),
+                        2 => (
+                            StatusCode::GATEWAY_TIMEOUT,
+                            r#"{"code":"backend","message":"gateway timeout"}"#,
+                        )
+                            .into_response(),
+                        _ => (
+                            StatusCode::OK,
+                            serde_json::json!({
+                                "id": job_ok,
+                                "kind": "start_machine",
+                                "state": "succeeded",
+                                "machine_id": null,
+                                "user_id": Uuid::nil(),
+                                "message": "done",
+                                "created_at": "2026-01-01T00:00:00Z",
+                                "updated_at": "2026-01-01T00:00:00Z"
+                            })
+                            .to_string(),
+                        )
+                            .into_response(),
+                    }
+                }
+            }),
+        );
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = Client::new(&format!("http://{addr}")).unwrap();
+        let done = client
+            .wait_job(job_ok, Duration::from_secs(10))
+            .await
+            .expect("wait_job must recover from transient 502/503/504");
+        assert_eq!(done.state, lab_core::JobState::Succeeded);
+        assert_eq!(attempts.load(Ordering::SeqCst), 4);
+
+        // Non-transient 404 must fail on the first attempt without retrying.
+        let err = client
+            .wait_job(job_missing, Duration::from_secs(10))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ClientError::Api { status: 404, .. }));
+        assert_eq!(missing_attempts.load(Ordering::SeqCst), 1);
+
+        srv.abort();
+    }
 }

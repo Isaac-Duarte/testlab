@@ -310,15 +310,30 @@ pub(super) async fn create_machines<T: ApiTransport + ?Sized>(
 
     let mut results = Vec::with_capacity(total);
     let mut any_failed = false;
-    for (idx, item) in batch.machines.into_iter().enumerate() {
+    let mut iter = batch.machines.into_iter().enumerate();
+    while let Some((idx, item)) = iter.next() {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
-            return CallToolResult::error(format!(
+            let error = format!(
                 "Timed out after {}s waiting for batch machine {} of {total} ('{}').",
                 timeout.as_secs(),
                 idx + 1,
                 item.machine.name
-            ));
+            );
+            let pending: Vec<Value> = std::iter::once(item)
+                .chain(iter.map(|(_, p)| p))
+                .map(|p| json!({ "machine": p.machine, "job": p.job }))
+                .collect();
+            return CallToolResult::json_with_error(
+                &json!({
+                    "error": error,
+                    "count": results.len(),
+                    "all_succeeded": false,
+                    "machines": results,
+                    "pending": pending,
+                }),
+                true,
+            );
         }
         emit_progress(
             progress,
@@ -344,7 +359,23 @@ pub(super) async fn create_machines<T: ApiTransport + ?Sized>(
                     "logs": logs,
                 }));
             }
-            Err(e) => return CallToolResult::from_client_error(&e),
+            Err(e) => {
+                let pending: Vec<Value> = std::iter::once(item)
+                    .chain(iter.map(|(_, p)| p))
+                    .map(|p| json!({ "machine": p.machine, "job": p.job }))
+                    .collect();
+                return CallToolResult::json_with_error(
+                    &json!({
+                        "error": e.message(),
+                        "hint": e.hint(),
+                        "count": results.len(),
+                        "all_succeeded": false,
+                        "machines": results,
+                        "pending": pending,
+                    }),
+                    true,
+                );
+            }
         }
     }
 

@@ -15,7 +15,7 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                 "properties": {
                     "os": {
                         "type": "string",
-                        "enum": ["windows", "linux", "macos"],
+                        "enum": ["windows", "linux", "mac_os"],
                         "description": "Optional OS filter."
                     }
                 },
@@ -46,7 +46,7 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                 "properties": {
                     "os": {
                         "type": "string",
-                        "enum": ["windows", "linux", "macos"],
+                        "enum": ["windows", "linux", "mac_os"],
                         "description": "Optional OS filter."
                     }
                 },
@@ -122,7 +122,7 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
-            annotations: ToolAnnotations::read_only("Check Pack Health"),
+            annotations: ToolAnnotations::write("Check Pack Health"),
         },
         ToolDefinition {
             name: "collect_pack_logs",
@@ -146,7 +146,7 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
-            annotations: ToolAnnotations::read_only("Collect Pack Logs"),
+            annotations: ToolAnnotations::write("Collect Pack Logs"),
         },
         ToolDefinition {
             name: "run_pack_action",

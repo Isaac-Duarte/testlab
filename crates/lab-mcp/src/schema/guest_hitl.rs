@@ -10,7 +10,7 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition {
             name: "guest_request_human",
-            description: "Pause agent input on a machine and open a human-in-the-loop (HITL) takeover or approval request (e.g. for 2FA, CAPTCHA, or irreversible actions). Returns a pollable approval_id and human web UI deep-link (/machines/{id}) in structuredContent; poll guest_check_human until approved.",
+            description: "Pause agent input on a machine and open a human-in-the-loop (HITL) takeover or approval request (e.g. for 2FA, CAPTCHA, or irreversible actions). Returns a pollable approval id ('id' in structuredContent; pass as approval_id to guest_check_human) and human web UI deep-link (/machines/{id}); poll guest_check_human until approved.",
             input_schema: json!({
                 "type": "object",
                 "required": ["machine", "reason"],
@@ -84,7 +84,7 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
-            annotations: ToolAnnotations::idempotent_write("Start Headless Recording"),
+            annotations: ToolAnnotations::write("Start Headless Recording"),
         },
         ToolDefinition {
             name: "guest_recording_stop",

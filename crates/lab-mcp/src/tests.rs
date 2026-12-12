@@ -1264,3 +1264,802 @@ async fn guest_exec_and_guest_act_enforce_timeout_validation_and_max_sync_wait_c
     .await;
     assert!(!ok_act.is_error, "{ok_act:?}");
 }
+
+#[tokio::test]
+async fn list_machines_never_returns_imported() {
+    let normal_in = sample_machine(Uuid::new_v4(), "e2e-web");
+    let normal_out = sample_machine(Uuid::new_v4(), "prod-db");
+    let mut imported_in = sample_machine(Uuid::new_v4(), "e2e-imp");
+    imported_in.imported = true;
+    let mut imported_out = sample_machine(Uuid::new_v4(), "prod-imp");
+    imported_out.imported = true;
+
+    let all = vec![normal_in, normal_out, imported_in, imported_out];
+    let transport = MockTransport::new(
+        Box::new(move |method, path, _| {
+            if method == HttpMethod::Get && path.starts_with("/api/machines") {
+                return Ok(serde_json::to_value(&all).unwrap());
+            }
+            panic!("unexpected call: {method:?} {path}");
+        }),
+        Box::new(|_| unreachable!()),
+    );
+
+    // 1. No prefix: imported machines must still be filtered out.
+    let r = call_tool(
+        &transport,
+        &McpConfig::default(),
+        "list_machines",
+        json!({}),
+    )
+    .await;
+    assert!(!r.is_error);
+    let text = match &r.content[0] {
+        ContentBlock::Text { text } => text,
+        ContentBlock::Image { .. } => panic!("expected text"),
+    };
+    let parsed: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(parsed["count"], 2);
+    let names: Vec<&str> = parsed["machines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["e2e-web", "prod-db"]);
+
+    // 2. Prefix set with in_prefix_only=false: imported machines still excluded.
+    let prefixed = McpConfig::new(Some("e2e-".into())).unwrap();
+    let r = call_tool(
+        &transport,
+        &prefixed,
+        "list_machines",
+        json!({ "in_prefix_only": false }),
+    )
+    .await;
+    assert!(!r.is_error);
+    let text = match &r.content[0] {
+        ContentBlock::Text { text } => text,
+        ContentBlock::Image { .. } => panic!("expected text"),
+    };
+    let parsed: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(parsed["count"], 2);
+    assert!(
+        parsed["machines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m["imported"] == false)
+    );
+
+    // 3. Prefix set with default in_prefix_only=true: only in-prefix non-imported returned.
+    let r = call_tool(&transport, &prefixed, "list_machines", json!({})).await;
+    assert!(!r.is_error);
+    let text = match &r.content[0] {
+        ContentBlock::Text { text } => text,
+        ContentBlock::Image { .. } => panic!("expected text"),
+    };
+    let parsed: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(parsed["count"], 1);
+    assert_eq!(parsed["machines"][0]["name"], "e2e-web");
+}
+
+#[tokio::test]
+async fn resolve_target_machine_enforces_prefix_before_imported_closes_oracle_and_prevents_hex_shadowing()
+ {
+    let in_prefix_id: Uuid = "cafe1234-0000-4000-8000-000000000001".parse().unwrap();
+    let out_imported_id: Uuid = "deadbeef-0000-4000-8000-000000000002".parse().unwrap();
+    let out_hex_name_id: Uuid = "99999999-0000-4000-8000-000000000003".parse().unwrap();
+    let in_imported_id: Uuid = "aaaa1111-0000-4000-8000-000000000004".parse().unwrap();
+    let missing_id: Uuid = "bbbb2222-0000-4000-8000-000000000005".parse().unwrap();
+
+    let in_prefix = sample_machine(in_prefix_id, "e2e-web");
+    let mut out_imported = sample_machine(out_imported_id, "secret-corp-vm");
+    out_imported.imported = true;
+    // Out-of-prefix machine whose name is a 4-char hex string matching `in_prefix_id`'s prefix.
+    let out_hex_name = sample_machine(out_hex_name_id, "cafe");
+    let mut in_imported = sample_machine(in_imported_id, "e2e-legacy");
+    in_imported.imported = true;
+
+    let all = vec![
+        in_prefix.clone(),
+        out_imported.clone(),
+        out_hex_name.clone(),
+        in_imported.clone(),
+    ];
+    let transport = MockTransport::new(
+        Box::new(move |method, path, _| {
+            if method == HttpMethod::Get && path.starts_with("/api/machines?all=true") {
+                return Ok(serde_json::to_value(&all).unwrap());
+            }
+            if method == HttpMethod::Get && path == format!("/api/machines/{out_imported_id}") {
+                return Ok(serde_json::to_value(&out_imported).unwrap());
+            }
+            if method == HttpMethod::Get && path == format!("/api/machines/{in_imported_id}") {
+                return Ok(serde_json::to_value(&in_imported).unwrap());
+            }
+            if method == HttpMethod::Get && path == format!("/api/machines/{missing_id}") {
+                return Err(ClientError::Api {
+                    status: 404,
+                    error: ApiError {
+                        code: "not_found".into(),
+                        message: "machine not found".into(),
+                        hint: None,
+                        field: None,
+                    },
+                });
+            }
+            if method == HttpMethod::Get && path == format!("/api/machines/{in_prefix_id}") {
+                return Ok(serde_json::to_value(&in_prefix).unwrap());
+            }
+            if method == HttpMethod::Get
+                && path == format!("/api/machines/{in_prefix_id}/snapshots")
+            {
+                return Ok(json!([]));
+            }
+            if method == HttpMethod::Get && path == format!("/api/jobs?machine_id={in_prefix_id}") {
+                return Ok(json!([]));
+            }
+            panic!("unexpected request: {method:?} {path}");
+        }),
+        Box::new(|_| unreachable!()),
+    );
+
+    let prefixed = McpConfig::new(Some("e2e-".into())).unwrap();
+
+    // 1. Out-of-prefix imported UUID must NOT leak its name and must match the nonexistent-UUID
+    // error template (closing the UUID existence oracle).
+    let out_res = call_tool(
+        &transport,
+        &prefixed,
+        "get_machine",
+        json!({ "machine": out_imported_id.to_string() }),
+    )
+    .await;
+    assert!(out_res.is_error);
+    let out_text = match &out_res.content[0] {
+        ContentBlock::Text { text } => text.clone(),
+        ContentBlock::Image { .. } => panic!("expected text"),
+    };
+    assert!(
+        !out_text.contains("secret-corp-vm"),
+        "must not leak out-of-prefix imported machine name: {out_text}"
+    );
+    assert!(
+        !out_text.contains("imported"),
+        "must not leak imported status for out-of-prefix machine: {out_text}"
+    );
+
+    let missing_res = call_tool(
+        &transport,
+        &prefixed,
+        "get_machine",
+        json!({ "machine": missing_id.to_string() }),
+    )
+    .await;
+    assert!(missing_res.is_error);
+    let missing_text = match &missing_res.content[0] {
+        ContentBlock::Text { text } => text.clone(),
+        ContentBlock::Image { .. } => panic!("expected text"),
+    };
+    assert_eq!(
+        out_text.replace(&out_imported_id.to_string(), "<ID>"),
+        missing_text.replace(&missing_id.to_string(), "<ID>"),
+        "out-of-prefix UUID and nonexistent UUID must produce identical error templates"
+    );
+
+    // 2. Out-of-prefix hex name "cafe" must NOT shadow in-prefix UUID prefix `cafe1234-...`.
+    let shadow_res = call_tool(
+        &transport,
+        &prefixed,
+        "get_machine",
+        json!({ "machine": "cafe" }),
+    )
+    .await;
+    assert!(
+        !shadow_res.is_error,
+        "out-of-prefix hex name 'cafe' must not shadow in-prefix UUID prefix: {shadow_res:?}"
+    );
+    let shadow_text = match &shadow_res.content[0] {
+        ContentBlock::Text { text } => text,
+        ContentBlock::Image { .. } => panic!("expected text"),
+    };
+    assert!(shadow_text.contains("e2e-web"));
+
+    // 3. In-prefix imported machine is refused with transport-neutral "MCP" wording.
+    let in_imp = call_tool(
+        &transport,
+        &prefixed,
+        "get_machine",
+        json!({ "machine": in_imported_id.to_string() }),
+    )
+    .await;
+    assert!(in_imp.is_error);
+    let in_imp_text = match &in_imp.content[0] {
+        ContentBlock::Text { text } => text,
+        ContentBlock::Image { .. } => panic!("expected text"),
+    };
+    assert!(in_imp_text.contains("imported machine"));
+    assert!(!in_imp_text.contains("labctl mcp"));
+}
+
+#[tokio::test]
+async fn list_packs_and_runbooks_accept_mac_os_filter() {
+    let transport = MockTransport::new(
+        Box::new(|method, path, _| {
+            if method == HttpMethod::Get && path == "/api/packs" {
+                return Ok(json!([]));
+            }
+            if method == HttpMethod::Get && path == "/api/runbooks" {
+                return Ok(json!([]));
+            }
+            panic!("unexpected call: {method:?} {path}");
+        }),
+        Box::new(|_| unreachable!()),
+    );
+    let cfg = McpConfig::default();
+    let packs = call_tool(&transport, &cfg, "list_packs", json!({ "os": "mac_os" })).await;
+    assert!(!packs.is_error, "{packs:?}");
+    let rbs = call_tool(&transport, &cfg, "list_runbooks", json!({ "os": "mac_os" })).await;
+    assert!(!rbs.is_error, "{rbs:?}");
+}
+
+#[tokio::test]
+async fn cua_recovery_preserves_specific_codes_from_conflict_capacity_and_guest_act_fail_fast() {
+    // 1. Live labd sends code="conflict" with specific message prefixes (stale_ref:, window_not_found:, etc.).
+    for (msg_prefix, expected_code, expected_tool) in [
+        (
+            "stale_ref: UI tree epoch 1 is stale",
+            "stale_ref",
+            "guest_ui_tree",
+        ),
+        (
+            "window_not_found: no visible desktop window matched",
+            "window_not_found",
+            "guest_ui_tree",
+        ),
+        (
+            "hitl_paused: machine is paused pending human approval",
+            "hitl_paused",
+            "guest_check_human",
+        ),
+        ("vm_locked: desktop is locked", "vm_locked", "guest_unlock"),
+        (
+            "settle_timeout: framebuffer did not settle",
+            "settle_timeout",
+            "guest_screenshot",
+        ),
+    ] {
+        let err = ClientError::Api {
+            status: 409,
+            error: ApiError {
+                code: "conflict".into(),
+                message: msg_prefix.into(),
+                hint: None,
+                field: None,
+            },
+        };
+        let res = CallToolResult::from_client_error(&err);
+        assert!(res.is_error);
+        let sc = res.structured_content.unwrap();
+        assert_eq!(sc["code"], expected_code, "must preserve {expected_code}");
+        assert_eq!(sc["recoverable"], true);
+        assert_eq!(sc["suggested_tool"], expected_tool);
+    }
+
+    // 2. 409 capacity maps to host_capacity (not get_machine).
+    let cap_err = ClientError::Api {
+        status: 409,
+        error: ApiError {
+            code: "capacity".into(),
+            message: "not enough RAM".into(),
+            hint: None,
+            field: None,
+        },
+    };
+    let cap_res = CallToolResult::from_client_error(&cap_err);
+    assert!(cap_res.is_error);
+    let cap_sc = cap_res.structured_content.unwrap();
+    assert_eq!(cap_sc["code"], "capacity");
+    assert_eq!(cap_sc["recoverable"], true);
+    assert_eq!(cap_sc["suggested_tool"], "host_capacity");
+
+    // 3. guest_act fail-fast response with "stale_ref: ..." attaches recovery hints.
+    let mid = Uuid::new_v4();
+    let machine = sample_machine(mid, "cua-vm");
+    let transport = MockTransport::new(
+        Box::new(move |method, path, _| {
+            if method == HttpMethod::Get && path.starts_with("/api/machines") {
+                return Ok(serde_json::to_value(vec![machine.clone()]).unwrap());
+            }
+            if method == HttpMethod::Post && path.ends_with("/act") {
+                return Ok(json!({
+                    "steps_executed": 1,
+                    "failed_step": 1,
+                    "error": "stale_ref: element e9 no longer exists"
+                }));
+            }
+            panic!("unexpected call: {method:?} {path}");
+        }),
+        Box::new(|_| unreachable!()),
+    );
+    let act_res = call_tool(
+        &transport,
+        &McpConfig::default(),
+        "guest_act",
+        json!({
+            "machine": "cua-vm",
+            "steps": [{ "action": "click", "target_ref": "e9", "epoch": 1 }]
+        }),
+    )
+    .await;
+    assert!(act_res.is_error);
+    let sc = act_res.structured_content.unwrap();
+    assert_eq!(sc["code"], "stale_ref");
+    assert_eq!(sc["recoverable"], true);
+    assert_eq!(sc["suggested_tool"], "guest_ui_tree");
+    assert!(sc["recovery"].as_str().unwrap().contains("guest_ui_tree"));
+}
+
+#[tokio::test]
+async fn get_trajectory_forwards_and_validates_limit() {
+    let mid = Uuid::new_v4();
+    let rec_id = Uuid::new_v4();
+    let machine = sample_machine(mid, "cua-vm");
+    let transport = MockTransport::new(
+        Box::new(move |method, path, _| {
+            if method == HttpMethod::Get && path.starts_with("/api/machines?all=true") {
+                return Ok(serde_json::to_value(vec![machine.clone()]).unwrap());
+            }
+            if method == HttpMethod::Get && path == format!("/api/machines/{mid}/recordings") {
+                return Ok(json!([{
+                    "id": rec_id,
+                    "machine_id": mid,
+                    "machine_name": "cua-vm",
+                    "started_by": "alice@example.com",
+                    "started_at": "2026-01-01T00:00:00Z",
+                    "ended_at": null,
+                    "duration_secs": null,
+                    "size_bytes": 64,
+                    "protocol": "vnc",
+                    "capped": false
+                }]));
+            }
+            if method == HttpMethod::Get
+                && path == format!("/api/machines/{mid}/trajectory?limit=25")
+            {
+                return Ok(json!([]));
+            }
+            if method == HttpMethod::Get
+                && path == format!("/api/recordings/{rec_id}/trajectory?limit=50")
+            {
+                return Ok(json!([]));
+            }
+            panic!("unexpected call: {method:?} {path}");
+        }),
+        Box::new(|_| unreachable!()),
+    );
+    let cfg = McpConfig::default();
+
+    assert!(
+        call_tool(
+            &transport,
+            &cfg,
+            "get_trajectory",
+            json!({ "machine": "cua-vm", "limit": 0 })
+        )
+        .await
+        .is_error
+    );
+    assert!(
+        call_tool(
+            &transport,
+            &cfg,
+            "get_trajectory",
+            json!({ "machine": "cua-vm", "limit": 2001 })
+        )
+        .await
+        .is_error
+    );
+
+    let r1 = call_tool(
+        &transport,
+        &cfg,
+        "get_trajectory",
+        json!({ "machine": "cua-vm", "limit": 25 }),
+    )
+    .await;
+    assert!(!r1.is_error, "{r1:?}");
+
+    let r2 = call_tool(
+        &transport,
+        &cfg,
+        "get_trajectory",
+        json!({ "recording_id": rec_id.to_string(), "limit": 50 }),
+    )
+    .await;
+    assert!(!r2.is_error, "{r2:?}");
+}
+
+#[tokio::test]
+async fn check_pack_health_cached_propagates_api_error() {
+    let mid = Uuid::new_v4();
+    let pack_id = Uuid::new_v4();
+    let machine = sample_machine(mid, "e2e-web");
+    let transport = MockTransport::new(
+        Box::new(move |method, path, _| {
+            if method == HttpMethod::Get && path.starts_with("/api/machines?all=true") {
+                return Ok(serde_json::to_value(vec![machine.clone()]).unwrap());
+            }
+            if method == HttpMethod::Get && path == "/api/packs" {
+                return Ok(json!([{
+                    "id": pack_id,
+                    "slug": "demo-pack",
+                    "name": "Demo Pack",
+                    "description": "",
+                    "supported_os": ["linux"],
+                    "source": "builtin",
+                    "profile_count": 0,
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "updated_at": "2026-01-01T00:00:00Z"
+                }]));
+            }
+            if method == HttpMethod::Get && path == format!("/api/machines/{mid}/packs") {
+                return Err(ClientError::Api {
+                    status: 500,
+                    error: ApiError {
+                        code: "internal".into(),
+                        message: "database unavailable".into(),
+                        hint: None,
+                        field: None,
+                    },
+                });
+            }
+            panic!("unexpected call: {method:?} {path}");
+        }),
+        Box::new(|_| unreachable!()),
+    );
+
+    let res = call_tool(
+        &transport,
+        &McpConfig::default(),
+        "check_pack_health",
+        json!({ "machine": "e2e-web", "pack": "demo-pack", "cached": true }),
+    )
+    .await;
+    assert!(
+        res.is_error,
+        "cached check_pack_health must propagate API errors instead of returning pack=null"
+    );
+}
+
+#[tokio::test]
+async fn create_machines_poll_error_preserves_created_machine_and_job_ids() {
+    let m1_id = Uuid::new_v4();
+    let m2_id = Uuid::new_v4();
+    let j1_id = Uuid::new_v4();
+    let j2_id = Uuid::new_v4();
+    let m1 = sample_machine(m1_id, "batch-1");
+    let m2 = sample_machine(m2_id, "batch-2");
+
+    let transport = MockTransport::new(
+        Box::new(move |method, path, _| {
+            if method == HttpMethod::Get && path == "/api/catalog" {
+                return Ok(json!({
+                    "os": [{
+                        "id": "ubuntu-24.04-server",
+                        "os": "linux",
+                        "name": "Ubuntu 24.04 Server",
+                        "description": "",
+                        "available": true,
+                        "minutes": 2,
+                        "min": { "vcpus": 1, "memory_mib": 1024, "disk_gib": 16 }
+                    }],
+                    "presets": [{
+                        "id": "small",
+                        "os": "linux",
+                        "vcpus": 2,
+                        "memory_mib": 2048,
+                        "disk_gib": 20
+                    }],
+                    "media": []
+                }));
+            }
+            if method == HttpMethod::Post && path == "/api/machines/batch" {
+                return Ok(json!({
+                    "machines": [
+                        {
+                            "machine": m1,
+                            "job": {
+                                "id": j1_id,
+                                "kind": "create_machine",
+                                "state": "queued",
+                                "machine_id": m1_id,
+                                "user_id": Uuid::nil(),
+                                "message": "Creating",
+                                "created_at": "2026-01-01T00:00:00Z",
+                                "updated_at": "2026-01-01T00:00:00Z"
+                            }
+                        },
+                        {
+                            "machine": m2,
+                            "job": {
+                                "id": j2_id,
+                                "kind": "create_machine",
+                                "state": "queued",
+                                "machine_id": m2_id,
+                                "user_id": Uuid::nil(),
+                                "message": "Creating",
+                                "created_at": "2026-01-01T00:00:00Z",
+                                "updated_at": "2026-01-01T00:00:00Z"
+                            }
+                        }
+                    ]
+                }));
+            }
+            if method == HttpMethod::Get && path == format!("/api/jobs/{j1_id}") {
+                return Ok(json!({
+                    "id": j1_id,
+                    "kind": "create_machine",
+                    "state": "succeeded",
+                    "machine_id": m1_id,
+                    "user_id": Uuid::nil(),
+                    "message": "Ready",
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "updated_at": "2026-01-01T00:00:00Z"
+                }));
+            }
+            if method == HttpMethod::Get && path.starts_with(&format!("/api/jobs/{j1_id}/log")) {
+                return Ok(json!([]));
+            }
+            if method == HttpMethod::Get && path == format!("/api/machines/{m1_id}") {
+                return Ok(serde_json::to_value(&m1).unwrap());
+            }
+            if method == HttpMethod::Get && path == format!("/api/jobs/{j2_id}") {
+                return Err(ClientError::local("simulated poll timeout", None));
+            }
+            panic!("unexpected call: {method:?} {path}");
+        }),
+        Box::new(|_| unreachable!()),
+    );
+
+    let res = call_tool(
+        &transport,
+        &McpConfig::default(),
+        "create_machines",
+        json!({
+            "name": "batch",
+            "count": 2,
+            "os_variant": "ubuntu-24.04-server",
+            "wait": true
+        }),
+    )
+    .await;
+    assert!(res.is_error);
+    let text = match &res.content[0] {
+        ContentBlock::Text { text } => text,
+        ContentBlock::Image { .. } => panic!("expected text"),
+    };
+    let payload: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(payload["machines"][0]["machine"]["id"], m1_id.to_string());
+    assert_eq!(payload["pending"][0]["machine"]["id"], m2_id.to_string());
+    assert_eq!(payload["pending"][0]["job"]["id"], j2_id.to_string());
+}
+
+#[tokio::test]
+async fn guest_act_and_wait_for_reject_unknown_nested_fields() {
+    let transport = noop_transport();
+    let cfg = McpConfig::default();
+
+    // guest_act scroll step with guest_mouse's `scroll_delta` instead of `delta_y`.
+    let bad_scroll = call_tool(
+        &transport,
+        &cfg,
+        "guest_act",
+        json!({
+            "machine": "cua-vm",
+            "steps": [{ "action": "scroll", "scroll_delta": -5, "x": 100, "y": 200 }]
+        }),
+    )
+    .await;
+    assert!(bad_scroll.is_error);
+
+    // guest_act settle with unknown field.
+    let bad_settle = call_tool(
+        &transport,
+        &cfg,
+        "guest_act",
+        json!({
+            "machine": "cua-vm",
+            "steps": [{ "action": "sleep", "ms": 50 }],
+            "settle": { "unknown_field": 123 }
+        }),
+    )
+    .await;
+    assert!(bad_settle.is_error);
+
+    // guest_wait_for ui_element with unknown field `title`.
+    let bad_ui = call_tool(
+        &transport,
+        &cfg,
+        "guest_wait_for",
+        json!({
+            "machine": "cua-vm",
+            "condition": { "kind": "ui_element", "title": "Save" }
+        }),
+    )
+    .await;
+    assert!(bad_ui.is_error);
+
+    // guest_wait_for ui_element with all filters omitted.
+    let empty_ui = call_tool(
+        &transport,
+        &cfg,
+        "guest_wait_for",
+        json!({
+            "machine": "cua-vm",
+            "condition": { "kind": "ui_element" }
+        }),
+    )
+    .await;
+    assert!(empty_ui.is_error);
+
+    // guest_wait_for screen_settle with unknown nested settle field.
+    let bad_wait_settle = call_tool(
+        &transport,
+        &cfg,
+        "guest_wait_for",
+        json!({
+            "machine": "cua-vm",
+            "condition": { "kind": "screen_settle", "settle": { "bogus": true } }
+        }),
+    )
+    .await;
+    assert!(bad_wait_settle.is_error);
+}
+
+#[tokio::test]
+async fn stdio_serve_survives_invalid_utf8_validates_id_and_params_and_emits_progress() {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+    async fn read_json(r: &mut BufReader<tokio::io::DuplexStream>) -> Value {
+        let mut line = String::new();
+        let n = r.read_line(&mut line).await.unwrap();
+        assert!(n > 0, "expected JSON-RPC line");
+        serde_json::from_str(&line).unwrap()
+    }
+
+    let mid = Uuid::new_v4();
+    let jid = Uuid::new_v4();
+    let machine = sample_machine(mid, "e2e-web");
+    let transport = MockTransport::new(
+        Box::new(move |method, path, _| {
+            if method == HttpMethod::Get && path == format!("/api/machines/{mid}") {
+                return Ok(serde_json::to_value(&machine).unwrap());
+            }
+            if method == HttpMethod::Get && path == format!("/api/jobs/{jid}") {
+                return Ok(json!({
+                    "id": jid,
+                    "kind": "start_machine",
+                    "state": "succeeded",
+                    "machine_id": mid,
+                    "user_id": Uuid::nil(),
+                    "message": "Booted",
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "updated_at": "2026-01-01T00:00:00Z"
+                }));
+            }
+            if method == HttpMethod::Get && path.starts_with(&format!("/api/jobs/{jid}/log")) {
+                return Ok(json!([]));
+            }
+            panic!("unexpected call: {method:?} {path}");
+        }),
+        Box::new(|_| unreachable!()),
+    );
+
+    let (mut cw, server_r) = tokio::io::duplex(64 * 1024);
+    let (server_w, client_r) = tokio::io::duplex(64 * 1024);
+    let task = tokio::spawn(async move {
+        crate::serve(
+            &transport,
+            McpConfig::default(),
+            BufReader::new(server_r),
+            server_w,
+        )
+        .await
+    });
+    let mut reader = BufReader::new(client_r);
+
+    // 1. Invalid UTF-8 bytes -> -32700 Parse error, server stays alive.
+    cw.write_all(&[0xff, 0xfe, b'\n']).await.unwrap();
+    cw.flush().await.unwrap();
+    let resp = read_json(&mut reader).await;
+    assert_eq!(resp["error"]["code"], crate::protocol::PARSE_ERROR);
+    assert!(resp["id"].is_null());
+
+    // 2. Invalid jsonrpc version WITHOUT `id` -> -32600 with id: null.
+    cw.write_all(b"{\"jsonrpc\":\"1.0\",\"method\":\"ping\"}\n")
+        .await
+        .unwrap();
+    cw.flush().await.unwrap();
+    let resp = read_json(&mut reader).await;
+    assert_eq!(resp["error"]["code"], crate::protocol::INVALID_REQUEST);
+    assert!(resp["id"].is_null());
+
+    // 3. Invalid `id` type (boolean / object) -> -32600 with id: null.
+    cw.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":true,\"method\":\"ping\"}\n")
+        .await
+        .unwrap();
+    cw.flush().await.unwrap();
+    let resp = read_json(&mut reader).await;
+    assert_eq!(resp["error"]["code"], crate::protocol::INVALID_REQUEST);
+    assert!(resp["id"].is_null());
+
+    // 4. Invalid `params` primitive (number) -> -32600 preserving valid id.
+    cw.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"ping\",\"params\":123}\n")
+        .await
+        .unwrap();
+    cw.flush().await.unwrap();
+    let resp = read_json(&mut reader).await;
+    assert_eq!(resp["error"]["code"], crate::protocol::INVALID_REQUEST);
+    assert_eq!(resp["id"], 42);
+
+    // 5. `_meta.progressToken` emits `notifications/progress` before the tool result.
+    let call_frame = json!({
+        "jsonrpc": "2.0",
+        "id": 99,
+        "method": "tools/call",
+        "params": {
+            "name": "wait_for_job",
+            "arguments": { "job_id": jid.to_string() },
+            "_meta": { "progressToken": "tok-1" }
+        }
+    });
+    cw.write_all(format!("{call_frame}\n").as_bytes())
+        .await
+        .unwrap();
+    cw.flush().await.unwrap();
+
+    let mut saw_progress = false;
+    loop {
+        let msg = read_json(&mut reader).await;
+        if msg.get("method").and_then(Value::as_str) == Some("notifications/progress") {
+            assert_eq!(msg["params"]["progressToken"], "tok-1");
+            saw_progress = true;
+        } else {
+            assert_eq!(msg["id"], 99);
+            assert!(msg["result"].is_object());
+            break;
+        }
+    }
+    assert!(saw_progress, "expected at least one notifications/progress");
+
+    drop(cw);
+    drop(reader);
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn every_defined_tool_is_wired_in_dispatch() {
+    let transport = noop_transport();
+    let client = crate::transport::ApiClient::new(&transport);
+    let cfg = McpConfig::default();
+    for def in crate::schema::tool_definitions() {
+        // Passing a non-object argument triggers argument validation AFTER required_scope & dispatch
+        // routing? Instead pass an object with a known bogus field to prove dispatch matched `def.name`
+        // (never returning DispatchOutcome::UnknownTool).
+        let outcome = crate::tools::dispatch(
+            &client,
+            &cfg,
+            def.name,
+            json!({ "__definitely_unknown_field__": 1 }),
+            None,
+        )
+        .await;
+        assert!(
+            matches!(outcome, crate::tools::DispatchOutcome::Result(_)),
+            "tool '{}' returned UnknownTool from tools::dispatch",
+            def.name
+        );
+    }
+}

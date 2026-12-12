@@ -10,7 +10,7 @@ pub mod args;
 pub mod commands;
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub use args::{
     Cli, Command, ImageCommand, PackCommand, PackProfileCommand, RunbookCommand, SoftwareCommand,
@@ -43,18 +43,52 @@ struct UserConfig {
     ca_cert: Option<PathBuf>,
 }
 
-fn load_user_config() -> UserConfig {
+fn load_user_config_from(path: &Path) -> Result<UserConfig, crate::client::ClientError> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => toml::from_str(&text).map_err(|e| {
+            crate::client::ClientError::local(
+                format!("Invalid TOML in {}: {e}", path.display()),
+                Some("Fix or remove the file, or re-run `labctl login <url>`."),
+            )
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(UserConfig::default()),
+        Err(e) => Err(crate::client::ClientError::local(
+            format!("Couldn't read {}: {e}", path.display()),
+            Some("Check file permissions on your labctl config file."),
+        )),
+    }
+}
+
+fn load_user_config() -> Result<UserConfig, crate::client::ClientError> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
     let Some(path) = base.map(|d| d.join("labctl").join("config.toml")) else {
-        return UserConfig::default();
+        return Ok(UserConfig::default());
     };
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| toml::from_str(&text).ok())
-        .unwrap_or_default()
+    load_user_config_from(&path)
+}
+
+/// Read `labd.toml` for `labctl doctor`, distinguishing missing files (`NotFound`) from
+/// permission/read failures (`EACCES`, etc.) so unreadable configs never produce false warnings.
+fn read_labd_config(path: &Path) -> (String, Option<String>) {
+    match std::fs::read_to_string(path) {
+        Ok(text) => (text, None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (String::new(), None),
+        Err(e) => (String::new(), Some(format!("{}: {e}", path.display()))),
+    }
+}
+
+/// Case-insensitive check for an `http://` or `https://` URL prefix (UTF-8 safe).
+fn looks_like_http_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || trimmed
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
 }
 
 /// Normalized `(scheme, host, port)` origin tuple for comparing two HTTP(S) URLs.
@@ -66,7 +100,7 @@ fn normalized_origin(raw: &str) -> Option<(String, String, u16)> {
     Some((scheme, host, port))
 }
 
-fn origins_match(a: &str, b: &str) -> bool {
+pub(crate) fn origins_match(a: &str, b: &str) -> bool {
     match (normalized_origin(a), normalized_origin(b)) {
         (Some(oa), Some(ob)) => oa == ob,
         _ => false,
@@ -116,14 +150,22 @@ fn resolve_connection(cli: &Cli, file_cfg: UserConfig) -> (String, ClientAuth) {
 }
 
 fn build_client(cli: &Cli) -> Result<Client, crate::client::ClientError> {
-    let (url, auth) = resolve_connection(cli, load_user_config());
+    let (url, auth) = resolve_connection(cli, load_user_config()?);
     Client::with_auth(&url, auth)
 }
 
 /// Run a parsed [`Cli`] command and return the process exit code.
 pub async fn run(cli: Cli, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     if let Command::Doctor { data_dir, config } = &cli.command {
-        let text = std::fs::read_to_string(config).unwrap_or_default();
+        let user_cfg = match load_user_config() {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                let _ = err.write_all(e.render().as_bytes());
+                UserConfig::default()
+            }
+        };
+        let (labd_url, auth) = resolve_connection(&cli, user_cfg);
+        let (text, config_error) = read_labd_config(config);
         let get = |k: &str| probe::toml_get(&text, k).map(PathBuf::from);
         let opts = probe::Options {
             data_dir: data_dir
@@ -134,14 +176,12 @@ pub async fn run(cli: Cli, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             library_mount: get("library_mount"),
             archive_dir: get("archive_dir"),
             archive_mount: get("archive_mount"),
-            labd_url: cli
-                .url
-                .clone()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| DEFAULT_URL.to_owned()),
+            labd_url,
             cf_team_domain: probe::cf_team_domain_from_toml(&text),
+            ca_cert: auth.ca_cert,
+            config_error,
         };
-        return commands::host::run_doctor(&opts, cli.json, out).await;
+        return Box::pin(commands::host::run_doctor(&opts, cli.json, out)).await;
     }
     if let Command::MigrateStorage { args } = &cli.command {
         return commands::host::exec_migrate(args, err);
@@ -152,11 +192,7 @@ pub async fn run(cli: Cli, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         ca_cert,
         config,
     } = &cli.command
-        && (target.starts_with("https://")
-            || target.starts_with("http://")
-            || *token_stdin
-            || ca_cert.is_some()
-            || config.is_some())
+        && (looks_like_http_url(target) || *token_stdin || ca_cert.is_some() || config.is_some())
     {
         let args = commands::login::LoginArgs {
             url: target.clone(),
@@ -168,7 +204,7 @@ pub async fn run(cli: Cli, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             config_path: config.clone(),
             json: cli.json,
         };
-        return match commands::login::run_login(args, out).await {
+        return match Box::pin(commands::login::run_login(args, out)).await {
             Ok(code) => code,
             Err(e) => {
                 let _ = err.write_all(e.render().as_bytes());
@@ -198,7 +234,7 @@ pub async fn run(cli: Cli, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
                 return 1;
             }
         };
-        return match crate::mcp::serve_stdio(client, config).await {
+        return match Box::pin(crate::mcp::serve_stdio(client, config)).await {
             Ok(()) => 0,
             Err(e) => {
                 let _ = writeln!(err, "error: MCP server I/O error: {e}");
@@ -219,7 +255,7 @@ pub async fn run(cli: Cli, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         out,
         err,
     };
-    match commands::dispatch_api(&mut ctx, cli.command).await {
+    match Box::pin(commands::dispatch_api(&mut ctx, cli.command)).await {
         Ok(code) => code,
         Err(e) => {
             let _ = ctx.err.write_all(e.render().as_bytes());
@@ -355,5 +391,43 @@ mod tests {
             "saved credentials from another origin must never be sent over HTTP"
         );
         srv.abort();
+    }
+
+    #[test]
+    fn looks_like_http_url_handles_case_and_multibyte_utf8() {
+        assert!(looks_like_http_url("https://example.com"));
+        assert!(looks_like_http_url("HTTPS://example.com"));
+        assert!(looks_like_http_url("Http://127.0.0.1:7610"));
+        assert!(!looks_like_http_url("my-vm"));
+        // Multi-byte UTF-8 shorter or longer than 8 bytes must never panic.
+        assert!(!looks_like_http_url("日本語マシン"));
+        assert!(!looks_like_http_url("🚀"));
+    }
+
+    #[test]
+    fn load_user_config_from_surfaces_parse_errors_and_handles_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("nope.toml");
+        let cfg = load_user_config_from(&missing).unwrap();
+        assert!(cfg.url.is_none());
+
+        let broken = dir.path().join("broken.toml");
+        std::fs::write(&broken, "url = [unclosed").unwrap();
+        let err = load_user_config_from(&broken).unwrap_err();
+        assert!(err.message().contains("Invalid TOML"), "{err:?}");
+    }
+
+    #[test]
+    fn read_labd_config_distinguishes_missing_from_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("labd.toml");
+        let (text, err) = read_labd_config(&missing);
+        assert!(text.is_empty());
+        assert!(err.is_none());
+
+        // Reading a directory path fails with non-NotFound error (works even as root).
+        let (text, err) = read_labd_config(dir.path());
+        assert!(text.is_empty());
+        assert!(err.is_some(), "expected non-NotFound read error");
     }
 }

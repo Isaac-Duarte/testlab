@@ -189,6 +189,13 @@ fn looks_like_uuid_query(query: &str) -> bool {
     query.len() >= 4 && query.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
 }
 
+fn prefixed_uuid_not_found_or_refused(query: &str, prefix: &str) -> CallToolResult {
+    CallToolResult::error(format!(
+        "Refused or not found: target '{query}' was not found or is outside the allowed --prefix '{prefix}' \
+         (this MCP server only operates on '{prefix}*' machines)."
+    ))
+}
+
 /// Resolve a machine by name, UUID, or UUID prefix and enforce MCP safety guardrails:
 /// imported machines are always refused, and when `prefix` is set the machine's name
 /// must start with that prefix.
@@ -197,42 +204,64 @@ pub(super) async fn resolve_target_machine<T: ApiTransport + ?Sized>(
     config: &McpConfig,
     query: &str,
 ) -> Result<Machine, CallToolResult> {
-    if let Some(prefix) = config.prefix()
-        && !query.starts_with(prefix)
-        && !looks_like_uuid_query(query)
-    {
-        return Err(CallToolResult::error(format!(
-            "Refused: machine name '{query}' is outside the allowed --prefix '{prefix}' \
-             (this MCP server only operates on '{prefix}*' machines)."
-        )));
-    }
-    let machine = client.resolve(query).await.map_err(|e| {
-        if let Some(prefix) = config.prefix()
-            && !query.starts_with(prefix)
-            && matches!(
-                e,
-                ClientError::Local { .. } | ClientError::Api { status: 404, .. }
-            )
-        {
-            return CallToolResult::error(format!(
-                "{} (Note: this MCP server is scoped to --prefix '{prefix}' and only operates on '{prefix}*' machines.)",
-                e.message()
-            ));
+    if let Some(prefix) = config.prefix() {
+        if !query.starts_with(prefix) && !looks_like_uuid_query(query) {
+            return Err(CallToolResult::error(format!(
+                "Refused: machine name '{query}' is outside the allowed --prefix '{prefix}' \
+                 (this MCP server only operates on '{prefix}*' machines)."
+            )));
         }
-        CallToolResult::from_client_error(&e)
-    })?;
+        let machine = if let Ok(id) = query.parse::<Uuid>() {
+            match client.machine(id).await {
+                Ok(m) => m,
+                Err(ClientError::Api { status: 404, .. }) => {
+                    return Err(prefixed_uuid_not_found_or_refused(query, prefix));
+                }
+                Err(e) => return Err(CallToolResult::from_client_error(&e)),
+            }
+        } else {
+            // Restrict candidate list to in-prefix machines before matching so out-of-prefix
+            // hex names cannot shadow in-prefix UUID prefixes and out-of-prefix UUID prefixes
+            // cannot be distinguished from nonexistent ones.
+            let mut list = client
+                .machines(true)
+                .await
+                .map_err(|e| CallToolResult::from_client_error(&e))?;
+            list.retain(|m| m.name.starts_with(prefix));
+            match crate::helpers::resolve_machine(&list, query) {
+                Ok(m) => m.clone(),
+                Err(e) => {
+                    if !query.starts_with(prefix)
+                        && e.message().starts_with("There's no machine called")
+                    {
+                        return Err(prefixed_uuid_not_found_or_refused(query, prefix));
+                    }
+                    return Err(CallToolResult::from_client_error(&e));
+                }
+            }
+        };
+        // Enforce prefix BEFORE imported check so out-of-prefix imported machines never leak
+        // their real name or UUID, and return the same message as a nonexistent UUID.
+        if !machine.name.starts_with(prefix) {
+            return Err(prefixed_uuid_not_found_or_refused(query, prefix));
+        }
+        if machine.imported {
+            return Err(CallToolResult::error(format!(
+                "Refused: '{}' ({}) is an imported machine and cannot be targeted through MCP.",
+                machine.name, machine.id
+            )));
+        }
+        return Ok(machine);
+    }
+
+    let machine = client
+        .resolve(query)
+        .await
+        .map_err(|e| CallToolResult::from_client_error(&e))?;
     if machine.imported {
         return Err(CallToolResult::error(format!(
-            "Refused: '{}' ({}) is an imported machine and cannot be targeted through labctl mcp.",
+            "Refused: '{}' ({}) is an imported machine and cannot be targeted through MCP.",
             machine.name, machine.id
-        )));
-    }
-    if let Some(prefix) = config.prefix()
-        && !machine.name.starts_with(prefix)
-    {
-        return Err(CallToolResult::error(format!(
-            "Refused: target '{query}' is outside the allowed --prefix '{prefix}' \
-             (this MCP server only operates on '{prefix}*' machines)."
         )));
     }
     Ok(machine)
@@ -259,6 +288,41 @@ pub(super) struct MachineWaitArgs {
     #[serde(default = "default_true")]
     pub(super) wait: bool,
     pub(super) timeout_secs: Option<u64>,
+}
+
+/// Reject unknown JSON keys on a nested object against an explicit allowlist.
+pub(super) fn reject_unknown_keys(
+    context: &str,
+    obj: &serde_json::Map<String, Value>,
+    allowed: &[&str],
+) -> Result<(), CallToolResult> {
+    for key in obj.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(CallToolResult::error(format!(
+                "Invalid arguments: unknown field '{key}' in {context}; expected one of: {}",
+                allowed.join(", ")
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validate that a raw JSON `settle` object contains only known `SettleOptions` fields.
+pub(super) fn validate_settle_options_value(
+    context: &str,
+    val: &Value,
+) -> Result<(), CallToolResult> {
+    const ALLOWED: &[&str] = &[
+        "grace_ms",
+        "poll_ms",
+        "stable_ms",
+        "timeout_ms",
+        "threshold",
+    ];
+    if let Some(obj) = val.as_object() {
+        reject_unknown_keys(context, obj, ALLOWED)?;
+    }
+    Ok(())
 }
 
 /// Decode `bytes` as UTF-8 text when it contains no NUL bytes. If `was_truncated` is true and

@@ -532,10 +532,54 @@ pub(crate) async fn make_image(
             Some(serde_json::json!({ "name": name, "description": description })),
         )
         .await?;
-    let job_raw = raw.get("job").cloned().unwrap_or(Value::Null);
     let what = format!("Base image \"{name}\" from {}", m.name);
-    ctx.finish_job(PendingJob::long(resp.job, job_raw, &what, wait))
+    if !wait {
+        let text = format!(
+            "{what}: queued as job {} (image {}). Follow it with `labctl jobs`, or pass --wait.\n",
+            render::short_id(&resp.job.id),
+            render::short_id(&resp.image.id),
+        );
+        ctx.emit(&raw, text);
+        return Ok(());
+    }
+    let job = ctx
+        .client
+        .wait_job(resp.job.id, super::BUILD_WAIT_TIMEOUT)
+        .await?;
+    let image = ctx
+        .client
+        .images()
         .await
+        .ok()
+        .and_then(|(imgs, _)| imgs.into_iter().find(|i| i.id == resp.image.id))
+        .unwrap_or(resp.image);
+    let final_raw = serde_json::json!({ "image": image, "job": job });
+    if job.state == JobState::Succeeded {
+        ctx.emit(
+            &final_raw,
+            format!(
+                "{what}: done (image {}, {}).\n",
+                render::short_id(&image.id),
+                render::label(&image.state)
+            ),
+        );
+        Ok(())
+    } else {
+        if ctx.json {
+            ctx.emit(&final_raw, String::new());
+        }
+        let (message, hint) = match &job.error {
+            Some(e) => (e.message.clone(), e.hint.clone()),
+            None => (
+                format!("the job ended as {}", render::label(&job.state)),
+                None,
+            ),
+        };
+        Err(ClientError::Local {
+            message: format!("{what} failed: {message}"),
+            hint,
+        })
+    }
 }
 
 pub(crate) async fn archive(
@@ -1038,5 +1082,149 @@ mod tests {
         assert_eq!(req.memory_mib, Some(8192));
         assert_eq!(req.disk_gib, None);
         assert!(!req.restart);
+    }
+
+    #[tokio::test]
+    async fn make_image_json_emits_image_and_job_with_and_without_wait() {
+        use axum::Router;
+        use axum::routing::{get, post};
+        use clap::Parser as _;
+        use uuid::Uuid;
+
+        use crate::cli::{Cli, run};
+
+        let mid = Uuid::new_v4();
+        let img_id = Uuid::new_v4();
+        let jid = Uuid::new_v4();
+
+        let make_img_json = move |state: &str| {
+            serde_json::json!({
+                "id": img_id,
+                "name": "Base Win11",
+                "catalog_id": "win11-24h2",
+                "kind": "golden",
+                "state": state,
+                "path": "/var/lib/testlab/images/base.qcow2",
+                "size_bytes": 1024,
+                "sha256": null,
+                "managed": true,
+                "used_by": 0,
+                "job_id": jid,
+                "error": null,
+                "created_at": "2026-01-01T00:00:00Z"
+            })
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route(
+                "/api/machines",
+                get(move || async move {
+                    serde_json::json!([{
+                        "id": mid,
+                        "name": "win-1",
+                        "owner_id": Uuid::nil(),
+                        "owner_login": "alice@example.com",
+                        "os": "windows",
+                        "os_variant": "win11-24h2",
+                        "provider": "libvirt",
+                        "node_id": "local",
+                        "node_name": "local",
+                        "backend_ref": "tl-win-1",
+                        "state": "stopped",
+                        "resources": { "vcpus": 4, "memory_mib": 4096, "disk_gib": 60 },
+                        "ip_address": null,
+                        "notes": "",
+                        "shared": false,
+                        "imported": false,
+                        "created_at": "2026-01-01T00:00:00Z",
+                        "state_changed_at": "2026-01-01T00:00:00Z",
+                        "expires_at": null
+                    }])
+                    .to_string()
+                }),
+            )
+            .route(
+                "/api/machines/{id}/make-image",
+                post(move || async move {
+                    serde_json::json!({
+                        "image": make_img_json("pending"),
+                        "job": {
+                            "id": jid,
+                            "kind": "make_image",
+                            "state": "queued",
+                            "machine_id": mid,
+                            "user_id": Uuid::nil(),
+                            "message": "Queued",
+                            "created_at": "2026-01-01T00:00:00Z",
+                            "updated_at": "2026-01-01T00:00:00Z"
+                        }
+                    })
+                    .to_string()
+                }),
+            )
+            .route(
+                "/api/jobs/{id}",
+                get(move || async move {
+                    serde_json::json!({
+                        "id": jid,
+                        "kind": "make_image",
+                        "state": "succeeded",
+                        "machine_id": mid,
+                        "user_id": Uuid::nil(),
+                        "message": "Done",
+                        "created_at": "2026-01-01T00:00:00Z",
+                        "updated_at": "2026-01-01T00:00:00Z"
+                    })
+                    .to_string()
+                }),
+            )
+            .route(
+                "/api/images",
+                get(move || async move { serde_json::json!([make_img_json("ready")]).to_string() }),
+            );
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let url = format!("http://{addr}");
+
+        // 1. Without --wait: JSON preserves both image and job.
+        let cli = Cli::try_parse_from([
+            "labctl",
+            "--url",
+            &url,
+            "--json",
+            "make-image",
+            "win-1",
+            "Base Win11",
+        ])
+        .unwrap();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(run(cli, &mut out, &mut err).await, 0);
+        let v: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v["image"]["id"], img_id.to_string());
+        assert_eq!(v["job"]["id"], jid.to_string());
+
+        // 2. With --wait: JSON includes refreshed ready image and succeeded job.
+        let cli = Cli::try_parse_from([
+            "labctl",
+            "--url",
+            &url,
+            "--json",
+            "make-image",
+            "win-1",
+            "Base Win11",
+            "--wait",
+        ])
+        .unwrap();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(run(cli, &mut out, &mut err).await, 0);
+        let v: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v["image"]["id"], img_id.to_string());
+        assert_eq!(v["image"]["state"], "ready");
+        assert_eq!(v["job"]["state"], "succeeded");
+
+        srv.abort();
     }
 }

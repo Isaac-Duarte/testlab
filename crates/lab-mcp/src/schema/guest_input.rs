@@ -201,7 +201,7 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                 },
                 "additionalProperties": false
             }),
-            annotations: ToolAnnotations::idempotent_write("Access Guest Clipboard"),
+            annotations: ToolAnnotations::write("Access Guest Clipboard"),
         },
     ]
 }

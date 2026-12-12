@@ -97,14 +97,17 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                                     "preset": { "type": "string" },
                                     "shaping": {
                                         "type": "object",
+                                        "required": ["delay_ms"],
                                         "properties": {
                                             "delay_ms": { "type": "integer", "minimum": 0 },
                                             "jitter_ms": { "type": "integer", "minimum": 0 },
                                             "loss_pct": { "type": "number", "minimum": 0 },
                                             "rate_kbit": { "type": "integer", "minimum": 1 }
-                                        }
+                                        },
+                                        "additionalProperties": false
                                     }
-                                }
+                                },
+                                "additionalProperties": false
                             }
                         ]
                     },
@@ -211,14 +214,17 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                                     "preset": { "type": "string" },
                                     "shaping": {
                                         "type": "object",
+                                        "required": ["delay_ms"],
                                         "properties": {
                                             "delay_ms": { "type": "integer", "minimum": 0 },
                                             "jitter_ms": { "type": "integer", "minimum": 0 },
                                             "loss_pct": { "type": "number", "minimum": 0 },
                                             "rate_kbit": { "type": "integer", "minimum": 1 }
-                                        }
+                                        },
+                                        "additionalProperties": false
                                     }
-                                }
+                                },
+                                "additionalProperties": false
                             }
                         ]
                     },

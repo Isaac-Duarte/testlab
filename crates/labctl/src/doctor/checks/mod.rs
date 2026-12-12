@@ -130,7 +130,18 @@ pub fn fmt_bytes(b: u64) -> String {
 pub fn evaluate(f: &Facts) -> Vec<CheckResult> {
     let libvirt = libvirt(f);
     let libvirt_ok = libvirt.status == Status::Pass;
-    let mut out = vec![
+    let mut out = Vec::with_capacity(CHECK_IDS.len() + 1);
+    if let Some(ref err) = f.config_error {
+        out.push(warn(
+            "config",
+            "labd config",
+            format!(
+                "Couldn't read labd config ({err}); Cloudflare Access and custom storage paths couldn't be verified."
+            ),
+            "Run `sudo labctl doctor` or grant read access to labd.toml",
+        ));
+    }
+    out.extend([
         cpu_virtualization(f),
         kvm(f),
         libvirt,
@@ -158,7 +169,7 @@ pub fn evaluate(f: &Facts) -> Vec<CheckResult> {
         docker(f),
         disk_space(f),
         filesystem(f),
-    ];
+    ]);
     out.extend(storage(f));
     out.push(hibernate_save(f));
     out.push(memory(f));
@@ -231,6 +242,7 @@ pub(super) mod tests {
                 status: 200,
                 body: r#"{"status":"ok","version":"0.1.0"}"#.into(),
             },
+            config_error: None,
         }
     }
 
@@ -329,5 +341,26 @@ pub(super) mod tests {
         assert_eq!(fmt_bytes(155 * GIB + GIB / 2), "155.5 GiB");
         assert_eq!(fmt_bytes(2048 * GIB), "2.0 TiB");
         assert_eq!(fmt_bytes(512 << 20), "512 MiB");
+    }
+
+    #[test]
+    fn unreadable_labd_config_reports_permission_warning_instead_of_false_cloudflare_warning() {
+        let mut f = healthy();
+        f.cf_team_domain = None;
+        f.cf_jwks = None;
+        f.config_error = Some("/etc/labd/labd.toml: Permission denied (os error 13)".into());
+        let rs = evaluate(&f);
+        let cfg = get(&rs, "config");
+        assert_eq!(cfg.status, Status::Warn);
+        assert!(cfg.detail.contains("Permission denied"), "{}", cfg.detail);
+
+        let cf = get(&rs, "cloudflare");
+        assert_eq!(cf.status, Status::Warn);
+        assert!(
+            cf.detail.contains("Skipped Cloudflare Access check"),
+            "{}",
+            cf.detail
+        );
+        assert!(!cf.detail.contains("isn't configured"), "{}", cf.detail);
     }
 }

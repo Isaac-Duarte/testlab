@@ -314,6 +314,65 @@ mod tests {
                 .iter()
                 .all(|t| required_scope(t.name) == Some(TokenScope::Read))
         );
+
+        // Tools with guest/job side effects or 409 conflicts must not claim readOnlyHint or idempotentHint.
+        for name in [
+            "check_pack_health",
+            "collect_pack_logs",
+            "guest_clipboard",
+            "guest_recording_start",
+        ] {
+            let def = defs.iter().find(|d| d.name == name).unwrap();
+            assert_eq!(
+                def.annotations.read_only_hint,
+                Some(false),
+                "tool '{name}' must not claim readOnlyHint: true"
+            );
+            assert_eq!(
+                def.annotations.idempotent_hint,
+                Some(false),
+                "tool '{name}' must not claim idempotentHint: true"
+            );
+        }
+
+        // list_packs / list_runbooks OS enums must match lab_core::OsFamily wire names.
+        for name in ["list_packs", "list_runbooks"] {
+            let def = defs.iter().find(|d| d.name == name).unwrap();
+            let os_enum = def.input_schema["properties"]["os"]["enum"]
+                .as_array()
+                .unwrap();
+            assert_eq!(
+                os_enum,
+                &[json!("windows"), json!("linux"), json!("mac_os")]
+            );
+            for v in os_enum {
+                assert!(
+                    serde_json::from_value::<lab_core::OsFamily>(v.clone()).is_ok(),
+                    "tool '{name}' OS enum value {v} failed to deserialize as OsFamily"
+                );
+            }
+        }
+
+        // create_machine / create_machines network_condition.shaping must require delay_ms.
+        for name in ["create_machine", "create_machines"] {
+            let def = defs.iter().find(|d| d.name == name).unwrap();
+            let nc_obj = &def.input_schema["properties"]["network_condition"]["oneOf"][1];
+            assert_eq!(nc_obj["additionalProperties"], false, "{name}");
+            let shaping = &nc_obj["properties"]["shaping"];
+            assert_eq!(shaping["required"], json!(["delay_ms"]), "{name}");
+            assert_eq!(shaping["additionalProperties"], false, "{name}");
+        }
+
+        // guest_request_human description must name the real JSON key 'id'.
+        let hitl_def = defs
+            .iter()
+            .find(|d| d.name == "guest_request_human")
+            .unwrap();
+        assert!(
+            hitl_def.description.contains("'id'"),
+            "guest_request_human description should document JSON key 'id': {}",
+            hitl_def.description
+        );
     }
 
     #[test]

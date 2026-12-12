@@ -210,6 +210,8 @@ pub struct Facts {
     pub ksm_run: Option<String>,
     pub labd_url: String,
     pub labd: LabdProbe,
+    /// Non-`NotFound` error reading `labd.toml` (e.g. `PermissionDenied` on `0640` config).
+    pub config_error: Option<String>,
 }
 
 /// Run every check against this host.

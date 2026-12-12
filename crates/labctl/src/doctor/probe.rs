@@ -14,6 +14,18 @@ use super::{Cmd, DevAccess, DiskFacts, Facts, LabdProbe, StorageFacts};
 pub const CMD_TIMEOUT: Duration = Duration::from_secs(5);
 /// labd health probe timeout.
 pub const HTTP_TIMEOUT: Duration = Duration::from_secs(3);
+/// Maximum HTTP body bytes read by doctor probes (64 KiB).
+const MAX_PROBE_BODY_BYTES: usize = 64 * 1024;
+/// Standard libvirt system daemon sockets (monolithic `libvirtd` or modular `virtqemud`).
+const LIBVIRT_SOCKETS: &[&str] = &[
+    "/run/libvirt/libvirt-sock",
+    "/var/run/libvirt/libvirt-sock",
+    "/run/libvirt/virtqemud-sock",
+    "/var/run/libvirt/virtqemud-sock",
+];
+/// Error returned when no libvirt system daemon socket exists on disk.
+const LIBVIRT_SOCKET_MISSING_MSG: &str =
+    "failed to connect socket to '/run/libvirt/libvirt-sock': No such file or directory";
 
 pub const DEFAULT_DATA_DIR: &str = "/var/lib/testlab";
 pub const LIBVIRT_HOOK: &str = "/etc/libvirt/hooks/network";
@@ -100,6 +112,10 @@ pub struct Options {
     pub archive_mount: Option<PathBuf>,
     pub labd_url: String,
     pub cf_team_domain: Option<String>,
+    /// Optional extra PEM CA bundle for HTTPS health/JWKS probes.
+    pub ca_cert: Option<PathBuf>,
+    /// Non-`NotFound` error reading `labd.toml` (e.g. `PermissionDenied` on `0640` config).
+    pub config_error: Option<String>,
 }
 
 impl Default for Options {
@@ -112,6 +128,8 @@ impl Default for Options {
             archive_mount: None,
             labd_url: crate::client::DEFAULT_URL.into(),
             cf_team_domain: None,
+            ca_cert: None,
+            config_error: None,
         }
     }
 }
@@ -185,6 +203,11 @@ async fn run_tool(bin: Option<&Path>, args: &[&str]) -> Cmd {
         Some(b) => run(b, args).await,
         None => Cmd::NotFound,
     }
+}
+
+/// Whether any standard libvirt system daemon socket exists on disk.
+fn any_socket_exists(paths: &[&str]) -> bool {
+    paths.iter().any(|p| Path::new(p).exists())
 }
 
 /// Whether the outcome of a non-interactive `pkcheck` allows invoking `virsh`.
@@ -274,46 +297,91 @@ pub fn hibernate_save_disk(save_dir: &Path) -> Option<DiskFacts> {
     None
 }
 
-/// `GET https://<team_domain>/cdn-cgi/access/certs`.
-pub async fn cf_jwks(team_domain: &str) -> LabdProbe {
-    let client = match reqwest::Client::builder().timeout(HTTP_TIMEOUT).build() {
+/// Normalize a Cloudflare Access `team_domain` by stripping any optional `https://` or `http://`
+/// scheme prefix and trailing slashes.
+pub(crate) fn normalize_cf_team_domain(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let without_scheme = if trimmed
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
+        &trimmed[8..]
+    } else if trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+    {
+        &trimmed[7..]
+    } else {
+        trimmed
+    };
+    without_scheme.trim_end_matches('/').to_owned()
+}
+
+/// Hardened HTTP GET probe: `Policy::none()` (no redirect following), explicit connect + total
+/// timeouts, extra CA certificate support, and a strict 64 KiB body cap.
+async fn http_get_probe(url: &str, ca_cert: Option<&PathBuf>) -> LabdProbe {
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(HTTP_TIMEOUT)
+        .timeout(HTTP_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none());
+    match crate::client::load_extra_ca_certs(ca_cert) {
+        Ok(certs) => {
+            for cert in certs {
+                builder = builder.add_root_certificate(cert);
+            }
+        }
+        Err(e) => return LabdProbe::Unreachable(e.message()),
+    }
+    let client = match builder.build() {
         Ok(c) => c,
         Err(e) => return LabdProbe::Unreachable(e.to_string()),
     };
-    let url = format!("https://{}/cdn-cgi/access/certs", team_domain.trim());
-    match client.get(&url).send().await {
-        Ok(resp) => {
-            let status = resp.status().as_u16();
-            LabdProbe::Http {
-                status,
-                body: resp.text().await.unwrap_or_default(),
-            }
+    let mut resp = match client.get(url).send().await {
+        Ok(r) => r,
+        Err(e) if e.is_timeout() => return LabdProbe::Unreachable("no answer within 3s".into()),
+        Err(e) if e.is_connect() => return LabdProbe::Unreachable("connection refused".into()),
+        Err(e) => return LabdProbe::Unreachable(e.to_string()),
+    };
+    let status = resp.status().as_u16();
+    let mut buf = Vec::new();
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        let remaining = MAX_PROBE_BODY_BYTES.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
         }
-        Err(e) if e.is_timeout() => LabdProbe::Unreachable("no answer within 3s".into()),
-        Err(e) if e.is_connect() => LabdProbe::Unreachable("connection refused".into()),
-        Err(e) => LabdProbe::Unreachable(e.to_string()),
+        let take = chunk.len().min(remaining);
+        buf.extend_from_slice(&chunk[..take]);
+        if buf.len() >= MAX_PROBE_BODY_BYTES {
+            break;
+        }
     }
+    LabdProbe::Http {
+        status,
+        body: String::from_utf8_lossy(&buf).into_owned(),
+    }
+}
+
+/// `GET https://<team_domain>/cdn-cgi/access/certs`.
+pub async fn cf_jwks(team_domain: &str) -> LabdProbe {
+    cf_jwks_with_ca(team_domain, None).await
+}
+
+/// `GET https://<team_domain>/cdn-cgi/access/certs` with optional extra CA bundle.
+pub async fn cf_jwks_with_ca(team_domain: &str, ca_cert: Option<&PathBuf>) -> LabdProbe {
+    let host = normalize_cf_team_domain(team_domain);
+    let url = format!("https://{host}/cdn-cgi/access/certs");
+    http_get_probe(&url, ca_cert).await
 }
 
 /// `GET <url>/api/health`.
 pub async fn labd_health(url: &str) -> LabdProbe {
-    let client = match reqwest::Client::builder().timeout(HTTP_TIMEOUT).build() {
-        Ok(c) => c,
-        Err(e) => return LabdProbe::Unreachable(e.to_string()),
-    };
+    labd_health_with_ca(url, None).await
+}
+
+/// `GET <url>/api/health` with optional extra CA bundle.
+pub async fn labd_health_with_ca(url: &str, ca_cert: Option<&PathBuf>) -> LabdProbe {
     let url = format!("{}/api/health", url.trim_end_matches('/'));
-    match client.get(&url).send().await {
-        Ok(resp) => {
-            let status = resp.status().as_u16();
-            LabdProbe::Http {
-                status,
-                body: resp.text().await.unwrap_or_default(),
-            }
-        }
-        Err(e) if e.is_timeout() => LabdProbe::Unreachable("no answer within 3s".into()),
-        Err(e) if e.is_connect() => LabdProbe::Unreachable("connection refused".into()),
-        Err(e) => LabdProbe::Unreachable(e.to_string()),
-    }
+    http_get_probe(&url, ca_cert).await
 }
 
 struct Who {
@@ -578,6 +646,14 @@ pub async fn gather(opts: &Options) -> Facts {
             let Some(virsh_bin) = virsh.as_deref() else {
                 return (Cmd::NotFound, Cmd::NotFound);
             };
+            // Check for the libvirt daemon socket before consulting Polkit so a stopped daemon
+            // is never misdiagnosed as a Polkit authorization failure.
+            if !any_socket_exists(LIBVIRT_SOCKETS) {
+                return (
+                    Cmd::err(1, LIBVIRT_SOCKET_MISSING_MSG),
+                    Cmd::err(1, LIBVIRT_SOCKET_MISSING_MSG),
+                );
+            }
             if !libvirt_authorized_without_prompt(pkcheck.as_deref()).await {
                 return (
                     Cmd::err(1, POLKIT_UNAUTHORIZED_MSG),
@@ -598,7 +674,7 @@ pub async fn gather(opts: &Options) -> Facts {
         run_tool(iptables.as_deref(), &["-S", "FORWARD"]),
         async {
             match opts.cf_team_domain.as_deref() {
-                Some(domain) => Some(cf_jwks(domain).await),
+                Some(domain) => Some(cf_jwks_with_ca(domain, opts.ca_cert.as_ref()).await),
                 None => None,
             }
         },
@@ -615,7 +691,7 @@ pub async fn gather(opts: &Options) -> Facts {
                 }
             }
         },
-        labd_health(&opts.labd_url),
+        labd_health_with_ca(&opts.labd_url, opts.ca_cert.as_ref()),
     );
 
     let who = who();
@@ -661,6 +737,7 @@ pub async fn gather(opts: &Options) -> Facts {
         ksm_run: read("/sys/kernel/mm/ksm/run"),
         labd_url: opts.labd_url.clone(),
         labd,
+        config_error: opts.config_error.clone(),
     }
 }
 
@@ -708,5 +785,78 @@ mod tests {
         )));
         assert!(!pkcheck_allows_virsh(&Cmd::err(1, "Not authorized.")));
         assert!(!pkcheck_allows_virsh(&Cmd::TimedOut));
+    }
+
+    #[test]
+    fn normalize_cf_team_domain_strips_scheme_and_trailing_slash() {
+        assert_eq!(
+            normalize_cf_team_domain("https://myteam.cloudflareaccess.com/"),
+            "myteam.cloudflareaccess.com"
+        );
+        assert_eq!(
+            normalize_cf_team_domain("HTTPS://myteam.cloudflareaccess.com///"),
+            "myteam.cloudflareaccess.com"
+        );
+        assert_eq!(
+            normalize_cf_team_domain("  myteam.cloudflareaccess.com  "),
+            "myteam.cloudflareaccess.com"
+        );
+    }
+
+    #[test]
+    fn any_socket_exists_returns_false_when_missing() {
+        assert!(!any_socket_exists(&["/nonexistent/labctl-libvirt-sock"]));
+    }
+
+    #[tokio::test]
+    async fn labd_health_refuses_redirects_and_caps_response_body() {
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse as _;
+        use axum::{Router, routing::get};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route(
+                "/redirect/api/health",
+                get(|| async {
+                    (
+                        StatusCode::FOUND,
+                        [("location", "/target")],
+                        "redirecting to login",
+                    )
+                        .into_response()
+                }),
+            )
+            .route(
+                "/huge/api/health",
+                get(|| async { (StatusCode::OK, "x".repeat(MAX_PROBE_BODY_BYTES * 3)) }),
+            );
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let redir = labd_health(&format!("http://{addr}/redirect")).await;
+        assert_eq!(
+            redir,
+            LabdProbe::Http {
+                status: 302,
+                body: "redirecting to login".into(),
+            },
+            "probe must not follow redirects"
+        );
+
+        let huge = labd_health(&format!("http://{addr}/huge")).await;
+        match huge {
+            LabdProbe::Http { status, body } => {
+                assert_eq!(status, 200);
+                assert_eq!(body.len(), MAX_PROBE_BODY_BYTES);
+            }
+            other @ LabdProbe::Unreachable(_) => {
+                panic!("expected capped Http response, got {other:?}")
+            }
+        }
+
+        srv.abort();
     }
 }

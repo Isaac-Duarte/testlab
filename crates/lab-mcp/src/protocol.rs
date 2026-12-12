@@ -368,7 +368,8 @@ impl CallToolResult {
     /// concrete recovery guidance so agents self-correct instead of aborting.
     pub fn from_client_error(err: &ClientError) -> Self {
         if let ClientError::Api { status, error } = err {
-            if let Some(recovery) = cua_recovery_guidance(*status, &error.code) {
+            let effective_code = effective_error_code(&error.code, &error.message);
+            if let Some(recovery) = cua_recovery_guidance(*status, effective_code) {
                 let mut msg = error.message.clone();
                 if let Some(ref hint) = error.hint {
                     msg.push_str("\nHint: ");
@@ -378,7 +379,7 @@ impl CallToolResult {
                 msg.push_str(recovery.instruction);
 
                 let mut structured = serde_json::Map::new();
-                structured.insert("code".into(), Value::String(error.code.clone()));
+                structured.insert("code".into(), Value::String(effective_code.to_owned()));
                 structured.insert("status".into(), json!(status));
                 structured.insert("recoverable".into(), Value::Bool(true));
                 structured.insert(
@@ -410,7 +411,7 @@ impl CallToolResult {
                 msg.push_str(hint);
             }
             let mut structured = serde_json::Map::new();
-            structured.insert("code".into(), Value::String(error.code.clone()));
+            structured.insert("code".into(), Value::String(effective_code.to_owned()));
             structured.insert("status".into(), json!(status));
             structured.insert("recoverable".into(), Value::Bool(false));
             if let Some(ref hint) = error.hint {
@@ -431,12 +432,43 @@ impl CallToolResult {
     }
 }
 
-struct CuaRecovery {
-    suggested_tool: &'static str,
-    instruction: &'static str,
+pub(crate) struct CuaRecovery {
+    pub(crate) suggested_tool: &'static str,
+    pub(crate) instruction: &'static str,
 }
 
-fn cua_recovery_guidance(status: u16, code: &str) -> Option<CuaRecovery> {
+const SPECIFIC_CUA_CODES: &[&str] = &[
+    "stale_ref",
+    "hitl_paused",
+    "vm_locked",
+    "settle_timeout",
+    "window_not_found",
+];
+
+/// Extract a specific CUA error code from a `labd` error message prefix (e.g. `"stale_ref: ..."`).
+pub(crate) fn extract_cua_code_from_message(message: &str) -> Option<&'static str> {
+    let trimmed = message.trim_start();
+    for &code in SPECIFIC_CUA_CODES {
+        if let Some(rest) = trimmed.strip_prefix(code)
+            && (rest.is_empty() || rest.starts_with(':') || rest.starts_with(' '))
+        {
+            return Some(code);
+        }
+    }
+    None
+}
+
+fn effective_error_code<'a>(code: &'a str, message: &'a str) -> &'a str {
+    if SPECIFIC_CUA_CODES.contains(&code) || matches!(code, "capacity" | "rate_limited") {
+        return code;
+    }
+    if let Some(extracted) = extract_cua_code_from_message(message) {
+        return extracted;
+    }
+    code
+}
+
+pub(crate) fn cua_recovery_guidance(status: u16, code: &str) -> Option<CuaRecovery> {
     match code {
         "stale_ref" => Some(CuaRecovery {
             suggested_tool: "guest_ui_tree",
@@ -458,11 +490,15 @@ fn cua_recovery_guidance(status: u16, code: &str) -> Option<CuaRecovery> {
             suggested_tool: "guest_ui_tree",
             instruction: "No visible window matched the filter. Call guest_ui_tree without a window filter to list open window titles and process names, then retry guest_focus_window.",
         }),
+        "capacity" => Some(CuaRecovery {
+            suggested_tool: "host_capacity",
+            instruction: "Insufficient host capacity or quota. Inspect available resources with host_capacity, or stop/delete unused machines before retrying.",
+        }),
         "rate_limited" if status == 429 => Some(CuaRecovery {
             suggested_tool: "guest_act",
             instruction: "Wait for the rate-limit window to reset, and batch consecutive pointer/key steps into guest_act to reduce request frequency.",
         }),
-        _ if status == 409 => Some(CuaRecovery {
+        "conflict" if status == 409 => Some(CuaRecovery {
             suggested_tool: "get_machine",
             instruction: "Inspect the machine state with get_machine or refresh the UI state before retrying the operation.",
         }),

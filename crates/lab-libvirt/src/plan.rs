@@ -302,10 +302,13 @@ mod tests {
                 .attribute("type"),
             Some("virtio")
         );
-        assert_eq!(
-            find(&doc, &["clock"]).unwrap().attribute("offset"),
-            Some("localtime")
-        );
+        let clock = find(&doc, &["clock"]).unwrap();
+        assert_eq!(clock.attribute("offset"), Some("utc"));
+        let hv_timer = clock
+            .children()
+            .find(|c| c.has_tag_name("timer") && c.attribute("name") == Some("hypervclock"))
+            .unwrap();
+        assert_eq!(hv_timer.attribute("present"), Some("yes"));
 
         // Round-trip through our own parser: identifiable + inferred as Windows.
         let f = parse_domain(&xml).unwrap();
@@ -362,6 +365,13 @@ mod tests {
             disks[1..]
                 .iter()
                 .all(|d| d.children().all(|c| !c.has_tag_name("boot")))
+        );
+        let clock = find(&doc, &["clock"]).unwrap();
+        assert_eq!(clock.attribute("offset"), Some("utc"));
+        assert!(
+            clock
+                .children()
+                .all(|c| c.attribute("name") != Some("hypervclock"))
         );
         let f = parse_domain(&xml).unwrap();
         assert_eq!(f.os_hint(), OsFamily::Linux);

@@ -495,10 +495,16 @@ impl JobManager {
             let work_fut = work(ctx);
             tokio::pin!(work_fut);
             let outcome = tokio::select! {
-                r = &mut work_fut => match r {
-                    Ok(()) => Outcome::Succeeded,
-                    Err(e) => Outcome::Failed(e),
-                },
+                r = &mut work_fut => {
+                    if token.is_cancelled() {
+                        Outcome::Cancelled
+                    } else {
+                        match r {
+                            Ok(()) => Outcome::Succeeded,
+                            Err(e) => Outcome::Failed(e),
+                        }
+                    }
+                }
                 () = token.cancelled() => {
                     // Allow cooperative cancellation handlers (such as Protocol v2
                     // `NodeMessage::RpcCancel` transmission) to flush before dropping `work_fut`.

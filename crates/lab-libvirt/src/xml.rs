@@ -214,14 +214,17 @@ pub fn render_domain(d: &DomainPlan) -> String {
         "  <cpu mode='host-passthrough' check='none' migratable='on'>\n    <topology sockets='1' dies='1' clusters='1' cores='{}' threads='1'/>\n  </cpu>",
         d.vcpus
     );
+    // Always expose UTC on the hardware RTC: Linux expects UTC, and Windows guests set
+    // RealTimeIsUniversal = 1 with UTC timezone during specialize. Using offset='localtime' on a
+    // non-UTC host feeds shifted time to Windows until w32time syncs, which jumps the wall clock
+    // forward and can expire the OOBE Monitor timer into rebooting back to OOBE.
     let _ = writeln!(
         w,
-        "  <clock offset='{}'>
+        "  <clock offset='utc'>
     <timer name='rtc' tickpolicy='catchup'/>
     <timer name='pit' tickpolicy='delay'/>
     <timer name='hpet' present='no'/>{}
   </clock>",
-        if win { "localtime" } else { "utc" },
         if win {
             "\n    <timer name='hypervclock' present='yes'/>"
         } else {

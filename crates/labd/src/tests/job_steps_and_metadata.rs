@@ -183,6 +183,203 @@ async fn clean_snapshot_waits_for_ready_then_takes_it_anyway() {
 }
 
 #[tokio::test]
+async fn cancel_during_ip_wait_does_not_log_timeout_or_take_snapshot() {
+    let app = test_app_custom(Arc::new(FakeImages), |c| c.ready_timeout_secs = 900).await;
+    app.provider.no_ip.store(true, Ordering::SeqCst);
+    let (s, created) = post(&app, "/api/machines", ALICE, with_clean("stuck-ip")).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{created}");
+    let job_id = created["job"]["id"].as_str().unwrap();
+    let machine_id = created["machine"]["id"].as_str().unwrap();
+    let backend_ref = created["machine"]["backend_ref"].as_str().unwrap();
+
+    // Wait deterministically until `wait_ready` has polled `ip_address` at least once.
+    let mut entered_wait = false;
+    for _ in 0..200 {
+        if app
+            .provider
+            .calls()
+            .iter()
+            .any(|c| c == &format!("ip_address:{backend_ref}"))
+        {
+            entered_wait = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        entered_wait,
+        "create job never reached IP wait: {:?}",
+        app.provider.calls()
+    );
+
+    let (s, v) = post(
+        &app,
+        &format!("/api/jobs/{job_id}/cancel"),
+        ALICE,
+        json!({}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+
+    let job = wait_job(&app, job_id).await;
+    assert_eq!(job.state, JobState::Cancelled, "{job:?}");
+    assert_eq!(job.error, None, "{job:?}");
+
+    let log = log_of(&app, &job, ALICE).await;
+    assert!(
+        log.iter().any(|l| l == "Cancelled"),
+        "expected Cancelled log line: {log:?}"
+    );
+    assert!(
+        !log.iter().any(|l| l.contains("network address within")),
+        "cancelled create must not log an IP timeout: {log:?}"
+    );
+    assert!(
+        !log.iter()
+            .any(|l| l.contains("taking the clean snapshot anyway")),
+        "cancelled create must not log snapshot fallback: {log:?}"
+    );
+    assert!(
+        !log.iter().any(|l| l == "Taking the clean snapshot"),
+        "cancelled create must not advance to snapshot step: {log:?}"
+    );
+    assert!(
+        !app.provider
+            .calls()
+            .iter()
+            .any(|c| c == &format!("snapshot:{backend_ref}")),
+        "cancelled create must not take a snapshot: {:?}",
+        app.provider.calls()
+    );
+
+    let (_, snaps) = get(
+        &app,
+        &format!("/api/machines/{machine_id}/snapshots"),
+        ALICE,
+    )
+    .await;
+    assert!(snaps.as_array().unwrap().is_empty(), "{snaps}");
+
+    // Half-initialized cancelled VM stays in error + setup_incomplete across reconciliation
+    // rather than flipping to healthy running, and can still be deleted cleanly.
+    reconciler::reconcile_once(&app.state).await.unwrap();
+    let (_, m) = get(&app, &format!("/api/machines/{machine_id}"), ALICE).await;
+    assert_eq!(m["state"], "error", "{m}");
+    let (s, del) = call(
+        &app,
+        "DELETE",
+        &format!("/api/machines/{machine_id}"),
+        Some(ALICE),
+        Some(json!({ "confirm_name": "stuck-ip" })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{del}");
+    let del_job = wait_job(&app, del["id"].as_str().unwrap()).await;
+    assert_eq!(del_job.state, JobState::Succeeded, "{del_job:?}");
+}
+
+#[tokio::test]
+async fn cancel_during_desktop_wait_does_not_log_timeout_or_take_snapshot() {
+    let app = test_app_custom(Arc::new(FakeImages), |c| c.ready_timeout_secs = 900).await;
+    *app.provider.guest_handler.lock().unwrap() = Some(Arc::new(|_vm, program, args| {
+        if program == "/bin/sh"
+            && args.first().map(String::as_str) == Some("-c")
+            && args.get(1).map(String::as_str) == Some(crate::guest::DESKTOP_READY_CMD)
+        {
+            return Some(lab_core::ExecOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: String::new(),
+            });
+        }
+        None
+    }));
+
+    let (s, created) = post(
+        &app,
+        "/api/machines",
+        ALICE,
+        json!({
+            "name": "stuck-desk",
+            "os": "linux",
+            "os_variant": "ubuntu-24.04-desktop",
+            "size": "medium",
+            "take_clean_snapshot": true,
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{created}");
+    let job_id = created["job"]["id"].as_str().unwrap();
+    let backend_ref = created["machine"]["backend_ref"].as_str().unwrap();
+
+    // Wait until `wait_desktop_ready` has probed the desktop session at least once.
+    let mut entered_desktop_wait = false;
+    for _ in 0..200 {
+        if app
+            .provider
+            .execs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(vm, prog, args)| {
+                vm == backend_ref
+                    && prog == "/bin/sh"
+                    && args.get(1).map(String::as_str) == Some(crate::guest::DESKTOP_READY_CMD)
+            })
+        {
+            entered_desktop_wait = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        entered_desktop_wait,
+        "create job never reached desktop wait: {:?}",
+        app.provider.execs.lock().unwrap()
+    );
+
+    let (s, v) = post(
+        &app,
+        &format!("/api/jobs/{job_id}/cancel"),
+        ALICE,
+        json!({}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+
+    let job = wait_job(&app, job_id).await;
+    assert_eq!(job.state, JobState::Cancelled, "{job:?}");
+    assert_eq!(job.error, None, "{job:?}");
+
+    let log = log_of(&app, &job, ALICE).await;
+    assert!(
+        log.iter().any(|l| l == "Cancelled"),
+        "expected Cancelled log line: {log:?}"
+    );
+    assert!(
+        !log.iter().any(|l| l.contains("within the wait limit")),
+        "cancelled desktop wait must not log timeout: {log:?}"
+    );
+    assert!(
+        !log.iter()
+            .any(|l| l.contains("taking the clean snapshot anyway")),
+        "cancelled desktop wait must not log snapshot fallback: {log:?}"
+    );
+    assert!(
+        !log.iter().any(|l| l == "Taking the clean snapshot"),
+        "cancelled desktop wait must not advance to snapshot step: {log:?}"
+    );
+    assert!(
+        !app.provider
+            .calls()
+            .iter()
+            .any(|c| c == &format!("snapshot:{backend_ref}")),
+        "cancelled desktop wait must not take a snapshot: {:?}",
+        app.provider.calls()
+    );
+}
+
+#[tokio::test]
 async fn failed_clean_snapshot_keeps_the_machine() {
     let app = test_app().await;
     *app.provider.fail_method.lock().unwrap() =

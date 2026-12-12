@@ -324,17 +324,23 @@ async fn run_create(
             ReadyCheck::IpOnly
         };
         let wait_desktop = crate::guest::is_linux_desktop(spec.os, &spec.os_variant);
-        if !wait_ready(&ctx, &provider, &backend_ref, limit, ready_check, wait_desktop).await? {
-            let suffix = if clean.is_some() {
-                "taking the clean snapshot anyway."
-            } else {
-                "continuing without waiting further."
-            };
-            ctx.log(format!(
-                "It didn't report a network address within {} minutes; {suffix}",
-                limit.as_secs().div_ceil(60)
-            ))
-            .await?;
+        match wait_ready(&ctx, &provider, &backend_ref, limit, ready_check, wait_desktop).await? {
+            WaitReady::Ready => {}
+            WaitReady::TimedOut => {
+                let suffix = if clean.is_some() {
+                    "taking the clean snapshot anyway."
+                } else {
+                    "continuing without waiting further."
+                };
+                ctx.log(format!(
+                    "It didn't report a network address within {} minutes; {suffix}",
+                    limit.as_secs().div_ceil(60)
+                ))
+                .await?;
+            }
+            WaitReady::Cancelled => {
+                return Err(LabError::conflict("Machine creation was cancelled", None));
+            }
         }
         if let Some(by) = &clean {
             ctx.step(3, None).await?;
@@ -378,6 +384,9 @@ async fn run_create(
                     .await?;
                     "Machine created and started".to_owned()
                 }
+                Err(_) if ctx.cancellation().is_cancelled() => {
+                    return Err(LabError::conflict("Machine creation was cancelled", None));
+                }
                 Err(e) => {
                     let line = format!(
                         "The machine is ready, but the clean snapshot failed: {e}. Take one on its Snapshots tab."
@@ -397,6 +406,9 @@ async fn run_create(
         let per_pack_steps = crate::packs::jobs::install_steps(clean.is_none()).len();
         let mut step_base = if clean.is_some() { 4 } else { 3 };
         for item in &auto_packs {
+            if ctx.cancellation().is_cancelled() {
+                return Err(LabError::conflict("Machine creation was cancelled", None));
+            }
             match crate::packs::jobs::install_pack(
                 &st,
                 &ctx,
@@ -416,6 +428,9 @@ async fn run_create(
             {
                 Ok(msg) => {
                     done = format!("{done}; {msg}");
+                }
+                Err(_) if ctx.cancellation().is_cancelled() => {
+                    return Err(LabError::conflict("Machine creation was cancelled", None));
                 }
                 Err(e) => {
                     let line = format!(
@@ -451,6 +466,13 @@ enum ReadyCheck {
     MacOsGuest { desired_hostname: Option<String> },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaitReady {
+    Ready,
+    TimedOut,
+    Cancelled,
+}
+
 async fn wait_ready(
     ctx: &JobCtx,
     provider: &Arc<dyn Provider>,
@@ -458,11 +480,17 @@ async fn wait_ready(
     limit: Duration,
     check: ReadyCheck,
     wait_desktop: bool,
-) -> LabResult<bool> {
+) -> LabResult<WaitReady> {
     let started = tokio::time::Instant::now();
     let mut last_note = 0;
     loop {
+        if ctx.cancellation().is_cancelled() {
+            return Ok(WaitReady::Cancelled);
+        }
         if let Ok(Some(ip)) = provider.ip_address(backend_ref).await {
+            if ctx.cancellation().is_cancelled() {
+                return Ok(WaitReady::Cancelled);
+            }
             let ready = match &check {
                 ReadyCheck::IpOnly => {
                     ctx.log(format!("It's up: network address {ip}")).await?;
@@ -470,6 +498,9 @@ async fn wait_ready(
                 }
                 ReadyCheck::Hostname { want, os } => {
                     if guest_hostname_is(provider, backend_ref, want, os).await {
+                        if ctx.cancellation().is_cancelled() {
+                            return Ok(WaitReady::Cancelled);
+                        }
                         ctx.log(format!("It's up as {want}: network address {ip}"))
                             .await?;
                         true
@@ -479,6 +510,9 @@ async fn wait_ready(
                 }
                 ReadyCheck::MacOsGuest { desired_hostname } => {
                     if provider.guest_ping(backend_ref).await.unwrap_or(false) {
+                        if ctx.cancellation().is_cancelled() {
+                            return Ok(WaitReady::Cancelled);
+                        }
                         if let Some(host) = desired_hostname {
                             let args = vec![
                                 "scutil".to_owned(),
@@ -502,6 +536,9 @@ async fn wait_ready(
                                     "best-effort macOS LocalHostName update failed"
                                 );
                             }
+                            if ctx.cancellation().is_cancelled() {
+                                return Ok(WaitReady::Cancelled);
+                            }
                         }
                         ctx.log(format!("It's up: network address {ip}")).await?;
                         true
@@ -521,13 +558,19 @@ async fn wait_ready(
                         None,
                     )
                     .await?;
+                    if ctx.cancellation().is_cancelled() {
+                        return Ok(WaitReady::Cancelled);
+                    }
                 }
-                return Ok(true);
+                return Ok(WaitReady::Ready);
             }
+        }
+        if ctx.cancellation().is_cancelled() {
+            return Ok(WaitReady::Cancelled);
         }
         let waited = started.elapsed();
         if waited >= limit {
-            return Ok(false);
+            return Ok(WaitReady::TimedOut);
         }
         let minutes = waited.as_secs() / 60;
         if minutes > last_note {
@@ -535,9 +578,10 @@ async fn wait_ready(
             ctx.log(format!("Still setting up ({minutes} min so far)"))
                 .await?;
         }
+        let sleep_for = READY_POLL.min(limit.saturating_sub(waited));
         tokio::select! {
-            () = tokio::time::sleep(READY_POLL) => {}
-            () = ctx.cancellation().cancelled() => return Ok(false),
+            () = tokio::time::sleep(sleep_for) => {}
+            () = ctx.cancellation().cancelled() => return Ok(WaitReady::Cancelled),
         }
     }
 }

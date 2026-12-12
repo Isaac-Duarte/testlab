@@ -70,7 +70,13 @@ pub(crate) async fn wait_desktop_ready_with_poll(
     let mut logged_waiting = false;
     let mut logged_min = 0;
     loop {
+        if ctx.cancellation().is_cancelled() {
+            return Ok(false);
+        }
         if desktop_ready(provider, backend_ref).await {
+            if ctx.cancellation().is_cancelled() {
+                return Ok(false);
+            }
             if logged_waiting {
                 ctx.log(format!(
                     "Desktop session is ready ({} s)",
@@ -79,6 +85,9 @@ pub(crate) async fn wait_desktop_ready_with_poll(
                 .await?;
             }
             return Ok(true);
+        }
+        if ctx.cancellation().is_cancelled() {
+            return Ok(false);
         }
         let waited = started.elapsed();
         if waited >= limit {
@@ -191,8 +200,14 @@ pub async fn wait_up(
     let mut saw_down = false;
     let mut logged_min = 0;
     loop {
+        if ctx.cancellation().is_cancelled() {
+            return Err(LabError::conflict("Waiting for guest was cancelled", None));
+        }
         match uptime(provider, &m.backend_ref, m.os).await {
             Some(up) => {
+                if ctx.cancellation().is_cancelled() {
+                    return Err(LabError::conflict("Waiting for guest was cancelled", None));
+                }
                 let fresh = match booted_after {
                     None => true,
                     // Its clock may have jumped after the boot: having seen the agent gone
@@ -210,11 +225,20 @@ pub async fn wait_up(
                             Some(progress),
                         )
                         .await?;
+                        if ctx.cancellation().is_cancelled() {
+                            return Err(LabError::conflict(
+                                "Waiting for guest was cancelled",
+                                None,
+                            ));
+                        }
                     }
                     return Ok(started.elapsed());
                 }
             }
             None => saw_down = true,
+        }
+        if ctx.cancellation().is_cancelled() {
+            return Err(LabError::conflict("Waiting for guest was cancelled", None));
         }
         let waited = started.elapsed();
         if waited >= limit {
@@ -238,7 +262,12 @@ pub async fn wait_up(
             ctx.log(format!("Still waiting for {os} to start: {minutes} min"))
                 .await?;
         }
-        tokio::time::sleep(POLL).await;
+        tokio::select! {
+            () = tokio::time::sleep(POLL) => {}
+            () = ctx.cancellation().cancelled() => {
+                return Err(LabError::conflict("Waiting for guest was cancelled", None));
+            }
+        }
     }
 }
 

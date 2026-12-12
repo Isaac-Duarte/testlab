@@ -499,6 +499,7 @@ impl NodeHooks for TestWorkerHooks {
         ctx: &RpcContext,
     ) -> Result<Option<String>, RpcError> {
         if let Some(seed) = &spec.seed {
+            lab_node::seed::validate_seed_spec(seed).map_err(RpcError::from)?;
             self.seen_seeds.lock().unwrap().push(seed.clone());
         }
         if self.block_create_until_cancel.load(Ordering::SeqCst) {

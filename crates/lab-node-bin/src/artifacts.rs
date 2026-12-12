@@ -1150,6 +1150,175 @@ mod tests {
         let _ = client_task.await;
     }
 
+    #[derive(Default)]
+    struct RecordingIsoBuilder {
+        staged_files: Mutex<Vec<String>>,
+    }
+
+    fn collect_rel_files(root: &Path, dir: &Path, out: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                collect_rel_files(root, &path, out);
+            } else {
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                out.push(rel);
+            }
+        }
+    }
+
+    #[async_trait]
+    impl IsoBuilder for RecordingIsoBuilder {
+        async fn build_iso(
+            &self,
+            stage_dir: &Path,
+            volume_label: &str,
+            out_iso: &Path,
+        ) -> LabResult<()> {
+            let mut files = Vec::new();
+            collect_rel_files(stage_dir, stage_dir, &mut files);
+            files.sort();
+            *self.staged_files.lock().unwrap() = files;
+            std::fs::write(out_iso, format!("ISO:{volume_label}")).unwrap();
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn create_remote_stages_nested_windows_tlseed_iso() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Arc::new(NodeArtifactCache::new(ArtifactCacheConfig::new(tmp.path())));
+        let clients = Arc::new(
+            ArtifactHttpClients::new(ArtifactClientConfig::new(
+                "http://127.0.0.1:9",
+                "labnode_e2e_tok",
+            ))
+            .unwrap(),
+        );
+        let provider = Arc::new(FakeProvider::default());
+        let iso_builder = Arc::new(RecordingIsoBuilder::default());
+        let hooks = Arc::new(
+            ArtifactNodeHooks::new(
+                Arc::new(DefaultNodeHooks),
+                provider.clone(),
+                clients,
+                cache,
+                tmp.path().join("machines"),
+                tmp.path().join("staging"),
+                None,
+                Arc::new(|| Ok((HashSet::new(), HashSet::new()))),
+            )
+            .with_iso_builder(iso_builder.clone()),
+        );
+
+        let client_cfg = NodeClientConfig::new(
+            "ws://127.0.0.1:9/api/node/ws",
+            "kvm-win",
+            "KVM Win",
+            "labnode_e2e_tok",
+            vec![OsFamily::Windows],
+        );
+        let client = NodeClient::new(
+            client_cfg,
+            provider.clone(),
+            Arc::new(DummyMetrics),
+            Arc::new(ProviderConsoleDialer::new(provider.clone())),
+        )
+        .with_hooks(hooks);
+
+        let (srv_to_node_tx, srv_to_node_rx) = mpsc::channel::<Result<WsFrame, String>>(64);
+        let (node_to_srv_tx, mut node_to_srv_rx) = mpsc::channel::<WsFrame>(64);
+        let ws = ChannelWs {
+            rx: srv_to_node_rx,
+            tx: node_to_srv_tx,
+        };
+        let shutdown = CancellationToken::new();
+        let run_shutdown = shutdown.clone();
+        let client_task = tokio::spawn(async move { client.run_session(ws, run_shutdown).await });
+
+        let hello_frame = node_to_srv_rx.recv().await.unwrap();
+        assert!(matches!(hello_frame, WsFrame::Text(t) if t.contains("\"type\":\"hello\"")));
+        srv_to_node_tx
+            .send(Ok(WsFrame::Text(
+                serde_json::to_string(&NodeMessage::Welcome {
+                    protocol_version: 2,
+                    labd_instance_id: "inst-win".into(),
+                    effective_max_vms: None,
+                    memory_reserve_mib: 2048,
+                    artifact_chunk_bytes: 64 * 1024,
+                    artifact_storage_origin: None,
+                })
+                .unwrap(),
+            )))
+            .await
+            .unwrap();
+
+        let res = call_rpc(
+            &srv_to_node_tx,
+            &mut node_to_srv_rx,
+            1,
+            NodeRpcOp::Create {
+                spec: RemoteCreateSpec {
+                    backend_name: "tl-win11-golden".into(),
+                    os: OsFamily::Windows,
+                    os_variant: "win11".into(),
+                    resources: Resources {
+                        vcpus: 4,
+                        memory_mib: 8192,
+                        disk_gib: 64,
+                    },
+                    base_image: None,
+                    install_media: vec![],
+                    seed: Some(SeedSpec {
+                        volume_label: "TLSEED".into(),
+                        files: vec![
+                            ("autounattend.xml".into(), b"<unattend/>".to_vec()),
+                            ("testlab/setup.ps1".into(), b"Write-Host setup".to_vec()),
+                            ("testlab/generalize.xml".into(), b"<unattend/>".to_vec()),
+                            (
+                                "testlab/specialize-bootstrap.ps1".into(),
+                                b"exit 0".to_vec(),
+                            ),
+                        ],
+                    }),
+                    network: "default".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(res, NodeRpcResult::String(ref s) if s == "tl-win11-golden"));
+
+        assert_eq!(
+            *iso_builder.staged_files.lock().unwrap(),
+            vec![
+                "autounattend.xml".to_owned(),
+                "testlab/generalize.xml".to_owned(),
+                "testlab/setup.ps1".to_owned(),
+                "testlab/specialize-bootstrap.ps1".to_owned(),
+            ]
+        );
+        {
+            let created = provider.created.lock().unwrap();
+            assert_eq!(created.len(), 1);
+            assert_eq!(created[0].install_media.len(), 1);
+            assert!(
+                created[0].install_media[0].ends_with("tl-win11-golden/seed.iso"),
+                "{:?}",
+                created[0].install_media
+            );
+        }
+
+        shutdown.cancel();
+        let _ = client_task.await;
+    }
+
     struct ChannelWs {
         rx: mpsc::Receiver<Result<WsFrame, String>>,
         tx: mpsc::Sender<WsFrame>,

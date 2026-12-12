@@ -75,6 +75,8 @@ pub struct ImageManifest {
     pub file: String,
     pub source_url: Option<String>,
     pub built_from: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub built_from_ids: Vec<Uuid>,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: time::OffsetDateTime,
 }
@@ -773,6 +775,7 @@ pub async fn backup_image(st: &AppState, user: &CurrentUser, id: Uuid) -> LabRes
     let rec = image_store::get_image(&st.db, id)
         .await?
         .ok_or_else(|| LabError::not_found("That image"))?;
+    let built_from_ids = image_store::list_image_build_inputs(&st.db, id).await?;
     let img = rec.image.clone();
     if img.kind != ImageKind::Golden || img.state != ImageState::Ready {
         return Err(LabError::invalid(
@@ -831,6 +834,7 @@ pub async fn backup_image(st: &AppState, user: &CurrentUser, id: Uuid) -> LabRes
                                 file,
                                 source_url: rec.source_url.clone(),
                                 built_from: rec.built_from,
+                                built_from_ids: built_from_ids.clone(),
                                 created_at: db::now(),
                             },
                         )
@@ -1029,13 +1033,14 @@ pub async fn restore_image(
                 image.job_id = None;
                 image.error = None;
                 image.managed = true;
-                image_store::insert_image(
+                image_store::insert_image_with_inputs(
                     &st2.db,
                     &image_store::ImageRecord {
                         image,
                         source_url: man.source_url.clone(),
                         built_from: man.built_from,
                     },
+                    &man.built_from_ids,
                 )
                 .await?;
                 ctx.update(
@@ -1056,5 +1061,48 @@ mod tests {
     fn slugs() {
         assert_eq!(slug("My Box #1"), "my-box--1");
         assert_eq!(stamp().len(), 15);
+    }
+
+    #[test]
+    fn image_manifest_built_from_ids_defaults_when_absent() {
+        let iso = Uuid::new_v4();
+        let virtio = Uuid::new_v4();
+        let manifest = ImageManifest {
+            format: FORMAT,
+            kind: "testlab-image-backup".into(),
+            image: Image {
+                id: Uuid::new_v4(),
+                catalog_id: "win11-24h2".into(),
+                kind: ImageKind::Golden,
+                name: "Windows 11 base image".into(),
+                path: "/var/lib/testlab/images/golden/win11.qcow2".into(),
+                state: ImageState::Ready,
+                size_bytes: Some(1024),
+                sha256: None,
+                managed: true,
+                used_by: 0,
+                used_by_names: vec![],
+                job_id: None,
+                error: None,
+                created_at: db::now(),
+                custom: None,
+                baked_packs: vec![],
+            },
+            file: "win11.qcow2".into(),
+            source_url: None,
+            built_from: Some(iso),
+            built_from_ids: vec![iso, virtio],
+            created_at: db::now(),
+        };
+        let encoded = serde_json::to_string(&manifest).unwrap();
+        let decoded: ImageManifest = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.built_from_ids, vec![iso, virtio]);
+
+        // Legacy manifests without `built_from_ids` still deserialize cleanly.
+        let mut legacy: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+        legacy.as_object_mut().unwrap().remove("built_from_ids");
+        let decoded_legacy: ImageManifest = serde_json::from_value(legacy).unwrap();
+        assert_eq!(decoded_legacy.built_from, Some(iso));
+        assert!(decoded_legacy.built_from_ids.is_empty());
     }
 }

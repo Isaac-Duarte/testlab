@@ -762,3 +762,334 @@ fn guest_credentials_only_fill_guest_protocols() {
         "explicit credentials win"
     );
 }
+
+async fn insert_ready_iso(l: &Lib, catalog_id: &str, name: &str, filename: &str) -> Uuid {
+    let dir = l.dir.path().join("images/iso");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(filename);
+    std::fs::write(&path, b"iso").unwrap();
+    let id = Uuid::new_v4();
+    store::insert_image(
+        &l.app.state.db,
+        &ImageRecord {
+            image: Image {
+                id,
+                catalog_id: catalog_id.into(),
+                kind: ImageKind::Iso,
+                name: name.into(),
+                path: path.to_string_lossy().into(),
+                state: ImageState::Ready,
+                size_bytes: Some(3),
+                sha256: None,
+                managed: false,
+                used_by: 0,
+                used_by_names: vec![],
+                job_id: None,
+                error: None,
+                created_at: db::now(),
+                custom: None,
+                baked_packs: Vec::new(),
+            },
+            source_url: None,
+            built_from: None,
+        },
+    )
+    .await
+    .unwrap();
+    id
+}
+
+fn find_img(imgs: &Value, id: Uuid) -> &Value {
+    let id_str = id.to_string();
+    imgs.as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == id_str)
+        .unwrap_or_else(|| panic!("image {id_str} not found in {imgs}"))
+}
+
+#[tokio::test]
+async fn build_inputs_track_virtio_and_exclude_failed_builds() {
+    let l = lib_app().await;
+    let win11_iso = insert_ready_iso(&l, "win11-24h2", "Windows 11", "win11.iso").await;
+    let win10_iso = insert_ready_iso(&l, "win10-22h2", "Windows 10", "win10.iso").await;
+    let virtio_iso = insert_ready_iso(
+        &l,
+        "virtio-win",
+        "virtio-win drivers and guest tools",
+        "virtio-win.iso",
+    )
+    .await;
+
+    // 1. A pending Windows 11 build counts against BOTH the installer ISO and virtio-win,
+    //    and blocks deleting either with 409 Conflict.
+    let win11_golden = Uuid::new_v4();
+    store::insert_image_with_inputs(
+        &l.app.state.db,
+        &ImageRecord {
+            image: Image {
+                id: win11_golden,
+                catalog_id: "win11-24h2".into(),
+                kind: ImageKind::Golden,
+                name: "Windows 11 base image".into(),
+                path: String::new(),
+                state: ImageState::Pending,
+                size_bytes: None,
+                sha256: None,
+                managed: true,
+                used_by: 0,
+                used_by_names: vec![],
+                job_id: None,
+                error: None,
+                created_at: db::now(),
+                custom: None,
+                baked_packs: Vec::new(),
+            },
+            source_url: None,
+            built_from: Some(win11_iso),
+        },
+        &[win11_iso, virtio_iso],
+    )
+    .await
+    .unwrap();
+
+    let (_, imgs) = get(&l.app, "/api/images", ALICE).await;
+    assert_eq!(find_img(&imgs, win11_iso)["used_by"], 1);
+    assert_eq!(
+        find_img(&imgs, win11_iso)["used_by_names"],
+        json!(["Windows 11 base image"])
+    );
+    assert_eq!(find_img(&imgs, virtio_iso)["used_by"], 1);
+    assert_eq!(
+        find_img(&imgs, virtio_iso)["used_by_names"],
+        json!(["Windows 11 base image"])
+    );
+    assert_eq!(find_img(&imgs, win10_iso)["used_by"], 0);
+    assert_eq!(find_img(&imgs, win10_iso)["used_by_names"], json!([]));
+
+    for iso_id in [win11_iso, virtio_iso] {
+        let (s, v) = call(
+            &l.app,
+            "DELETE",
+            &format!("/api/images/{iso_id}"),
+            Some(ALICE),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::CONFLICT, "{v}");
+        assert!(
+            v["message"]
+                .as_str()
+                .unwrap()
+                .contains("Windows 11 base image"),
+            "{v}"
+        );
+    }
+
+    // 2. Once ready, both ISOs still report used_by == 1 and remain delete-protected.
+    store::set_image_result(
+        &l.app.state.db,
+        win11_golden,
+        ImageState::Ready,
+        Some(1024),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let (_, imgs) = get(&l.app, "/api/images", ALICE).await;
+    assert_eq!(find_img(&imgs, win11_iso)["used_by"], 1);
+    assert_eq!(find_img(&imgs, virtio_iso)["used_by"], 1);
+    for iso_id in [win11_iso, virtio_iso] {
+        let (s, v) = call(
+            &l.app,
+            "DELETE",
+            &format!("/api/images/{iso_id}"),
+            Some(ALICE),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    }
+
+    // 3. A second Windows base image sharing virtio-win increments virtio-win to 2
+    //    while each installer ISO remains at 1.
+    let win10_golden = Uuid::new_v4();
+    store::insert_image_with_inputs(
+        &l.app.state.db,
+        &ImageRecord {
+            image: Image {
+                id: win10_golden,
+                catalog_id: "win10-22h2".into(),
+                kind: ImageKind::Golden,
+                name: "Windows 10 base image".into(),
+                path: String::new(),
+                state: ImageState::Ready,
+                size_bytes: Some(1024),
+                sha256: None,
+                managed: true,
+                used_by: 0,
+                used_by_names: vec![],
+                job_id: None,
+                error: None,
+                created_at: db::now(),
+                custom: None,
+                baked_packs: Vec::new(),
+            },
+            source_url: None,
+            built_from: Some(win10_iso),
+        },
+        &[win10_iso, virtio_iso],
+    )
+    .await
+    .unwrap();
+
+    let (_, imgs) = get(&l.app, "/api/images", ALICE).await;
+    assert_eq!(find_img(&imgs, virtio_iso)["used_by"], 2);
+    assert_eq!(
+        find_img(&imgs, virtio_iso)["used_by_names"],
+        json!(["Windows 10 base image", "Windows 11 base image"])
+    );
+    assert_eq!(find_img(&imgs, win11_iso)["used_by"], 1);
+    assert_eq!(
+        find_img(&imgs, win11_iso)["used_by_names"],
+        json!(["Windows 11 base image"])
+    );
+    assert_eq!(find_img(&imgs, win10_iso)["used_by"], 1);
+    assert_eq!(
+        find_img(&imgs, win10_iso)["used_by_names"],
+        json!(["Windows 10 base image"])
+    );
+
+    // 4. Failed builds are excluded from used_by, used_by_names, and delete blockers.
+    store::set_image_result(
+        &l.app.state.db,
+        win11_golden,
+        ImageState::Failed,
+        None,
+        None,
+        Some("simulated failure"),
+    )
+    .await
+    .unwrap();
+
+    let (_, imgs) = get(&l.app, "/api/images", ALICE).await;
+    assert_eq!(find_img(&imgs, win11_iso)["used_by"], 0);
+    assert_eq!(find_img(&imgs, win11_iso)["used_by_names"], json!([]));
+    assert_eq!(find_img(&imgs, virtio_iso)["used_by"], 1);
+    assert_eq!(
+        find_img(&imgs, virtio_iso)["used_by_names"],
+        json!(["Windows 10 base image"])
+    );
+
+    // Deleting the win11 installer ISO now succeeds even though the failed golden row remains.
+    let (s, v) = call(
+        &l.app,
+        "DELETE",
+        &format!("/api/images/{win11_iso}"),
+        Some(ALICE),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
+
+    // Failing the win10 golden image frees both win10_iso and virtio_iso for deletion.
+    store::set_image_result(
+        &l.app.state.db,
+        win10_golden,
+        ImageState::Failed,
+        None,
+        None,
+        Some("simulated failure"),
+    )
+    .await
+    .unwrap();
+    let (_, imgs) = get(&l.app, "/api/images", ALICE).await;
+    assert_eq!(find_img(&imgs, win10_iso)["used_by"], 0);
+    assert_eq!(find_img(&imgs, win10_iso)["used_by_names"], json!([]));
+    assert_eq!(find_img(&imgs, virtio_iso)["used_by"], 0);
+    assert_eq!(find_img(&imgs, virtio_iso)["used_by_names"], json!([]));
+    for iso_id in [win10_iso, virtio_iso] {
+        let (s, v) = call(
+            &l.app,
+            "DELETE",
+            &format!("/api/images/{iso_id}"),
+            Some(ALICE),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
+    }
+}
+
+#[tokio::test]
+async fn start_build_persists_all_windows_inputs_and_frees_them_on_failure() {
+    if !seed::xorriso_available() {
+        return;
+    }
+    let l = lib_app().await;
+    l.app
+        .state
+        .storage
+        .replace_fs(Arc::new(super::archive::TightFs(1 << 40)));
+    let win11_iso = insert_ready_iso(&l, "win11-24h2", "Windows 11", "win11.iso").await;
+    let virtio_iso = insert_ready_iso(
+        &l,
+        "virtio-win",
+        "virtio-win drivers and guest tools",
+        "virtio-win.iso",
+    )
+    .await;
+
+    // Force provider.create to fail immediately so the Windows build transitions to failed.
+    *l.app.provider.fail_next.lock().unwrap() = Some("simulated build failure".into());
+    let job = act(
+        &l.app,
+        "/api/images/build",
+        ALICE,
+        json!({ "catalog_id": "win11-24h2" }),
+    )
+    .await;
+    assert_eq!(job.state, JobState::Failed, "{job:?}");
+
+    // start_build persisted both installer ISO and virtio-win in image_build_inputs.
+    let golden = store::find_image(
+        &l.app.state.db,
+        "win11-24h2",
+        ImageKind::Golden,
+        ImageState::Failed,
+    )
+    .await
+    .unwrap()
+    .expect("failed golden row");
+    let inputs = store::list_image_build_inputs(&l.app.state.db, golden.image.id)
+        .await
+        .unwrap();
+    assert!(
+        inputs.contains(&win11_iso),
+        "missing installer ISO: {inputs:?}"
+    );
+    assert!(
+        inputs.contains(&virtio_iso),
+        "missing virtio-win: {inputs:?}"
+    );
+    assert_eq!(inputs.len(), 2, "{inputs:?}");
+
+    // Because the build failed, neither ISO reports used_by > 0 and both can be deleted.
+    let (_, imgs) = get(&l.app, "/api/images", ALICE).await;
+    assert_eq!(find_img(&imgs, win11_iso)["used_by"], 0);
+    assert_eq!(find_img(&imgs, win11_iso)["used_by_names"], json!([]));
+    assert_eq!(find_img(&imgs, virtio_iso)["used_by"], 0);
+    assert_eq!(find_img(&imgs, virtio_iso)["used_by_names"], json!([]));
+    for iso_id in [win11_iso, virtio_iso] {
+        let (s, v) = call(
+            &l.app,
+            "DELETE",
+            &format!("/api/images/{iso_id}"),
+            Some(ALICE),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
+    }
+}

@@ -829,6 +829,7 @@ impl ImageLibrary {
                 )
             })?;
         let mut virtio = None;
+        let mut build_inputs = vec![iso.image.id];
         for need in &o.needs {
             let r = self.ready(&st.db, need, ImageKind::Iso).await?.ok_or_else(|| {
                 let name = self.catalog.entry(need).map_or(need.as_str(), |e| e.name());
@@ -837,6 +838,7 @@ impl ImageLibrary {
                     Some(&format!("Run `labctl image download {need}`, or register a copy you have with `labctl image add {need} /path/to/file.iso`.")),
                 )
             })?;
+            build_inputs.push(r.image.id);
             if need == "virtio-win" {
                 virtio = Some(r);
             }
@@ -895,7 +897,7 @@ impl ImageLibrary {
             source_url: None,
             built_from: Some(iso.image.id),
         };
-        store::insert_image(&st.db, &rec).await?;
+        store::insert_image_with_inputs(&st.db, &rec, &build_inputs).await?;
         let build = WindowsBuild {
             entry: o.clone(),
             iso,
@@ -1011,7 +1013,7 @@ impl ImageLibrary {
             source_url: None,
             built_from: Some(base.image.id),
         };
-        store::insert_image(&st.db, &rec).await?;
+        store::insert_image_with_inputs(&st.db, &rec, &[base.image.id]).await?;
         let build = desktop::CloudBuild {
             entry: o.clone(),
             base,
@@ -1073,13 +1075,7 @@ impl ImageLibrary {
                 ),
             ));
         }
-        let mut goldens: Vec<String> = store::list_images(&st.db)
-            .await?
-            .into_iter()
-            .filter(|r| r.built_from == Some(id))
-            .map(|r| r.image.name)
-            .collect();
-        goldens.sort();
+        let goldens = store::images_built_from(&st.db, id).await?;
         if !goldens.is_empty() {
             return Err(LabError::conflict(
                 format!(

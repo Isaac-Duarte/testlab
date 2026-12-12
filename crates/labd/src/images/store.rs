@@ -73,10 +73,18 @@ macro_rules! select {
                 i.baked_packs_json::text AS baked_packs_json,
                 (SELECT u.login FROM users u WHERE u.id = i.created_by) AS created_by_login,
                 (SELECT COUNT(*) FROM machine_guest g WHERE g.image_id = i.id)
-              + (SELECT COUNT(*) FROM images x WHERE x.built_from = i.id) AS used_by,
+              + (SELECT COUNT(*) FROM images x
+                 WHERE x.state != 'failed'
+                   AND (x.built_from = i.id
+                        OR EXISTS (SELECT 1 FROM image_build_inputs b
+                                   WHERE b.image_id = x.id AND b.source_image_id = i.id))) AS used_by,
                 (SELECT string_agg(m.name, chr(10)) FROM machine_guest g
                    JOIN machines m ON m.id = g.machine_id WHERE g.image_id = i.id) AS used_by_machines,
-                (SELECT string_agg(x.name, chr(10)) FROM images x WHERE x.built_from = i.id)
+                (SELECT string_agg(x.name, chr(10)) FROM images x
+                 WHERE x.state != 'failed'
+                   AND (x.built_from = i.id
+                        OR EXISTS (SELECT 1 FROM image_build_inputs b
+                                   WHERE b.image_id = x.id AND b.source_image_id = i.id)))
                   AS used_by_images
              FROM images i ",
             $rest
@@ -153,9 +161,20 @@ impl ImageRow {
 }
 
 pub async fn insert_image(db: &Db, r: &ImageRecord) -> LabResult<()> {
+    insert_image_with_inputs(db, r, &[]).await
+}
+
+/// Insert an image row and persist all source image IDs it was built from in
+/// `image_build_inputs` (including `r.built_from` when set, deduplicated).
+pub async fn insert_image_with_inputs(
+    db: &Db,
+    r: &ImageRecord,
+    build_inputs: &[Uuid],
+) -> LabResult<()> {
     let i = &r.image;
     let c = i.custom.as_ref();
     let baked_packs_json = serde_json::to_string(&i.baked_packs).map_err(internal)?;
+    let mut tx = db.begin().await.map_err(internal)?;
     sqlx::query(
         "INSERT INTO images (id, catalog_id, kind, name, path, managed, state, size_bytes, sha256,
                              source_url, built_from, job_id, error, created_at,
@@ -186,10 +205,51 @@ pub async fn insert_image(db: &Db, r: &ImageRecord) -> LabResult<()> {
     .bind(c.map(|c| c.source_machine_name.clone()))
     .bind(c.map(|c| c.disk_gib as i64))
     .bind(baked_packs_json)
-    .execute(db)
+    .execute(&mut *tx)
     .await
     .map_err(internal)?;
+
+    let mut inputs: Vec<Uuid> =
+        Vec::with_capacity(build_inputs.len() + usize::from(r.built_from.is_some()));
+    if let Some(primary) = r.built_from {
+        inputs.push(primary);
+    }
+    for &src in build_inputs {
+        if !inputs.contains(&src) {
+            inputs.push(src);
+        }
+    }
+    let image_id_str = i.id.to_string();
+    for src in inputs {
+        sqlx::query(
+            "INSERT INTO image_build_inputs (image_id, source_image_id)
+             VALUES ($1, $2)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(&image_id_str)
+        .bind(src.to_string())
+        .execute(&mut *tx)
+        .await
+        .map_err(internal)?;
+    }
+    tx.commit().await.map_err(internal)?;
     Ok(())
+}
+
+/// All source image IDs recorded for `image_id` in `image_build_inputs` or `images.built_from`,
+/// deduplicated and sorted.
+pub async fn list_image_build_inputs(db: &Db, image_id: Uuid) -> LabResult<Vec<Uuid>> {
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT source_image_id FROM image_build_inputs WHERE image_id = $1
+         UNION
+         SELECT built_from FROM images WHERE id = $1 AND built_from IS NOT NULL
+         ORDER BY 1",
+    )
+    .bind(image_id.to_string())
+    .fetch_all(db)
+    .await
+    .map_err(internal)?;
+    rows.into_iter().map(|s| uuid(&s)).collect()
 }
 
 /// Persist the `baked_packs_json` captured during `MakeImage`.
@@ -363,6 +423,22 @@ pub async fn machines_using(db: &Db, id: Uuid) -> LabResult<Vec<String>> {
     sqlx::query_scalar(
         "SELECT m.name FROM machine_guest g JOIN machines m ON m.id = g.machine_id
          WHERE g.image_id = $1 ORDER BY m.name",
+    )
+    .bind(id.to_string())
+    .fetch_all(db)
+    .await
+    .map_err(internal)
+}
+
+/// Names of non-failed images built from image `id` (via `built_from` or `image_build_inputs`).
+pub async fn images_built_from(db: &Db, id: Uuid) -> LabResult<Vec<String>> {
+    sqlx::query_scalar(
+        "SELECT x.name FROM images x
+         WHERE x.state != 'failed'
+           AND (x.built_from = $1
+                OR EXISTS (SELECT 1 FROM image_build_inputs b
+                           WHERE b.image_id = x.id AND b.source_image_id = $1))
+         ORDER BY x.name",
     )
     .bind(id.to_string())
     .fetch_all(db)

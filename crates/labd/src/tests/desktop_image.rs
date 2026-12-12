@@ -187,6 +187,10 @@ async fn desktop_build_then_clones() {
     .unwrap()
     .expect("a ready golden");
     assert!(golden.built_from.is_some());
+    let inputs = store::list_image_build_inputs(&l.app.state.db, golden.image.id)
+        .await
+        .unwrap();
+    assert_eq!(inputs, vec![golden.built_from.unwrap()]);
     assert!(
         golden
             .image
@@ -289,6 +293,25 @@ async fn failed_desktop_setup_fails_the_build_and_removes_the_vm() {
         .find(|i| i["catalog_id"] == DESKTOP)
         .unwrap();
     assert_eq!(failed["state"], "failed");
+    // A failed desktop build must not count against the Ubuntu Server cloud image or block deleting it.
+    let srv = imgs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["catalog_id"] == SERVER)
+        .unwrap();
+    assert_eq!(srv["used_by"], 0, "{srv}");
+    assert_eq!(srv["used_by_names"], json!([]), "{srv}");
+    let srv_id = srv["id"].as_str().unwrap();
+    let (s, v) = call(
+        &l.app,
+        "DELETE",
+        &format!("/api/images/{srv_id}"),
+        Some(ALICE),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
 }
 
 #[tokio::test]

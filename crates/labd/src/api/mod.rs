@@ -140,8 +140,12 @@ const PACK_ARTIFACT_DIRECT_BODY_LIMIT_BYTES: usize =
         guest::unlock,
         guest::send_keys,
         guest::mouse,
+        guest::release_inputs,
         guest::wait_guest,
         guest::ui_tree,
+        guest::focus_window,
+        guest::act,
+        guest::wait_for,
         guest::clipboard,
         snapshots::list_snapshots,
         snapshots::create_snapshot,
@@ -324,15 +328,33 @@ const PACK_ARTIFACT_DIRECT_BODY_LIMIT_BYTES: usize =
         lab_core::GuestPullFileRequest,
         lab_core::GuestPullFileResponse,
         lab_core::UnlockGuestResponse,
+        lab_core::KeyAction,
+        lab_core::UnicodeMode,
+        lab_core::DisplayGeometry,
+        lab_core::CropRegion,
+        lab_core::ScreenshotFormat,
+        lab_core::ScreenshotMeta,
         lab_core::SendKeysRequest,
         lab_core::SendKeysResponse,
         lab_core::MouseAction,
+        lab_core::MouseButton,
         lab_core::MouseRequest,
         lab_core::MouseResponse,
+        lab_core::UiTreeFormat,
         lab_core::UiTreeRequest,
         lab_core::UiWindow,
         lab_core::UiElement,
         lab_core::UiTreeResponse,
+        lab_core::FocusWindowRequest,
+        crate::services::guest::FocusWindowResponse,
+        lab_core::SettleOptions,
+        lab_core::SettleReport,
+        lab_core::GuestActStep,
+        lab_core::GuestActRequest,
+        lab_core::GuestActResponse,
+        lab_core::GuestWaitCondition,
+        lab_core::GuestWaitForRequest,
+        lab_core::GuestWaitForResponse,
         lab_core::ClipboardAction,
         lab_core::ClipboardRequest,
         lab_core::ClipboardResponse,
@@ -559,21 +581,7 @@ pub(crate) fn protected_routes(state: AppState) -> Router<AppState> {
             "/recordings/{id}",
             axum::routing::delete(recordings::delete_recording),
         )
-        .route("/machines/{id}/exec", post(guest::exec_command))
-        .route("/machines/{id}/screenshot", get(guest::screenshot))
-        .route(
-            "/machines/{id}/files/push",
-            post(guest::push_file).layer(axum::extract::DefaultBodyLimit::max(
-                guest::PUSH_BODY_LIMIT_BYTES,
-            )),
-        )
-        .route("/machines/{id}/files/pull", post(guest::pull_file))
-        .route("/machines/{id}/unlock", post(guest::unlock))
-        .route("/machines/{id}/keys", post(guest::send_keys))
-        .route("/machines/{id}/mouse", post(guest::mouse))
-        .route("/machines/{id}/wait-guest", post(guest::wait_guest))
-        .route("/machines/{id}/ui-tree", post(guest::ui_tree))
-        .route("/machines/{id}/clipboard", post(guest::clipboard))
+        .merge(guest::router())
         .route(
             "/machines/{id}/snapshots",
             get(snapshots::list_snapshots).post(snapshots::create_snapshot),

@@ -302,8 +302,20 @@ describe('describeAudit', () => {
 		'machine.mouse',
 		'machine.ui_tree',
 		'machine.clipboard',
+		'machine.act',
+		'machine.focus_window',
+		'machine.release_inputs',
+		'machine.wait_for',
+		'machine.type_secret',
+		'machine.verify_runbook',
+		'machine.hitl.request',
+		'machine.hitl.takeover',
+		'machine.hitl.resume',
 		'console.open',
 		'console.close',
+		'recording.delete',
+		'recording.headless.start',
+		'recording.headless.stop',
 		'snapshot.create',
 		'snapshot.revert',
 		'snapshot.delete',
@@ -657,5 +669,215 @@ describe('describeAudit', () => {
 
 	it('humanises an action it doesn’t know instead of showing it raw', () => {
 		expect(describeAudit(entry('settings.update', {})).what).toBe('Settings update');
+	});
+
+	it('describes all 11 CUA, HITL, verifier, and headless recording actions in words', () => {
+		expect(
+			describeAudit(
+				entry('machine.act', {
+					name: 'win11-cua',
+					step_count: 3,
+					steps_executed: 3,
+					settled: true
+				})
+			)
+		).toMatchObject({
+			what: 'Ran a guest action batch',
+			on: 'win11-cua',
+			details: '3 of 3 steps, settled',
+			group: 'machines',
+			tone: 'neutral'
+		});
+		expect(
+			describeAudit(
+				entry('machine.act', {
+					name: 'win11-cua',
+					step_count: 3,
+					steps_executed: 1,
+					failed_step: 2
+				})
+			)
+		).toMatchObject({
+			what: 'Ran a guest action batch',
+			details: '1 of 3 steps, failed at step 2',
+			tone: 'err'
+		});
+		expect(
+			describeAudit(
+				entry('machine.focus_window', {
+					name: 'win11-cua',
+					focused: true,
+					has_title_filter: true,
+					has_process_filter: false
+				})
+			)
+		).toMatchObject({
+			what: 'Focused a guest window',
+			on: 'win11-cua',
+			details: 'title filter',
+			tone: 'neutral'
+		});
+		expect(
+			describeAudit(entry('machine.focus_window', { name: 'win11-cua', focused: false }))
+		).toMatchObject({
+			what: 'Couldn’t focus a guest window',
+			tone: 'err'
+		});
+		expect(describeAudit(entry('machine.release_inputs', { name: 'win11-cua' }))).toMatchObject({
+			what: 'Released stuck guest inputs',
+			on: 'win11-cua',
+			details: '',
+			tone: 'neutral'
+		});
+		expect(
+			describeAudit(
+				entry('machine.wait_for', {
+					name: 'win11-cua',
+					kind: 'screen_settle',
+					matched: true,
+					elapsed_ms: 420
+				})
+			)
+		).toMatchObject({
+			what: 'Waited for guest state',
+			details: 'screen settle, 420 ms',
+			tone: 'neutral'
+		});
+		expect(
+			describeAudit(
+				entry('machine.wait_for', {
+					name: 'win11-cua',
+					kind: 'window',
+					matched: false,
+					elapsed_ms: 5000
+				})
+			)
+		).toMatchObject({
+			what: 'Timed out waiting on guest',
+			details: 'window, 5000 ms',
+			tone: 'err'
+		});
+		expect(
+			describeAudit(
+				entry('machine.type_secret', {
+					name: 'win11-cua',
+					secret_ref: 'pack:erp/admin_password',
+					submit_enter: true
+				})
+			)
+		).toMatchObject({
+			what: 'Typed a managed secret',
+			details: 'pack:erp/admin_password, submitted with Enter',
+			tone: 'admin'
+		});
+		expect(
+			describeAudit(
+				entry('machine.verify_runbook', {
+					name: 'win11-cua',
+					runbook_slug: 'check-order-saved',
+					passed: true,
+					exit_code: 0
+				})
+			)
+		).toMatchObject({
+			what: 'Verified machine with runbook',
+			details: 'check-order-saved — exit 0',
+			tone: 'ok'
+		});
+		expect(
+			describeAudit(
+				entry('machine.verify_runbook', {
+					name: 'win11-cua',
+					runbook_slug: 'check-order-saved',
+					passed: false,
+					exit_code: 2
+				})
+			)
+		).toMatchObject({
+			what: 'Verifier runbook failed',
+			details: 'check-order-saved — exit 2',
+			tone: 'err'
+		});
+		expect(
+			describeAudit(
+				entry('machine.hitl.request', {
+					name: 'win11-cua',
+					approval_id: 'ap-12345678',
+					reason: 'Confirm payment dialog'
+				})
+			)
+		).toMatchObject({
+			what: 'Requested human takeover',
+			details: 'Confirm payment dialog',
+			tone: 'admin'
+		});
+		expect(
+			describeAudit(
+				entry('machine.hitl.takeover', {
+					name: 'win11-cua',
+					approval_id: 'ap-12345678',
+					operator: 'dana@example.com'
+				})
+			)
+		).toMatchObject({
+			what: 'Took over the console',
+			details: 'By dana@example.com',
+			tone: 'admin'
+		});
+		expect(
+			describeAudit(
+				entry('machine.hitl.resume', {
+					name: 'win11-cua',
+					status: 'approved',
+					resolved_by: 'dana@example.com',
+					has_note: true
+				})
+			)
+		).toMatchObject({
+			what: 'Approved and resumed automation',
+			details: 'By dana@example.com, with note',
+			tone: 'ok'
+		});
+		expect(
+			describeAudit(
+				entry('machine.hitl.resume', {
+					name: 'win11-cua',
+					status: 'denied',
+					resolved_by: 'dana@example.com',
+					has_note: false
+				})
+			)
+		).toMatchObject({
+			what: 'Denied and resumed automation',
+			details: 'By dana@example.com',
+			tone: 'err'
+		});
+		expect(
+			describeAudit(
+				entry('recording.headless.start', {
+					name: 'win11-cua',
+					protocol: 'vnc',
+					recording_id: 'rec-abcdef1234'
+				})
+			)
+		).toMatchObject({
+			what: 'Started a background recording',
+			details: 'VNC, rec-abcd',
+			tone: 'neutral'
+		});
+		expect(
+			describeAudit(
+				entry('recording.headless.stop', {
+					name: 'win11-cua',
+					reason: 'stopped',
+					capped: true,
+					recording_id: 'rec-abcdef1234'
+				})
+			)
+		).toMatchObject({
+			what: 'Stopped a background recording',
+			details: 'stopped, size limit reached, rec-abcd',
+			tone: 'neutral'
+		});
 	});
 });

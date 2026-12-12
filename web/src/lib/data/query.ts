@@ -23,6 +23,9 @@ export const keys = {
 	machinePacks: (id: string) => ['machine-packs', id] as const,
 	snapshots: (id: string) => ['snapshots', id] as const,
 	recordings: (id: string) => ['recordings', id] as const,
+	machineHitl: (id: string) => ['machine-hitl', id] as const,
+	recordingTrajectory: (id: string) => ['recording-trajectory', id] as const,
+	machineTrajectory: (id: string) => ['machine-trajectory', id] as const,
 	machineJobs: (id: string) => ['jobs', id] as const,
 	machineJobsPage: (id: string, limit: number, offset: number) =>
 		['jobs', id, { limit, offset }] as const,

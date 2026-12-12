@@ -3,6 +3,7 @@ import { createQueries, createQuery, type QueryObserverResult } from '@tanstack/
 import { getContext, setContext } from 'svelte';
 import { authApi } from '#lib/api/auth.js';
 import { api } from '#lib/api/client.js';
+import { cuaApi } from '#lib/api/cua.js';
 import { nodesApi } from '#lib/api/nodes.js';
 import { packsApi } from '#lib/api/packs.js';
 import type { Machine } from '#lib/api/types/Machine.js';
@@ -306,6 +307,43 @@ export function recordingsQuery(id: () => string, enabled: () => boolean = () =>
 			enabled: !!mid && enabled()
 		};
 	});
+}
+
+/** Active HITL takeover / approval pause state for a machine (polled while running). */
+export function machineHitlQuery(id: () => string, enabled: () => boolean = () => true) {
+	return createQuery(
+		() => {
+			const mid = id();
+			return {
+				queryKey: keys.machineHitl(mid),
+				queryFn: ({ signal }: { signal: AbortSignal }) => cuaApi.getMachineHitl(mid, signal),
+				refetchInterval: 5_000,
+				staleTime: 2_000,
+				enabled: !!mid && enabled()
+			};
+		},
+		() => queryClient
+	);
+}
+
+/** Chronological trajectory events synchronized with a `.guac` recording. */
+export function recordingTrajectoryQuery(
+	recordingId: () => string,
+	enabled: () => boolean = () => true
+) {
+	return createQuery(
+		() => {
+			const rid = recordingId();
+			return {
+				queryKey: keys.recordingTrajectory(rid),
+				queryFn: ({ signal }: { signal: AbortSignal }) =>
+					cuaApi.getRecordingTrajectory(rid, undefined, signal),
+				staleTime: 60_000,
+				enabled: !!rid && enabled()
+			};
+		},
+		() => queryClient
+	);
 }
 
 /** Admin audit log (newest first). */

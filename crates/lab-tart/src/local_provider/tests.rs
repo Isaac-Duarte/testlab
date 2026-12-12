@@ -1,264 +1,172 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use base64::Engine as _;
 use lab_core::{
-    CloneSpec, ConsoleProtocol, CreateSpec, DiscoveredMachine, DisplayGeometry, ExecOutput,
-    GuestActRequest, GuestActStep, KeyChordStep, MachineState, MouseInputEvent, MouseStep,
-    NodeCapacity, OsFamily, Ownership, Provider, ProviderKind, Resources, SettleOptions, Snapshot,
+    CloneSpec, ConsoleProtocol, DisplayGeometry, ExecOutput, GuestActRequest, GuestActStep,
+    KeyChordStep, MouseButton, MouseInputEvent, MouseStep, NodeCapacity, Provider, ProviderKind,
+    Resources, SettleOptions,
 };
 use lab_node::client::{ConsoleDialer, NodeHooks, NodeMetricsProbe, WelcomeInfo};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 
 use super::*;
-use crate::ConsoleInfo;
+use crate::node::NodeConfig;
 use crate::node::metrics::HostMetrics;
-use crate::node::runner::TartRunner;
+use crate::node::runner::{SupervisedRun, TartCli};
 
-struct FakeTartRunner {
-    stage_root: PathBuf,
-    owned_instance: String,
-    vnc_addr: Mutex<Option<SocketAddr>>,
+/// Minimal 2-method [`TartCli`] fake for unit-testing [`LocalTartProvider`] through real
+/// [`RealTartRunner`] metadata sidecars, VirtioFS staging, and ADR-0003 ownership guards.
+struct StubTartCli {
+    data_dir: PathBuf,
     guest_ip: Mutex<Option<String>>,
-    pulled: Mutex<Vec<String>>,
-    last_start_max: AtomicU32,
+    running_vms: Mutex<Vec<String>>,
+    cached_oci: Vec<String>,
+    next_vnc_addr: Mutex<Option<SocketAddr>>,
+    fallback_screenshot: Vec<u8>,
 }
 
-impl FakeTartRunner {
-    fn new(stage_root: PathBuf, owned_instance: &str) -> Self {
+impl StubTartCli {
+    fn new(data_dir: PathBuf) -> Self {
+        let mut fallback = Vec::from(lab_core::png::PNG_MAGIC);
+        fallback.extend_from_slice(b"stub-png");
         Self {
-            stage_root,
-            owned_instance: owned_instance.to_owned(),
-            vnc_addr: Mutex::new(None),
+            data_dir,
             guest_ip: Mutex::new(Some("192.168.64.5".into())),
-            pulled: Mutex::new(Vec::new()),
-            last_start_max: AtomicU32::new(0),
+            running_vms: Mutex::new(vec!["tl-mac-1".into()]),
+            cached_oci: vec!["ghcr.io/cirruslabs/macos-sequoia-base:latest".into()],
+            next_vnc_addr: Mutex::new(None),
+            fallback_screenshot: fallback,
         }
+    }
+
+    fn is_running(&self, name: &str) -> bool {
+        self.running_vms.lock().unwrap().iter().any(|v| v == name)
+    }
+
+    fn staging_file(&self, vm: &str, guest_share_path: &str) -> PathBuf {
+        let fname = Path::new(guest_share_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap();
+        self.data_dir.join("xfer").join(vm).join(fname)
     }
 }
 
 #[async_trait]
-impl TartRunner for FakeTartRunner {
-    async fn list(&self, labd_instance_id: &str) -> Result<Vec<DiscoveredMachine>, TartRpcError> {
-        if labd_instance_id != self.owned_instance {
-            return Ok(Vec::new());
+impl TartCli for StubTartCli {
+    async fn run(
+        &self,
+        args: &[String],
+        _stdin_bytes: Option<&[u8]>,
+        _max_stdout_bytes: usize,
+        _timeout: Duration,
+    ) -> Result<(ExecOutput, bool), RpcError> {
+        let ok = |stdout: String| {
+            Ok((
+                ExecOutput {
+                    exit_code: 0,
+                    stdout,
+                    stderr: String::new(),
+                },
+                false,
+            ))
+        };
+        match args.first().map(String::as_str) {
+            Some("list") => {
+                let mut rows = Vec::new();
+                for img in &self.cached_oci {
+                    rows.push(serde_json::json!({
+                        "Source": "oci", "Name": img, "Disk": 50, "Size": 18,
+                        "State": "stopped", "Running": false
+                    }));
+                }
+                for vm in ["tl-mac-1", "personal-dev-vm", "tl-foreign"] {
+                    let running = self.is_running(vm);
+                    rows.push(serde_json::json!({
+                        "Source": "local", "Name": vm, "Disk": 50, "Size": 1,
+                        "State": if running { "running" } else { "stopped" },
+                        "Running": running
+                    }));
+                }
+                ok(serde_json::to_string(&rows).unwrap())
+            }
+            Some("get") => {
+                let vm = args.get(1).map_or("", String::as_str);
+                let running = self.is_running(vm);
+                ok(serde_json::json!({
+                    "CPU": 4, "Memory": 8192, "Disk": 50, "Size": "1.0",
+                    "Display": "1440x900", "Running": running,
+                    "State": if running { "running" } else { "stopped" }, "OS": "macos"
+                })
+                .to_string())
+            }
+            Some("ip") => ok(self.guest_ip.lock().unwrap().clone().unwrap_or_default()),
+            Some("stop") => {
+                if let Some(vm) = args.last() {
+                    self.running_vms.lock().unwrap().retain(|v| v != vm);
+                }
+                ok(String::new())
+            }
+            Some("exec") => {
+                let vm = args.get(1).map_or("", String::as_str);
+                let prog = args.get(2).map_or("", String::as_str);
+                if prog == "/usr/bin/true" {
+                    return ok(String::new());
+                }
+                if prog == "/usr/sbin/screencapture" {
+                    let host_file = self.staging_file(vm, args.last().unwrap());
+                    tokio::fs::write(&host_file, &self.fallback_screenshot)
+                        .await
+                        .unwrap();
+                    return ok(String::new());
+                }
+                if prog == "/bin/sh" && args.get(3).map(String::as_str) == Some("-c") {
+                    let script = args.get(4).map_or("", String::as_str);
+                    if script.contains("if [ -f \"$1\" ]") {
+                        let staged = self.staging_file(vm, &args[6]);
+                        assert!(staged.exists(), "push_file must stage into VirtioFS dir");
+                        return ok(String::new());
+                    }
+                    if script.contains("if [ -d \"$2\" ]") {
+                        let staged = self.staging_file(vm, &args[8]);
+                        tokio::fs::write(&staged, b"pulled-data").await.unwrap();
+                        return ok(String::new());
+                    }
+                }
+                ok(format!("ran {prog}"))
+            }
+            _ => ok(String::new()),
         }
-        Ok(vec![
-            DiscoveredMachine {
-                backend_ref: "tl-mac-1".into(),
-                state: MachineState::Running,
-                resources: Resources {
-                    vcpus: 4,
-                    memory_mib: 8192,
-                    disk_gib: 50,
-                },
-                os_hint: Some(OsFamily::MacOs),
-                managed: true,
-                ownership: Ownership::Ours,
-                disk_used_bytes: Some(1024),
-            },
-            DiscoveredMachine {
-                backend_ref: "personal-dev-vm".into(),
-                state: MachineState::Stopped,
-                resources: Resources {
-                    vcpus: 4,
-                    memory_mib: 8192,
-                    disk_gib: 50,
-                },
-                os_hint: Some(OsFamily::MacOs),
-                managed: false,
-                ownership: Ownership::Unmanaged,
-                disk_used_bytes: Some(2048),
-            },
-        ])
     }
 
-    async fn vm_ownership(
+    async fn spawn_supervised(
         &self,
         backend_ref: &str,
-        labd_instance_id: &str,
-    ) -> Result<crate::node::VmOwnership, TartRpcError> {
-        match backend_ref {
-            "tl-mac-1" if labd_instance_id == self.owned_instance => {
-                Ok(crate::node::VmOwnership::Ours)
-            }
-            "tl-mac-1" => Ok(crate::node::VmOwnership::Foreign {
-                instance_id: self.owned_instance.clone(),
-            }),
-            "personal-dev-vm" => Ok(crate::node::VmOwnership::Unmanaged),
-            _ => Ok(crate::node::VmOwnership::Foreign {
-                instance_id: "inst-foreign".into(),
-            }),
+        _args: &[String],
+    ) -> Result<SupervisedRun, RpcError> {
+        let mut running = self.running_vms.lock().unwrap();
+        if !running.iter().any(|v| v == backend_ref) {
+            running.push(backend_ref.to_owned());
         }
-    }
-
-    async fn cached_oci_images(&self) -> Vec<String> {
-        vec!["ghcr.io/cirruslabs/macos-sequoia-base:latest".into()]
-    }
-
-    async fn running_vm_count(&self) -> u32 {
-        1
-    }
-
-    async fn state(&self, _backend_ref: &str) -> Result<MachineState, TartRpcError> {
-        Ok(MachineState::Running)
-    }
-
-    async fn create(
-        &self,
-        spec: &CreateSpec,
-        _labd_instance_id: &str,
-    ) -> Result<String, TartRpcError> {
-        Ok(spec.backend_name.clone())
-    }
-
-    async fn clone_machine(
-        &self,
-        spec: &CloneSpec,
-        _labd_instance_id: &str,
-    ) -> Result<String, TartRpcError> {
-        Ok(spec.target_backend_name.clone())
-    }
-
-    async fn start(&self, _backend_ref: &str, max_vms: u32) -> Result<(), TartRpcError> {
-        self.last_start_max.store(max_vms, Ordering::Relaxed);
-        Ok(())
-    }
-
-    async fn stop(
-        &self,
-        _backend_ref: &str,
-        _force: bool,
-        _timeout_secs: u64,
-    ) -> Result<(), TartRpcError> {
-        Ok(())
-    }
-
-    async fn hibernate(&self, _backend_ref: &str) -> Result<(), TartRpcError> {
-        Ok(())
-    }
-
-    async fn discard_saved_state(&self, _backend_ref: &str) -> Result<(), TartRpcError> {
-        Ok(())
-    }
-
-    async fn reboot(&self, _backend_ref: &str) -> Result<(), TartRpcError> {
-        Ok(())
-    }
-
-    async fn delete(&self, _backend_ref: &str) -> Result<(), TartRpcError> {
-        Ok(())
-    }
-
-    async fn snapshots(&self, _backend_ref: &str) -> Result<Vec<Snapshot>, TartRpcError> {
-        Ok(Vec::new())
-    }
-
-    async fn snapshot(
-        &self,
-        _backend_ref: &str,
-        _name: &str,
-        _description: &str,
-    ) -> Result<(), TartRpcError> {
-        Ok(())
-    }
-
-    async fn revert(&self, _backend_ref: &str, _name: &str) -> Result<(), TartRpcError> {
-        Ok(())
-    }
-
-    async fn delete_snapshot(&self, _backend_ref: &str, _name: &str) -> Result<(), TartRpcError> {
-        Ok(())
-    }
-
-    async fn console_info(&self, _backend_ref: &str) -> Result<ConsoleInfo, TartRpcError> {
-        Ok(ConsoleInfo {
-            available: self.vnc_addr.lock().unwrap().is_some(),
-            password: Some("vncpass".into()),
-        })
-    }
-
-    async fn vnc_endpoint(&self, _backend_ref: &str) -> Result<SocketAddr, TartRpcError> {
-        self.vnc_addr
+        let addr = self
+            .next_vnc_addr
             .lock()
             .unwrap()
-            .ok_or_else(|| TartRpcError::conflict("no vnc", None))
-    }
-
-    async fn ip_address(&self, _backend_ref: &str) -> Result<Option<String>, TartRpcError> {
-        Ok(self.guest_ip.lock().unwrap().clone())
-    }
-
-    async fn guest_ping(&self, _backend_ref: &str) -> Result<bool, TartRpcError> {
-        Ok(true)
-    }
-
-    async fn exec(
-        &self,
-        _backend_ref: &str,
-        program: &str,
-        _args: &[String],
-        _timeout_secs: u64,
-    ) -> Result<ExecOutput, TartRpcError> {
-        Ok(ExecOutput {
-            exit_code: 0,
-            stdout: format!("ran {program}"),
-            stderr: String::new(),
+            .unwrap_or_else(|| "127.0.0.1:59001".parse().unwrap());
+        let (_tx, exit_rx) = watch::channel(false);
+        Ok(SupervisedRun {
+            vnc_addr: addr,
+            vnc_password: "vncpass".into(),
+            kill_tx: None,
+            exit_rx,
         })
-    }
-
-    async fn push_staged_file(
-        &self,
-        backend_ref: &str,
-        staged_host_path: &Path,
-        _guest_path: &str,
-    ) -> Result<u64, TartRpcError> {
-        assert_eq!(
-            staged_host_path.parent(),
-            Some(self.staging_dir(backend_ref).as_path()),
-            "push_file must stage into VirtioFS dir"
-        );
-        let bytes = tokio::fs::read(staged_host_path).await.unwrap();
-        Ok(bytes.len() as u64)
-    }
-
-    async fn pull_to_staged_file(
-        &self,
-        backend_ref: &str,
-        _guest_path: &str,
-        staged_host_path: &Path,
-    ) -> Result<u64, TartRpcError> {
-        assert_eq!(
-            staged_host_path.parent(),
-            Some(self.staging_dir(backend_ref).as_path()),
-            "pull_file must stage into VirtioFS dir"
-        );
-        tokio::fs::write(staged_host_path, b"pulled-data")
-            .await
-            .unwrap();
-        Ok(11)
-    }
-
-    fn staging_dir(&self, backend_ref: &str) -> PathBuf {
-        self.stage_root.join(backend_ref)
-    }
-
-    async fn screenshot(&self, _backend_ref: &str) -> Result<Vec<u8>, TartRpcError> {
-        Ok(vec![0x89, b'P', b'N', b'G'])
-    }
-
-    async fn resize(&self, _backend_ref: &str, _resources: &Resources) -> Result<(), TartRpcError> {
-        Ok(())
-    }
-
-    async fn pre_pull(&self, oci_image: &str) -> Result<(), TartRpcError> {
-        self.pulled.lock().unwrap().push(oci_image.to_owned());
-        Ok(())
     }
 }
 
@@ -287,13 +195,183 @@ impl HostMetrics for FakeHostMetrics {
     }
 }
 
+/// Seed ownership metadata sidecars so `tl-mac-1` is `Ours`, `tl-foreign` is `Foreign`, and
+/// `personal-dev-vm` has no sidecar (`Unmanaged`).
+fn make_test_runner(tmp: &Path, owner_instance: &str) -> (Arc<StubTartCli>, Arc<RealTartRunner>) {
+    let data_dir = tmp.join("data");
+    let meta_dir = data_dir.join("meta");
+    std::fs::create_dir_all(&meta_dir).unwrap();
+    for (vm, inst) in [("tl-mac-1", owner_instance), ("tl-foreign", "inst-other")] {
+        std::fs::write(
+            meta_dir.join(format!("{vm}.json")),
+            format!(
+                r#"{{"instance_id":"{inst}","oci_image":null,"created_at":"2026-01-01T00:00:00Z"}}"#
+            ),
+        )
+        .unwrap();
+    }
+    let cli = Arc::new(StubTartCli::new(data_dir.clone()));
+    let cfg = NodeConfig {
+        data_dir,
+        ..NodeConfig::default()
+    };
+    let runner =
+        Arc::new(RealTartRunner::with_cli(&cfg, cli.clone()).with_tart_home(tmp.join("tart-home")));
+    (cli, runner)
+}
+
+type FrameGenerator = Arc<dyn Fn(usize, u16, u16) -> Vec<u8> + Send + Sync>;
+
+/// Reusable loopback RFB 3.8 mock server with VNC DES auth, event recording, deterministic client
+/// disconnect notification, and `AbortHandle` cleanup on `Drop`.
+struct MockRfbServer {
+    addr: SocketAddr,
+    recorded_keys: Arc<Mutex<Vec<(bool, u32)>>>,
+    recorded_ptrs: Arc<Mutex<Vec<(u8, u16, u16)>>>,
+    closed_rx: watch::Receiver<usize>,
+    accept_task: tokio::task::AbortHandle,
+}
+
+impl MockRfbServer {
+    async fn start(
+        width: u16,
+        height: u16,
+        password: &'static str,
+        frame_fn: FrameGenerator,
+    ) -> Self {
+        use lab_rfb::RFB_VERSION_3_8;
+        use lab_rfb::auth::vnc_des_encrypt_challenge;
+        use lab_rfb::frame::PixelFormat;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let recorded_keys = Arc::new(Mutex::new(Vec::new()));
+        let recorded_ptrs = Arc::new(Mutex::new(Vec::new()));
+        let (closed_tx, closed_rx) = watch::channel(0usize);
+        let frame_idx = Arc::new(AtomicUsize::new(0));
+
+        let rk = recorded_keys.clone();
+        let rp = recorded_ptrs.clone();
+
+        let accept_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let rk = rk.clone();
+                let rp = rp.clone();
+                let closed_tx = closed_tx.clone();
+                let fi = frame_idx.clone();
+                let fgen = frame_fn.clone();
+                tokio::spawn(async move {
+                    let run = async {
+                        s.write_all(RFB_VERSION_3_8).await.ok()?;
+                        let mut cver = [0u8; 12];
+                        s.read_exact(&mut cver).await.ok()?;
+                        s.write_all(&[1, 2]).await.ok()?;
+                        if s.read_u8().await.ok()? != 2 {
+                            return None;
+                        }
+                        let challenge = [0x42u8; 16];
+                        s.write_all(&challenge).await.ok()?;
+                        let mut resp = [0u8; 16];
+                        s.read_exact(&mut resp).await.ok()?;
+                        if resp != vnc_des_encrypt_challenge(password.as_bytes(), &challenge) {
+                            let _ = s.write_all(&1u32.to_be_bytes()).await;
+                            return None;
+                        }
+                        s.write_all(&0u32.to_be_bytes()).await.ok()?;
+                        s.read_u8().await.ok()?;
+
+                        let mut init = Vec::new();
+                        init.extend_from_slice(&width.to_be_bytes());
+                        init.extend_from_slice(&height.to_be_bytes());
+                        init.extend_from_slice(&PixelFormat::bgra32_le().to_wire());
+                        init.extend_from_slice(&3u32.to_be_bytes());
+                        init.extend_from_slice(b"mac");
+                        s.write_all(&init).await.ok()?;
+
+                        while let Ok(msg) = s.read_u8().await {
+                            match msg {
+                                0 => {
+                                    let mut b = [0u8; 19];
+                                    s.read_exact(&mut b).await.ok()?;
+                                }
+                                2 => {
+                                    let _ = s.read_u8().await.ok()?;
+                                    let n = s.read_u16().await.ok()?;
+                                    let mut b = vec![0u8; usize::from(n) * 4];
+                                    s.read_exact(&mut b).await.ok()?;
+                                }
+                                3 => {
+                                    let mut req = [0u8; 9];
+                                    s.read_exact(&mut req).await.ok()?;
+                                    let n = fi.fetch_add(1, Ordering::Relaxed);
+                                    let mut out = vec![0u8, 0u8];
+                                    out.extend_from_slice(&1u16.to_be_bytes());
+                                    out.extend_from_slice(&0u16.to_be_bytes());
+                                    out.extend_from_slice(&0u16.to_be_bytes());
+                                    out.extend_from_slice(&width.to_be_bytes());
+                                    out.extend_from_slice(&height.to_be_bytes());
+                                    out.extend_from_slice(&0i32.to_be_bytes());
+                                    out.extend_from_slice(&fgen(n, width, height));
+                                    s.write_all(&out).await.ok()?;
+                                }
+                                4 => {
+                                    let mut b = [0u8; 7];
+                                    s.read_exact(&mut b).await.ok()?;
+                                    let ks = u32::from_be_bytes([b[3], b[4], b[5], b[6]]);
+                                    rk.lock().unwrap().push((b[0] != 0, ks));
+                                }
+                                5 => {
+                                    let mut b = [0u8; 5];
+                                    s.read_exact(&mut b).await.ok()?;
+                                    let x = u16::from_be_bytes([b[1], b[2]]);
+                                    let y = u16::from_be_bytes([b[3], b[4]]);
+                                    rp.lock().unwrap().push((b[0], x, y));
+                                }
+                                _ => break,
+                            }
+                        }
+                        Some(())
+                    };
+                    let _ = run.await;
+                    closed_tx.send_modify(|c| *c += 1);
+                });
+            }
+        })
+        .abort_handle();
+
+        Self {
+            addr,
+            recorded_keys,
+            recorded_ptrs,
+            closed_rx,
+            accept_task,
+        }
+    }
+
+    async fn wait_client_closed(&self) {
+        let mut rx = self.closed_rx.clone();
+        tokio::time::timeout(Duration::from_secs(2), rx.wait_for(|&c| c >= 1))
+            .await
+            .expect("RFB mock server should observe client disconnect promptly")
+            .unwrap();
+    }
+}
+
+impl Drop for MockRfbServer {
+    fn drop(&mut self) {
+        self.accept_task.abort();
+    }
+}
+
 #[tokio::test]
 async fn local_provider_enforces_welcome_gate_and_delegates_ops() {
     let tmp = tempfile::tempdir().unwrap();
-    let runner = Arc::new(FakeTartRunner::new(tmp.path().join("xfer"), "inst-mac"));
+    let (cli, runner) = make_test_runner(tmp.path(), "inst-mac");
+    cli.running_vms.lock().unwrap().clear();
+
     let provider = Arc::new(LocalTartProvider::new(runner.clone(), 1));
     let metrics = Arc::new(MacNodeMetricsProbe::new(
-        runner.clone(),
+        runner,
         Arc::new(FakeHostMetrics),
         1,
         true,
@@ -322,7 +400,7 @@ async fn local_provider_enforces_welcome_gate_and_delegates_ops() {
     assert!(vms.iter().any(|v| v.backend_ref == "personal-dev-vm"));
 
     provider.start("tl-mac-1").await.unwrap();
-    assert_eq!(runner.last_start_max.load(Ordering::Relaxed), 2);
+    assert_eq!(provider.effective_max_vms(), 2);
 
     // Push & pull stage cleanly through the VM's VirtioFS staging dir.
     let src = tmp.path().join("payload.bin");
@@ -344,7 +422,7 @@ async fn local_provider_enforces_welcome_gate_and_delegates_ops() {
     );
     assert_eq!(tokio::fs::read(&dst).await.unwrap(), b"pulled-data");
 
-    // Metrics probe merges server memory reserve floor and clamps max_vms.
+    // Metrics probe merges server memory reserve floor and clamps max_vms in a single tart list.
     let cap = metrics.sample_capacity(Some(99)).await;
     assert_eq!(cap.max_vms, MAX_MACOS_CONCURRENT_VMS);
     assert_eq!(cap.memory_reserved_mib, 16_384);
@@ -364,7 +442,7 @@ async fn local_provider_enforces_welcome_gate_and_delegates_ops() {
 #[tokio::test]
 async fn console_dialer_verifies_ownership_and_blocks_ssrf() {
     let tmp = tempfile::tempdir().unwrap();
-    let runner = Arc::new(FakeTartRunner::new(tmp.path().join("xfer"), "inst-owner"));
+    let (cli, runner) = make_test_runner(tmp.path(), "inst-owner");
     let provider =
         Arc::new(LocalTartProvider::with_instance_id(runner.clone(), 1, "inst-owner").unwrap());
     let dialer = TartConsoleDialer::new(provider.clone());
@@ -377,7 +455,11 @@ async fn console_dialer_verifies_ownership_and_blocks_ssrf() {
     assert!(err.message.contains("not accessible"), "{}", err.message);
 
     // Non-loopback VNC target is refused.
-    *runner.vnc_addr.lock().unwrap() = Some("10.0.0.5:5900".parse().unwrap());
+    runner.set_test_vnc(
+        "tl-mac-1",
+        Some("10.0.0.5:5900".parse().unwrap()),
+        "vncpass",
+    );
     let err = dialer
         .dial_console("tl-mac-1", ConsoleProtocol::Vnc)
         .await
@@ -394,7 +476,7 @@ async fn console_dialer_verifies_ownership_and_blocks_ssrf() {
         "::ffff:169.254.169.254",
         "::ffff:0.0.0.0",
     ] {
-        *runner.guest_ip.lock().unwrap() = Some(bad_ip.into());
+        *cli.guest_ip.lock().unwrap() = Some(bad_ip.into());
         let err = dialer
             .dial_console("tl-mac-1", ConsoleProtocol::Ssh)
             .await
@@ -409,6 +491,12 @@ async fn console_dialer_verifies_ownership_and_blocks_ssrf() {
             "{bad_ip}: {}",
             err.message
         );
+        // consoles() must also omit disallowed SSH IPs.
+        let eps = provider.consoles("tl-mac-1").await.unwrap();
+        assert!(
+            !eps.iter().any(|e| e.protocol == ConsoleProtocol::Ssh),
+            "consoles() must omit disallowed SSH IP {bad_ip}: {eps:?}"
+        );
     }
 
     // Unsupported protocol refused.
@@ -421,7 +509,7 @@ async fn console_dialer_verifies_ownership_and_blocks_ssrf() {
     // Authoritative loopback VNC listener connects cleanly.
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    *runner.vnc_addr.lock().unwrap() = Some(addr);
+    runner.set_test_vnc("tl-mac-1", Some(addr), "vncpass");
     let server = tokio::spawn(async move {
         let (mut s, _) = listener.accept().await.unwrap();
         s.write_all(b"RFB 003.008\n").await.unwrap();
@@ -440,22 +528,18 @@ async fn console_dialer_verifies_ownership_and_blocks_ssrf() {
 async fn local_provider_rfb_screenshot_keys_mouse_and_ownership_guards() {
     use lab_core::keymap::code;
     use lab_core::mouse::{png_dimensions, scale_to_tablet};
-    use lab_core::{MouseButton, MouseInputEvent};
-
-    use lab_rfb::auth::vnc_des_encrypt_challenge;
-    use lab_rfb::frame::PixelFormat;
+    use lab_rfb::button_mask;
     use lab_rfb::keysym::x11;
-    use lab_rfb::{RFB_VERSION_3_8, RfbMouseAction, RfbMouseButton, button_mask};
 
     let tmp = tempfile::tempdir().unwrap();
-    let runner = Arc::new(FakeTartRunner::new(tmp.path().join("xfer"), "inst-owner"));
+    let (cli, runner) = make_test_runner(tmp.path(), "inst-owner");
     let provider =
         Arc::new(LocalTartProvider::with_instance_id(runner.clone(), 2, "inst-owner").unwrap());
 
-    // Without active VNC, screenshot falls back to runner.screenshot().
+    // Without active VNC, screenshot falls back to runner.screenshot() (real O_NOFOLLOW + PNG_MAGIC check).
     assert_eq!(
         provider.screenshot("tl-mac-1").await.unwrap(),
-        vec![0x89, b'P', b'N', b'G']
+        cli.fallback_screenshot
     );
 
     // Foreign VM is rejected as Forbidden before RFB or fallback.
@@ -473,7 +557,11 @@ async fn local_provider_rfb_screenshot_keys_mouse_and_ownership_guards() {
     );
 
     // Non-loopback VNC endpoint is rejected by screenshot and input (zero-SSRF).
-    *runner.vnc_addr.lock().unwrap() = Some("10.0.0.5:5900".parse().unwrap());
+    runner.set_test_vnc(
+        "tl-mac-1",
+        Some("10.0.0.5:5900".parse().unwrap()),
+        "vncpass",
+    );
     assert_eq!(
         provider.screenshot("tl-mac-1").await.unwrap_err().code(),
         "invalid"
@@ -488,121 +576,14 @@ async fn local_provider_rfb_screenshot_keys_mouse_and_ownership_guards() {
     );
 
     // Start a real loopback RFB 3.8 mock server with VNC DES password "vncpass".
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    *runner.vnc_addr.lock().unwrap() = Some(addr);
-
-    let recorded_keys = Arc::new(Mutex::new(Vec::<(bool, u32)>::new()));
-    let recorded_ptrs = Arc::new(Mutex::new(Vec::<(u8, u16, u16)>::new()));
-    let rk = recorded_keys.clone();
-    let rp = recorded_ptrs.clone();
-
-    tokio::spawn(async move {
-        while let Ok((mut s, _)) = listener.accept().await {
-            let rk = rk.clone();
-            let rp = rp.clone();
-            tokio::spawn(async move {
-                if s.write_all(RFB_VERSION_3_8).await.is_err() {
-                    return;
-                }
-                let mut cver = [0u8; 12];
-                if s.read_exact(&mut cver).await.is_err() {
-                    return;
-                }
-                if s.write_all(&[1, 2]).await.is_err() {
-                    return;
-                }
-                if s.read_u8().await.ok() != Some(2) {
-                    return;
-                }
-                let challenge = [0x42u8; 16];
-                if s.write_all(&challenge).await.is_err() {
-                    return;
-                }
-                let mut resp = [0u8; 16];
-                if s.read_exact(&mut resp).await.is_err() {
-                    return;
-                }
-                if resp != vnc_des_encrypt_challenge(b"vncpass", &challenge) {
-                    let _ = s.write_all(&1u32.to_be_bytes()).await;
-                    return;
-                }
-                if s.write_all(&0u32.to_be_bytes()).await.is_err() {
-                    return;
-                }
-                if s.read_u8().await.is_err() {
-                    return;
-                }
-                let mut init = Vec::new();
-                init.extend_from_slice(&400u16.to_be_bytes());
-                init.extend_from_slice(&200u16.to_be_bytes());
-                init.extend_from_slice(&PixelFormat::bgra32_le().to_wire());
-                init.extend_from_slice(&3u32.to_be_bytes());
-                init.extend_from_slice(b"mac");
-                if s.write_all(&init).await.is_err() {
-                    return;
-                }
-
-                while let Ok(msg) = s.read_u8().await {
-                    match msg {
-                        0 => {
-                            let mut b = [0u8; 19];
-                            if s.read_exact(&mut b).await.is_err() {
-                                break;
-                            }
-                        }
-                        2 => {
-                            let _ = s.read_u8().await;
-                            let Ok(n) = s.read_u16().await else {
-                                break;
-                            };
-                            let mut b = vec![0u8; usize::from(n) * 4];
-                            if s.read_exact(&mut b).await.is_err() {
-                                break;
-                            }
-                        }
-                        3 => {
-                            let mut req = [0u8; 9];
-                            if s.read_exact(&mut req).await.is_err() {
-                                break;
-                            }
-                            let mut out = Vec::new();
-                            out.push(0);
-                            out.push(0);
-                            out.extend_from_slice(&1u16.to_be_bytes());
-                            out.extend_from_slice(&0u16.to_be_bytes());
-                            out.extend_from_slice(&0u16.to_be_bytes());
-                            out.extend_from_slice(&400u16.to_be_bytes());
-                            out.extend_from_slice(&200u16.to_be_bytes());
-                            out.extend_from_slice(&0i32.to_be_bytes());
-                            out.resize(out.len() + 400 * 200 * 4, 0x7f);
-                            if s.write_all(&out).await.is_err() {
-                                break;
-                            }
-                        }
-                        4 => {
-                            let mut b = [0u8; 7];
-                            if s.read_exact(&mut b).await.is_err() {
-                                break;
-                            }
-                            let ks = u32::from_be_bytes([b[3], b[4], b[5], b[6]]);
-                            rk.lock().unwrap().push((b[0] != 0, ks));
-                        }
-                        5 => {
-                            let mut b = [0u8; 5];
-                            if s.read_exact(&mut b).await.is_err() {
-                                break;
-                            }
-                            let x = u16::from_be_bytes([b[1], b[2]]);
-                            let y = u16::from_be_bytes([b[3], b[4]]);
-                            rp.lock().unwrap().push((b[0], x, y));
-                        }
-                        _ => break,
-                    }
-                }
-            });
-        }
-    });
+    let server = MockRfbServer::start(
+        400,
+        200,
+        "vncpass",
+        Arc::new(|_, w, h| vec![0x7fu8; usize::from(w) * usize::from(h) * 4]),
+    )
+    .await;
+    runner.set_test_vnc("tl-mac-1", Some(server.addr), "vncpass");
 
     // Primary RFB screenshot produces a real 400x200 PNG.
     let png = provider.screenshot("tl-mac-1").await.unwrap();
@@ -646,26 +627,36 @@ async fn local_provider_rfb_screenshot_keys_mouse_and_ownership_guards() {
         .await
         .unwrap();
 
-    // High-level helper action.
+    // Right-click sequence via Provider::send_mouse_sequence.
+    let rx = scale_to_tablet(20, 400).unwrap();
+    let ry = scale_to_tablet(30, 200).unwrap();
     provider
-        .send_mouse_action(
+        .send_mouse_sequence(
             "tl-mac-1",
-            &RfbMouseAction::Click {
-                x: 20,
-                y: 30,
-                button: RfbMouseButton::Right,
-                hold: Duration::ZERO,
-            },
+            &[MouseStep::new(
+                vec![
+                    MouseInputEvent::AbsMove { x: rx, y: ry },
+                    MouseInputEvent::Button {
+                        button: MouseButton::Right,
+                        down: true,
+                    },
+                    MouseInputEvent::Button {
+                        button: MouseButton::Right,
+                        down: false,
+                    },
+                ],
+                None,
+            )],
         )
         .await
         .unwrap();
 
-    // Stopping invalidates cached RFB session cleanly.
+    // Stopping invalidates cached RFB session cleanly (wait deterministically for server EOF).
     provider.stop("tl-mac-1", false).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    server.wait_client_closed().await;
 
     assert_eq!(
-        *recorded_keys.lock().unwrap(),
+        *server.recorded_keys.lock().unwrap(),
         vec![
             (true, x11::SUPER_L),
             (true, u32::from(b'v')),
@@ -674,7 +665,7 @@ async fn local_provider_rfb_screenshot_keys_mouse_and_ownership_guards() {
         ]
     );
     assert_eq!(
-        *recorded_ptrs.lock().unwrap(),
+        *server.recorded_ptrs.lock().unwrap(),
         vec![
             (0, 100, 50),
             (button_mask::LEFT, 100, 50),
@@ -688,148 +679,35 @@ async fn local_provider_rfb_screenshot_keys_mouse_and_ownership_guards() {
 
 #[tokio::test]
 async fn local_provider_cua_sequences_release_and_execute_guest_act_with_settle() {
-    use std::sync::atomic::AtomicUsize;
-
     use lab_core::keymap::code;
-    use lab_core::{CropRegion, KeyAction, MouseButton};
-    use lab_rfb::auth::vnc_des_encrypt_challenge;
-    use lab_rfb::frame::PixelFormat;
+    use lab_core::{CropRegion, KeyAction};
+    use lab_rfb::button_mask;
     use lab_rfb::keysym::x11;
-    use lab_rfb::{RFB_VERSION_3_8, button_mask};
 
     let tmp = tempfile::tempdir().unwrap();
-    let runner = Arc::new(FakeTartRunner::new(tmp.path().join("xfer"), "inst-owner"));
+    let (_cli, runner) = make_test_runner(tmp.path(), "inst-owner");
     let provider =
         Arc::new(LocalTartProvider::with_instance_id(runner.clone(), 2, "inst-owner").unwrap());
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    *runner.vnc_addr.lock().unwrap() = Some(addr);
-
-    let recorded_keys = Arc::new(Mutex::new(Vec::<(bool, u32)>::new()));
-    let recorded_ptrs = Arc::new(Mutex::new(Vec::<(u8, u16, u16)>::new()));
-    let frame_idx = Arc::new(AtomicUsize::new(0));
-    let rk = recorded_keys.clone();
-    let rp = recorded_ptrs.clone();
-    let fi = frame_idx.clone();
-
-    tokio::spawn(async move {
-        while let Ok((mut s, _)) = listener.accept().await {
-            let rk = rk.clone();
-            let rp = rp.clone();
-            let fi = fi.clone();
-            tokio::spawn(async move {
-                if s.write_all(RFB_VERSION_3_8).await.is_err() {
-                    return;
+    // Frame 0 (pre-action): dark gray; subsequent frames: bright 10x5 box at (5..15, 4..9).
+    let server = MockRfbServer::start(
+        40,
+        20,
+        "vncpass",
+        Arc::new(|n, w, h| {
+            let mut pixels = Vec::with_capacity(usize::from(w) * usize::from(h) * 4);
+            for y in 0..h {
+                for x in 0..w {
+                    let bright = n >= 1 && (5..15).contains(&x) && (4..9).contains(&y);
+                    let v = if bright { 240u8 } else { 20u8 };
+                    pixels.extend_from_slice(&[v, v, v, 0xff]);
                 }
-                let mut cver = [0u8; 12];
-                if s.read_exact(&mut cver).await.is_err() {
-                    return;
-                }
-                if s.write_all(&[1, 2]).await.is_err() {
-                    return;
-                }
-                if s.read_u8().await.ok() != Some(2) {
-                    return;
-                }
-                let challenge = [0x11u8; 16];
-                if s.write_all(&challenge).await.is_err() {
-                    return;
-                }
-                let mut resp = [0u8; 16];
-                if s.read_exact(&mut resp).await.is_err() {
-                    return;
-                }
-                if resp != vnc_des_encrypt_challenge(b"vncpass", &challenge) {
-                    let _ = s.write_all(&1u32.to_be_bytes()).await;
-                    return;
-                }
-                if s.write_all(&0u32.to_be_bytes()).await.is_err() {
-                    return;
-                }
-                if s.read_u8().await.is_err() {
-                    return;
-                }
-                let mut init = Vec::new();
-                init.extend_from_slice(&40u16.to_be_bytes());
-                init.extend_from_slice(&20u16.to_be_bytes());
-                init.extend_from_slice(&PixelFormat::bgra32_le().to_wire());
-                init.extend_from_slice(&3u32.to_be_bytes());
-                init.extend_from_slice(b"mac");
-                if s.write_all(&init).await.is_err() {
-                    return;
-                }
-
-                while let Ok(msg) = s.read_u8().await {
-                    match msg {
-                        0 => {
-                            let mut b = [0u8; 19];
-                            if s.read_exact(&mut b).await.is_err() {
-                                break;
-                            }
-                        }
-                        2 => {
-                            let _ = s.read_u8().await;
-                            let Ok(n) = s.read_u16().await else {
-                                break;
-                            };
-                            let mut b = vec![0u8; usize::from(n) * 4];
-                            if s.read_exact(&mut b).await.is_err() {
-                                break;
-                            }
-                        }
-                        3 => {
-                            let mut req = [0u8; 9];
-                            if s.read_exact(&mut req).await.is_err() {
-                                break;
-                            }
-                            let n = fi.fetch_add(1, Ordering::Relaxed);
-                            let mut out = Vec::new();
-                            out.push(0);
-                            out.push(0);
-                            out.extend_from_slice(&1u16.to_be_bytes());
-                            out.extend_from_slice(&0u16.to_be_bytes());
-                            out.extend_from_slice(&0u16.to_be_bytes());
-                            out.extend_from_slice(&40u16.to_be_bytes());
-                            out.extend_from_slice(&20u16.to_be_bytes());
-                            out.extend_from_slice(&0i32.to_be_bytes());
-                            // Frame 0 (pre-action): dark gray; subsequent frames: draw a
-                            // bright 10x5 box at (5..15, 4..9) then hold steady.
-                            for y in 0..20u16 {
-                                for x in 0..40u16 {
-                                    let bright =
-                                        n >= 1 && (5..15).contains(&x) && (4..9).contains(&y);
-                                    let v = if bright { 240u8 } else { 20u8 };
-                                    out.extend_from_slice(&[v, v, v, 0xff]);
-                                }
-                            }
-                            if s.write_all(&out).await.is_err() {
-                                break;
-                            }
-                        }
-                        4 => {
-                            let mut b = [0u8; 7];
-                            if s.read_exact(&mut b).await.is_err() {
-                                break;
-                            }
-                            let ks = u32::from_be_bytes([b[3], b[4], b[5], b[6]]);
-                            rk.lock().unwrap().push((b[0] != 0, ks));
-                        }
-                        5 => {
-                            let mut b = [0u8; 5];
-                            if s.read_exact(&mut b).await.is_err() {
-                                break;
-                            }
-                            let x = u16::from_be_bytes([b[1], b[2]]);
-                            let y = u16::from_be_bytes([b[3], b[4]]);
-                            rp.lock().unwrap().push((b[0], x, y));
-                        }
-                        _ => break,
-                    }
-                }
-            });
-        }
-    });
+            }
+            pixels
+        }),
+    )
+    .await;
+    runner.set_test_vnc("tl-mac-1", Some(server.addr), "vncpass");
 
     // 1. Provider::send_key_sequence with split Down + release_all_inputs releases stuck keys.
     provider
@@ -950,11 +828,10 @@ async fn local_provider_cua_sequences_release_and_execute_guest_act_with_settle(
     assert!(fail_resp.error.is_some());
 
     provider.stop("tl-mac-1", false).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    server.wait_client_closed().await;
 
-    let keys = recorded_keys.lock().unwrap();
     assert_eq!(
-        *keys,
+        *server.recorded_keys.lock().unwrap(),
         vec![
             (true, x11::CONTROL_L),
             (false, x11::CONTROL_L),
@@ -962,7 +839,7 @@ async fn local_provider_cua_sequences_release_and_execute_guest_act_with_settle(
             (false, x11::RETURN),
         ]
     );
-    let ptrs = recorded_ptrs.lock().unwrap();
+    let ptrs = server.recorded_ptrs.lock().unwrap();
     assert!(
         ptrs.iter()
             .any(|&(mask, _, _)| mask == button_mask::WHEEL_RIGHT)
@@ -976,9 +853,8 @@ async fn local_provider_cua_sequences_release_and_execute_guest_act_with_settle(
 #[tokio::test]
 async fn adr0003_ownership_guard_blocks_unmanaged_and_foreign_vms_with_forbidden() {
     let tmp = tempfile::tempdir().unwrap();
-    let runner = Arc::new(FakeTartRunner::new(tmp.path().join("xfer"), "inst-owner"));
-    let provider =
-        Arc::new(LocalTartProvider::with_instance_id(runner.clone(), 2, "inst-owner").unwrap());
+    let (_cli, runner) = make_test_runner(tmp.path(), "inst-owner");
+    let provider = Arc::new(LocalTartProvider::with_instance_id(runner, 2, "inst-owner").unwrap());
 
     let local_src = tmp.path().join("in.txt");
     tokio::fs::write(&local_src, b"secret").await.unwrap();
@@ -996,84 +872,53 @@ async fn adr0003_ownership_guard_blocks_unmanaged_and_foreign_vms_with_forbidden
     assert!(provider.ip_address("personal-dev-vm").await.is_ok());
     assert!(provider.guest_ping("personal-dev-vm").await.is_ok());
 
-    assert_eq!(
-        provider.state("tl-foreign").await.unwrap_err().code(),
-        "forbidden"
-    );
-    assert_eq!(
-        provider.snapshots("tl-foreign").await.unwrap_err().code(),
-        "forbidden"
-    );
-    assert_eq!(
-        provider.ip_address("tl-foreign").await.unwrap_err().code(),
-        "forbidden"
-    );
-    assert_eq!(
-        provider.guest_ping("tl-foreign").await.unwrap_err().code(),
-        "forbidden"
-    );
+    for (label, res) in [
+        ("state", provider.state("tl-foreign").await.err()),
+        ("snapshots", provider.snapshots("tl-foreign").await.err()),
+        ("ip_address", provider.ip_address("tl-foreign").await.err()),
+        ("guest_ping", provider.guest_ping("tl-foreign").await.err()),
+    ] {
+        assert_eq!(res.unwrap().code(), "forbidden", "{label} tl-foreign");
+    }
 
     // Mutating, interactive, and destructive operations MUST return Forbidden for BOTH
     // Unmanaged and Foreign VMs.
     for vm in ["personal-dev-vm", "tl-foreign"] {
-        assert_eq!(
-            provider.delete(vm).await.unwrap_err().code(),
-            "forbidden",
-            "delete {vm}"
-        );
-        assert_eq!(
-            provider.start(vm).await.unwrap_err().code(),
-            "forbidden",
-            "start {vm}"
-        );
+        assert_eq!(provider.delete(vm).await.unwrap_err().code(), "forbidden");
+        assert_eq!(provider.start(vm).await.unwrap_err().code(), "forbidden");
         assert_eq!(
             provider.stop(vm, true).await.unwrap_err().code(),
-            "forbidden",
-            "stop {vm}"
+            "forbidden"
         );
         assert_eq!(
             provider.hibernate(vm).await.unwrap_err().code(),
-            "forbidden",
-            "hibernate {vm}"
+            "forbidden"
         );
         assert_eq!(
             provider.discard_saved_state(vm).await.unwrap_err().code(),
-            "forbidden",
-            "discard_saved_state {vm}"
+            "forbidden"
         );
-        assert_eq!(
-            provider.reboot(vm).await.unwrap_err().code(),
-            "forbidden",
-            "reboot {vm}"
-        );
+        assert_eq!(provider.reboot(vm).await.unwrap_err().code(), "forbidden");
         assert_eq!(
             provider.snapshot(vm, "s1", "d").await.unwrap_err().code(),
-            "forbidden",
-            "snapshot {vm}"
+            "forbidden"
         );
         assert_eq!(
             provider.revert(vm, "s1").await.unwrap_err().code(),
-            "forbidden",
-            "revert {vm}"
+            "forbidden"
         );
         assert_eq!(
             provider.delete_snapshot(vm, "s1").await.unwrap_err().code(),
-            "forbidden",
-            "delete_snapshot {vm}"
+            "forbidden"
         );
-        assert_eq!(
-            provider.consoles(vm).await.unwrap_err().code(),
-            "forbidden",
-            "consoles {vm}"
-        );
+        assert_eq!(provider.consoles(vm).await.unwrap_err().code(), "forbidden");
         assert_eq!(
             provider
                 .exec(vm, "/bin/echo", &[], None)
                 .await
                 .unwrap_err()
                 .code(),
-            "forbidden",
-            "exec {vm}"
+            "forbidden"
         );
         assert_eq!(
             provider
@@ -1081,8 +926,7 @@ async fn adr0003_ownership_guard_blocks_unmanaged_and_foreign_vms_with_forbidden
                 .await
                 .unwrap_err()
                 .code(),
-            "forbidden",
-            "push_file {vm}"
+            "forbidden"
         );
         assert_eq!(
             provider
@@ -1090,13 +934,11 @@ async fn adr0003_ownership_guard_blocks_unmanaged_and_foreign_vms_with_forbidden
                 .await
                 .unwrap_err()
                 .code(),
-            "forbidden",
-            "pull_file {vm}"
+            "forbidden"
         );
         assert_eq!(
             provider.resize(vm, &res).await.unwrap_err().code(),
-            "forbidden",
-            "resize {vm}"
+            "forbidden"
         );
         assert_eq!(
             provider
@@ -1113,13 +955,11 @@ async fn adr0003_ownership_guard_blocks_unmanaged_and_foreign_vms_with_forbidden
                 .await
                 .unwrap_err()
                 .code(),
-            "forbidden",
-            "clone_machine {vm}"
+            "forbidden"
         );
         assert_eq!(
             provider.screenshot(vm).await.unwrap_err().code(),
-            "forbidden",
-            "screenshot {vm}"
+            "forbidden"
         );
     }
 }

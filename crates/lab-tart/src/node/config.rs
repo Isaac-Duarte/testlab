@@ -61,12 +61,26 @@ pub struct NodeConfig {
     pub data_dir: PathBuf,
 }
 
+/// Resolve Tart's VM home directory from `$TART_HOME`, falling back to `$HOME/.tart`,
+/// ignoring empty environment variables.
+pub(crate) fn resolve_tart_home_env() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("TART_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(|h| PathBuf::from(h).join(".tart"))
+}
+
 impl Default for NodeConfig {
     fn default() -> Self {
-        let data_dir = std::env::var_os("HOME").map(PathBuf::from).map_or_else(
-            || PathBuf::from("/tmp/lab-node"),
-            |h| h.join(".local/share/lab-node"),
-        );
+        let data_dir = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .map_or_else(
+                || PathBuf::from("/tmp/lab-node"),
+                |h| h.join(".local/share/lab-node"),
+            );
         Self {
             max_vms: 1,
             memory_reserve_mib: 16_384,

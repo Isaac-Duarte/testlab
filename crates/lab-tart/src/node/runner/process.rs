@@ -1,11 +1,13 @@
-//! Subprocess helpers, `tart run` VNC process supervisor, and local ownership/snapshot
-//! metadata sidecars for [`RealTartRunner`].
+//! Minimal [`TartCli`] subprocess seam, `tart run` VNC process supervisor, and local
+//! ownership/snapshot metadata sidecars for [`RealTartRunner`].
 
-use std::path::PathBuf;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use async_trait::async_trait;
 use lab_core::ExecOutput;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -15,12 +17,12 @@ use tokio::io::{
 use tokio::process::{Child, Command};
 use tokio::sync::{oneshot, watch};
 
+use super::RealTartRunner;
 use super::parse::{
-    TartGetInfo, TartListEntry, is_vm_limit_error, parse_vnc_url_line, redact_vnc_urls,
-    validate_safe_ident,
+    TartGetInfo, TartListEntry, is_not_found_stderr, is_vm_limit_error, parse_vnc_url_addr,
+    redact_vnc_urls, validate_safe_ident,
 };
-use super::{RealTartRunner, TartRunner as _};
-use crate::node::config::NetworkMode;
+use crate::node::config::{NetworkMode, resolve_tart_home_env};
 use crate::{RpcError, lock_unpoison};
 
 /// Name of the VirtioFS share mounted inside Tart guests at `/Volumes/My Shared Files/testlab-xfer`.
@@ -31,255 +33,60 @@ pub(super) const GUEST_VIRTIOFS_DIR: &str = "/Volumes/My Shared Files/testlab-xf
 /// Maximum captured stdout/stderr bytes per `tart` invocation (256 KiB).
 const MAX_EXEC_CAPTURE_BYTES: usize = 256 * 1024;
 
-/// Create `dir` (and parents) and restrict `dir` itself to `0700` on Unix so staged guest
-/// files (such as pack registration configs) are never readable by other local users.
-pub(crate) async fn ensure_private_dir(dir: &std::path::Path) -> Result<(), RpcError> {
-    tokio::fs::create_dir_all(dir)
-        .await
-        .map_err(|e| RpcError::backend(format!("Couldn't create transfer dir: {e}"), None))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        tokio::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-            .await
-            .map_err(|e| {
-                RpcError::backend(
-                    format!("Couldn't set 0700 permissions on transfer dir: {e}"),
-                    None,
-                )
-            })?;
-    }
-    Ok(())
+/// Result of spawning a supervised `tart run` process.
+pub struct SupervisedRun {
+    /// Loopback VNC listener address reported by `tart run`.
+    pub vnc_addr: SocketAddr,
+    /// VNC passphrase reported by `tart run`.
+    pub vnc_password: String,
+    /// Send `()` to terminate the supervised process cleanly without PID-reuse races.
+    pub kill_tx: Option<oneshot::Sender<()>>,
+    /// Fires `true` once the supervised process has exited and been reaped.
+    pub exit_rx: watch::Receiver<bool>,
 }
 
-/// Create a brand-new staged file with mode `0600` on Unix.
-pub(crate) async fn create_private_file(
-    path: &std::path::Path,
-) -> Result<tokio::fs::File, RpcError> {
-    let mut opts = tokio::fs::OpenOptions::new();
-    opts.create_new(true).write(true);
-    #[cfg(unix)]
-    opts.mode(0o600);
-    opts.open(path)
-        .await
-        .map_err(|e| RpcError::backend(format!("Couldn't create staged file: {e}"), None))
-}
-
-/// Open an existing regular file without following symlinks (`O_NOFOLLOW` on Unix) and verify
-/// `fstat().is_file()`, mitigating guest-to-host VirtioFS symlink attacks.
-pub(crate) fn open_regular_nofollow_sync(
-    path: &std::path::Path,
-) -> Result<(std::fs::File, std::fs::Metadata), RpcError> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        #[expect(
-            clippy::cast_possible_wrap,
-            reason = "POSIX O_NOFOLLOW bit fits cleanly in c_int on Unix targets"
-        )]
-        let nofollow = rustix::fs::OFlags::NOFOLLOW.bits() as i32;
-        opts.custom_flags(nofollow);
-    }
-    #[cfg(not(unix))]
-    {
-        let meta = std::fs::symlink_metadata(path)
-            .map_err(|e| RpcError::backend(format!("Couldn't stat staged file: {e}"), None))?;
-        if meta.file_type().is_symlink() {
-            return Err(RpcError::forbidden(
-                format!("Refusing symlink in guest transfer dir: {}", path.display()),
-                None,
-            ));
-        }
-    }
-    let file = opts.open(path).map_err(|e| {
-        #[cfg(unix)]
-        if e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) {
-            return RpcError::forbidden(
-                format!("Refusing symlink in guest transfer dir: {}", path.display()),
-                None,
-            );
-        }
-        RpcError::backend(format!("Couldn't open staged file: {e}"), None)
-    })?;
-    let meta = file
-        .metadata()
-        .map_err(|e| RpcError::backend(format!("Couldn't fstat staged file: {e}"), None))?;
-    if !meta.file_type().is_file() {
-        return Err(RpcError::forbidden(
-            format!(
-                "Refusing non-regular file in guest transfer dir: {}",
-                path.display()
-            ),
-            None,
-        ));
-    }
-    Ok((file, meta))
-}
-
-pub(super) struct VncRuntime {
-    pub(super) run_id: u64,
-    pub(super) port: u16,
-    pub(super) password: String,
-    pub(super) kill_tx: Option<oneshot::Sender<()>>,
-    pub(super) exit_rx: watch::Receiver<bool>,
-}
-
-/// Ownership metadata sidecar stored at `<data_dir>/meta/<backend_ref>.json`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(super) struct VmMetadata {
-    pub(super) instance_id: String,
-    pub(super) oci_image: Option<String>,
-    /// Source VM name if this VM was forked via `clone_machine` (informational lineage only;
-    /// APFS copy-on-write clones are fully independent once created).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) cloned_from: Option<String>,
-    /// Source snapshot name if forked from an offline APFS snapshot/checkpoint.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) cloned_from_snapshot: Option<String>,
-    #[serde(with = "time::serde::rfc3339")]
-    pub(super) created_at: OffsetDateTime,
-}
-
-/// Snapshot metadata sidecar stored at `<data_dir>/snapshots/<backend_ref>/<name>.json`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(super) struct SnapMetadata {
-    pub(super) name: String,
-    pub(super) description: String,
-    #[serde(with = "time::serde::rfc3339")]
-    pub(super) created_at: OffsetDateTime,
-}
-
-impl RealTartRunner {
-    pub(super) fn meta_path(&self, backend_ref: &str) -> PathBuf {
-        self.data_dir
-            .join("meta")
-            .join(format!("{backend_ref}.json"))
-    }
-
-    pub(super) fn snap_dir(&self, backend_ref: &str) -> PathBuf {
-        self.data_dir.join("snapshots").join(backend_ref)
-    }
-
-    pub(super) fn snap_meta_path(&self, backend_ref: &str, name: &str) -> PathBuf {
-        self.snap_dir(backend_ref).join(format!("{name}.json"))
-    }
-
-    /// Resolve Tart's root home directory (`$TART_HOME`, falling back to `$HOME/.tart`).
-    pub(super) fn tart_home_dir(&self) -> Result<PathBuf, RpcError> {
-        if let Some(dir) = &self.tart_home {
-            return Ok(dir.clone());
-        }
-        if let Some(dir) = std::env::var_os("TART_HOME").filter(|v| !v.is_empty()) {
-            return Ok(PathBuf::from(dir));
-        }
-        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-            return Ok(PathBuf::from(home).join(".tart"));
-        }
-        Err(RpcError::backend(
-            "Neither TART_HOME nor HOME is set in the node environment",
-            None,
-        ))
-    }
-
-    /// Checked path to a Tart VM's saved hibernation memory image
-    /// (`$TART_HOME/vms/<backend_ref>/state.vzvmsave`).
-    pub(super) fn saved_state_path(&self, backend_ref: &str) -> Result<PathBuf, RpcError> {
-        validate_safe_ident(backend_ref, "VM name")?;
-        Ok(self
-            .tart_home_dir()?
-            .join("vms")
-            .join(backend_ref)
-            .join("state.vzvmsave"))
-    }
-
-    /// Read a VM's ownership metadata sidecar, failing closed on I/O or JSON parse errors.
-    ///
-    /// Returns `Ok(None)` ONLY when `<data_dir>/meta/<backend_ref>.json` does not exist
-    /// (`ErrorKind::NotFound`), ensuring corrupt or unreadable sidecars can NEVER downgrade a
-    /// `Foreign` VM to `Ownership::Unmanaged` (ADR-0003).
-    pub(super) async fn read_meta(
-        &self,
-        backend_ref: &str,
-    ) -> Result<Option<VmMetadata>, RpcError> {
-        let path = self.meta_path(backend_ref);
-        let text = match tokio::fs::read_to_string(&path).await {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => {
-                return Err(RpcError::backend(
-                    format!("Couldn't read ownership metadata {}: {e}", path.display()),
-                    None,
-                ));
-            }
-        };
-        let meta = serde_json::from_str::<VmMetadata>(&text).map_err(|e| {
-            RpcError::backend(
-                format!("Corrupt ownership metadata {}: {e}", path.display()),
-                Some("Inspect or repair the metadata sidecar before operating on this VM."),
-            )
-        })?;
-        Ok(Some(meta))
-    }
-
-    pub(super) fn write_meta(&self, backend_ref: &str, meta: &VmMetadata) -> Result<(), RpcError> {
-        let path = self.meta_path(backend_ref);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                RpcError::backend(format!("Couldn't create metadata dir: {e}"), None)
-            })?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-            }
-        }
-        let json = serde_json::to_string_pretty(meta)
-            .map_err(|e| RpcError::backend(format!("Couldn't encode metadata: {e}"), None))?;
-        let tmp = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4().simple()));
-        std::fs::write(&tmp, json)
-            .map_err(|e| RpcError::backend(format!("Couldn't write metadata: {e}"), None))?;
-        std::fs::rename(&tmp, &path).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            RpcError::backend(format!("Couldn't commit metadata: {e}"), None)
-        })
-    }
-
-    pub(super) async fn run_tart(
+/// Minimal 2-method subprocess seam for invoking the Cirrus Labs `tart` CLI.
+///
+/// Production uses [`ProcessTartCli`]; tests can inject an in-memory fake implementing only these
+/// two methods so all [`RealTartRunner`] and [`crate::LocalTartProvider`] logic (ADR-0003 sidecars,
+/// JSON parsing, rollback, staging, and RFB sessions) is exercised directly.
+#[async_trait]
+pub trait TartCli: Send + Sync {
+    /// Run a short-lived `tart <args...>` command with optional stdin, bounded stdout capture,
+    /// and timeout. Returns `(ExecOutput, stdout_truncated)`.
+    async fn run(
         &self,
         args: &[String],
-        timeout: Duration,
-    ) -> Result<ExecOutput, RpcError> {
-        let (out, _) = self
-            .run_tart_inner(args, None, MAX_EXEC_CAPTURE_BYTES, timeout)
-            .await?;
-        Ok(out)
-    }
-
-    pub(super) async fn run_tart_with_stdin(
-        &self,
-        args: &[String],
-        stdin_bytes: &[u8],
-        timeout: Duration,
-    ) -> Result<ExecOutput, RpcError> {
-        let (out, _) = self
-            .run_tart_inner(args, Some(stdin_bytes), MAX_EXEC_CAPTURE_BYTES, timeout)
-            .await?;
-        Ok(out)
-    }
-
-    pub(super) async fn run_tart_bounded_stdout(
-        &self,
-        args: &[String],
+        stdin_bytes: Option<&[u8]>,
         max_stdout_bytes: usize,
         timeout: Duration,
-    ) -> Result<(ExecOutput, bool), RpcError> {
-        self.run_tart_inner(args, None, max_stdout_bytes, timeout)
-            .await
-    }
+    ) -> Result<(ExecOutput, bool), RpcError>;
 
-    async fn run_tart_inner(
+    /// Spawn a supervised `tart run <args...>` process and wait until it reports its VNC endpoint.
+    async fn spawn_supervised(
+        &self,
+        backend_ref: &str,
+        args: &[String],
+    ) -> Result<SupervisedRun, RpcError>;
+}
+
+/// Production [`TartCli`] backed by OS subprocesses (`tokio::process::Command`).
+pub struct ProcessTartCli {
+    tart_bin: String,
+}
+
+impl ProcessTartCli {
+    /// Construct a [`ProcessTartCli`] invoking `tart_bin` (e.g. `"tart"`).
+    pub fn new(tart_bin: impl Into<String>) -> Self {
+        Self {
+            tart_bin: tart_bin.into(),
+        }
+    }
+}
+
+#[async_trait]
+impl TartCli for ProcessTartCli {
+    async fn run(
         &self,
         args: &[String],
         stdin_bytes: Option<&[u8]>,
@@ -364,6 +171,450 @@ impl RealTartRunner {
         ))
     }
 
+    async fn spawn_supervised(
+        &self,
+        backend_ref: &str,
+        args: &[String],
+    ) -> Result<SupervisedRun, RpcError> {
+        let mut child = Command::new(&self.tart_bin)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| {
+                RpcError::backend(
+                    format!("Couldn't launch `tart run {backend_ref}`: {e}"),
+                    None,
+                )
+            })?;
+
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| RpcError::backend("`tart run` stdout unavailable", None))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| RpcError::backend("`tart run` stderr unavailable", None))?;
+
+        let (vnc_tx, mut vnc_rx) =
+            tokio::sync::mpsc::channel::<Result<(SocketAddr, String), String>>(4);
+        let vnc_tx_err = vnc_tx.clone();
+        let vm_out = backend_ref.to_owned();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if let Some(parsed) = parse_vnc_url_addr(&line) {
+                    let _ = vnc_tx.send(Ok(parsed)).await;
+                } else if tracing::enabled!(tracing::Level::DEBUG) {
+                    let safe = redact_vnc_urls(&line);
+                    tracing::debug!(vm = %vm_out, "tart run stdout: {safe}");
+                }
+            }
+        });
+
+        let vm_err = backend_ref.to_owned();
+        let stderr_handle = tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            let mut buf = String::new();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if let Some(parsed) = parse_vnc_url_addr(&line) {
+                    let _ = vnc_tx_err.send(Ok(parsed)).await;
+                    continue;
+                }
+                if tracing::enabled!(tracing::Level::DEBUG) {
+                    let safe = redact_vnc_urls(&line);
+                    tracing::debug!(vm = %vm_err, "tart run stderr: {safe}");
+                }
+                if buf.len() < 4096 {
+                    buf.push_str(&line);
+                    buf.push('\n');
+                }
+                if is_vm_limit_error(&line) {
+                    let _ = vnc_tx_err.send(Err(buf.clone())).await;
+                }
+            }
+            if !buf.is_empty() {
+                let _ = vnc_tx_err.send(Err(buf.clone())).await;
+            }
+            buf
+        });
+
+        let wait_vnc = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::select! {
+                msg = vnc_rx.recv() => {
+                    match msg {
+                        Some(Ok(parsed)) => Ok(parsed),
+                        Some(Err(err_text)) => Err(err_text),
+                        None => Err("`tart run` closed stdout before starting VNC".into()),
+                    }
+                }
+                status = child.wait() => {
+                    // Drain stderr task (short 2s bound) so early-exit errors such as
+                    // VZErrorVirtualMachineLimitExceeded are never lost in a select! race.
+                    let drained = tokio::time::timeout(Duration::from_secs(2), stderr_handle)
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .unwrap_or_default();
+                    if !drained.trim().is_empty() {
+                        Err(drained)
+                    } else {
+                        match status {
+                            Ok(s) => Err(format!("`tart run` exited early with status {s}")),
+                            Err(e) => Err(format!("`tart run` wait error: {e}")),
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+
+        match wait_vnc {
+            Ok(Ok((vnc_addr, vnc_password))) => {
+                let (kill_tx, kill_rx) = oneshot::channel();
+                let (exit_tx, exit_rx) = watch::channel(false);
+                reap_child_in_background(backend_ref.to_owned(), child, kill_rx, exit_tx);
+                Ok(SupervisedRun {
+                    vnc_addr,
+                    vnc_password,
+                    kill_tx: Some(kill_tx),
+                    exit_rx,
+                })
+            }
+            Ok(Err(stderr_text)) => {
+                let _ = child.kill().await;
+                if is_vm_limit_error(&stderr_text) {
+                    Err(RpcError::capacity(
+                        "Apple Virtualization.framework limit reached (at most 2 concurrent macOS VMs)",
+                        Some("Stop another running macOS VM on the Mac node first."),
+                    ))
+                } else {
+                    Err(RpcError::backend(
+                        format!("`tart run {backend_ref}` failed: {}", stderr_text.trim()),
+                        None,
+                    ))
+                }
+            }
+            Err(_) => {
+                let _ = child.kill().await;
+                Err(RpcError::timeout(
+                    format!("Timed out waiting for VNC URL from `tart run {backend_ref}`"),
+                    Some("Check `vnc_mode` and `network_mode` in config.toml."),
+                ))
+            }
+        }
+    }
+}
+
+fn reap_child_in_background(
+    backend_ref: String,
+    mut child: Child,
+    mut kill_rx: oneshot::Receiver<()>,
+    exit_tx: watch::Sender<bool>,
+) {
+    tokio::spawn(async move {
+        let mut kill_rx_done = false;
+        let status = loop {
+            tokio::select! {
+                s = child.wait() => break s,
+                res = &mut kill_rx, if !kill_rx_done => {
+                    kill_rx_done = true;
+                    if res.is_ok() {
+                        // Owned Child handle has not been reaped yet -> zero PID reuse race.
+                        let _ = child.start_kill();
+                    }
+                }
+            }
+        };
+        tracing::info!(vm = %backend_ref, ?status, "tart run process exited");
+        let _ = exit_tx.send(true);
+    });
+}
+
+/// Create `dir` (and parents) and restrict `dir` itself to `0700` on Unix so staged guest
+/// files (such as pack registration configs) are never readable by other local users.
+pub(crate) async fn ensure_private_dir(dir: &Path) -> Result<(), RpcError> {
+    tokio::fs::create_dir_all(dir)
+        .await
+        .map_err(|e| RpcError::backend(format!("Couldn't create transfer dir: {e}"), None))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        tokio::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .await
+            .map_err(|e| {
+                RpcError::backend(
+                    format!("Couldn't set 0700 permissions on transfer dir: {e}"),
+                    None,
+                )
+            })?;
+    }
+    Ok(())
+}
+
+/// Create a brand-new staged file with mode `0600` on Unix.
+pub(crate) async fn create_private_file(path: &Path) -> Result<tokio::fs::File, RpcError> {
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    opts.open(path)
+        .await
+        .map_err(|e| RpcError::backend(format!("Couldn't create staged file: {e}"), None))
+}
+
+/// Atomically serialize `value` as pretty JSON into a `0600` temp file inside a `0700` parent
+/// directory, `sync_all()`, and rename into `path`.
+pub(super) async fn write_json_atomic<T: Serialize>(
+    path: &Path,
+    value: &T,
+    label: &str,
+) -> Result<(), RpcError> {
+    if let Some(parent) = path.parent() {
+        ensure_private_dir(parent).await?;
+    }
+    let json = serde_json::to_string_pretty(value)
+        .map_err(|e| RpcError::backend(format!("Couldn't encode {label}: {e}"), None))?;
+    let tmp = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4().simple()));
+    let write_res: Result<(), std::io::Error> = async {
+        let mut f = create_private_file(&tmp)
+            .await
+            .map_err(|e| std::io::Error::other(e.message))?;
+        f.write_all(json.as_bytes()).await?;
+        f.sync_all().await?;
+        Ok(())
+    }
+    .await;
+    if let Err(e) = write_res {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(RpcError::backend(
+            format!("Couldn't write {label}: {e}"),
+            None,
+        ));
+    }
+    tokio::fs::rename(&tmp, path).await.map_err(|e| {
+        let tmp_cleanup = tmp.clone();
+        tokio::spawn(async move {
+            let _ = tokio::fs::remove_file(tmp_cleanup).await;
+        });
+        RpcError::backend(format!("Couldn't commit {label}: {e}"), None)
+    })
+}
+
+/// Open an existing regular file without following symlinks (`O_NOFOLLOW` on Unix) and verify
+/// `fstat().is_file()`, mitigating guest-to-host VirtioFS symlink attacks.
+pub(crate) fn open_regular_nofollow_sync(
+    path: &Path,
+) -> Result<(std::fs::File, std::fs::Metadata), RpcError> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        #[expect(
+            clippy::cast_possible_wrap,
+            reason = "POSIX O_NOFOLLOW bit fits cleanly in c_int on Unix targets"
+        )]
+        let nofollow = rustix::fs::OFlags::NOFOLLOW.bits() as i32;
+        opts.custom_flags(nofollow);
+    }
+    #[cfg(not(unix))]
+    {
+        let meta = std::fs::symlink_metadata(path)
+            .map_err(|e| RpcError::backend(format!("Couldn't stat staged file: {e}"), None))?;
+        if meta.file_type().is_symlink() {
+            return Err(RpcError::forbidden(
+                format!("Refusing symlink in guest transfer dir: {}", path.display()),
+                None,
+            ));
+        }
+    }
+    let file = opts.open(path).map_err(|e| {
+        #[cfg(unix)]
+        if e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) {
+            return RpcError::forbidden(
+                format!("Refusing symlink in guest transfer dir: {}", path.display()),
+                None,
+            );
+        }
+        RpcError::backend(format!("Couldn't open staged file: {e}"), None)
+    })?;
+    let meta = file
+        .metadata()
+        .map_err(|e| RpcError::backend(format!("Couldn't fstat staged file: {e}"), None))?;
+    if !meta.file_type().is_file() {
+        return Err(RpcError::forbidden(
+            format!(
+                "Refusing non-regular file in guest transfer dir: {}",
+                path.display()
+            ),
+            None,
+        ));
+    }
+    Ok((file, meta))
+}
+
+pub(super) struct VncRuntime {
+    pub(super) run_id: u64,
+    pub(super) addr: SocketAddr,
+    pub(super) password: String,
+    pub(super) kill_tx: Option<oneshot::Sender<()>>,
+    pub(super) exit_rx: watch::Receiver<bool>,
+}
+
+/// Ownership metadata sidecar stored at `<data_dir>/meta/<backend_ref>.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct VmMetadata {
+    pub(super) instance_id: String,
+    pub(super) oci_image: Option<String>,
+    /// Source VM name if this VM was forked via `clone_machine` (informational lineage only;
+    /// APFS copy-on-write clones are fully independent once created).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) cloned_from: Option<String>,
+    /// Source snapshot name if forked from an offline APFS snapshot/checkpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) cloned_from_snapshot: Option<String>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub(super) created_at: OffsetDateTime,
+}
+
+/// Snapshot metadata sidecar stored at `<data_dir>/snapshots/<backend_ref>/<name>.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct SnapMetadata {
+    pub(super) name: String,
+    pub(super) description: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub(super) created_at: OffsetDateTime,
+}
+
+impl RealTartRunner {
+    pub(super) fn meta_path(&self, backend_ref: &str) -> PathBuf {
+        self.data_dir
+            .join("meta")
+            .join(format!("{backend_ref}.json"))
+    }
+
+    pub(super) fn snap_dir(&self, backend_ref: &str) -> PathBuf {
+        self.data_dir.join("snapshots").join(backend_ref)
+    }
+
+    pub(super) fn snap_meta_path(&self, backend_ref: &str, name: &str) -> PathBuf {
+        self.snap_dir(backend_ref).join(format!("{name}.json"))
+    }
+
+    /// Resolve Tart's root home directory (`$TART_HOME`, falling back to `$HOME/.tart`).
+    pub(super) fn tart_home_dir(&self) -> Result<PathBuf, RpcError> {
+        if let Some(dir) = &self.tart_home {
+            return Ok(dir.clone());
+        }
+        resolve_tart_home_env().ok_or_else(|| {
+            RpcError::backend(
+                "Neither TART_HOME nor HOME is set in the node environment",
+                None,
+            )
+        })
+    }
+
+    /// Checked path to a Tart VM's saved hibernation memory image
+    /// (`$TART_HOME/vms/<backend_ref>/state.vzvmsave`).
+    pub(super) fn saved_state_path(&self, backend_ref: &str) -> Result<PathBuf, RpcError> {
+        validate_safe_ident(backend_ref, "VM name")?;
+        Ok(self
+            .tart_home_dir()?
+            .join("vms")
+            .join(backend_ref)
+            .join("state.vzvmsave"))
+    }
+
+    /// Read a VM's ownership metadata sidecar, failing closed on I/O or JSON parse errors.
+    ///
+    /// Returns `Ok(None)` ONLY when `<data_dir>/meta/<backend_ref>.json` does not exist
+    /// (`ErrorKind::NotFound`), ensuring corrupt or unreadable sidecars can NEVER downgrade a
+    /// `Foreign` VM to `Ownership::Unmanaged` (ADR-0003).
+    pub(super) async fn read_meta(
+        &self,
+        backend_ref: &str,
+    ) -> Result<Option<VmMetadata>, RpcError> {
+        let path = self.meta_path(backend_ref);
+        let text = match tokio::fs::read_to_string(&path).await {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(RpcError::backend(
+                    format!("Couldn't read ownership metadata {}: {e}", path.display()),
+                    None,
+                ));
+            }
+        };
+        let meta = serde_json::from_str::<VmMetadata>(&text).map_err(|e| {
+            RpcError::backend(
+                format!("Corrupt ownership metadata {}: {e}", path.display()),
+                Some("Inspect or repair the metadata sidecar before operating on this VM."),
+            )
+        })?;
+        Ok(Some(meta))
+    }
+
+    pub(super) async fn write_meta(
+        &self,
+        backend_ref: &str,
+        meta: &VmMetadata,
+    ) -> Result<(), RpcError> {
+        write_json_atomic(&self.meta_path(backend_ref), meta, "metadata").await
+    }
+
+    pub(super) async fn run_tart(
+        &self,
+        args: &[String],
+        timeout: Duration,
+    ) -> Result<ExecOutput, RpcError> {
+        let (out, _) = self
+            .cli
+            .run(args, None, MAX_EXEC_CAPTURE_BYTES, timeout)
+            .await?;
+        Ok(out)
+    }
+
+    pub(super) async fn run_tart_with_stdin(
+        &self,
+        args: &[String],
+        stdin_bytes: &[u8],
+        timeout: Duration,
+    ) -> Result<ExecOutput, RpcError> {
+        let (out, _) = self
+            .cli
+            .run(args, Some(stdin_bytes), MAX_EXEC_CAPTURE_BYTES, timeout)
+            .await?;
+        Ok(out)
+    }
+
+    pub(super) async fn run_tart_bounded_stdout(
+        &self,
+        args: &[String],
+        max_stdout_bytes: usize,
+        timeout: Duration,
+    ) -> Result<(ExecOutput, bool), RpcError> {
+        self.cli.run(args, None, max_stdout_bytes, timeout).await
+    }
+
+    pub(super) async fn delete_best_effort(&self, vm_name: &str) {
+        let _ = self
+            .run_tart(
+                &["delete".into(), vm_name.to_owned()],
+                Duration::from_secs(30),
+            )
+            .await;
+    }
+
+    pub(super) async fn cleanup_staging(&self, backend_ref: &str) {
+        if let Ok(dir) = self.checked_staging_dir(backend_ref) {
+            let _ = tokio::fs::remove_dir_all(dir).await;
+        }
+    }
+
     pub(super) async fn tart_list_raw(&self) -> Result<Vec<TartListEntry>, RpcError> {
         let out = self
             .run_tart(
@@ -396,9 +647,7 @@ impl RealTartRunner {
             .await?;
         if out.exit_code != 0 {
             let msg = out.stderr.trim();
-            if msg.to_ascii_lowercase().contains("does not exist")
-                || msg.to_ascii_lowercase().contains("not found")
-            {
+            if is_not_found_stderr(msg) {
                 return Err(RpcError::not_found(backend_ref));
             }
             return Err(RpcError::backend(
@@ -431,173 +680,26 @@ impl RealTartRunner {
         }
         args.push(backend_ref.to_owned());
 
-        let mut child = Command::new(&self.tart_bin)
-            .args(&args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| {
-                RpcError::backend(
-                    format!("Couldn't launch `tart run {backend_ref}`: {e}"),
-                    None,
-                )
-            })?;
-
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| RpcError::backend("`tart run` stdout unavailable", None))?;
-        let stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| RpcError::backend("`tart run` stderr unavailable", None))?;
-
-        let (vnc_tx, mut vnc_rx) = tokio::sync::mpsc::channel::<Result<(u16, String), String>>(4);
-        let vnc_tx_err = vnc_tx.clone();
-        let vm_out = backend_ref.to_owned();
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                if let Some(parsed) = parse_vnc_url_line(&line) {
-                    let _ = vnc_tx.send(Ok(parsed)).await;
-                } else if tracing::enabled!(tracing::Level::DEBUG) {
-                    let safe = redact_vnc_urls(&line);
-                    tracing::debug!(vm = %vm_out, "tart run stdout: {safe}");
-                }
-            }
-        });
-
-        let vm_err = backend_ref.to_owned();
-        let stderr_handle = tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            let mut buf = String::new();
-            while let Ok(Some(line)) = lines.next_line().await {
-                if let Some(parsed) = parse_vnc_url_line(&line) {
-                    let _ = vnc_tx_err.send(Ok(parsed)).await;
-                    continue;
-                }
-                if tracing::enabled!(tracing::Level::DEBUG) {
-                    let safe = redact_vnc_urls(&line);
-                    tracing::debug!(vm = %vm_err, "tart run stderr: {safe}");
-                }
-                if buf.len() < 4096 {
-                    buf.push_str(&line);
-                    buf.push('\n');
-                }
-                if is_vm_limit_error(&line) {
-                    let _ = vnc_tx_err.send(Err(buf.clone())).await;
-                }
-            }
-            if !buf.is_empty() {
-                let _ = vnc_tx_err.send(Err(buf.clone())).await;
-            }
-            buf
-        });
-
-        let wait_vnc = tokio::time::timeout(Duration::from_secs(30), async {
-            tokio::select! {
-                msg = vnc_rx.recv() => {
-                    match msg {
-                        Some(Ok((port, password))) => Ok((port, password)),
-                        Some(Err(err_text)) => Err(err_text),
-                        None => Err("`tart run` closed stdout before starting VNC".into()),
-                    }
-                }
-                status = child.wait() => {
-                    // Drain stderr task to completion (short 2s bound) so early-exit errors
-                    // such as VZErrorVirtualMachineLimitExceeded are never lost in a select! race.
-                    let drained = tokio::time::timeout(Duration::from_secs(2), stderr_handle)
-                        .await
-                        .ok()
-                        .and_then(Result::ok)
-                        .unwrap_or_default();
-                    if !drained.trim().is_empty() {
-                        Err(drained)
-                    } else {
-                        match status {
-                            Ok(s) => Err(format!("`tart run` exited early with status {s}")),
-                            Err(e) => Err(format!("`tart run` wait error: {e}")),
-                        }
-                    }
-                }
-            }
-        })
-        .await;
-
-        match wait_vnc {
-            Ok(Ok((port, password))) => {
-                let run_id = self.next_run_id.fetch_add(1, Ordering::Relaxed);
-                let (kill_tx, kill_rx) = oneshot::channel();
-                let (exit_tx, exit_rx) = watch::channel(false);
-                let runtime = VncRuntime {
-                    run_id,
-                    port,
-                    password,
-                    kill_tx: Some(kill_tx),
-                    exit_rx,
-                };
-                self.watch_child(backend_ref.to_owned(), child, run_id, kill_rx, exit_tx);
-                Ok(runtime)
-            }
-            Ok(Err(stderr_text)) => {
-                let _ = child.kill().await;
-                if is_vm_limit_error(&stderr_text) {
-                    Err(RpcError::capacity(
-                        "Apple Virtualization.framework limit reached (at most 2 concurrent macOS VMs)",
-                        Some("Stop another running macOS VM on the Mac node first."),
-                    ))
-                } else {
-                    Err(RpcError::backend(
-                        format!("`tart run {backend_ref}` failed: {}", stderr_text.trim()),
-                        None,
-                    ))
-                }
-            }
-            Err(_) => {
-                let _ = child.kill().await;
-                Err(RpcError::timeout(
-                    format!("Timed out waiting for VNC URL from `tart run {backend_ref}`"),
-                    Some("Check `vnc_mode` and `network_mode` in config.toml."),
-                ))
-            }
-        }
-    }
-
-    fn watch_child(
-        &self,
-        backend_ref: String,
-        mut child: Child,
-        expected_run_id: u64,
-        mut kill_rx: oneshot::Receiver<()>,
-        exit_tx: watch::Sender<bool>,
-    ) {
+        let run = self.cli.spawn_supervised(backend_ref, &args).await?;
+        let run_id = self.next_run_id.fetch_add(1, Ordering::Relaxed);
+        let mut watch_rx = run.exit_rx.clone();
         let running = self.running.clone();
+        let vm = backend_ref.to_owned();
         tokio::spawn(async move {
-            let mut kill_rx_done = false;
-            let status = loop {
-                tokio::select! {
-                    s = child.wait() => break s,
-                    res = &mut kill_rx, if !kill_rx_done => {
-                        kill_rx_done = true;
-                        if res.is_ok() {
-                            // Owned Child handle has not been reaped yet -> zero PID reuse race.
-                            let _ = child.start_kill();
-                        }
-                    }
-                }
-            };
-            tracing::info!(vm = %backend_ref, ?status, "tart run process exited");
+            let _ = watch_rx.wait_for(|&exited| exited).await;
             let mut map = lock_unpoison(&running);
-            if map
-                .get(&backend_ref)
-                .is_some_and(|r| r.run_id == expected_run_id)
-            {
-                map.remove(&backend_ref);
+            if map.get(&vm).is_some_and(|r| r.run_id == run_id) {
+                map.remove(&vm);
             }
-            let _ = exit_tx.send(true);
         });
+
+        Ok(VncRuntime {
+            run_id,
+            addr: run.vnc_addr,
+            password: run.vnc_password,
+            kill_tx: run.kill_tx,
+            exit_rx: run.exit_rx,
+        })
     }
 }
 
@@ -632,35 +734,41 @@ async fn read_bounded<R: AsyncRead + Unpin>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
-    use crate::node::config::NodeConfig;
+
+    #[cfg(unix)]
+    pub(in crate::node::runner) fn runner_for_script(
+        tmp: &Path,
+        name: &str,
+        body: &str,
+    ) -> RealTartRunner {
+        use std::os::unix::fs::PermissionsExt as _;
+        let script = tmp.join(name);
+        std::fs::write(&script, body).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cfg = crate::node::config::NodeConfig {
+            tart_bin: script.to_string_lossy().into_owned(),
+            data_dir: tmp.join("data"),
+            ..crate::node::config::NodeConfig::default()
+        };
+        RealTartRunner::new(&cfg).with_tart_home(tmp.join("tart-home"))
+    }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn run_tart_with_stdin_drains_pipes_concurrently_without_deadlock_and_caps_capture() {
         let tmp = tempfile::tempdir().unwrap();
-        let script = tmp.path().join("chatty-tart.sh");
         // Simultaneously emits >300 KiB to stdout AND >300 KiB to stderr BEFORE draining stdin,
         // which deadlocks if stdin is written sequentially before reading stdout/stderr.
-        std::fs::write(
-            &script,
+        let runner = runner_for_script(
+            tmp.path(),
+            "chatty-tart.sh",
             "#!/bin/sh\n\
              head -c 350000 /dev/zero | tr '\\0' 'A'\n\
              head -c 350000 /dev/zero | tr '\\0' 'E' >&2\n\
              cat >/dev/null\n",
-        )
-        .unwrap();
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let cfg = NodeConfig {
-            tart_bin: script.to_string_lossy().into_owned(),
-            data_dir: tmp.path().join("data"),
-            ..NodeConfig::default()
-        };
-        let runner = RealTartRunner::new(&cfg);
+        );
 
         let big_stdin = vec![b'x'; 256 * 1024];
         let out = runner
@@ -676,10 +784,9 @@ mod tests {
     #[tokio::test]
     async fn read_meta_fails_closed_on_corrupt_json_and_early_exit_drains_stderr_for_capacity() {
         let tmp = tempfile::tempdir().unwrap();
-        let script = tmp.path().join("fake-tart-limit.sh");
-        // Immediately print Apple's 2-VM limit error on stderr and exit 1.
-        std::fs::write(
-            &script,
+        let runner = runner_for_script(
+            tmp.path(),
+            "fake-tart-limit.sh",
             "#!/bin/sh\n\
              case \"$1\" in\n\
                run)\n\
@@ -690,22 +797,9 @@ mod tests {
                  echo '[{\"Source\":\"local\",\"Name\":\"tl-corrupt\",\"Disk\":50,\"Size\":10,\"State\":\"stopped\",\"Running\":false}]'\n\
                  exit 0\n\
                  ;;\n\
-               *)\n\
-                 exit 0\n\
-                 ;;\n\
+               *) exit 0 ;;\n\
              esac\n",
-        )
-        .unwrap();
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let cfg = NodeConfig {
-            tart_bin: script.to_string_lossy().into_owned(),
-            data_dir: tmp.path().join("data"),
-            ..NodeConfig::default()
-        };
-        let runner = RealTartRunner::new(&cfg).with_tart_home(tmp.path().join("tart-home"));
+        );
 
         // 1. Corrupt meta JSON must fail closed (never downgrade to None/Unmanaged).
         let meta_path = runner.meta_path("tl-corrupt");
@@ -713,7 +807,6 @@ mod tests {
         std::fs::write(&meta_path, "{corrupt json").unwrap();
         assert!(runner.read_meta("tl-corrupt").await.is_err());
         assert!(runner.vm_ownership("tl-corrupt", "inst-1").await.is_err());
-        // list() skips corrupt VMs rather than exposing them as Unmanaged.
         assert!(runner.list("inst-1").await.unwrap().is_empty());
 
         // 2. Missing meta JSON returns Ok(None) (genuinely unmanaged).
@@ -734,10 +827,9 @@ mod tests {
     #[tokio::test]
     async fn force_stop_terminates_supervised_child_via_oneshot_start_kill() {
         let tmp = tempfile::tempdir().unwrap();
-        let script = tmp.path().join("fake-tart-run.sh");
-        // Emits VNC URL on stdout then sleeps (ignoring SIGTERM), while `stop` exits 0 immediately.
-        std::fs::write(
-            &script,
+        let runner = runner_for_script(
+            tmp.path(),
+            "fake-tart-run.sh",
             "#!/bin/sh\n\
              case \"$1\" in\n\
                run)\n\
@@ -749,32 +841,15 @@ mod tests {
                  echo '{\"CPU\":4,\"Memory\":8192,\"Disk\":50,\"State\":\"running\",\"Running\":true,\"OS\":\"darwin\"}'\n\
                  exit 0\n\
                  ;;\n\
-               stop)\n\
-                 exit 0\n\
-                 ;;\n\
-               *)\n\
-                 exit 0\n\
-                 ;;\n\
+               *) exit 0 ;;\n\
              esac\n",
-        )
-        .unwrap();
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let cfg = NodeConfig {
-            tart_bin: script.to_string_lossy().into_owned(),
-            data_dir: tmp.path().join("data"),
-            ..NodeConfig::default()
-        };
-        let runner = RealTartRunner::new(&cfg).with_tart_home(tmp.path().join("tart-home"));
+        );
 
         let rt = runner.spawn_supervised_run("tl-force").await.unwrap();
         let mut exit_rx = rt.exit_rx.clone();
         lock_unpoison(&runner.running).insert("tl-force".into(), rt);
 
         runner.stop("tl-force", true, 1).await.unwrap();
-        // watch_child must have killed and reaped the child promptly via oneshot kill_tx.
         tokio::time::timeout(Duration::from_secs(3), exit_rx.wait_for(|&exited| exited))
             .await
             .expect("supervised child must exit promptly via start_kill")

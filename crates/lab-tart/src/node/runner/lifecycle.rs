@@ -6,32 +6,23 @@ use std::time::Duration;
 use lab_core::{CloneSpec, CreateSpec, MachineState};
 use time::OffsetDateTime;
 
-use super::parse::{
-    is_snapshot_clone, map_tart_state, snap_vm_name, validate_safe_ident, validate_vm_ident,
-};
+use super::parse::{map_tart_state, snap_vm_name, validate_vm_ident};
 use super::process::VmMetadata;
-use super::{RealTartRunner, TartRunner as _};
+use super::{Access, RealTartRunner};
 use crate::{RpcError, RpcErrorCode, lock_unpoison};
 
 /// How long `hibernate` waits for a supervised `tart run` child to exit after `tart suspend` succeeds.
 const SUSPEND_CHILD_EXIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl RealTartRunner {
-    pub(super) async fn create_impl(
+    /// Create a new Tart VM from an OCI base image, configure CPU/RAM/disk/display, and write its
+    /// ADR-0003 ownership sidecar (rolling back the cloned VM on any post-clone error).
+    pub async fn create(
         &self,
         spec: &CreateSpec,
         labd_instance_id: &str,
     ) -> Result<String, RpcError> {
-        validate_safe_ident(&spec.backend_name, "backend_name")?;
-        if is_snapshot_clone(&spec.backend_name) {
-            return Err(RpcError::invalid(
-                format!(
-                    "VM name '{}' must not contain reserved snapshot separator",
-                    spec.backend_name
-                ),
-                None,
-            ));
-        }
+        validate_vm_ident(&spec.backend_name, "backend_name")?;
         let base_image = spec.base_image.as_deref().ok_or_else(|| {
             RpcError::invalid(
                 "Tart machine creation requires a base OCI image reference",
@@ -64,53 +55,55 @@ impl RealTartRunner {
             ));
         }
 
-        let current_disk_gb = self
-            .tart_get(&spec.backend_name)
+        let configure_res: Result<(), RpcError> = async {
+            let current_disk_gb = self
+                .tart_get(&spec.backend_name)
+                .await
+                .map_or(0, |info| info.disk_gb);
+
+            let mut set_args = vec![
+                "set".to_owned(),
+                spec.backend_name.clone(),
+                "--cpu".to_owned(),
+                spec.resources.vcpus.to_string(),
+                "--memory".to_owned(),
+                spec.resources.memory_mib.to_string(),
+                "--display".to_owned(),
+                self.display.clone(),
+            ];
+            if spec.resources.disk_gib > current_disk_gb {
+                set_args.push("--disk-size".to_owned());
+                set_args.push(spec.resources.disk_gib.to_string());
+            }
+            let set_out = self.run_tart(&set_args, Duration::from_secs(60)).await?;
+            if set_out.exit_code != 0 {
+                return Err(RpcError::backend(
+                    format!(
+                        "`tart set {}` failed: {}",
+                        spec.backend_name,
+                        set_out.stderr.trim()
+                    ),
+                    None,
+                ));
+            }
+            self.write_meta(
+                &spec.backend_name,
+                &VmMetadata {
+                    instance_id: labd_instance_id.to_owned(),
+                    oci_image: Some(base_image.to_owned()),
+                    cloned_from: None,
+                    cloned_from_snapshot: None,
+                    created_at: OffsetDateTime::now_utc(),
+                },
+            )
             .await
-            .map_or(0, |info| info.disk_gb);
-
-        let mut set_args = vec![
-            "set".to_owned(),
-            spec.backend_name.clone(),
-            "--cpu".to_owned(),
-            spec.resources.vcpus.to_string(),
-            "--memory".to_owned(),
-            spec.resources.memory_mib.to_string(),
-            "--display".to_owned(),
-            self.display.clone(),
-        ];
-        if spec.resources.disk_gib > current_disk_gb {
-            set_args.push("--disk-size".to_owned());
-            set_args.push(spec.resources.disk_gib.to_string());
         }
-        let set_out = self.run_tart(&set_args, Duration::from_secs(60)).await?;
-        if set_out.exit_code != 0 {
-            let _ = self
-                .run_tart(
-                    &["delete".into(), spec.backend_name.clone()],
-                    Duration::from_secs(30),
-                )
-                .await;
-            return Err(RpcError::backend(
-                format!(
-                    "`tart set {}` failed: {}",
-                    spec.backend_name,
-                    set_out.stderr.trim()
-                ),
-                None,
-            ));
-        }
+        .await;
 
-        self.write_meta(
-            &spec.backend_name,
-            &VmMetadata {
-                instance_id: labd_instance_id.to_owned(),
-                oci_image: Some(base_image.to_owned()),
-                cloned_from: None,
-                cloned_from_snapshot: None,
-                created_at: OffsetDateTime::now_utc(),
-            },
-        )?;
+        if let Err(err) = configure_res {
+            self.delete_best_effort(&spec.backend_name).await;
+            return Err(err);
+        }
         Ok(spec.backend_name.clone())
     }
 
@@ -118,62 +111,28 @@ impl RealTartRunner {
     /// offline snapshot (`<source>--snap--<name>`).
     ///
     /// Hygiene & invariants:
-    /// - Enforces ADR-0003 instance isolation: refuses cloning a source VM owned by a different
-    ///   `labd_instance_id` and rejects reserved `--snap--` identifiers.
-    /// - Creates a **stopped** APFS copy-on-write clone (does not consume an Apple `Virtualization.framework`
-    ///   running-VM slot; the host-wide cap of `MAX_MACOS_CONCURRENT_VMS = 2` concurrent running
-    ///   macOS guests is enforced on `start()`).
+    /// - Enforces ADR-0003 instance isolation via [`Self::ensure_access`], rejecting foreign or
+    ///   unmanaged sources and reserved `--snap--` identifiers.
+    /// - Creates a **stopped** APFS copy-on-write clone (does not consume an Apple
+    ///   `Virtualization.framework` running-VM slot).
     /// - Strips any stale `state.vzvmsave` file and randomizes the clone's MAC address via
     ///   `tart set <target> --random-mac` so parallel clones never collide on DHCP/ARP.
-    /// - Writes an isolated atomic ownership sidecar at `<data_dir>/meta/<target>.json` without
-    ///   sharing snapshot metadata (`snapshots/<ref>/`) or VirtioFS staging (`xfer/<ref>/`).
-    pub(super) async fn clone_machine_impl(
+    /// - Writes an isolated atomic ownership sidecar at `<data_dir>/meta/<target>.json`.
+    pub async fn clone_machine(
         &self,
         spec: &CloneSpec,
         labd_instance_id: &str,
     ) -> Result<String, RpcError> {
-        validate_safe_ident(&spec.source_backend_ref, "source VM name")?;
-        validate_safe_ident(&spec.target_backend_name, "target VM name")?;
-        if is_snapshot_clone(&spec.source_backend_ref)
-            || is_snapshot_clone(&spec.target_backend_name)
-        {
-            return Err(RpcError::invalid(
-                "Clone source and target VM names must not contain reserved snapshot separator",
-                None,
-            ));
-        }
+        validate_vm_ident(&spec.source_backend_ref, "source VM name")?;
+        validate_vm_ident(&spec.target_backend_name, "target VM name")?;
         if let Some(snap) = spec.snapshot.as_deref() {
-            validate_safe_ident(snap, "snapshot name")?;
-            if is_snapshot_clone(snap) {
-                return Err(RpcError::invalid(
-                    "Snapshot name must not contain reserved snapshot separator",
-                    None,
-                ));
-            }
+            validate_vm_ident(snap, "snapshot name")?;
         }
 
-        // ADR-0003 isolation: only clone VMs owned by this labd instance (fail-closed on corrupt meta).
-        let src_meta = match self.read_meta(&spec.source_backend_ref).await? {
-            Some(src_meta) if src_meta.instance_id == labd_instance_id => src_meta,
-            Some(src_meta) => {
-                return Err(RpcError::forbidden(
-                    format!(
-                        "'{}' is owned by another Testlab instance ({}) and cannot be cloned",
-                        spec.source_backend_ref, src_meta.instance_id
-                    ),
-                    Some("Only VMs owned by this controller instance may be cloned."),
-                ));
-            }
-            None => {
-                return Err(RpcError::forbidden(
-                    format!(
-                        "'{}' is an unmanaged local Tart VM and cannot be cloned",
-                        spec.source_backend_ref
-                    ),
-                    Some("Only VMs owned by this controller instance may be cloned."),
-                ));
-            }
-        };
+        // ADR-0003 isolation via single canonical ownership check (fail-closed on corrupt meta).
+        let src_meta = self
+            .ensure_access_meta(&spec.source_backend_ref, labd_instance_id, Access::Use)
+            .await?;
 
         let clone_source = if let Some(snap) = spec.snapshot.as_deref() {
             let snap_ref = snap_vm_name(&spec.source_backend_ref, snap);
@@ -238,86 +197,79 @@ impl RealTartRunner {
             ));
         }
 
-        // Ensure the cloned target starts cleanly as Stopped with no inherited saved memory state.
-        let _ = self
-            .discard_saved_state_impl(&spec.target_backend_name)
-            .await;
+        let finalize_res: Result<(), RpcError> = async {
+            // Ensure the cloned target starts cleanly as Stopped with no inherited saved memory state.
+            let _ = self.discard_saved_state(&spec.target_backend_name).await;
 
-        // Always randomize the clone's MAC address (preventing DHCP/ARP collisions across
-        // concurrent checkpoint clones) and apply any requested resource overrides.
-        let mut set_args = vec![
-            "set".to_owned(),
-            spec.target_backend_name.clone(),
-            "--random-mac".to_owned(),
-        ];
-        if let Some(res) = &spec.resources {
-            let current_disk_gb = self
-                .tart_get(&spec.target_backend_name)
-                .await
-                .map_or(0, |info| info.disk_gb);
-            set_args.push("--cpu".to_owned());
-            set_args.push(res.vcpus.to_string());
-            set_args.push("--memory".to_owned());
-            set_args.push(res.memory_mib.to_string());
-            if res.disk_gib > current_disk_gb {
-                set_args.push("--disk-size".to_owned());
-                set_args.push(res.disk_gib.to_string());
+            // Always randomize the clone's MAC address and apply any requested resource overrides.
+            let mut set_args = vec![
+                "set".to_owned(),
+                spec.target_backend_name.clone(),
+                "--random-mac".to_owned(),
+            ];
+            if let Some(res) = &spec.resources {
+                let current_disk_gb = self
+                    .tart_get(&spec.target_backend_name)
+                    .await
+                    .map_or(0, |info| info.disk_gb);
+                set_args.push("--cpu".to_owned());
+                set_args.push(res.vcpus.to_string());
+                set_args.push("--memory".to_owned());
+                set_args.push(res.memory_mib.to_string());
+                if res.disk_gib > current_disk_gb {
+                    set_args.push("--disk-size".to_owned());
+                    set_args.push(res.disk_gib.to_string());
+                }
             }
-        }
-        let mut set_out = self.run_tart(&set_args, Duration::from_secs(60)).await?;
-        if set_out.exit_code != 0 && is_unknown_random_mac_flag(&set_out.stderr) {
-            tracing::warn!(
-                vm = %spec.target_backend_name,
-                "installed tart CLI does not support `--random-mac`; continuing without explicit MAC randomization"
-            );
-            set_args.retain(|arg| arg != "--random-mac");
-            if set_args.len() > 2 {
-                set_out = self.run_tart(&set_args, Duration::from_secs(60)).await?;
-            } else {
-                set_out.exit_code = 0;
+            let mut set_out = self.run_tart(&set_args, Duration::from_secs(60)).await?;
+            if set_out.exit_code != 0 && is_unknown_random_mac_flag(&set_out.stderr) {
+                tracing::warn!(
+                    vm = %spec.target_backend_name,
+                    "installed tart CLI does not support `--random-mac`; continuing without explicit MAC randomization"
+                );
+                set_args.retain(|arg| arg != "--random-mac");
+                if set_args.len() > 2 {
+                    set_out = self.run_tart(&set_args, Duration::from_secs(60)).await?;
+                } else {
+                    set_out.exit_code = 0;
+                }
             }
-        }
-        if set_out.exit_code != 0 {
-            let _ = self
-                .run_tart(
-                    &["delete".into(), spec.target_backend_name.clone()],
-                    Duration::from_secs(30),
-                )
-                .await;
-            return Err(RpcError::backend(
-                format!(
-                    "`tart set {}` failed: {}",
-                    spec.target_backend_name,
-                    set_out.stderr.trim()
-                ),
-                None,
-            ));
-        }
+            if set_out.exit_code != 0 {
+                return Err(RpcError::backend(
+                    format!(
+                        "`tart set {}` failed: {}",
+                        spec.target_backend_name,
+                        set_out.stderr.trim()
+                    ),
+                    None,
+                ));
+            }
 
-        let inherited_oci = src_meta.oci_image;
-        if let Err(err) = self.write_meta(
-            &spec.target_backend_name,
-            &VmMetadata {
-                instance_id: labd_instance_id.to_owned(),
-                oci_image: inherited_oci,
-                cloned_from: Some(spec.source_backend_ref.clone()),
-                cloned_from_snapshot: spec.snapshot.clone(),
-                created_at: OffsetDateTime::now_utc(),
-            },
-        ) {
-            let _ = self
-                .run_tart(
-                    &["delete".into(), spec.target_backend_name.clone()],
-                    Duration::from_secs(30),
-                )
-                .await;
+            let inherited_oci = src_meta.and_then(|m| m.oci_image);
+            self.write_meta(
+                &spec.target_backend_name,
+                &VmMetadata {
+                    instance_id: labd_instance_id.to_owned(),
+                    oci_image: inherited_oci,
+                    cloned_from: Some(spec.source_backend_ref.clone()),
+                    cloned_from_snapshot: spec.snapshot.clone(),
+                    created_at: OffsetDateTime::now_utc(),
+                },
+            )
+            .await
+        }
+        .await;
+
+        if let Err(err) = finalize_res {
+            self.delete_best_effort(&spec.target_backend_name).await;
             return Err(err);
         }
-
         Ok(spec.target_backend_name.clone())
     }
 
-    pub(super) async fn stop_impl(
+    /// Stop a running or hibernated Tart VM, terminating the supervised `tart run` child via
+    /// oneshot kill signal on `force = true` (zero PID-reuse race).
+    pub async fn stop(
         &self,
         backend_ref: &str,
         force: bool,
@@ -334,16 +286,12 @@ impl RealTartRunner {
                     ));
                 }
                 lock_unpoison(&self.running).remove(backend_ref);
-                if let Ok(dir) = self.checked_staging_dir(backend_ref) {
-                    let _ = tokio::fs::remove_dir_all(dir).await;
-                }
-                return self.discard_saved_state_impl(backend_ref).await;
+                self.cleanup_staging(backend_ref).await;
+                return self.discard_saved_state(backend_ref).await;
             }
             if st == MachineState::Stopped {
                 lock_unpoison(&self.running).remove(backend_ref);
-                if let Ok(dir) = self.checked_staging_dir(backend_ref) {
-                    let _ = tokio::fs::remove_dir_all(dir).await;
-                }
+                self.cleanup_staging(backend_ref).await;
                 return Ok(());
             }
         }
@@ -366,8 +314,8 @@ impl RealTartRunner {
             && let Some(mut rt) = removed
             && let Some(kill_tx) = rt.kill_tx.take()
         {
-            // Signal `watch_child` to call `child.start_kill()` on its owned unreaped Child handle
-            // instead of spawning `/bin/kill -9 <pid>` (eliminates PID-reuse race).
+            // Signal child supervisor to call `child.start_kill()` on its owned unreaped Child
+            // handle instead of spawning `/bin/kill -9 <pid>` (eliminates PID-reuse race).
             let _ = kill_tx.send(());
             let _ = tokio::time::timeout(
                 Duration::from_secs(5),
@@ -375,9 +323,7 @@ impl RealTartRunner {
             )
             .await;
         }
-        if let Ok(dir) = self.checked_staging_dir(backend_ref) {
-            let _ = tokio::fs::remove_dir_all(dir).await;
-        }
+        self.cleanup_staging(backend_ref).await;
 
         if out.exit_code != 0 {
             if let Ok(st) = self.state(backend_ref).await
@@ -393,7 +339,9 @@ impl RealTartRunner {
         Ok(())
     }
 
-    pub(super) async fn hibernate_impl(&self, backend_ref: &str) -> Result<(), RpcError> {
+    /// Hibernate a running Tart VM via `tart suspend` and wait for its supervised `tart run`
+    /// process to exit cleanly.
+    pub async fn hibernate(&self, backend_ref: &str) -> Result<(), RpcError> {
         validate_vm_ident(backend_ref, "VM name")?;
         if !self.suspendable {
             return Err(RpcError::unsupported(
@@ -451,7 +399,8 @@ impl RealTartRunner {
         Ok(())
     }
 
-    pub(super) async fn discard_saved_state_impl(&self, backend_ref: &str) -> Result<(), RpcError> {
+    /// Discard any saved hibernation memory image (`state.vzvmsave`) for a Tart VM.
+    pub async fn discard_saved_state(&self, backend_ref: &str) -> Result<(), RpcError> {
         validate_vm_ident(backend_ref, "VM name")?;
         let state_file = self.saved_state_path(backend_ref)?;
         match tokio::fs::remove_file(&state_file).await {

@@ -25,10 +25,13 @@ fn make_spec(name: &str) -> CreateSpec {
 #[tokio::test]
 async fn clone_from_stopped_vm_and_offline_snapshot_over_ws_tunnel() {
     let harness = spawn_connected_pair(1).await;
+    assert!(harness.hub.is_online());
     let p = &harness.provider;
     let noop = |_: f32| {};
 
     let src = p.create(&make_spec("tl-alice-src")).await.unwrap();
+    assert!(harness.runner.checked_staging_dir(&src).is_ok());
+    assert!(harness.cli.guest_file_bytes(&src, "/tmp/none").is_none());
     p.snapshot(&src, "clean", "golden state").await.unwrap();
 
     // Clone from stopped VM with custom resource overrides succeeds.
@@ -217,7 +220,7 @@ mod real_runner {
 
     use lab_core::{CloneSpec, MachineState, Resources};
     use lab_tart::RpcErrorCode;
-    use lab_tart::node::{RealTartRunner, TartRunner as _};
+    use lab_tart::node::RealTartRunner;
     use tempfile::TempDir;
 
     use crate::common;
@@ -568,7 +571,7 @@ esac
             runner.state("tl-alice-hib").await.unwrap(),
             MachineState::Running
         );
-        assert!(runner.console_info("tl-alice-hib").await.unwrap().available);
+        assert!(runner.console_info("tl-alice-hib").unwrap().available);
         let log = tokio::fs::read_to_string(&log_path).await.unwrap();
         assert!(
             log.lines()
@@ -582,7 +585,7 @@ esac
             runner.state("tl-alice-hib").await.unwrap(),
             MachineState::Hibernated
         );
-        assert!(!runner.console_info("tl-alice-hib").await.unwrap().available);
+        assert!(!runner.console_info("tl-alice-hib").unwrap().available);
         let save_file = tart_home.join("vms/tl-alice-hib/state.vzvmsave");
         assert!(save_file.exists());
 

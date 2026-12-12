@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -10,25 +8,21 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures_util::{Sink, Stream};
-use lab_core::{
-    CloneSpec, CreateSpec, DiscoveredMachine, ExecOutput, MachineState, NodeCapacity, OsFamily,
-    Ownership, ProviderKind, Resources, Snapshot,
-};
+use lab_core::{ExecOutput, NodeCapacity, OsFamily, ProviderKind, Resources};
 use lab_node::{
     NodeClient, NodeClientConfig, NodeSession, NodeSessionConfig, RemoteProvider, WsFrame,
 };
 use lab_tart::node::{
-    HostMetrics, NetworkMode, NodeConfig, TartRunner, VncMode, validate_safe_ident,
+    HostMetrics, NetworkMode, NodeConfig, RealTartRunner, SupervisedRun, TartCli, VncMode,
 };
 use lab_tart::{
-    ConsoleInfo, LocalTartProvider, MacNodeMetricsProbe, RpcError, TartConsoleDialer,
-    TartWelcomeHooks,
+    LocalTartProvider, MacNodeMetricsProbe, RpcError, TartConsoleDialer, TartWelcomeHooks,
 };
 use tempfile::TempDir;
-use time::OffsetDateTime;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::AbortHandle;
 use tokio_util::sync::CancellationToken;
 
 /// In-memory duplex [`WsFrame`] transport implementing `Stream + Sink` for tests.
@@ -99,77 +93,83 @@ impl HostMetrics for MockMetrics {
     }
 }
 
-#[derive(Clone)]
 struct MockVm {
-    owner_instance: Option<String>,
-    state: MachineState,
+    running: bool,
     resources: Resources,
-    vnc_addr: Option<SocketAddr>,
-    vnc_password: Option<String>,
-    snapshots: HashMap<String, Snapshot>,
     guest_files: HashMap<String, Vec<u8>>,
+    exit_tx: Option<watch::Sender<bool>>,
+    vnc_abort: Option<AbortHandle>,
 }
 
-/// Stateful in-memory [`TartRunner`] for integration testing on Linux CI.
-pub(crate) struct MockTartRunner {
-    staging_root: TempDir,
-    vms: Mutex<HashMap<String, MockVm>>,
-    cached_images: Vec<String>,
-    suspendable: bool,
-    /// Optional barrier to pause `exec` calls so tests can observe in-flight RPCs during reconnect.
-    pub block_exec: Arc<Notify>,
-    pub pause_exec: std::sync::atomic::AtomicBool,
-}
-
-impl MockTartRunner {
-    pub(crate) fn new() -> Self {
-        Self::with_suspendable(true)
+impl MockVm {
+    fn stopped(resources: Resources) -> Self {
+        Self {
+            running: false,
+            resources,
+            guest_files: HashMap::new(),
+            exit_tx: None,
+            vnc_abort: None,
+        }
     }
 
-    pub(crate) fn with_suspendable(suspendable: bool) -> Self {
+    fn stop_runtime(&mut self) {
+        self.running = false;
+        if let Some(abort) = self.vnc_abort.take() {
+            abort.abort();
+        }
+        if let Some(tx) = self.exit_tx.take() {
+            let _ = tx.send(true);
+        }
+    }
+}
+
+/// Stateful in-memory 2-method [`TartCli`] backing a real [`RealTartRunner`] so WS integration
+/// tests exercise real ADR-0003 sidecars, JSON parsing, APFS snapshot/revert, staging, and RFB.
+pub(crate) struct InMemoryTartCli {
+    data_dir: PathBuf,
+    tart_home: PathBuf,
+    vms: Mutex<HashMap<String, MockVm>>,
+    cached_images: Vec<String>,
+}
+
+impl Drop for InMemoryTartCli {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.vms.lock() {
+            for vm in map.values_mut() {
+                vm.stop_runtime();
+            }
+        }
+    }
+}
+
+impl InMemoryTartCli {
+    fn new(data_dir: PathBuf, tart_home: PathBuf) -> Self {
         let mut vms = HashMap::new();
-        // Pre-populate a VM belonging to a DIFFERENT labd instance to verify ADR-0003 isolation.
+        let default_res = Resources {
+            vcpus: 4,
+            memory_mib: 8192,
+            disk_gib: 50,
+        };
         vms.insert(
             "tl-other-mac-9999".into(),
-            MockVm {
-                owner_instance: Some("other-labd-instance".into()),
-                state: MachineState::Stopped,
-                resources: Resources {
-                    vcpus: 4,
-                    memory_mib: 8192,
-                    disk_gib: 50,
-                },
-                vnc_addr: None,
-                vnc_password: None,
-                snapshots: HashMap::new(),
-                guest_files: HashMap::new(),
-            },
+            MockVm::stopped(default_res.clone()),
         );
-        // Pre-populate an unmanaged Tart VM.
-        vms.insert(
-            "personal-dev-vm".into(),
-            MockVm {
-                owner_instance: None,
-                state: MachineState::Stopped,
-                resources: Resources {
-                    vcpus: 4,
-                    memory_mib: 8192,
-                    disk_gib: 50,
-                },
-                vnc_addr: None,
-                vnc_password: None,
-                snapshots: HashMap::new(),
-                guest_files: HashMap::new(),
-            },
-        );
+        vms.insert("personal-dev-vm".into(), MockVm::stopped(default_res));
+
+        // Seed ADR-0003 ownership sidecar for the foreign VM; leave personal-dev-vm unmanaged.
+        let meta_dir = data_dir.join("meta");
+        std::fs::create_dir_all(&meta_dir).unwrap();
+        std::fs::write(
+            meta_dir.join("tl-other-mac-9999.json"),
+            r#"{"instance_id":"other-labd-instance","oci_image":null,"created_at":"2026-01-01T00:00:00Z"}"#,
+        )
+        .unwrap();
 
         Self {
-            staging_root: TempDir::new().unwrap(),
+            data_dir,
+            tart_home,
             vms: Mutex::new(vms),
             cached_images: vec!["ghcr.io/cirruslabs/macos-tahoe-base:latest".into()],
-            suspendable,
-            block_exec: Arc::new(Notify::new()),
-            pause_exec: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -180,18 +180,38 @@ impl MockTartRunner {
             .get(vm)
             .and_then(|v| v.guest_files.get(path).cloned())
     }
+
+    fn save_file(&self, vm: &str) -> PathBuf {
+        self.tart_home.join("vms").join(vm).join("state.vzvmsave")
+    }
+
+    fn state_str(&self, name: &str, vm: &MockVm) -> (&'static str, bool) {
+        if vm.running {
+            ("running", true)
+        } else if self.save_file(name).exists() {
+            ("suspended", false)
+        } else {
+            ("stopped", false)
+        }
+    }
+
+    fn host_staging_path(&self, vm: &str, guest_share_path: &str) -> PathBuf {
+        let fname = Path::new(guest_share_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap();
+        self.data_dir.join("xfer").join(vm).join(fname)
+    }
 }
 
-async fn spawn_mock_vnc_server() -> SocketAddr {
+/// Loopback RFB 3.8 server (VNC DES auth + 4x2 BGRA framebuffer) with raw echo fallback for
+/// `TcpBridge` relay tests. Returns `(addr, AbortHandle)` so callers never leak background tasks.
+async fn spawn_mock_vnc_server() -> (SocketAddr, AbortHandle) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
+    let abort = tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
             tokio::spawn(async move {
-                // Send an RFB 3.8 banner. If the peer replies with an RFB client banner
-                // ("RFB 003."), run a real loopback RFB 3.8 server (VNC DES auth, 4x2 BGRA
-                // framebuffer, KeyEvent & PointerEvent sink); otherwise fall back to raw echo
-                // mode for the TcpBridge relay test.
                 if stream.write_all(lab_rfb::RFB_VERSION_3_8).await.is_err() {
                     return;
                 }
@@ -203,572 +223,356 @@ async fn spawn_mock_vnc_server() -> SocketAddr {
                     return;
                 }
                 if n >= 12 && first.starts_with(b"RFB 003.") {
-                    // Security Type 2 (VNC DES auth with "mock-vnc-passphrase").
-                    if stream.write_all(&[1, 2]).await.is_err() {
-                        return;
-                    }
-                    let Ok(chosen) = stream.read_u8().await else {
-                        return;
-                    };
-                    if chosen != 2 {
-                        return;
-                    }
-                    let challenge = [0x5au8; 16];
-                    if stream.write_all(&challenge).await.is_err() {
-                        return;
-                    }
-                    let mut resp = [0u8; 16];
-                    if stream.read_exact(&mut resp).await.is_err() {
-                        return;
-                    }
-                    let expected =
-                        lab_rfb::vnc_des_encrypt_challenge(b"mock-vnc-passphrase", &challenge);
-                    if resp != expected {
-                        let _ = stream.write_all(&1u32.to_be_bytes()).await;
-                        return;
-                    }
-                    if stream.write_all(&0u32.to_be_bytes()).await.is_err() {
-                        return;
-                    }
-                    // ClientInit
-                    if stream.read_u8().await.is_err() {
-                        return;
-                    }
-                    // ServerInit (4x2 framebuffer)
-                    let mut init = Vec::new();
-                    init.extend_from_slice(&4u16.to_be_bytes());
-                    init.extend_from_slice(&2u16.to_be_bytes());
-                    init.extend_from_slice(&lab_rfb::PixelFormat::bgra32_le().to_wire());
-                    init.extend_from_slice(&9u32.to_be_bytes());
-                    init.extend_from_slice(b"mock-tart");
-                    if stream.write_all(&init).await.is_err() {
-                        return;
-                    }
-                    // Handle RFB client messages
-                    while let Ok(msg) = stream.read_u8().await {
-                        match msg {
-                            0 => {
-                                let mut b = [0u8; 19];
-                                if stream.read_exact(&mut b).await.is_err() {
-                                    break;
-                                }
-                            }
-                            2 => {
-                                let _ = stream.read_u8().await;
-                                let Ok(cnt) = stream.read_u16().await else {
-                                    break;
-                                };
-                                let mut b = vec![0u8; usize::from(cnt) * 4];
-                                if stream.read_exact(&mut b).await.is_err() {
-                                    break;
-                                }
-                            }
-                            3 => {
-                                let mut req = [0u8; 9];
-                                if stream.read_exact(&mut req).await.is_err() {
-                                    break;
-                                }
-                                let mut out = Vec::new();
-                                out.push(0);
-                                out.push(0);
-                                out.extend_from_slice(&1u16.to_be_bytes());
-                                out.extend_from_slice(&0u16.to_be_bytes());
-                                out.extend_from_slice(&0u16.to_be_bytes());
-                                out.extend_from_slice(&4u16.to_be_bytes());
-                                out.extend_from_slice(&2u16.to_be_bytes());
-                                out.extend_from_slice(&0i32.to_be_bytes());
-                                // 8 BGRA pixels (B=0x10, G=0x20, R=0x30, X=0xff)
-                                for _ in 0..8 {
-                                    out.extend_from_slice(&[0x10, 0x20, 0x30, 0xff]);
-                                }
-                                if stream.write_all(&out).await.is_err() {
-                                    break;
-                                }
-                            }
-                            4 => {
-                                let mut b = [0u8; 7];
-                                if stream.read_exact(&mut b).await.is_err() {
-                                    break;
-                                }
-                            }
-                            5 => {
-                                let mut b = [0u8; 5];
-                                if stream.read_exact(&mut b).await.is_err() {
-                                    break;
-                                }
-                            }
-                            _ => break,
-                        }
-                    }
+                    let _ = handle_rfb_session(&mut stream).await;
                     return;
                 }
-
-                // Echo mode for raw TcpBridge relay tests.
                 if stream.write_all(&first[..n]).await.is_err() {
                     return;
                 }
                 let mut buf = [0u8; 4096];
                 while let Ok(m) = stream.read(&mut buf).await {
-                    if m == 0 {
-                        break;
-                    }
-                    if stream.write_all(&buf[..m]).await.is_err() {
+                    if m == 0 || stream.write_all(&buf[..m]).await.is_err() {
                         break;
                     }
                 }
             });
         }
-    });
-    addr
+    })
+    .abort_handle();
+    (addr, abort)
+}
+
+async fn handle_rfb_session(stream: &mut tokio::net::TcpStream) -> Option<()> {
+    stream.write_all(&[1, 2]).await.ok()?;
+    if stream.read_u8().await.ok()? != 2 {
+        return None;
+    }
+    let challenge = [0x5au8; 16];
+    stream.write_all(&challenge).await.ok()?;
+    let mut resp = [0u8; 16];
+    stream.read_exact(&mut resp).await.ok()?;
+    if resp != lab_rfb::vnc_des_encrypt_challenge(b"mock-vnc-passphrase", &challenge) {
+        let _ = stream.write_all(&1u32.to_be_bytes()).await;
+        return None;
+    }
+    stream.write_all(&0u32.to_be_bytes()).await.ok()?;
+    stream.read_u8().await.ok()?;
+
+    let mut init = Vec::new();
+    init.extend_from_slice(&4u16.to_be_bytes());
+    init.extend_from_slice(&2u16.to_be_bytes());
+    init.extend_from_slice(&lab_rfb::PixelFormat::bgra32_le().to_wire());
+    init.extend_from_slice(&9u32.to_be_bytes());
+    init.extend_from_slice(b"mock-tart");
+    stream.write_all(&init).await.ok()?;
+
+    while let Ok(msg) = stream.read_u8().await {
+        match msg {
+            0 => {
+                let mut b = [0u8; 19];
+                stream.read_exact(&mut b).await.ok()?;
+            }
+            2 => {
+                let _ = stream.read_u8().await.ok()?;
+                let cnt = stream.read_u16().await.ok()?;
+                let mut b = vec![0u8; usize::from(cnt) * 4];
+                stream.read_exact(&mut b).await.ok()?;
+            }
+            3 => {
+                let mut req = [0u8; 9];
+                stream.read_exact(&mut req).await.ok()?;
+                let mut out = vec![0u8, 0u8];
+                out.extend_from_slice(&1u16.to_be_bytes());
+                out.extend_from_slice(&0u16.to_be_bytes());
+                out.extend_from_slice(&0u16.to_be_bytes());
+                out.extend_from_slice(&4u16.to_be_bytes());
+                out.extend_from_slice(&2u16.to_be_bytes());
+                out.extend_from_slice(&0i32.to_be_bytes());
+                for _ in 0..8 {
+                    out.extend_from_slice(&[0x10, 0x20, 0x30, 0xff]);
+                }
+                stream.write_all(&out).await.ok()?;
+            }
+            4 => {
+                let mut b = [0u8; 7];
+                stream.read_exact(&mut b).await.ok()?;
+            }
+            5 => {
+                let mut b = [0u8; 5];
+                stream.read_exact(&mut b).await.ok()?;
+            }
+            _ => break,
+        }
+    }
+    Some(())
+}
+
+fn ok_out(stdout: String) -> (ExecOutput, bool) {
+    (
+        ExecOutput {
+            exit_code: 0,
+            stdout,
+            stderr: String::new(),
+        },
+        false,
+    )
+}
+
+fn err_out(stderr: impl Into<String>) -> (ExecOutput, bool) {
+    (
+        ExecOutput {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: stderr.into(),
+        },
+        false,
+    )
 }
 
 #[async_trait]
-impl TartRunner for MockTartRunner {
-    async fn list(&self, labd_instance_id: &str) -> Result<Vec<DiscoveredMachine>, RpcError> {
-        let map = self.vms.lock().unwrap();
-        let mut out = Vec::new();
-        for (name, vm) in map.iter() {
-            if lab_tart::node::is_snapshot_clone(name) {
-                continue;
-            }
-            let ownership = match vm.owner_instance.as_deref() {
-                Some(id) if id == labd_instance_id => Ownership::Ours,
-                Some(_) => continue,
-                None => Ownership::Unmanaged,
-            };
-            out.push(DiscoveredMachine {
-                backend_ref: name.clone(),
-                state: vm.state,
-                resources: vm.resources.clone(),
-                os_hint: Some(OsFamily::MacOs),
-                managed: ownership == Ownership::Ours,
-                ownership,
-                disk_used_bytes: Some(20 * (1 << 30)),
-            });
-        }
-        Ok(out)
-    }
-
-    async fn vm_ownership(
+impl TartCli for InMemoryTartCli {
+    async fn run(
         &self,
-        backend_ref: &str,
-        labd_instance_id: &str,
-    ) -> Result<lab_tart::node::VmOwnership, RpcError> {
-        let map = self.vms.lock().unwrap();
-        Ok(
-            match map
-                .get(backend_ref)
-                .and_then(|v| v.owner_instance.as_deref())
-            {
-                Some(id) if id == labd_instance_id => lab_tart::node::VmOwnership::Ours,
-                Some(id) => lab_tart::node::VmOwnership::Foreign {
-                    instance_id: id.to_owned(),
-                },
-                None => lab_tart::node::VmOwnership::Unmanaged,
-            },
-        )
-    }
-
-    async fn cached_oci_images(&self) -> Vec<String> {
-        self.cached_images.clone()
-    }
-
-    async fn running_vm_count(&self) -> u32 {
-        self.vms
-            .lock()
-            .unwrap()
-            .values()
-            .filter(|v| v.state == MachineState::Running)
-            .count() as u32
-    }
-
-    async fn state(&self, backend_ref: &str) -> Result<MachineState, RpcError> {
-        self.vms
-            .lock()
-            .unwrap()
-            .get(backend_ref)
-            .map(|v| v.state)
-            .ok_or_else(|| RpcError::not_found(backend_ref))
-    }
-
-    async fn create(&self, spec: &CreateSpec, labd_instance_id: &str) -> Result<String, RpcError> {
-        if spec.base_image.is_none() {
-            return Err(RpcError::invalid("missing base_image", None));
-        }
-        let mut map = self.vms.lock().unwrap();
-        map.insert(
-            spec.backend_name.clone(),
-            MockVm {
-                owner_instance: Some(labd_instance_id.to_owned()),
-                state: MachineState::Stopped,
-                resources: spec.resources.clone(),
-                vnc_addr: None,
-                vnc_password: None,
-                snapshots: HashMap::new(),
-                guest_files: HashMap::new(),
-            },
-        );
-        Ok(spec.backend_name.clone())
-    }
-
-    async fn clone_machine(
-        &self,
-        spec: &CloneSpec,
-        labd_instance_id: &str,
-    ) -> Result<String, RpcError> {
-        validate_safe_ident(&spec.source_backend_ref, "source VM name")?;
-        validate_safe_ident(&spec.target_backend_name, "target VM name")?;
-        if let Some(snap) = spec.snapshot.as_deref() {
-            validate_safe_ident(snap, "snapshot name")?;
-        }
-        let mut map = self.vms.lock().unwrap();
-        let src = map
-            .get(&spec.source_backend_ref)
-            .ok_or_else(|| RpcError::not_found(&spec.source_backend_ref))?;
-        if let Some(snap) = spec.snapshot.as_deref() {
-            if !src.snapshots.contains_key(snap) {
-                return Err(RpcError::not_found(format!(
-                    "Snapshot {snap:?} for {}",
-                    spec.source_backend_ref
-                )));
-            }
-        } else if src.state == MachineState::Hibernated {
-            return Err(RpcError::conflict(
-                format!(
-                    "{} is hibernated and can't be cloned right now",
-                    spec.source_backend_ref
-                ),
-                Some(
-                    "Resume and stop it, use Force stop to discard its saved state, or clone from an offline snapshot.",
-                ),
-            ));
-        } else if src.state != MachineState::Stopped {
-            return Err(RpcError::conflict(
-                format!("{} must be stopped before cloning", spec.source_backend_ref),
-                Some("Stop the macOS machine first, or clone from an offline snapshot."),
-            ));
-        }
-        let resources = spec
-            .resources
-            .clone()
-            .unwrap_or_else(|| src.resources.clone());
-        let guest_files = src.guest_files.clone();
-        map.insert(
-            spec.target_backend_name.clone(),
-            MockVm {
-                owner_instance: Some(labd_instance_id.to_owned()),
-                state: MachineState::Stopped,
-                resources,
-                vnc_addr: None,
-                vnc_password: None,
-                snapshots: HashMap::new(),
-                guest_files,
-            },
-        );
-        Ok(spec.target_backend_name.clone())
-    }
-
-    async fn start(&self, backend_ref: &str, max_vms: u32) -> Result<(), RpcError> {
-        {
-            let map = self.vms.lock().unwrap();
-            let vm = map
-                .get(backend_ref)
-                .ok_or_else(|| RpcError::not_found(backend_ref))?;
-            if vm.state == MachineState::Running {
-                return Ok(());
-            }
-            let active = map
-                .values()
-                .filter(|v| v.state == MachineState::Running)
-                .count() as u32;
-            if active >= max_vms {
-                return Err(RpcError::capacity(
-                    format!("Mac node at limit of {max_vms} VM(s)"),
-                    Some("Stop another macOS VM first."),
-                ));
-            }
-        }
-        let addr = spawn_mock_vnc_server().await;
-        let mut map = self.vms.lock().unwrap();
-        let vm = map
-            .get_mut(backend_ref)
-            .ok_or_else(|| RpcError::not_found(backend_ref))?;
-        vm.state = MachineState::Running;
-        vm.vnc_addr = Some(addr);
-        vm.vnc_password = Some("mock-vnc-passphrase".into());
-        Ok(())
-    }
-
-    async fn stop(
-        &self,
-        backend_ref: &str,
-        force: bool,
-        _timeout_secs: u64,
-    ) -> Result<(), RpcError> {
-        let mut map = self.vms.lock().unwrap();
-        let vm = map
-            .get_mut(backend_ref)
-            .ok_or_else(|| RpcError::not_found(backend_ref))?;
-        if vm.state == MachineState::Hibernated && !force {
-            return Err(RpcError::conflict(
-                format!("{backend_ref} is hibernated"),
-                Some("Start it to resume, or use Force stop to discard its saved state."),
-            ));
-        }
-        vm.state = MachineState::Stopped;
-        vm.vnc_addr = None;
-        vm.vnc_password = None;
-        Ok(())
-    }
-
-    async fn hibernate(&self, backend_ref: &str) -> Result<(), RpcError> {
-        validate_safe_ident(backend_ref, "VM name")?;
-        if !self.suspendable {
-            return Err(RpcError::unsupported(
-                "Hibernating macOS VMs",
-                Some("Enable suspendable = true in lab-tart-node.toml."),
-            ));
-        }
-        let mut map = self.vms.lock().unwrap();
-        let vm = map
-            .get_mut(backend_ref)
-            .ok_or_else(|| RpcError::not_found(backend_ref))?;
-        match vm.state {
-            MachineState::Hibernated => Ok(()),
-            MachineState::Running => {
-                vm.state = MachineState::Hibernated;
-                vm.vnc_addr = None;
-                vm.vnc_password = None;
-                Ok(())
-            }
-            _ => Err(RpcError::conflict(
-                format!("{backend_ref} is not running"),
-                Some("Only running macOS machines can be hibernated."),
-            )),
-        }
-    }
-
-    async fn discard_saved_state(&self, backend_ref: &str) -> Result<(), RpcError> {
-        validate_safe_ident(backend_ref, "VM name")?;
-        let mut map = self.vms.lock().unwrap();
-        if let Some(vm) = map.get_mut(backend_ref)
-            && vm.state == MachineState::Hibernated
-        {
-            vm.state = MachineState::Stopped;
-            vm.vnc_addr = None;
-            vm.vnc_password = None;
-        }
-        Ok(())
-    }
-
-    async fn reboot(&self, backend_ref: &str) -> Result<(), RpcError> {
-        let map = self.vms.lock().unwrap();
-        if !map.contains_key(backend_ref) {
-            return Err(RpcError::not_found(backend_ref));
-        }
-        Ok(())
-    }
-
-    async fn delete(&self, backend_ref: &str) -> Result<(), RpcError> {
-        let mut map = self.vms.lock().unwrap();
-        map.remove(backend_ref)
-            .ok_or_else(|| RpcError::not_found(backend_ref))?;
-        Ok(())
-    }
-
-    async fn snapshots(&self, backend_ref: &str) -> Result<Vec<Snapshot>, RpcError> {
-        let map = self.vms.lock().unwrap();
-        let vm = map
-            .get(backend_ref)
-            .ok_or_else(|| RpcError::not_found(backend_ref))?;
-        Ok(vm.snapshots.values().cloned().collect())
-    }
-
-    async fn snapshot(
-        &self,
-        backend_ref: &str,
-        name: &str,
-        description: &str,
-    ) -> Result<(), RpcError> {
-        let mut map = self.vms.lock().unwrap();
-        let vm = map
-            .get_mut(backend_ref)
-            .ok_or_else(|| RpcError::not_found(backend_ref))?;
-        if vm.state != MachineState::Stopped {
-            return Err(RpcError::unsupported(
-                "Live snapshots while macOS is running",
-                Some("Stop the VM first."),
-            ));
-        }
-        vm.snapshots.insert(
-            name.to_owned(),
-            Snapshot {
-                name: name.to_owned(),
-                description: description.to_owned(),
-                created_at: OffsetDateTime::now_utc(),
-                is_current: false,
-                created_by: None,
-                size_bytes: None,
-                packs_snapshot: Vec::new(),
-                clean_packs: Vec::new(),
-            },
-        );
-        Ok(())
-    }
-
-    async fn revert(&self, backend_ref: &str, name: &str) -> Result<(), RpcError> {
-        let map = self.vms.lock().unwrap();
-        let vm = map
-            .get(backend_ref)
-            .ok_or_else(|| RpcError::not_found(backend_ref))?;
-        if !vm.snapshots.contains_key(name) {
-            return Err(RpcError::not_found(name));
-        }
-        Ok(())
-    }
-
-    async fn delete_snapshot(&self, backend_ref: &str, name: &str) -> Result<(), RpcError> {
-        let mut map = self.vms.lock().unwrap();
-        let vm = map
-            .get_mut(backend_ref)
-            .ok_or_else(|| RpcError::not_found(backend_ref))?;
-        vm.snapshots.remove(name);
-        Ok(())
-    }
-
-    async fn console_info(&self, backend_ref: &str) -> Result<ConsoleInfo, RpcError> {
-        let map = self.vms.lock().unwrap();
-        let vm = map
-            .get(backend_ref)
-            .ok_or_else(|| RpcError::not_found(backend_ref))?;
-        Ok(ConsoleInfo {
-            available: vm.vnc_addr.is_some(),
-            password: vm.vnc_password.clone(),
-        })
-    }
-
-    async fn vnc_endpoint(&self, backend_ref: &str) -> Result<SocketAddr, RpcError> {
-        let map = self.vms.lock().unwrap();
-        let vm = map
-            .get(backend_ref)
-            .ok_or_else(|| RpcError::not_found(backend_ref))?;
-        vm.vnc_addr
-            .ok_or_else(|| RpcError::conflict("VM is not running with VNC", None))
-    }
-
-    async fn ip_address(&self, backend_ref: &str) -> Result<Option<String>, RpcError> {
-        let map = self.vms.lock().unwrap();
-        let vm = map
-            .get(backend_ref)
-            .ok_or_else(|| RpcError::not_found(backend_ref))?;
-        Ok((vm.state == MachineState::Running).then(|| "192.168.64.12".into()))
-    }
-
-    async fn guest_ping(&self, backend_ref: &str) -> Result<bool, RpcError> {
-        let map = self.vms.lock().unwrap();
-        let vm = map
-            .get(backend_ref)
-            .ok_or_else(|| RpcError::not_found(backend_ref))?;
-        Ok(vm.state == MachineState::Running)
-    }
-
-    async fn exec(
-        &self,
-        backend_ref: &str,
-        program: &str,
         args: &[String],
-        _timeout_secs: u64,
-    ) -> Result<ExecOutput, RpcError> {
-        if self.pause_exec.load(std::sync::atomic::Ordering::SeqCst) {
-            self.block_exec.notified().await;
-        }
-        let map = self.vms.lock().unwrap();
-        if !map.contains_key(backend_ref) {
-            return Err(RpcError::not_found(backend_ref));
-        }
-        Ok(ExecOutput {
-            exit_code: 0,
-            stdout: format!("{program} {}", args.join(" ")),
-            stderr: String::new(),
-        })
-    }
-
-    async fn push_staged_file(
-        &self,
-        backend_ref: &str,
-        staged_host_path: &Path,
-        guest_path: &str,
-    ) -> Result<u64, RpcError> {
-        if let Ok(meta) = tokio::fs::metadata(staged_host_path).await {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                let mode = meta.permissions().mode() & 0o777;
-                assert_eq!(mode, 0o600, "staged push file must be 0600, got {mode:o}");
+        _stdin_bytes: Option<&[u8]>,
+        _max_stdout_bytes: usize,
+        _timeout: Duration,
+    ) -> Result<(ExecOutput, bool), RpcError> {
+        match args.first().map(String::as_str) {
+            Some("list") => {
+                let map = self.vms.lock().unwrap();
+                let mut rows = Vec::new();
+                for img in &self.cached_images {
+                    rows.push(serde_json::json!({
+                        "Source": "oci", "Name": img, "Disk": 50, "Size": 18,
+                        "State": "stopped", "Running": false
+                    }));
+                }
+                for (name, vm) in map.iter() {
+                    let (state, running) = self.state_str(name, vm);
+                    rows.push(serde_json::json!({
+                        "Source": "local", "Name": name, "Disk": vm.resources.disk_gib,
+                        "Size": 20, "State": state, "Running": running
+                    }));
+                }
+                Ok(ok_out(serde_json::to_string(&rows).unwrap()))
             }
-            let _ = meta;
+            Some("get") => {
+                let name = args.get(1).map_or("", String::as_str);
+                let map = self.vms.lock().unwrap();
+                let Some(vm) = map.get(name) else {
+                    return Ok(err_out(format!("VM {name} does not exist")));
+                };
+                let (state, running) = self.state_str(name, vm);
+                Ok(ok_out(
+                    serde_json::json!({
+                        "CPU": vm.resources.vcpus, "Memory": vm.resources.memory_mib,
+                        "Disk": vm.resources.disk_gib, "Size": "20.0",
+                        "Display": "1440x900", "Running": running,
+                        "State": state, "OS": "macos"
+                    })
+                    .to_string(),
+                ))
+            }
+            Some("clone") => {
+                let src = args.get(1).map_or("", String::as_str);
+                let dst = args.get(2).map_or("", String::as_str);
+                let mut map = self.vms.lock().unwrap();
+                if map.contains_key(dst) {
+                    return Ok(err_out(format!("VM {dst} already exists")));
+                }
+                let cloned = if let Some(s) = map.get(src) {
+                    MockVm {
+                        running: false,
+                        resources: s.resources.clone(),
+                        guest_files: s.guest_files.clone(),
+                        exit_tx: None,
+                        vnc_abort: None,
+                    }
+                } else if src.contains('/') || self.cached_images.iter().any(|i| i == src) {
+                    MockVm::stopped(Resources {
+                        vcpus: 4,
+                        memory_mib: 8192,
+                        disk_gib: 50,
+                    })
+                } else {
+                    return Ok(err_out(format!("VM {src} does not exist")));
+                };
+                map.insert(dst.to_owned(), cloned);
+                Ok(ok_out(String::new()))
+            }
+            Some("set") => {
+                let name = args.get(1).map_or("", String::as_str);
+                let mut map = self.vms.lock().unwrap();
+                let Some(vm) = map.get_mut(name) else {
+                    return Ok(err_out(format!("VM {name} does not exist")));
+                };
+                let mut i = 2;
+                while i < args.len() {
+                    match args[i].as_str() {
+                        "--cpu" => {
+                            vm.resources.vcpus = args[i + 1].parse().unwrap();
+                            i += 2;
+                        }
+                        "--memory" => {
+                            vm.resources.memory_mib = args[i + 1].parse().unwrap();
+                            i += 2;
+                        }
+                        "--disk-size" => {
+                            vm.resources.disk_gib = args[i + 1].parse().unwrap();
+                            i += 2;
+                        }
+                        "--display" => i += 2,
+                        _ => i += 1,
+                    }
+                }
+                Ok(ok_out(String::new()))
+            }
+            Some("delete") => {
+                let name = args.get(1).map_or("", String::as_str);
+                let mut map = self.vms.lock().unwrap();
+                let Some(mut vm) = map.remove(name) else {
+                    return Ok(err_out(format!("VM {name} does not exist")));
+                };
+                vm.stop_runtime();
+                let _ = std::fs::remove_file(self.save_file(name));
+                Ok(ok_out(String::new()))
+            }
+            Some("rename") => {
+                let old = args.get(1).map_or("", String::as_str);
+                let new = args.get(2).map_or("", String::as_str);
+                let mut map = self.vms.lock().unwrap();
+                let Some(vm) = map.remove(old) else {
+                    return Ok(err_out(format!("VM {old} does not exist")));
+                };
+                map.insert(new.to_owned(), vm);
+                Ok(ok_out(String::new()))
+            }
+            Some("stop") => {
+                let name = args.last().map_or("", String::as_str);
+                let mut map = self.vms.lock().unwrap();
+                let Some(vm) = map.get_mut(name) else {
+                    return Ok(err_out(format!("VM {name} does not exist")));
+                };
+                vm.stop_runtime();
+                Ok(ok_out(String::new()))
+            }
+            Some("suspend") => {
+                let name = args.get(1).map_or("", String::as_str);
+                let save_path = self.save_file(name);
+                {
+                    let mut map = self.vms.lock().unwrap();
+                    let Some(vm) = map.get_mut(name) else {
+                        return Ok(err_out(format!("VM {name} does not exist")));
+                    };
+                    if let Some(parent) = save_path.parent() {
+                        std::fs::create_dir_all(parent).unwrap();
+                    }
+                    std::fs::write(&save_path, b"saved-ram").unwrap();
+                    vm.stop_runtime();
+                }
+                Ok(ok_out(String::new()))
+            }
+            Some("ip") => {
+                let name = args.last().map_or("", String::as_str);
+                let map = self.vms.lock().unwrap();
+                let running = map.get(name).is_some_and(|v| v.running);
+                Ok(if running {
+                    ok_out("192.168.64.12\n".into())
+                } else {
+                    err_out("not running")
+                })
+            }
+            Some("exec") => {
+                let name = args.get(1).map_or("", String::as_str);
+                let prog = args.get(2).map_or("", String::as_str);
+                if prog == "/usr/sbin/screencapture" {
+                    return Ok(err_out("TCC required"));
+                }
+                if prog == "/bin/sh" && args.get(3).map(String::as_str) == Some("-c") {
+                    let script = args.get(4).map_or("", String::as_str);
+                    if script.contains("if [ -f \"$1\" ]") {
+                        let staged = self.host_staging_path(name, &args[6]);
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt as _;
+                            let mode = tokio::fs::metadata(&staged)
+                                .await
+                                .unwrap()
+                                .permissions()
+                                .mode()
+                                & 0o777;
+                            assert_eq!(mode, 0o600, "staged push file must be 0600, got {mode:o}");
+                        }
+                        let bytes = tokio::fs::read(&staged).await.unwrap();
+                        let mut map = self.vms.lock().unwrap();
+                        let Some(vm) = map.get_mut(name) else {
+                            return Ok(err_out(format!("VM {name} does not exist")));
+                        };
+                        vm.guest_files.insert(args[7].clone(), bytes);
+                        return Ok(ok_out(String::new()));
+                    }
+                    if script.contains("if [ -d \"$2\" ]") {
+                        let bytes = {
+                            let map = self.vms.lock().unwrap();
+                            let Some(vm) = map.get(name) else {
+                                return Ok(err_out(format!("VM {name} does not exist")));
+                            };
+                            match vm.guest_files.get(&args[6]) {
+                                Some(b) => b.clone(),
+                                None => return Ok(err_out(format!("No such file: {}", args[6]))),
+                            }
+                        };
+                        let staged = self.host_staging_path(name, &args[8]);
+                        tokio::fs::write(&staged, &bytes).await.unwrap();
+                        return Ok(ok_out(String::new()));
+                    }
+                }
+                let running = self
+                    .vms
+                    .lock()
+                    .unwrap()
+                    .get(name)
+                    .is_some_and(|v| v.running);
+                if !running {
+                    return Ok(err_out(format!("VM {name} is not running")));
+                }
+                let rest = if args.len() > 3 {
+                    args[3..].join(" ")
+                } else {
+                    String::new()
+                };
+                Ok(ok_out(format!("{prog} {rest}")))
+            }
+            _ => Ok(ok_out(String::new())),
         }
-        let bytes = tokio::fs::read(staged_host_path)
-            .await
-            .map_err(|e| RpcError::backend(format!("read staged: {e}"), None))?;
-        let len = bytes.len() as u64;
-        let mut map = self.vms.lock().unwrap();
-        let vm = map
-            .get_mut(backend_ref)
-            .ok_or_else(|| RpcError::not_found(backend_ref))?;
-        vm.guest_files.insert(guest_path.to_owned(), bytes);
-        Ok(len)
     }
 
-    async fn pull_to_staged_file(
+    async fn spawn_supervised(
         &self,
         backend_ref: &str,
-        guest_path: &str,
-        staged_host_path: &Path,
-    ) -> Result<u64, RpcError> {
-        let bytes = {
-            let map = self.vms.lock().unwrap();
-            let vm = map
-                .get(backend_ref)
-                .ok_or_else(|| RpcError::not_found(backend_ref))?;
-            vm.guest_files
-                .get(guest_path)
-                .cloned()
-                .ok_or_else(|| RpcError::not_found(guest_path))?
-        };
-        if let Some(parent) = staged_host_path.parent() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .map_err(|e| RpcError::backend(format!("mkdir staged: {e}"), None))?;
+        _args: &[String],
+    ) -> Result<SupervisedRun, RpcError> {
+        let (vnc_addr, vnc_abort) = spawn_mock_vnc_server().await;
+        let _ = std::fs::remove_file(self.save_file(backend_ref));
+        let (exit_tx, exit_rx) = watch::channel(false);
+        let (kill_tx, _kill_rx) = oneshot::channel();
+        {
+            let mut map = self.vms.lock().unwrap();
+            let Some(vm) = map.get_mut(backend_ref) else {
+                vnc_abort.abort();
+                return Err(RpcError::not_found(backend_ref));
+            };
+            vm.running = true;
+            vm.exit_tx = Some(exit_tx);
+            vm.vnc_abort = Some(vnc_abort);
         }
-        tokio::fs::write(staged_host_path, &bytes)
-            .await
-            .map_err(|e| RpcError::backend(format!("write staged: {e}"), None))?;
-        Ok(bytes.len() as u64)
-    }
-
-    fn staging_dir(&self, backend_ref: &str) -> PathBuf {
-        self.staging_root.path().join(backend_ref)
-    }
-
-    async fn screenshot(&self, _backend_ref: &str) -> Result<Vec<u8>, RpcError> {
-        Err(RpcError::unsupported("Screenshots on macOS", None))
-    }
-
-    async fn resize(&self, backend_ref: &str, resources: &Resources) -> Result<(), RpcError> {
-        let mut map = self.vms.lock().unwrap();
-        let vm = map
-            .get_mut(backend_ref)
-            .ok_or_else(|| RpcError::not_found(backend_ref))?;
-        if vm.state != MachineState::Stopped {
-            return Err(RpcError::conflict("VM must be stopped to resize", None));
-        }
-        vm.resources = resources.clone();
-        Ok(())
-    }
-
-    async fn pre_pull(&self, _oci_image: &str) -> Result<(), RpcError> {
-        Ok(())
+        Ok(SupervisedRun {
+            vnc_addr,
+            vnc_password: "mock-vnc-passphrase".into(),
+            kill_tx: Some(kill_tx),
+            exit_rx,
+        })
     }
 }
 
@@ -786,9 +590,11 @@ pub(crate) fn test_node_config(max_vms: u32) -> NodeConfig {
 }
 
 pub(crate) struct ConnectedHarness {
+    _root: TempDir,
     pub hub: Arc<NodeSession>,
     pub provider: RemoteProvider,
-    pub runner: Arc<MockTartRunner>,
+    pub runner: Arc<RealTartRunner>,
+    pub cli: Arc<InMemoryTartCli>,
     pub server_shutdown: CancellationToken,
     pub client_shutdown: CancellationToken,
 }
@@ -801,13 +607,23 @@ pub(crate) async fn spawn_connected_pair_with_suspendable(
     max_vms: u32,
     suspendable: bool,
 ) -> ConnectedHarness {
+    let root = TempDir::new().unwrap();
+    let data_dir = root.path().join("data");
+    let tart_home = root.path().join("tart-home");
+
     let session_cfg = NodeSessionConfig::new("mac-node", "MacBook Pro", "labd-instance-a")
         .with_expected_provider(ProviderKind::Tart)
         .with_max_vms(Some(max_vms))
         .with_memory_reserve_mib(8192);
     let hub = Arc::new(NodeSession::new(session_cfg));
     let provider = RemoteProvider::new(hub.clone(), ProviderKind::Tart, 30);
-    let runner = Arc::new(MockTartRunner::with_suspendable(suspendable));
+
+    let cli = Arc::new(InMemoryTartCli::new(data_dir.clone(), tart_home.clone()));
+    let mut node_cfg = test_node_config(max_vms);
+    node_cfg.data_dir = data_dir;
+    node_cfg.suspendable = suspendable;
+    let runner =
+        Arc::new(RealTartRunner::with_cli(&node_cfg, cli.clone()).with_tart_home(tart_home));
     let local_provider = Arc::new(LocalTartProvider::new(runner.clone(), max_vms));
     let host_metrics: Arc<dyn HostMetrics> = Arc::new(MockMetrics);
     let metrics = Arc::new(MacNodeMetricsProbe::new(
@@ -847,7 +663,6 @@ pub(crate) async fn spawn_connected_pair_with_suspendable(
         let _ = client.run_session(client_ws, c_cancel).await;
     });
 
-    // Wait for Hello/Welcome handshake to bring the session online.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while !hub.is_online() {
         assert!(
@@ -858,9 +673,11 @@ pub(crate) async fn spawn_connected_pair_with_suspendable(
     }
 
     ConnectedHarness {
+        _root: root,
         hub,
         provider,
         runner,
+        cli,
         server_shutdown,
         client_shutdown,
     }

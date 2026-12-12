@@ -31,10 +31,8 @@ pub struct MacOsMetrics {
 impl MacOsMetrics {
     /// Build a [`MacOsMetrics`] probe using `$TART_HOME`, else `$HOME/.tart`, else `/`.
     pub fn new(memory_reserve_mib: u64) -> Self {
-        let tart_home = std::env::var_os("TART_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".tart")))
-            .unwrap_or_else(|| PathBuf::from("/"));
+        let tart_home =
+            crate::node::config::resolve_tart_home_env().unwrap_or_else(|| PathBuf::from("/"));
         Self {
             memory_reserve_mib,
             tart_home,
@@ -50,43 +48,41 @@ impl HostMetrics for MacOsMetrics {
         running_vms: u32,
         cached_images: Vec<String>,
     ) -> NodeCapacity {
-        let hostname = run_stdout("hostname", &[])
-            .await
+        let tart_home = self.tart_home.clone();
+        let (hostname_out, cpu_out, mem_out, page_out, vm_stat_out, disk_res) = tokio::join!(
+            run_stdout("hostname", &[]),
+            run_stdout("sysctl", &["-n", "hw.logicalcpu"]),
+            run_stdout("sysctl", &["-n", "hw.memsize"]),
+            run_stdout("pagesize", &[]),
+            run_stdout("vm_stat", &[]),
+            tokio::task::spawn_blocking(move || probe_disk_gib(&tart_home)),
+        );
+
+        let hostname = hostname_out
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "mac-node".into());
 
-        let cpu_threads = run_stdout("sysctl", &["-n", "hw.logicalcpu"])
-            .await
-            .and_then(|s| parse_sysctl_u64(&s))
-            .map_or_else(
-                || std::thread::available_parallelism().map_or(1, |n| n.get() as u32),
-                |n| n as u32,
-            );
+        let cpu_threads = cpu_out.and_then(|s| parse_sysctl_u64(&s)).map_or_else(
+            || {
+                std::thread::available_parallelism()
+                    .map_or(1, |n| u32::try_from(n.get()).unwrap_or(u32::MAX))
+            },
+            |n| u32::try_from(n).unwrap_or(u32::MAX),
+        );
 
-        let total_bytes = run_stdout("sysctl", &["-n", "hw.memsize"])
-            .await
-            .and_then(|s| parse_sysctl_u64(&s))
-            .unwrap_or(0);
+        let total_bytes = mem_out.and_then(|s| parse_sysctl_u64(&s)).unwrap_or(0);
         let memory_total_mib = total_bytes / (1024 * 1024);
 
-        let page_size = run_stdout("pagesize", &[])
-            .await
+        let page_size = page_out
             .and_then(|s| parse_sysctl_u64(&s))
             .unwrap_or(16_384);
-        let memory_available_mib = run_stdout("vm_stat", &[])
-            .await
+        let memory_available_mib = vm_stat_out
             .and_then(|s| parse_vm_stat_available_bytes(&s, page_size))
             .map_or(0, |b| b / (1024 * 1024))
             .min(memory_total_mib);
 
-        let tart_home = self.tart_home.clone();
-        let (disk_total_gib, disk_free_gib) =
-            tokio::task::spawn_blocking(move || probe_disk_gib(&tart_home))
-                .await
-                .ok()
-                .flatten()
-                .unwrap_or((0, 0));
+        let (disk_total_gib, disk_free_gib) = disk_res.ok().flatten().unwrap_or((0, 0));
 
         NodeCapacity {
             hostname,
@@ -115,8 +111,10 @@ pub fn probe_disk_gib(path: &Path) -> Option<(u64, u64)> {
         u128::from(st.f_bsize)
     };
     let gib: u128 = 1024 * 1024 * 1024;
-    let total_gib = (u128::from(st.f_blocks).saturating_mul(block_size) / gib) as u64;
-    let free_gib = (u128::from(st.f_bavail).saturating_mul(block_size) / gib) as u64;
+    let total_gib =
+        u64::try_from(u128::from(st.f_blocks).saturating_mul(block_size) / gib).unwrap_or(u64::MAX);
+    let free_gib =
+        u64::try_from(u128::from(st.f_bavail).saturating_mul(block_size) / gib).unwrap_or(u64::MAX);
     Some((total_gib, free_gib))
 }
 

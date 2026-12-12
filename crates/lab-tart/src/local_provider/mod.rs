@@ -1,9 +1,9 @@
 //! Local Apple Silicon macOS Tart [`Provider`] + [`lab_node::client`] adapters.
 //!
-//! Reuses the existing [`TartRunner`] CLI orchestration and [`crate::node::MacOsMetrics`] host
+//! Reuses the concrete [`RealTartRunner`] CLI orchestration and [`crate::node::MacOsMetrics`] host
 //! prober in [`crate::node`] without duplicating subprocess logic:
-//! - [`LocalTartProvider`]: implements [`lab_core::Provider`] directly over any
-//!   `Arc<dyn TartRunner>` with ADR-0003 `labd_instance_id` gating.
+//! - [`LocalTartProvider`]: implements [`lab_core::Provider`] directly over
+//!   `Arc<RealTartRunner>` with canonical ADR-0003 `labd_instance_id` gating.
 //! - [`MacNodeMetricsProbe`]: implements [`lab_node::client::NodeMetricsProbe`] using
 //!   [`crate::node::metrics::HostMetrics`] / [`crate::node::MacOsMetrics`] (`rustix::fs::statvfs`).
 //! - [`TartConsoleDialer`]: implements [`lab_node::client::ConsoleDialer`], verifying instance
@@ -19,6 +19,7 @@ mod rfb_session;
 mod tests;
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -35,49 +36,40 @@ use uuid::Uuid;
 
 use self::rfb_session::RfbSlot;
 use crate::node::runner::{
-    Access, TartRunner, create_private_file, ensure_private_dir, ensure_tart_access,
-    validate_safe_ident,
+    Access, RealTartRunner, create_private_file, ensure_private_dir, open_regular_nofollow_sync,
 };
-use crate::{MAX_MACOS_CONCURRENT_VMS, RpcError as TartRpcError};
+use crate::{MAX_MACOS_CONCURRENT_VMS, RpcError};
 
 pub use adapters::{MacNodeMetricsProbe, TartConsoleDialer, TartWelcomeHooks};
 
 const DEFAULT_STOP_TIMEOUT_SECS: u64 = 60;
 const DEFAULT_EXEC_TIMEOUT_SECS: u64 = 600;
 
-pub(super) fn tart_err_to_lab(err: TartRpcError) -> LabError {
-    err.into_lab_error()
-}
-
-/// Local [`Provider`] implementation backed directly by a local [`TartRunner`].
+/// Local [`Provider`] implementation backed directly by [`RealTartRunner`].
 ///
 /// Enforces ADR-0003 startup gating: mutating and discovery operations require a non-empty
 /// `labd_instance_id` bound via [`Self::bind_instance`] (or [`Self::with_instance_id`]).
 pub struct LocalTartProvider {
-    runner: Arc<dyn TartRunner>,
+    runner: Arc<RealTartRunner>,
     instance_id: RwLock<Option<String>>,
     effective_max_vms: AtomicU32,
-    stop_timeout_secs: u64,
-    default_exec_timeout_secs: u64,
     rfb_sessions: Mutex<HashMap<String, RfbSlot>>,
 }
 
 impl LocalTartProvider {
     /// Construct an initially unbound [`LocalTartProvider`] waiting for `Welcome.labd_instance_id`.
-    pub fn new(runner: Arc<dyn TartRunner>, max_vms: u32) -> Self {
+    pub fn new(runner: Arc<RealTartRunner>, max_vms: u32) -> Self {
         Self {
             runner,
             instance_id: RwLock::new(None),
             effective_max_vms: AtomicU32::new(max_vms.clamp(1, MAX_MACOS_CONCURRENT_VMS)),
-            stop_timeout_secs: DEFAULT_STOP_TIMEOUT_SECS,
-            default_exec_timeout_secs: DEFAULT_EXEC_TIMEOUT_SECS,
             rfb_sessions: Mutex::new(HashMap::new()),
         }
     }
 
     /// Construct a [`LocalTartProvider`] already bound to `labd_instance_id`.
     pub fn with_instance_id(
-        runner: Arc<dyn TartRunner>,
+        runner: Arc<RealTartRunner>,
         max_vms: u32,
         labd_instance_id: impl Into<String>,
     ) -> LabResult<Self> {
@@ -86,8 +78,8 @@ impl LocalTartProvider {
         Ok(p)
     }
 
-    /// Underlying [`TartRunner`].
-    pub fn runner(&self) -> &Arc<dyn TartRunner> {
+    /// Underlying [`RealTartRunner`].
+    pub fn runner(&self) -> &Arc<RealTartRunner> {
         &self.runner
     }
 
@@ -139,16 +131,13 @@ impl LocalTartProvider {
     }
 
     /// Enforce ADR-0003 instance-ownership access rules (`Read`, `Use`, `Destroy`) for
-    /// `backend_ref` before touching the underlying Tart VM.
+    /// `backend_ref` via [`RealTartRunner::ensure_access`].
     pub async fn ensure_access(&self, backend_ref: &str, access: Access) -> LabResult<()> {
-        validate_safe_ident(backend_ref, "VM name").map_err(tart_err_to_lab)?;
         let instance_id = self.require_instance_id()?;
-        let ownership = self
-            .runner
-            .vm_ownership(backend_ref, &instance_id)
+        self.runner
+            .ensure_access(backend_ref, &instance_id, access)
             .await
-            .map_err(tart_err_to_lab)?;
-        ensure_tart_access(backend_ref, &ownership, access).map_err(tart_err_to_lab)
+            .map_err(RpcError::into_lab_error)
     }
 
     /// Verify that `backend_ref` is owned by this `labd_instance_id` (`Access::Use`) before
@@ -166,7 +155,10 @@ impl Provider for LocalTartProvider {
 
     async fn list(&self) -> LabResult<Vec<DiscoveredMachine>> {
         let id = self.require_instance_id()?;
-        self.runner.list(&id).await.map_err(tart_err_to_lab)
+        self.runner
+            .list(&id)
+            .await
+            .map_err(RpcError::into_lab_error)
     }
 
     async fn state(&self, backend_ref: &str) -> LabResult<MachineState> {
@@ -174,48 +166,44 @@ impl Provider for LocalTartProvider {
         self.runner
             .state(backend_ref)
             .await
-            .map_err(tart_err_to_lab)
+            .map_err(RpcError::into_lab_error)
     }
 
     async fn create(&self, spec: &CreateSpec) -> LabResult<String> {
         let id = self.require_instance_id()?;
-        self.runner.create(spec, &id).await.map_err(tart_err_to_lab)
+        self.runner
+            .create(spec, &id)
+            .await
+            .map_err(RpcError::into_lab_error)
     }
 
     async fn clone_machine(&self, spec: &CloneSpec, progress: ProgressFn<'_>) -> LabResult<String> {
-        validate_safe_ident(&spec.source_backend_ref, "source VM name").map_err(tart_err_to_lab)?;
-        validate_safe_ident(&spec.target_backend_name, "target VM name")
-            .map_err(tart_err_to_lab)?;
-        if let Some(snap) = spec.snapshot.as_deref() {
-            validate_safe_ident(snap, "snapshot name").map_err(tart_err_to_lab)?;
-        }
         let id = self.require_instance_id()?;
-        self.ensure_access(&spec.source_backend_ref, Access::Use)
-            .await?;
         let created = self
             .runner
             .clone_machine(spec, &id)
             .await
-            .map_err(tart_err_to_lab)?;
+            .map_err(RpcError::into_lab_error)?;
         progress(1.0);
         Ok(created)
     }
 
     async fn start(&self, backend_ref: &str) -> LabResult<()> {
         self.ensure_access(backend_ref, Access::Use).await?;
+        self.invalidate_rfb_session(backend_ref).await;
         self.runner
             .start(backend_ref, self.effective_max_vms())
             .await
-            .map_err(tart_err_to_lab)
+            .map_err(RpcError::into_lab_error)
     }
 
     async fn stop(&self, backend_ref: &str, force: bool) -> LabResult<()> {
         self.ensure_access(backend_ref, Access::Use).await?;
         self.invalidate_rfb_session(backend_ref).await;
         self.runner
-            .stop(backend_ref, force, self.stop_timeout_secs)
+            .stop(backend_ref, force, DEFAULT_STOP_TIMEOUT_SECS)
             .await
-            .map_err(tart_err_to_lab)
+            .map_err(RpcError::into_lab_error)
     }
 
     async fn hibernate(&self, backend_ref: &str) -> LabResult<()> {
@@ -224,7 +212,7 @@ impl Provider for LocalTartProvider {
         self.runner
             .hibernate(backend_ref)
             .await
-            .map_err(tart_err_to_lab)
+            .map_err(RpcError::into_lab_error)
     }
 
     async fn discard_saved_state(&self, backend_ref: &str) -> LabResult<()> {
@@ -232,7 +220,7 @@ impl Provider for LocalTartProvider {
         self.runner
             .discard_saved_state(backend_ref)
             .await
-            .map_err(tart_err_to_lab)
+            .map_err(RpcError::into_lab_error)
     }
 
     async fn reboot(&self, backend_ref: &str) -> LabResult<()> {
@@ -241,7 +229,7 @@ impl Provider for LocalTartProvider {
         self.runner
             .reboot(backend_ref)
             .await
-            .map_err(tart_err_to_lab)
+            .map_err(RpcError::into_lab_error)
     }
 
     async fn delete(&self, backend_ref: &str) -> LabResult<()> {
@@ -250,7 +238,7 @@ impl Provider for LocalTartProvider {
         self.runner
             .delete(backend_ref)
             .await
-            .map_err(tart_err_to_lab)
+            .map_err(RpcError::into_lab_error)
     }
 
     async fn snapshots(&self, backend_ref: &str) -> LabResult<Vec<Snapshot>> {
@@ -258,7 +246,7 @@ impl Provider for LocalTartProvider {
         self.runner
             .snapshots(backend_ref)
             .await
-            .map_err(tart_err_to_lab)
+            .map_err(RpcError::into_lab_error)
     }
 
     async fn snapshot(&self, backend_ref: &str, name: &str, description: &str) -> LabResult<()> {
@@ -266,7 +254,7 @@ impl Provider for LocalTartProvider {
         self.runner
             .snapshot(backend_ref, name, description)
             .await
-            .map_err(tart_err_to_lab)
+            .map_err(RpcError::into_lab_error)
     }
 
     async fn revert(&self, backend_ref: &str, name: &str) -> LabResult<()> {
@@ -275,7 +263,7 @@ impl Provider for LocalTartProvider {
         self.runner
             .revert(backend_ref, name)
             .await
-            .map_err(tart_err_to_lab)
+            .map_err(RpcError::into_lab_error)
     }
 
     async fn delete_snapshot(&self, backend_ref: &str, name: &str) -> LabResult<()> {
@@ -283,37 +271,35 @@ impl Provider for LocalTartProvider {
         self.runner
             .delete_snapshot(backend_ref, name)
             .await
-            .map_err(tart_err_to_lab)
+            .map_err(RpcError::into_lab_error)
     }
 
     async fn consoles(&self, backend_ref: &str) -> LabResult<Vec<ConsoleEndpoint>> {
         self.ensure_access(backend_ref, Access::Use).await?;
         let mut out = Vec::new();
-        let info = self
+        if let Some((addr, password)) = self
             .runner
-            .console_info(backend_ref)
-            .await
-            .map_err(tart_err_to_lab)?;
-        if info.available {
-            let port = self
-                .runner
-                .vnc_endpoint(backend_ref)
-                .await
-                .map_or(5900, |a| a.port());
+            .active_vnc(backend_ref)
+            .map_err(RpcError::into_lab_error)?
+            && addr.ip().is_loopback()
+        {
             out.push(ConsoleEndpoint {
                 protocol: ConsoleProtocol::Vnc,
                 scope: ConsoleScope::HostLoopback,
-                host: "127.0.0.1".into(),
-                port,
-                password: info.password,
+                host: addr.ip().to_string(),
+                port: addr.port(),
+                password: Some(password),
                 username: None,
             });
         }
-        if let Ok(Some(ip)) = self.runner.ip_address(backend_ref).await {
+        if let Ok(Some(raw_ip)) = self.runner.ip_address(backend_ref).await
+            && let Ok(ip) = raw_ip.trim().parse::<IpAddr>()
+            && !lab_node::ssrf::is_disallowed_guest_ip(ip)
+        {
             out.push(ConsoleEndpoint {
                 protocol: ConsoleProtocol::Ssh,
                 scope: ConsoleScope::GuestNetwork,
-                host: ip,
+                host: ip.to_string(),
                 port: 22,
                 password: None,
                 username: None,
@@ -327,7 +313,7 @@ impl Provider for LocalTartProvider {
         self.runner
             .ip_address(backend_ref)
             .await
-            .map_err(tart_err_to_lab)
+            .map_err(RpcError::into_lab_error)
     }
 
     async fn guest_ping(&self, backend_ref: &str) -> LabResult<bool> {
@@ -335,7 +321,7 @@ impl Provider for LocalTartProvider {
         self.runner
             .guest_ping(backend_ref)
             .await
-            .map_err(tart_err_to_lab)
+            .map_err(RpcError::into_lab_error)
     }
 
     async fn exec(
@@ -346,11 +332,11 @@ impl Provider for LocalTartProvider {
         timeout: Option<Duration>,
     ) -> LabResult<ExecOutput> {
         self.ensure_access(backend_ref, Access::Use).await?;
-        let secs = timeout.map_or(self.default_exec_timeout_secs, |d| d.as_secs().max(1));
+        let secs = timeout.map_or(DEFAULT_EXEC_TIMEOUT_SECS, |d| d.as_secs().max(1));
         self.runner
             .exec(backend_ref, program, args, secs)
             .await
-            .map_err(tart_err_to_lab)
+            .map_err(RpcError::into_lab_error)
     }
 
     async fn push_file(&self, backend_ref: &str, local: &Path, guest_path: &str) -> LabResult<u64> {
@@ -358,7 +344,7 @@ impl Provider for LocalTartProvider {
         let stage_dir = self
             .runner
             .checked_staging_dir(backend_ref)
-            .map_err(tart_err_to_lab)?;
+            .map_err(RpcError::into_lab_error)?;
 
         // If `local` is already inside the VM's VirtioFS staging dir, push directly.
         if local.parent() == Some(stage_dir.as_path()) {
@@ -366,18 +352,18 @@ impl Provider for LocalTartProvider {
                 .runner
                 .push_staged_file(backend_ref, local, guest_path)
                 .await
-                .map_err(tart_err_to_lab);
+                .map_err(RpcError::into_lab_error);
         }
 
         // Otherwise stage a private 0600 copy inside the VM's VirtioFS share directory so the
         // VirtioFS fast-path works seamlessly for large payloads.
         ensure_private_dir(&stage_dir)
             .await
-            .map_err(tart_err_to_lab)?;
+            .map_err(RpcError::into_lab_error)?;
         let staged = stage_dir.join(format!("push-{}.tmp", Uuid::new_v4().simple()));
         let mut dst = create_private_file(&staged)
             .await
-            .map_err(tart_err_to_lab)?;
+            .map_err(RpcError::into_lab_error)?;
         let copy_res: Result<(), std::io::Error> = async {
             let mut src = tokio::fs::File::open(local).await?;
             tokio::io::copy(&mut src, &mut dst).await?;
@@ -398,7 +384,7 @@ impl Provider for LocalTartProvider {
             .runner
             .push_staged_file(backend_ref, &staged, guest_path)
             .await
-            .map_err(tart_err_to_lab);
+            .map_err(RpcError::into_lab_error);
         let _ = tokio::fs::remove_file(&staged).await;
         res
     }
@@ -408,19 +394,19 @@ impl Provider for LocalTartProvider {
         let stage_dir = self
             .runner
             .checked_staging_dir(backend_ref)
-            .map_err(tart_err_to_lab)?;
+            .map_err(RpcError::into_lab_error)?;
 
         if local.parent() == Some(stage_dir.as_path()) {
             return self
                 .runner
                 .pull_to_staged_file(backend_ref, guest_path, local)
                 .await
-                .map_err(tart_err_to_lab);
+                .map_err(RpcError::into_lab_error);
         }
 
         ensure_private_dir(&stage_dir)
             .await
-            .map_err(tart_err_to_lab)?;
+            .map_err(RpcError::into_lab_error)?;
         let staged = stage_dir.join(format!("pull-{}.tmp", Uuid::new_v4().simple()));
         let _bytes = match self
             .runner
@@ -430,17 +416,16 @@ impl Provider for LocalTartProvider {
             Ok(n) => n,
             Err(e) => {
                 let _ = tokio::fs::remove_file(&staged).await;
-                return Err(tart_err_to_lab(e));
+                return Err(e.into_lab_error());
             }
         };
 
         let staged_read = staged.clone();
         let dest_path = local.to_path_buf();
-        let copy_res = tokio::task::spawn_blocking(move || -> Result<u64, crate::RpcError> {
+        let copy_res = tokio::task::spawn_blocking(move || -> Result<u64, RpcError> {
             // Open staged file with O_NOFOLLOW + fstat regular-file verification instead of
             // renaming/copying by path, defeating guest-to-host VirtioFS symlink attacks.
-            let (mut src_file, _meta) =
-                crate::node::runner::open_regular_nofollow_sync(&staged_read)?;
+            let (mut src_file, _meta) = open_regular_nofollow_sync(&staged_read)?;
             let mut opts = std::fs::OpenOptions::new();
             opts.write(true).create(true).truncate(true);
             #[cfg(unix)]
@@ -449,7 +434,7 @@ impl Provider for LocalTartProvider {
                 opts.mode(0o600);
             }
             let mut dst_file = opts.open(&dest_path).map_err(|e| {
-                crate::RpcError::backend(
+                RpcError::backend(
                     format!(
                         "couldn't write pulled Tart file to {}: {e}",
                         dest_path.display()
@@ -457,24 +442,20 @@ impl Provider for LocalTartProvider {
                     None,
                 )
             })?;
-            let copied = std::io::copy(&mut src_file, &mut dst_file).map_err(|e| {
-                crate::RpcError::backend(
+            std::io::copy(&mut src_file, &mut dst_file).map_err(|e| {
+                RpcError::backend(
                     format!(
                         "couldn't copy pulled Tart file to {}: {e}",
                         dest_path.display()
                     ),
                     None,
                 )
-            })?;
-            Ok(copied)
+            })
         })
         .await
         .map_err(|e| LabError::backend(format!("pull copy task panicked: {e}"), None))?;
         let _ = tokio::fs::remove_file(&staged).await;
-        match copy_res {
-            Ok(copied) => Ok(copied),
-            Err(e) => Err(tart_err_to_lab(e)),
-        }
+        copy_res.map_err(RpcError::into_lab_error)
     }
 
     async fn screenshot(&self, backend_ref: &str) -> LabResult<Vec<u8>> {
@@ -524,6 +505,6 @@ impl Provider for LocalTartProvider {
         self.runner
             .resize(backend_ref, resources)
             .await
-            .map_err(tart_err_to_lab)
+            .map_err(RpcError::into_lab_error)
     }
 }

@@ -1,4 +1,4 @@
-//! Cirrus Labs Tart CLI runner trait and Apple Silicon macOS implementation.
+//! Cirrus Labs Tart CLI runner and Apple Silicon macOS implementation.
 
 mod guest;
 mod lifecycle;
@@ -6,25 +6,22 @@ mod parse;
 mod process;
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::{Path, PathBuf};
+use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use async_trait::async_trait;
-use lab_core::{
-    CloneSpec, CreateSpec, DiscoveredMachine, ExecOutput, MachineState, OsFamily, Ownership,
-    Resources, Snapshot,
-};
+use lab_core::{DiscoveredMachine, ExecOutput, MachineState, OsFamily, Ownership, Resources};
 
 pub use parse::{
     SNAP_SEPARATOR, TartGetInfo, TartListEntry, is_snapshot_clone, is_vm_limit_error,
     parse_vnc_url_line, snap_vm_name, validate_safe_ident, validate_vm_ident,
 };
+pub use process::{ProcessTartCli, SupervisedRun, TartCli};
 
-use parse::map_tart_state;
-use process::VncRuntime;
+use parse::{is_not_found_stderr, map_tart_state};
+use process::{VmMetadata, VncRuntime};
 pub(crate) use process::{create_private_file, ensure_private_dir, open_regular_nofollow_sync};
 
 use crate::node::config::{NetworkMode, NodeConfig, VncMode};
@@ -81,91 +78,10 @@ pub fn ensure_tart_access(
     }
 }
 
-/// Abstraction over local Tart operations so [`crate::LocalTartProvider`] is fully unit-testable on Linux.
-#[async_trait]
-pub trait TartRunner: Send + Sync {
-    async fn list(&self, labd_instance_id: &str) -> Result<Vec<DiscoveredMachine>, RpcError>;
-
-    /// Classify ADR-0003 ownership of `backend_ref` for `labd_instance_id`.
-    ///
-    /// [`RealTartRunner`] reads `<data_dir>/meta/<backend_ref>.json` directly; test fakes may
-    /// override this or fall back to [`Self::list`].
-    async fn vm_ownership(
-        &self,
-        backend_ref: &str,
-        labd_instance_id: &str,
-    ) -> Result<VmOwnership, RpcError> {
-        validate_safe_ident(backend_ref, "VM name")?;
-        let visible = self.list(labd_instance_id).await?;
-        match visible.iter().find(|m| m.backend_ref == backend_ref) {
-            Some(m) if m.ownership == Ownership::Ours => Ok(VmOwnership::Ours),
-            Some(_) => Ok(VmOwnership::Unmanaged),
-            None => Ok(VmOwnership::Foreign {
-                instance_id: "unknown".into(),
-            }),
-        }
-    }
-    async fn cached_oci_images(&self) -> Vec<String>;
-    async fn running_vm_count(&self) -> u32;
-    async fn state(&self, backend_ref: &str) -> Result<MachineState, RpcError>;
-    async fn create(&self, spec: &CreateSpec, labd_instance_id: &str) -> Result<String, RpcError>;
-    async fn clone_machine(
-        &self,
-        spec: &CloneSpec,
-        labd_instance_id: &str,
-    ) -> Result<String, RpcError>;
-    async fn start(&self, backend_ref: &str, max_vms: u32) -> Result<(), RpcError>;
-    async fn stop(&self, backend_ref: &str, force: bool, timeout_secs: u64)
-    -> Result<(), RpcError>;
-    async fn hibernate(&self, backend_ref: &str) -> Result<(), RpcError>;
-    async fn discard_saved_state(&self, backend_ref: &str) -> Result<(), RpcError>;
-    async fn reboot(&self, backend_ref: &str) -> Result<(), RpcError>;
-    async fn delete(&self, backend_ref: &str) -> Result<(), RpcError>;
-    async fn snapshots(&self, backend_ref: &str) -> Result<Vec<Snapshot>, RpcError>;
-    async fn snapshot(
-        &self,
-        backend_ref: &str,
-        name: &str,
-        description: &str,
-    ) -> Result<(), RpcError>;
-    async fn revert(&self, backend_ref: &str, name: &str) -> Result<(), RpcError>;
-    async fn delete_snapshot(&self, backend_ref: &str, name: &str) -> Result<(), RpcError>;
-    async fn console_info(&self, backend_ref: &str) -> Result<ConsoleInfo, RpcError>;
-    async fn vnc_endpoint(&self, backend_ref: &str) -> Result<SocketAddr, RpcError>;
-    async fn ip_address(&self, backend_ref: &str) -> Result<Option<String>, RpcError>;
-    async fn guest_ping(&self, backend_ref: &str) -> Result<bool, RpcError>;
-    async fn exec(
-        &self,
-        backend_ref: &str,
-        program: &str,
-        args: &[String],
-        timeout_secs: u64,
-    ) -> Result<ExecOutput, RpcError>;
-    async fn push_staged_file(
-        &self,
-        backend_ref: &str,
-        staged_host_path: &Path,
-        guest_path: &str,
-    ) -> Result<u64, RpcError>;
-    async fn pull_to_staged_file(
-        &self,
-        backend_ref: &str,
-        guest_path: &str,
-        staged_host_path: &Path,
-    ) -> Result<u64, RpcError>;
-    fn staging_dir(&self, backend_ref: &str) -> PathBuf;
-    fn checked_staging_dir(&self, backend_ref: &str) -> Result<PathBuf, RpcError> {
-        validate_safe_ident(backend_ref, "VM name")?;
-        Ok(self.staging_dir(backend_ref))
-    }
-    async fn screenshot(&self, backend_ref: &str) -> Result<Vec<u8>, RpcError>;
-    async fn resize(&self, backend_ref: &str, resources: &Resources) -> Result<(), RpcError>;
-    async fn pre_pull(&self, oci_image: &str) -> Result<(), RpcError>;
-}
-
-/// Real Tart CLI runner executing `tart` subprocesses on Apple Silicon macOS.
+/// Concrete Tart CLI runner orchestrating VMs, ADR-0003 ownership sidecars, VNC supervision,
+/// APFS snapshots, and VirtioFS staging over a minimal [`TartCli`] seam.
 pub struct RealTartRunner {
-    tart_bin: String,
+    cli: Arc<dyn TartCli>,
     data_dir: PathBuf,
     display: String,
     vnc_mode: VncMode,
@@ -177,10 +93,15 @@ pub struct RealTartRunner {
 }
 
 impl RealTartRunner {
-    /// Construct a [`RealTartRunner`] from validated [`NodeConfig`].
+    /// Construct a [`RealTartRunner`] backed by real OS `tart` subprocesses ([`ProcessTartCli`]).
     pub fn new(config: &NodeConfig) -> Self {
+        Self::with_cli(config, Arc::new(ProcessTartCli::new(&config.tart_bin)))
+    }
+
+    /// Construct a [`RealTartRunner`] backed by an injected [`TartCli`] (for deterministic tests).
+    pub fn with_cli(config: &NodeConfig, cli: Arc<dyn TartCli>) -> Self {
         Self {
-            tart_bin: config.tart_bin.clone(),
+            cli,
             data_dir: config.data_dir.clone(),
             display: config.display.clone(),
             vnc_mode: config.vnc_mode,
@@ -199,11 +120,58 @@ impl RealTartRunner {
         self.tart_home = Some(tart_home);
         self
     }
-}
 
-#[async_trait]
-impl TartRunner for RealTartRunner {
-    async fn list(&self, labd_instance_id: &str) -> Result<Vec<DiscoveredMachine>, RpcError> {
+    /// Classify ADR-0003 ownership of `backend_ref` for `labd_instance_id` in O(1) by reading
+    /// `<data_dir>/meta/<backend_ref>.json` (fail-closed on I/O or JSON parse errors).
+    pub async fn vm_ownership(
+        &self,
+        backend_ref: &str,
+        labd_instance_id: &str,
+    ) -> Result<VmOwnership, RpcError> {
+        validate_vm_ident(backend_ref, "VM name")?;
+        Ok(match self.read_meta(backend_ref).await? {
+            Some(meta) if meta.instance_id == labd_instance_id => VmOwnership::Ours,
+            Some(meta) => VmOwnership::Foreign {
+                instance_id: meta.instance_id,
+            },
+            None => VmOwnership::Unmanaged,
+        })
+    }
+
+    /// Single canonical ADR-0003 ownership check: validates `backend_ref`, reads its metadata
+    /// sidecar fail-closed, and enforces [`ensure_tart_access`].
+    pub async fn ensure_access(
+        &self,
+        backend_ref: &str,
+        labd_instance_id: &str,
+        access: Access,
+    ) -> Result<(), RpcError> {
+        self.ensure_access_meta(backend_ref, labd_instance_id, access)
+            .await
+            .map(|_| ())
+    }
+
+    async fn ensure_access_meta(
+        &self,
+        backend_ref: &str,
+        labd_instance_id: &str,
+        access: Access,
+    ) -> Result<Option<VmMetadata>, RpcError> {
+        validate_vm_ident(backend_ref, "VM name")?;
+        let meta = self.read_meta(backend_ref).await?;
+        let ownership = match &meta {
+            Some(m) if m.instance_id == labd_instance_id => VmOwnership::Ours,
+            Some(m) => VmOwnership::Foreign {
+                instance_id: m.instance_id.clone(),
+            },
+            None => VmOwnership::Unmanaged,
+        };
+        ensure_tart_access(backend_ref, &ownership, access)?;
+        Ok(meta)
+    }
+
+    /// Discover all local non-snapshot Tart VMs visible to `labd_instance_id` (ADR-0003).
+    pub async fn list(&self, labd_instance_id: &str) -> Result<Vec<DiscoveredMachine>, RpcError> {
         let entries = self.tart_list_raw().await?;
         let mut out = Vec::new();
 
@@ -213,10 +181,7 @@ impl TartRunner for RealTartRunner {
             }
             let ownership = match self.read_meta(&entry.name).await {
                 Ok(Some(meta)) if meta.instance_id == labd_instance_id => Ownership::Ours,
-                Ok(Some(_)) => {
-                    // Owned by a different labd instance (ADR-0003): omit completely.
-                    continue;
-                }
+                Ok(Some(_)) => continue,
                 Ok(None) => Ownership::Unmanaged,
                 Err(err) => {
                     // ADR-0003 fail-closed: never downgrade corrupt/unreadable metadata to Unmanaged.
@@ -278,65 +243,41 @@ impl TartRunner for RealTartRunner {
         Ok(out)
     }
 
-    async fn vm_ownership(
-        &self,
-        backend_ref: &str,
-        labd_instance_id: &str,
-    ) -> Result<VmOwnership, RpcError> {
-        validate_vm_ident(backend_ref, "VM name")?;
-        Ok(match self.read_meta(backend_ref).await? {
-            Some(meta) if meta.instance_id == labd_instance_id => VmOwnership::Ours,
-            Some(meta) => VmOwnership::Foreign {
-                instance_id: meta.instance_id,
-            },
-            None => VmOwnership::Unmanaged,
-        })
-    }
-
-    async fn cached_oci_images(&self) -> Vec<String> {
+    /// Probe `(running_vm_count, cached_oci_images)` in a single `tart list --format json` call.
+    pub async fn inventory_summary(&self) -> (u32, Vec<String>) {
         let Ok(entries) = self.tart_list_raw().await else {
-            return Vec::new();
+            let count = u32::try_from(lock_unpoison(&self.running).len()).unwrap_or(u32::MAX);
+            return (count, Vec::new());
         };
-        entries
-            .into_iter()
-            .filter(|e| e.source == "oci")
-            .map(|e| e.name)
-            .collect()
+        let mut running = 0u32;
+        let mut cached_oci = Vec::new();
+        for e in entries {
+            if e.source == "oci" {
+                cached_oci.push(e.name);
+            } else if e.source == "local"
+                && !is_snapshot_clone(&e.name)
+                && (e.running || e.state.eq_ignore_ascii_case("running"))
+            {
+                running = running.saturating_add(1);
+            }
+        }
+        (running, cached_oci)
     }
 
-    async fn running_vm_count(&self) -> u32 {
-        let Ok(entries) = self.tart_list_raw().await else {
-            return lock_unpoison(&self.running).len() as u32;
-        };
-        entries
-            .into_iter()
-            .filter(|e| {
-                e.source == "local"
-                    && !is_snapshot_clone(&e.name)
-                    && (e.running || e.state.eq_ignore_ascii_case("running"))
-            })
-            .count() as u32
+    /// Count currently running non-snapshot local Tart VMs.
+    pub async fn running_vm_count(&self) -> u32 {
+        self.inventory_summary().await.0
     }
 
-    async fn state(&self, backend_ref: &str) -> Result<MachineState, RpcError> {
+    /// Query the live [`MachineState`] of a local Tart VM.
+    pub async fn state(&self, backend_ref: &str) -> Result<MachineState, RpcError> {
         validate_vm_ident(backend_ref, "VM name")?;
         let info = self.tart_get(backend_ref).await?;
         Ok(map_tart_state(&info.state, info.running))
     }
 
-    async fn create(&self, spec: &CreateSpec, labd_instance_id: &str) -> Result<String, RpcError> {
-        self.create_impl(spec, labd_instance_id).await
-    }
-
-    async fn clone_machine(
-        &self,
-        spec: &CloneSpec,
-        labd_instance_id: &str,
-    ) -> Result<String, RpcError> {
-        self.clone_machine_impl(spec, labd_instance_id).await
-    }
-
-    async fn start(&self, backend_ref: &str, max_vms: u32) -> Result<(), RpcError> {
+    /// Boot a stopped or hibernated Tart VM under VNC supervision, enforcing `max_vms` (`1..=2`).
+    pub async fn start(&self, backend_ref: &str, max_vms: u32) -> Result<(), RpcError> {
         validate_vm_ident(backend_ref, "VM name")?;
         let info = self.tart_get(backend_ref).await?;
         if map_tart_state(&info.state, info.running) == MachineState::Running {
@@ -359,24 +300,8 @@ impl TartRunner for RealTartRunner {
         Ok(())
     }
 
-    async fn stop(
-        &self,
-        backend_ref: &str,
-        force: bool,
-        timeout_secs: u64,
-    ) -> Result<(), RpcError> {
-        self.stop_impl(backend_ref, force, timeout_secs).await
-    }
-
-    async fn hibernate(&self, backend_ref: &str) -> Result<(), RpcError> {
-        self.hibernate_impl(backend_ref).await
-    }
-
-    async fn discard_saved_state(&self, backend_ref: &str) -> Result<(), RpcError> {
-        self.discard_saved_state_impl(backend_ref).await
-    }
-
-    async fn reboot(&self, backend_ref: &str) -> Result<(), RpcError> {
+    /// Gracefully reboot a running Tart VM, falling back to stop + start if guest `shutdown -r` fails.
+    pub async fn reboot(&self, backend_ref: &str) -> Result<(), RpcError> {
         validate_vm_ident(backend_ref, "VM name")?;
         let out = self
             .exec(
@@ -395,7 +320,9 @@ impl TartRunner for RealTartRunner {
         self.start(backend_ref, MAX_MACOS_CONCURRENT_VMS).await
     }
 
-    async fn delete(&self, backend_ref: &str) -> Result<(), RpcError> {
+    /// Delete a Testlab-managed Tart VM, preserving ownership metadata and snapshots if
+    /// `tart delete` fails.
+    pub async fn delete(&self, backend_ref: &str) -> Result<(), RpcError> {
         validate_vm_ident(backend_ref, "VM name")?;
         if self.read_meta(backend_ref).await?.is_none() {
             return Err(RpcError::forbidden(
@@ -420,9 +347,7 @@ impl TartRunner for RealTartRunner {
         let mut not_found_err = None;
         if out.exit_code != 0 {
             let msg = out.stderr.trim();
-            if msg.to_ascii_lowercase().contains("does not exist")
-                || msg.to_ascii_lowercase().contains("not found")
-            {
+            if is_not_found_stderr(msg) {
                 not_found_err = Some(RpcError::not_found(backend_ref));
             } else {
                 return Err(RpcError::backend(
@@ -437,17 +362,13 @@ impl TartRunner for RealTartRunner {
             let prefix = format!("{backend_ref}{SNAP_SEPARATOR}");
             for e in entries {
                 if e.source == "local" && e.name.starts_with(&prefix) {
-                    let _ = self
-                        .run_tart(&["delete".into(), e.name], Duration::from_secs(30))
-                        .await;
+                    self.delete_best_effort(&e.name).await;
                 }
             }
         }
         let _ = tokio::fs::remove_file(self.meta_path(backend_ref)).await;
         let _ = tokio::fs::remove_dir_all(self.snap_dir(backend_ref)).await;
-        if let Ok(dir) = self.checked_staging_dir(backend_ref) {
-            let _ = tokio::fs::remove_dir_all(dir).await;
-        }
+        self.cleanup_staging(backend_ref).await;
 
         if let Some(err) = not_found_err {
             return Err(err);
@@ -455,59 +376,46 @@ impl TartRunner for RealTartRunner {
         Ok(())
     }
 
-    async fn snapshots(&self, backend_ref: &str) -> Result<Vec<Snapshot>, RpcError> {
-        self.snapshots_impl(backend_ref).await
-    }
-
-    async fn snapshot(
+    /// Atomically snapshot the supervised VNC `(SocketAddr, password)` if the VM is running.
+    pub(crate) fn active_vnc(
         &self,
         backend_ref: &str,
-        name: &str,
-        description: &str,
-    ) -> Result<(), RpcError> {
-        self.snapshot_impl(backend_ref, name, description).await
-    }
-
-    async fn revert(&self, backend_ref: &str, name: &str) -> Result<(), RpcError> {
-        self.revert_impl(backend_ref, name).await
-    }
-
-    async fn delete_snapshot(&self, backend_ref: &str, name: &str) -> Result<(), RpcError> {
-        self.delete_snapshot_impl(backend_ref, name).await
-    }
-
-    async fn console_info(&self, backend_ref: &str) -> Result<ConsoleInfo, RpcError> {
+    ) -> Result<Option<(SocketAddr, String)>, RpcError> {
         validate_safe_ident(backend_ref, "VM name")?;
         let map = lock_unpoison(&self.running);
-        match map.get(backend_ref) {
-            Some(rt) => Ok(ConsoleInfo {
-                available: true,
-                password: Some(rt.password.clone()),
-            }),
-            None => Ok(ConsoleInfo {
-                available: false,
-                password: None,
-            }),
-        }
+        Ok(map
+            .get(backend_ref)
+            .map(|rt| (rt.addr, rt.password.clone())))
     }
 
-    async fn vnc_endpoint(&self, backend_ref: &str) -> Result<SocketAddr, RpcError> {
-        validate_safe_ident(backend_ref, "VM name")?;
-        let port = lock_unpoison(&self.running)
-            .get(backend_ref)
-            .map(|r| r.port)
+    /// Local VNC console availability and passphrase for a supervised VM.
+    pub fn console_info(&self, backend_ref: &str) -> Result<ConsoleInfo, RpcError> {
+        Ok(match self.active_vnc(backend_ref)? {
+            Some((_, password)) => ConsoleInfo {
+                available: true,
+                password: Some(password),
+            },
+            None => ConsoleInfo {
+                available: false,
+                password: None,
+            },
+        })
+    }
+
+    /// Loopback VNC listener socket address for a supervised VM.
+    pub fn vnc_endpoint(&self, backend_ref: &str) -> Result<SocketAddr, RpcError> {
+        self.active_vnc(backend_ref)?
+            .map(|(addr, _)| addr)
             .ok_or_else(|| {
                 RpcError::conflict(
                     format!("{backend_ref} has no active VNC listener"),
-                    Some(
-                        "Restart the macOS machine so lab-tart-node can supervise its VNC server.",
-                    ),
+                    Some("Restart the macOS machine so lab-node can supervise its VNC server."),
                 )
-            })?;
-        Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port))
+            })
     }
 
-    async fn ip_address(&self, backend_ref: &str) -> Result<Option<String>, RpcError> {
+    /// Query the live guest IP address via `tart ip --wait 2`.
+    pub async fn ip_address(&self, backend_ref: &str) -> Result<Option<String>, RpcError> {
         validate_safe_ident(backend_ref, "VM name")?;
         let out = self
             .run_tart(
@@ -527,7 +435,8 @@ impl TartRunner for RealTartRunner {
         Ok((!ip.is_empty()).then(|| ip.to_owned()))
     }
 
-    async fn guest_ping(&self, backend_ref: &str) -> Result<bool, RpcError> {
+    /// Probe whether the Tart guest agent is responsive via `/usr/bin/true`.
+    pub async fn guest_ping(&self, backend_ref: &str) -> Result<bool, RpcError> {
         validate_safe_ident(backend_ref, "VM name")?;
         match self.exec(backend_ref, "/usr/bin/true", &[], 5).await {
             Ok(out) => Ok(out.exit_code == 0),
@@ -535,7 +444,8 @@ impl TartRunner for RealTartRunner {
         }
     }
 
-    async fn exec(
+    /// Execute a command inside the guest via `tart exec`.
+    pub async fn exec(
         &self,
         backend_ref: &str,
         program: &str,
@@ -552,35 +462,19 @@ impl TartRunner for RealTartRunner {
             .await
     }
 
-    async fn push_staged_file(
-        &self,
-        backend_ref: &str,
-        staged_host_path: &Path,
-        guest_path: &str,
-    ) -> Result<u64, RpcError> {
-        self.push_staged_file_impl(backend_ref, staged_host_path, guest_path)
-            .await
-    }
-
-    async fn pull_to_staged_file(
-        &self,
-        backend_ref: &str,
-        guest_path: &str,
-        staged_host_path: &Path,
-    ) -> Result<u64, RpcError> {
-        self.pull_to_staged_file_impl(backend_ref, guest_path, staged_host_path)
-            .await
-    }
-
-    fn staging_dir(&self, backend_ref: &str) -> PathBuf {
+    /// Per-VM VirtioFS staging directory (`<data_dir>/xfer/<backend_ref>`).
+    pub fn staging_dir(&self, backend_ref: &str) -> PathBuf {
         self.data_dir.join("xfer").join(backend_ref)
     }
 
-    async fn screenshot(&self, backend_ref: &str) -> Result<Vec<u8>, RpcError> {
-        self.screenshot_impl(backend_ref).await
+    /// Validated per-VM VirtioFS staging directory (rejects path traversal and unsafe idents).
+    pub fn checked_staging_dir(&self, backend_ref: &str) -> Result<PathBuf, RpcError> {
+        validate_safe_ident(backend_ref, "VM name")?;
+        Ok(self.staging_dir(backend_ref))
     }
 
-    async fn resize(&self, backend_ref: &str, resources: &Resources) -> Result<(), RpcError> {
+    /// Resize a stopped Tart VM's CPU, memory, and (non-shrinking) disk size.
+    pub async fn resize(&self, backend_ref: &str, resources: &Resources) -> Result<(), RpcError> {
         validate_vm_ident(backend_ref, "VM name")?;
         let info = self.tart_get(backend_ref).await?;
         let st = map_tart_state(&info.state, info.running);
@@ -618,7 +512,8 @@ impl TartRunner for RealTartRunner {
         Ok(())
     }
 
-    async fn pre_pull(&self, oci_image: &str) -> Result<(), RpcError> {
+    /// Pre-pull an OCI base image into Tart's local cache.
+    pub async fn pre_pull(&self, oci_image: &str) -> Result<(), RpcError> {
         let out = self
             .run_tart(
                 &["pull".into(), oci_image.to_owned()],
@@ -632,5 +527,31 @@ impl TartRunner for RealTartRunner {
             ));
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_vnc(&self, backend_ref: &str, addr: Option<SocketAddr>, password: &str) {
+        let mut map = lock_unpoison(&self.running);
+        match addr {
+            Some(addr) => {
+                let (_tx, exit_rx) = tokio::sync::watch::channel(false);
+                let run_id = self
+                    .next_run_id
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                map.insert(
+                    backend_ref.to_owned(),
+                    VncRuntime {
+                        run_id,
+                        addr,
+                        password: password.to_owned(),
+                        kill_tx: None,
+                        exit_rx,
+                    },
+                );
+            }
+            None => {
+                map.remove(backend_ref);
+            }
+        }
     }
 }

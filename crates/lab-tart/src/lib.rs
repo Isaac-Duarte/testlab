@@ -3,7 +3,7 @@
 //! Provides the local [`LocalTartProvider`] ([`lab_core::Provider`]), [`MacNodeMetricsProbe`]
 //! ([`lab_node::client::NodeMetricsProbe`]), [`TartConsoleDialer`]
 //! ([`lab_node::client::ConsoleDialer`]), [`TartWelcomeHooks`] ([`lab_node::client::NodeHooks`]),
-//! and the underlying [`node::TartRunner`] CLI orchestration and macOS host metrics probe.
+//! and the underlying [`node::RealTartRunner`] CLI orchestration and macOS host metrics probe.
 //!
 //! All WebSocket transport, framing, and remote RPC logic lives in [`lab_node`] (Protocol v2),
 //! and the unified worker binary lives in `lab-node-bin`. Zero `libvirt`, `axum`, or `sqlx`
@@ -13,9 +13,9 @@ pub mod local_provider;
 pub mod node;
 
 /// Apple Silicon Virtualization.framework hard cap on concurrent running macOS guests.
-pub const MAX_MACOS_CONCURRENT_VMS: u32 = 2;
+pub use lab_core::MAX_MACOS_CONCURRENT_VMS;
 
-/// Local VNC console availability and passphrase reported by [`node::TartRunner::console_info`].
+/// Local VNC console availability and passphrase reported by [`node::RealTartRunner::console_info`].
 #[derive(Clone, PartialEq, Eq)]
 pub struct ConsoleInfo {
     pub available: bool,

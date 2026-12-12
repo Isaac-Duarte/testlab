@@ -9,17 +9,18 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use lab_core::{MachineState, Snapshot};
 use time::OffsetDateTime;
+use tokio::io::AsyncWriteExt as _;
 use uuid::Uuid;
 
+use super::RealTartRunner;
 use super::parse::{
-    SNAP_SEPARATOR, is_snapshot_clone, snap_vm_name, validate_safe_ident, validate_vm_ident,
+    SNAP_SEPARATOR, is_not_found_stderr, snap_vm_name, validate_safe_ident, validate_vm_ident,
 };
 use super::process::{
     GUEST_VIRTIOFS_DIR, SnapMetadata, ensure_private_dir, open_regular_nofollow_sync,
+    write_json_atomic,
 };
-use super::{RealTartRunner, TartRunner as _};
 use crate::RpcError;
-use tokio::io::AsyncWriteExt as _;
 
 /// Maximum file size for the base64 `tart exec` fallback when VirtioFS isn't mounted (16 MiB).
 const MAX_BASE64_FALLBACK_BYTES: u64 = 16 * 1024 * 1024;
@@ -27,10 +28,8 @@ const MAX_BASE64_FALLBACK_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_GUEST_SCREENSHOT_BYTES: u64 = lab_node::DEFAULT_MAX_SCREENSHOT_BYTES;
 
 impl RealTartRunner {
-    pub(super) async fn snapshots_impl(
-        &self,
-        backend_ref: &str,
-    ) -> Result<Vec<Snapshot>, RpcError> {
+    /// List offline APFS snapshots recorded for `backend_ref`.
+    pub async fn snapshots(&self, backend_ref: &str) -> Result<Vec<Snapshot>, RpcError> {
         validate_safe_ident(backend_ref, "VM name")?;
         let dir = self.snap_dir(backend_ref);
         let Ok(mut rd) = tokio::fs::read_dir(&dir).await else {
@@ -61,20 +60,15 @@ impl RealTartRunner {
         Ok(snaps)
     }
 
-    pub(super) async fn snapshot_impl(
+    /// Take an offline APFS copy-on-write snapshot clone of a stopped Tart VM.
+    pub async fn snapshot(
         &self,
         backend_ref: &str,
         name: &str,
         description: &str,
     ) -> Result<(), RpcError> {
-        validate_safe_ident(backend_ref, "VM name")?;
-        validate_safe_ident(name, "snapshot name")?;
-        if is_snapshot_clone(backend_ref) || is_snapshot_clone(name) {
-            return Err(RpcError::invalid(
-                "VM and snapshot names must not contain reserved snapshot separator",
-                None,
-            ));
-        }
+        validate_vm_ident(backend_ref, "VM name")?;
+        validate_vm_ident(name, "snapshot name")?;
         let st = self.state(backend_ref).await?;
         if st == MachineState::Hibernated {
             return Err(RpcError::conflict(
@@ -109,45 +103,28 @@ impl RealTartRunner {
                 None,
             ));
         }
-        let write_res: Result<(), RpcError> = async {
-            tokio::fs::create_dir_all(self.snap_dir(backend_ref))
-                .await
-                .map_err(|e| {
-                    RpcError::backend(format!("Couldn't create snapshot dir: {e}"), None)
-                })?;
-            let meta = SnapMetadata {
-                name: name.to_owned(),
-                description: description.to_owned(),
-                created_at: OffsetDateTime::now_utc(),
-            };
-            let json = serde_json::to_string_pretty(&meta).map_err(|e| {
-                RpcError::backend(format!("Couldn't encode snapshot metadata: {e}"), None)
-            })?;
-            tokio::fs::write(self.snap_meta_path(backend_ref, name), json)
-                .await
-                .map_err(|e| {
-                    RpcError::backend(format!("Couldn't write snapshot metadata: {e}"), None)
-                })
-        }
-        .await;
-        if let Err(err) = write_res {
-            let _ = self
-                .run_tart(&["delete".into(), clone_name], Duration::from_secs(30))
-                .await;
+        let meta = SnapMetadata {
+            name: name.to_owned(),
+            description: description.to_owned(),
+            created_at: OffsetDateTime::now_utc(),
+        };
+        if let Err(err) = write_json_atomic(
+            &self.snap_meta_path(backend_ref, name),
+            &meta,
+            "snapshot metadata",
+        )
+        .await
+        {
+            self.delete_best_effort(&clone_name).await;
             return Err(err);
         }
         Ok(())
     }
 
-    pub(super) async fn revert_impl(&self, backend_ref: &str, name: &str) -> Result<(), RpcError> {
+    /// Revert `backend_ref` to an offline APFS snapshot using non-destructive clone + rename swap.
+    pub async fn revert(&self, backend_ref: &str, name: &str) -> Result<(), RpcError> {
         validate_vm_ident(backend_ref, "VM name")?;
-        validate_safe_ident(name, "snapshot name")?;
-        if is_snapshot_clone(name) {
-            return Err(RpcError::invalid(
-                "Snapshot name must not contain reserved snapshot separator",
-                None,
-            ));
-        }
+        validate_vm_ident(name, "snapshot name")?;
         let clone_name = snap_vm_name(backend_ref, name);
         let _ = self
             .tart_get(&clone_name)
@@ -171,9 +148,7 @@ impl RealTartRunner {
             )
             .await?;
         if cl.exit_code != 0 {
-            let _ = self
-                .run_tart(&["delete".into(), staged_name], Duration::from_secs(30))
-                .await;
+            self.delete_best_effort(&staged_name).await;
             return Err(RpcError::backend(
                 format!("Couldn't clone snapshot back: {}", cl.stderr.trim()),
                 None,
@@ -204,9 +179,7 @@ impl RealTartRunner {
                         Duration::from_secs(60),
                     )
                     .await;
-                let _ = self
-                    .run_tart(&["delete".into(), staged_name], Duration::from_secs(30))
-                    .await;
+                self.delete_best_effort(&staged_name).await;
                 return Err(RpcError::backend(
                     format!(
                         "Couldn't promote reverted snapshot into '{backend_ref}': {}",
@@ -215,14 +188,9 @@ impl RealTartRunner {
                     None,
                 ));
             }
-            let _ = self
-                .run_tart(&["delete".into(), backup_name], Duration::from_secs(60))
-                .await;
+            self.delete_best_effort(&backup_name).await;
         } else {
-            // `tart rename` failed: keep the live VM intact and clean up our staging clone.
-            let _ = self
-                .run_tart(&["delete".into(), staged_name], Duration::from_secs(30))
-                .await;
+            self.delete_best_effort(&staged_name).await;
             return Err(RpcError::backend(
                 format!(
                     "Couldn't move live VM aside during revert: {}",
@@ -235,34 +203,21 @@ impl RealTartRunner {
         // Clean up any stale saved memory image or VirtioFS transfer staging files while
         // preserving `<data_dir>/meta/<backend_ref>.json` instance ownership intact.
         let _ = self.discard_saved_state(backend_ref).await;
-        if let Ok(dir) = self.checked_staging_dir(backend_ref) {
-            let _ = tokio::fs::remove_dir_all(dir).await;
-        }
+        self.cleanup_staging(backend_ref).await;
         Ok(())
     }
 
-    pub(super) async fn delete_snapshot_impl(
-        &self,
-        backend_ref: &str,
-        name: &str,
-    ) -> Result<(), RpcError> {
+    /// Delete an offline APFS snapshot clone, preserving its metadata sidecar if `tart delete` fails.
+    pub async fn delete_snapshot(&self, backend_ref: &str, name: &str) -> Result<(), RpcError> {
         validate_vm_ident(backend_ref, "VM name")?;
-        validate_safe_ident(name, "snapshot name")?;
-        if is_snapshot_clone(name) {
-            return Err(RpcError::invalid(
-                "Snapshot name must not contain reserved snapshot separator",
-                None,
-            ));
-        }
+        validate_vm_ident(name, "snapshot name")?;
         let clone_name = snap_vm_name(backend_ref, name);
         let out = self
             .run_tart(&["delete".into(), clone_name], Duration::from_secs(60))
             .await?;
         if out.exit_code != 0 {
             let msg = out.stderr.trim();
-            if msg.to_ascii_lowercase().contains("does not exist")
-                || msg.to_ascii_lowercase().contains("not found")
-            {
+            if is_not_found_stderr(msg) {
                 return Err(RpcError::not_found(format!(
                     "Snapshot {name:?} for {backend_ref}"
                 )));
@@ -276,7 +231,9 @@ impl RealTartRunner {
         Ok(())
     }
 
-    pub(super) async fn push_staged_file_impl(
+    /// Push a staged host file into the guest via VirtioFS (enforcing `0600`), falling back to
+    /// `tart exec -i` base64 stdin piping (never placing secrets in argv).
+    pub async fn push_staged_file(
         &self,
         backend_ref: &str,
         staged_host_path: &Path,
@@ -358,7 +315,9 @@ impl RealTartRunner {
         ))
     }
 
-    pub(super) async fn pull_to_staged_file_impl(
+    /// Pull a guest file into `staged_host_path` via VirtioFS (verified with `O_NOFOLLOW` +
+    /// `fstat().is_file()`), falling back to bounded base64 stdout streaming up to 16 MiB.
+    pub async fn pull_to_staged_file(
         &self,
         backend_ref: &str,
         guest_path: &str,
@@ -407,7 +366,7 @@ impl RealTartRunner {
 
         // Base64 fallback for files up to `MAX_BASE64_FALLBACK_BYTES` when VirtioFS isn't mounted.
         // Uses a dedicated stdout cap sized for 16 MiB base64 and fails explicitly on truncation
-        // instead of silently decoding a 256 KiB truncated payload!
+        // instead of silently decoding a 256 KiB truncated payload.
         if cp_out.exit_code == 44 {
             let max_b64_stdout = (MAX_BASE64_FALLBACK_BYTES as usize).div_ceil(3) * 4 + 4096;
             let args = vec![
@@ -489,7 +448,9 @@ impl RealTartRunner {
         ))
     }
 
-    pub(super) async fn screenshot_impl(&self, backend_ref: &str) -> Result<Vec<u8>, RpcError> {
+    /// Fallback guest screenshot via `/usr/sbin/screencapture` into VirtioFS staging, read safely
+    /// with `O_NOFOLLOW`, 32 MiB cap, and PNG magic validation.
+    pub async fn screenshot(&self, backend_ref: &str) -> Result<Vec<u8>, RpcError> {
         validate_vm_ident(backend_ref, "VM name")?;
         let dir = self.checked_staging_dir(backend_ref)?;
         ensure_private_dir(&dir).await?;
@@ -590,52 +551,31 @@ pub(crate) fn read_guest_screenshot_safe(path: &Path) -> Result<Vec<u8>, RpcErro
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use super::super::process::tests::runner_for_script;
     use super::*;
-    use crate::node::config::NodeConfig;
 
     #[cfg(unix)]
     #[tokio::test]
     async fn revert_does_not_delete_live_vm_when_clone_fails() {
         let tmp = tempfile::tempdir().unwrap();
         let log_file = tmp.path().join("tart.log");
-        let script = tmp.path().join("fake-tart.sh");
-        std::fs::write(
-            &script,
-            format!(
+        let runner = runner_for_script(
+            tmp.path(),
+            "fake-tart.sh",
+            &format!(
                 "#!/bin/sh\n\
                  echo \"$*\" >> '{}'\n\
                  case \"$1\" in\n\
-                   get)\n\
-                     echo '{{\"CPU\":4,\"Memory\":8192,\"Disk\":50,\"State\":\"stopped\",\"Running\":false,\"OS\":\"darwin\"}}'\n\
-                     exit 0\n\
-                     ;;\n\
-                   clone)\n\
-                     echo 'simulated ENOSPC during clone' >&2\n\
-                     exit 1\n\
-                     ;;\n\
-                   delete)\n\
-                     exit 0\n\
-                     ;;\n\
-                   *)\n\
-                     exit 0\n\
-                     ;;\n\
+                   get) echo '{{\"CPU\":4,\"Memory\":8192,\"Disk\":50,\"State\":\"stopped\",\"Running\":false,\"OS\":\"darwin\"}}'; exit 0 ;;\n\
+                   clone) echo 'simulated ENOSPC during clone' >&2; exit 1 ;;\n\
+                   *) exit 0 ;;\n\
                  esac\n",
                 log_file.display()
             ),
-        )
-        .unwrap();
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let cfg = NodeConfig {
-            tart_bin: script.to_string_lossy().into_owned(),
-            data_dir: tmp.path().join("data"),
-            ..NodeConfig::default()
-        };
-        let runner = RealTartRunner::new(&cfg).with_tart_home(tmp.path().join("tart-home"));
+        );
 
-        let err = runner.revert_impl("tl-live-vm", "clean").await.unwrap_err();
+        let err = runner.revert("tl-live-vm", "clean").await.unwrap_err();
         assert!(
             err.message.contains("Couldn't clone snapshot back"),
             "{err:?}"
@@ -681,41 +621,23 @@ mod tests {
         let b64_file = tmp.path().join("payload.b64");
         std::fs::write(&b64_file, B64.encode(&payload)).unwrap();
 
-        let script = tmp.path().join("fake-tart-b64.sh");
-        std::fs::write(
-            &script,
-            format!(
+        let runner = runner_for_script(
+            tmp.path(),
+            "fake-tart-b64.sh",
+            &format!(
                 "#!/bin/sh\n\
                  case \"$*\" in\n\
-                   *\"base64 -i\"*)\n\
-                     cat '{}'\n\
-                     exit 0\n\
-                     ;;\n\
-                   *\"sudo cp --\"*)\n\
-                     exit 44\n\
-                     ;;\n\
-                   *)\n\
-                     exit 1\n\
-                     ;;\n\
+                   *\"base64 -i\"*) cat '{}'; exit 0 ;;\n\
+                   *\"sudo cp --\"*) exit 44 ;;\n\
+                   *) exit 1 ;;\n\
                  esac\n",
                 b64_file.display()
             ),
-        )
-        .unwrap();
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let cfg = NodeConfig {
-            tart_bin: script.to_string_lossy().into_owned(),
-            data_dir: tmp.path().join("data"),
-            ..NodeConfig::default()
-        };
-        let runner = RealTartRunner::new(&cfg).with_tart_home(tmp.path().join("tart-home"));
+        );
 
         let staged_out = tmp.path().join("data/xfer/tl-vm1/pull-big.tmp");
         let n = runner
-            .pull_to_staged_file_impl("tl-vm1", "/tmp/big.bin", &staged_out)
+            .pull_to_staged_file("tl-vm1", "/tmp/big.bin", &staged_out)
             .await
             .unwrap();
         assert_eq!(n, payload.len() as u64);
@@ -727,35 +649,16 @@ mod tests {
     async fn delete_and_delete_snapshot_preserve_metadata_when_tart_delete_fails_and_reject_snap_names()
      {
         let tmp = tempfile::tempdir().unwrap();
-        let script = tmp.path().join("fake-tart-fail-del.sh");
-        std::fs::write(
-            &script,
+        let runner = runner_for_script(
+            tmp.path(),
+            "fake-tart-fail-del.sh",
             "#!/bin/sh\n\
              case \"$1\" in\n\
-               get)\n\
-                 echo '{\"CPU\":4,\"Memory\":8192,\"Disk\":50,\"State\":\"stopped\",\"Running\":false,\"OS\":\"darwin\"}'\n\
-                 exit 0\n\
-                 ;;\n\
-               delete)\n\
-                 echo 'disk busy' >&2\n\
-                 exit 1\n\
-                 ;;\n\
-               *)\n\
-                 exit 0\n\
-                 ;;\n\
+               get) echo '{\"CPU\":4,\"Memory\":8192,\"Disk\":50,\"State\":\"stopped\",\"Running\":false,\"OS\":\"darwin\"}'; exit 0 ;;\n\
+               delete) echo 'disk busy' >&2; exit 1 ;;\n\
+               *) exit 0 ;;\n\
              esac\n",
-        )
-        .unwrap();
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let cfg = NodeConfig {
-            tart_bin: script.to_string_lossy().into_owned(),
-            data_dir: tmp.path().join("data"),
-            ..NodeConfig::default()
-        };
-        let runner = RealTartRunner::new(&cfg).with_tart_home(tmp.path().join("tart-home"));
+        );
 
         // Reject --snap-- names on start/delete/resize/revert/delete_snapshot.
         assert_eq!(
@@ -814,6 +717,7 @@ mod tests {
                     created_at: OffsetDateTime::now_utc(),
                 },
             )
+            .await
             .unwrap();
         let snap_meta = runner.snap_meta_path("tl-vm1", "clean");
         std::fs::create_dir_all(snap_meta.parent().unwrap()).unwrap();

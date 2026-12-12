@@ -6,7 +6,6 @@ use lab_core::{
     ConsoleProtocol, ConsoleScope, CreateSpec, LabError, MachineState, NodeStatus, OsFamily,
     Ownership, Provider, ProviderKind, Resources,
 };
-use lab_tart::node::TartRunner as _;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
@@ -247,7 +246,7 @@ async fn binary_stream_push_and_pull_file_preserves_multichunk_payload() {
     assert_eq!(pushed, expected.len() as u64);
     assert_eq!(
         harness
-            .runner
+            .cli
             .guest_file_bytes(&vm, "/tmp/cuagent.pkg")
             .as_deref(),
         Some(expected.as_slice())
@@ -306,7 +305,7 @@ async fn large_stream_over_128_chunks_push_and_pull_is_lossless() {
     assert_eq!(pushed, expected.len() as u64);
     assert_eq!(
         harness
-            .runner
+            .cli
             .guest_file_bytes(&vm, "/tmp/EndpointAgent.pkg")
             .as_deref(),
         Some(expected.as_slice())

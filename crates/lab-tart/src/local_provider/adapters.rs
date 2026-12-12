@@ -15,16 +15,16 @@ use tokio::net::TcpStream;
 use super::LocalTartProvider;
 use crate::MAX_MACOS_CONCURRENT_VMS;
 use crate::node::metrics::HostMetrics;
-use crate::node::runner::TartRunner;
+use crate::node::runner::RealTartRunner;
 
 const CONSOLE_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// [`NodeMetricsProbe`] adapter for Apple Silicon macOS Tart worker nodes.
 ///
 /// Reuses [`HostMetrics`] / [`crate::node::MacOsMetrics`] (`rustix::fs::statvfs`) and
-/// [`TartRunner`] (`running_vm_count`, `cached_oci_images`).
+/// [`RealTartRunner::inventory_summary`].
 pub struct MacNodeMetricsProbe {
-    runner: Arc<dyn TartRunner>,
+    runner: Arc<RealTartRunner>,
     metrics: Arc<dyn HostMetrics>,
     default_max_vms: u32,
     suspendable: bool,
@@ -34,7 +34,7 @@ pub struct MacNodeMetricsProbe {
 impl MacNodeMetricsProbe {
     /// Create a [`MacNodeMetricsProbe`] combining `runner` and `metrics`.
     pub fn new(
-        runner: Arc<dyn TartRunner>,
+        runner: Arc<RealTartRunner>,
         metrics: Arc<dyn HostMetrics>,
         default_max_vms: u32,
         suspendable: bool,
@@ -61,8 +61,7 @@ impl NodeMetricsProbe for MacNodeMetricsProbe {
         let max_vms = effective_max_vms
             .unwrap_or(self.default_max_vms)
             .clamp(1, MAX_MACOS_CONCURRENT_VMS);
-        let running_vms = self.runner.running_vm_count().await;
-        let cached_images = self.runner.cached_oci_images().await;
+        let (running_vms, cached_images) = self.runner.inventory_summary().await;
         let mut cap = self
             .metrics
             .sample(max_vms, running_vms, cached_images)
@@ -168,7 +167,7 @@ impl ConsoleDialer for TartConsoleDialer {
 
         let addr = match protocol {
             ConsoleProtocol::Vnc => {
-                let addr = self.provider.runner().vnc_endpoint(backend_ref).await?;
+                let addr = self.provider.runner().vnc_endpoint(backend_ref)?;
                 if !addr.ip().is_loopback() {
                     return Err(NodeRpcError::invalid(
                         format!(

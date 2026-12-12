@@ -1,6 +1,8 @@
 //! Tart CLI JSON schema parsers, VNC URL parser, Apple Virtualization.framework error
 //! classifiers, and snapshot clone naming helpers.
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
 use lab_core::MachineState;
 use serde::{Deserialize, Deserializer};
 
@@ -36,17 +38,22 @@ where
     let opt = Option::<NumOrStr>::deserialize(deserializer)?;
     match opt {
         None => Ok(None),
-        Some(NumOrStr::Float(f)) => Ok(Some(f)),
+        Some(NumOrStr::Float(f)) if f.is_finite() && f >= 0.0 => Ok(Some(f)),
+        Some(NumOrStr::Float(f)) => Err(serde::de::Error::custom(format!("invalid size_gb: {f}"))),
         Some(NumOrStr::Int(i)) => Ok(Some(i as f64)),
         Some(NumOrStr::Str(s)) => {
             let trimmed = s.trim();
             if trimmed.is_empty() {
                 Ok(None)
             } else {
-                trimmed
-                    .parse::<f64>()
-                    .map(Some)
-                    .map_err(serde::de::Error::custom)
+                let parsed = trimmed.parse::<f64>().map_err(serde::de::Error::custom)?;
+                if parsed.is_finite() && parsed >= 0.0 {
+                    Ok(Some(parsed))
+                } else {
+                    Err(serde::de::Error::custom(format!(
+                        "invalid size_gb: {trimmed:?}"
+                    )))
+                }
             }
         }
     }
@@ -101,22 +108,38 @@ pub struct TartGetInfo {
 /// Parse the VNC listener URL printed by `tart run --no-graphics --vnc[-experimental]`:
 /// `VNC server is running at vnc://:<passphrase>@127.0.0.1:<port>`.
 ///
-/// Returns `Some((port, passphrase))`. Callers must never log the passphrase.
-pub fn parse_vnc_url_line(line: &str) -> Option<(u16, String)> {
+/// Returns `Some((loopback_addr, passphrase))`. Callers must never log the passphrase.
+pub(super) fn parse_vnc_url_addr(line: &str) -> Option<(SocketAddr, String)> {
     let idx = line.find("vnc://")?;
     let rest = &line[idx + "vnc://".len()..];
     let url_tok = rest.split_whitespace().next()?;
     let (creds, host_port) = url_tok.rsplit_once('@')?;
     let password = creds.split_once(':').map_or(creds, |(_, pw)| pw);
     let (host, port_str) = host_port.rsplit_once(':')?;
-    if host != "127.0.0.1" && host != "localhost" && host != "::1" && host != "[::1]" {
-        return None;
-    }
+    let ip = match host {
+        "127.0.0.1" | "localhost" => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        "::1" | "[::1]" => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        _ => return None,
+    };
     let port = port_str.trim_end_matches('/').parse::<u16>().ok()?;
     if port == 0 {
         return None;
     }
-    Some((port, password.to_owned()))
+    Some((SocketAddr::new(ip, port), password.to_owned()))
+}
+
+/// Parse the VNC listener URL printed by `tart run --no-graphics --vnc[-experimental]`:
+/// `VNC server is running at vnc://:<passphrase>@127.0.0.1:<port>`.
+///
+/// Returns `Some((port, passphrase))`. Callers must never log the passphrase.
+pub fn parse_vnc_url_line(line: &str) -> Option<(u16, String)> {
+    parse_vnc_url_addr(line).map(|(addr, pw)| (addr.port(), pw))
+}
+
+/// Whether `tart` stderr indicates a missing VM / snapshot.
+pub(super) fn is_not_found_stderr(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("does not exist") || lower.contains("not found")
 }
 
 /// Detect Apple Virtualization.framework's 2-VM hard limit error in `tart run` stderr.
@@ -218,6 +241,9 @@ mod tests {
         assert_eq!(info.memory_mib, 8192);
         assert_eq!(info.size_gb, Some(19.125));
         assert_eq!(info.os, "macos");
+        // Non-finite or negative Size strings are rejected.
+        assert!(serde_json::from_str::<TartGetInfo>(r#"{"Size":"NaN"}"#).is_err());
+        assert!(serde_json::from_str::<TartGetInfo>(r#"{"Size":"inf"}"#).is_err());
     }
 
     #[test]
@@ -226,6 +252,11 @@ mod tests {
         let (port, pw) = parse_vnc_url_line(line).unwrap();
         assert_eq!(port, 59123);
         assert_eq!(pw, "alpha-bravo-charlie-delta");
+
+        // Preserves IPv6 loopback address family.
+        let (v6_addr, v6_pw) = parse_vnc_url_addr("vnc://:pw@[::1]:59124").unwrap();
+        assert_eq!(v6_addr, "[::1]:59124".parse::<SocketAddr>().unwrap());
+        assert_eq!(v6_pw, "pw");
 
         assert!(parse_vnc_url_line("Waiting for VM...").is_none());
         // Reject non-loopback hosts.

@@ -10,12 +10,12 @@ use lab_core::{
     SettleReport,
 };
 use lab_rfb::{
-    DEFAULT_RFB_IO_TIMEOUT, RfbClient, RfbError, RfbMouseAction, RgbFrame, chord_to_keysyms,
+    DEFAULT_RFB_IO_TIMEOUT, RfbClient, RfbError, RgbFrame, chord_to_keysyms,
     wait_for_visual_settle, wait_for_visual_settle_from,
 };
 
-use super::{LocalTartProvider, tart_err_to_lab};
-use crate::lock_unpoison;
+use super::LocalTartProvider;
+use crate::{RpcError, lock_unpoison};
 
 #[cfg(not(test))]
 const DEFAULT_KEY_HOLD: Duration = Duration::from_millis(25);
@@ -44,7 +44,6 @@ pub(super) enum RfbCommand<'a> {
     },
     MouseEvents(&'a [MouseInputEvent]),
     MouseSteps(&'a [MouseStep]),
-    MouseAction(&'a RfbMouseAction),
     WaitSettle {
         baseline: Option<&'a RgbFrame>,
         opts: &'a SettleOptions,
@@ -60,6 +59,13 @@ pub(super) enum RfbCommandOutput {
 }
 
 impl RfbCommand<'_> {
+    const fn is_idempotent(&self) -> bool {
+        matches!(
+            self,
+            Self::Geometry | Self::CaptureRgb | Self::CapturePng | Self::WaitSettle { .. }
+        )
+    }
+
     async fn execute(&self, client: &mut RfbClient) -> Result<RfbCommandOutput, RfbError> {
         match *self {
             Self::Geometry => Ok(RfbCommandOutput::Geometry(client.framebuffer_dimensions())),
@@ -83,10 +89,6 @@ impl RfbCommand<'_> {
                 .map(|()| RfbCommandOutput::Unit),
             Self::MouseSteps(steps) => client
                 .send_mouse_steps(steps)
-                .await
-                .map(|()| RfbCommandOutput::Unit),
-            Self::MouseAction(action) => client
-                .send_mouse_action(action)
                 .await
                 .map(|()| RfbCommandOutput::Unit),
             Self::WaitSettle { baseline, opts } => {
@@ -117,15 +119,20 @@ impl LocalTartProvider {
         }
     }
 
-    async fn resolve_loopback_vnc_after_ownership(
+    fn resolve_loopback_vnc_after_ownership(
         &self,
         backend_ref: &str,
     ) -> LabResult<(SocketAddr, Option<String>)> {
-        let addr = self
+        let (addr, password) = self
             .runner
-            .vnc_endpoint(backend_ref)
-            .await
-            .map_err(tart_err_to_lab)?;
+            .active_vnc(backend_ref)
+            .map_err(RpcError::into_lab_error)?
+            .ok_or_else(|| {
+                LabError::conflict(
+                    format!("{backend_ref} has no active VNC listener"),
+                    Some("Restart the macOS machine so lab-node can supervise its VNC server."),
+                )
+            })?;
         if !addr.ip().is_loopback() {
             return Err(LabError::invalid(
                 format!(
@@ -135,12 +142,7 @@ impl LocalTartProvider {
                 None,
             ));
         }
-        let info = self
-            .runner
-            .console_info(backend_ref)
-            .await
-            .map_err(tart_err_to_lab)?;
-        Ok((addr, info.password))
+        Ok((addr, Some(password)))
     }
 
     pub(super) async fn run_rfb(
@@ -149,9 +151,7 @@ impl LocalTartProvider {
         cmd: RfbCommand<'_>,
     ) -> LabResult<RfbCommandOutput> {
         self.verify_instance_ownership(backend_ref).await?;
-        let (addr, password) = self
-            .resolve_loopback_vnc_after_ownership(backend_ref)
-            .await?;
+        let (addr, password) = self.resolve_loopback_vnc_after_ownership(backend_ref)?;
         self.run_rfb_at(backend_ref, addr, password.as_deref(), &cmd)
             .await
     }
@@ -190,7 +190,7 @@ impl LocalTartProvider {
         };
         match cmd.execute(&mut sess.client).await {
             Ok(val) => Ok(val),
-            Err(err) if reused && err.is_transport_error() => {
+            Err(err) if reused && err.is_transport_error() && cmd.is_idempotent() => {
                 tracing::debug!(
                     vm = %backend_ref,
                     error = %err,
@@ -223,31 +223,18 @@ impl LocalTartProvider {
 
     /// Capture the running VM's raw 8-bit RGB framebuffer over loopback RFB (for visual-settle
     /// diffing and lossless encoding).
-    pub async fn capture_rgb_frame(&self, backend_ref: &str) -> LabResult<RgbFrame> {
+    pub(super) async fn capture_rgb_frame(&self, backend_ref: &str) -> LabResult<RgbFrame> {
         match self.run_rfb(backend_ref, RfbCommand::CaptureRgb).await? {
             RfbCommandOutput::Rgb(frame) => Ok(frame),
             _ => Err(LabError::backend("unexpected RFB frame result", None)),
         }
     }
 
-    /// Execute a high-level pixel-space [`RfbMouseAction`] (`Click`, `DoubleClick`, `Drag`,
-    /// `Scroll`, etc.) over loopback RFB.
-    pub async fn send_mouse_action(
-        &self,
-        backend_ref: &str,
-        action: &RfbMouseAction,
-    ) -> LabResult<()> {
-        let _ = self
-            .run_rfb(backend_ref, RfbCommand::MouseAction(action))
-            .await?;
-        Ok(())
-    }
-
     pub(super) async fn rfb_screenshot(&self, backend_ref: &str) -> LabResult<Vec<u8>> {
         self.verify_instance_ownership(backend_ref).await?;
 
         // Primary zero-TCC path: capture directly from the VM's authoritative loopback RFB server.
-        match self.resolve_loopback_vnc_after_ownership(backend_ref).await {
+        match self.resolve_loopback_vnc_after_ownership(backend_ref) {
             Ok((addr, password)) => {
                 match self
                     .run_rfb_at(
@@ -285,7 +272,7 @@ impl LocalTartProvider {
         self.runner
             .screenshot(backend_ref)
             .await
-            .map_err(tart_err_to_lab)
+            .map_err(RpcError::into_lab_error)
     }
 
     pub(super) async fn rfb_send_key(&self, backend_ref: &str, keycodes: &[u32]) -> LabResult<()> {
@@ -369,7 +356,7 @@ impl LocalTartProvider {
         backend_ref: &str,
     ) -> LabResult<DisplayGeometry> {
         self.verify_instance_ownership(backend_ref).await?;
-        match self.resolve_loopback_vnc_after_ownership(backend_ref).await {
+        match self.resolve_loopback_vnc_after_ownership(backend_ref) {
             Ok((addr, password)) => {
                 match self
                     .run_rfb_at(
@@ -404,7 +391,7 @@ impl LocalTartProvider {
             .runner
             .screenshot(backend_ref)
             .await
-            .map_err(tart_err_to_lab)?;
+            .map_err(RpcError::into_lab_error)?;
         let (w, h) = lab_core::mouse::png_dimensions(&png).ok_or_else(|| {
             LabError::backend(
                 "Couldn't determine display geometry from screenshot PNG header",

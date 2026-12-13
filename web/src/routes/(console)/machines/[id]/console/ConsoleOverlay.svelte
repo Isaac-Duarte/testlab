@@ -152,9 +152,6 @@
 
 					<!-- Node 2: Host -->
 					<g class="ht-node is-{hostNodeState}">
-						{#if hostNodeState === 'active'}
-							<circle class="ht-node-ring" cx="170" cy="22" r="13" />
-						{/if}
 						<circle class="ht-node-bg" cx="170" cy="22" r="13" />
 						<rect class="ht-node-icon" x="164" y="17" width="12" height="4.2" rx="1.1" />
 						<rect class="ht-node-icon" x="164" y="22.8" width="12" height="4.2" rx="1.1" />
@@ -163,9 +160,6 @@
 
 					<!-- Node 3: Guest -->
 					<g class="ht-node is-{guestNodeState}">
-						{#if guestNodeState === 'active'}
-							<circle class="ht-node-ring" cx="302" cy="22" r="13" />
-						{/if}
 						<circle class="ht-node-bg" cx="302" cy="22" r="13" />
 						<rect class="ht-node-icon" x="296" y="17.5" width="12" height="9" rx="1.8" />
 						<path class="ht-node-icon" d="M 299 20.5 L 301.2 22.3 L 299 24.1" />
@@ -183,7 +177,6 @@
 								<circle class="step-mark-ring" cx="8" cy="8" r="6.8" />
 								<path class="step-check-path" d="M 4.6 8.2 L 6.9 10.5 L 11.6 5.6" pathLength="1" />
 							{:else}
-								<circle class="step-dot-pulse" cx="8" cy="8" r="3.6" />
 								<circle class="step-dot-core" cx="8" cy="8" r="3" />
 							{/if}
 						</svg>
@@ -193,7 +186,6 @@
 					<span class="step-mark" aria-hidden="true">
 						<svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
 							{#if step1Done}
-								<circle class="step-dot-pulse" cx="8" cy="8" r="3.6" />
 								<circle class="step-dot-core" cx="8" cy="8" r="3" />
 							{:else}
 								<circle class="step-dot-idle" cx="8" cy="8" r="2.6" />

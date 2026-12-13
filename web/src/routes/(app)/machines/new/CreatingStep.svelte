@@ -217,13 +217,12 @@
 		background: var(--status-running-soft);
 		color: var(--status-running);
 		border: 0;
-		animation: dot-pop 300ms var(--ease-spring, cubic-bezier(0.22, 1, 0.36, 1)) backwards;
+		animation: tl-fade-in 120ms var(--ease-enter) both;
 	}
 	.plan-dot.now {
 		background: var(--status-busy-soft);
 		color: var(--status-busy);
 		border: 0;
-		animation: dot-pulse 2.2s ease-in-out infinite;
 	}
 	.check-svg {
 		display: block;
@@ -460,29 +459,8 @@
 			stroke-dashoffset: 0;
 		}
 	}
-	@keyframes dot-pop {
-		0% {
-			transform: scale(0.82);
-		}
-		60% {
-			transform: scale(1.06);
-		}
-		100% {
-			transform: scale(1);
-		}
-	}
-	@keyframes dot-pulse {
-		0%,
-		100% {
-			box-shadow: 0 0 0 0 color-mix(in srgb, var(--status-busy) 32%, transparent);
-		}
-		50% {
-			box-shadow: 0 0 0 5px color-mix(in srgb, var(--status-busy) 0%, transparent);
-		}
-	}
 	@media (prefers-reduced-motion: reduce) {
 		.plan-dot.done,
-		.plan-dot.now,
 		.check-path,
 		.wave-back,
 		.wave-front,

@@ -170,7 +170,7 @@ code,
 	gap: 20px;
 }
 
-/* Shared entrance keyframes and stagger helper */
+/* Shared entrance keyframes and calm reveal helpers */
 @keyframes tl-fade-in {
 	from {
 		opacity: 0;
@@ -179,53 +179,12 @@ code,
 		opacity: 1;
 	}
 }
-@keyframes tl-rise-in {
-	from {
-		opacity: 0;
-		transform: translateY(8px);
-	}
-	to {
-		opacity: 1;
-		transform: translateY(0);
-	}
-}
-@keyframes tl-scale-in {
-	from {
-		opacity: 0;
-		transform: scale(0.96);
-	}
-	to {
-		opacity: 1;
-		transform: scale(1);
-	}
-}
-@keyframes tl-page-in {
-	from {
-		opacity: 0;
-		transform: translateY(5px);
-	}
-	to {
-		opacity: 1;
-		transform: none;
-	}
-}
-@keyframes tl-tab-rise {
-	from {
-		opacity: 0;
-		transform: translateY(6px);
-	}
-	to {
-		opacity: 1;
-		transform: none;
-	}
-}
 .reveal-rise {
-	animation: tl-rise-in var(--t-mid) var(--ease-spring) both;
-	animation-delay: calc(min(var(--i, 0), 8) * 35ms);
+	animation: none;
 }
 .tray-in {
-	animation: tl-rise-in var(--t-mid) var(--ease-spring) both;
+	animation: tl-fade-in 120ms var(--ease-enter) both;
 }
 .page-enter {
-	animation: tl-page-in 170ms var(--ease-spring) both;
+	animation: none;
 }

@@ -368,16 +368,12 @@
 		cursor: pointer;
 		white-space: nowrap;
 		transition:
-			border-color var(--duration-fast) var(--ease-snappy),
-			background var(--duration-fast) var(--ease-snappy),
-			transform var(--duration-instant) var(--ease-snappy);
+			border-color var(--duration-fast) var(--ease-standard),
+			background var(--duration-fast) var(--ease-standard);
 	}
 	.env-chip:hover {
 		border-color: var(--ring);
 		background: var(--muted);
-	}
-	.env-chip:active {
-		transform: scale(0.97);
 	}
 	.env-chip:focus-visible {
 		outline: 2px solid var(--ring);
@@ -430,5 +426,11 @@
 	}
 	.cm-host {
 		min-width: 0;
+	}
+	@media (prefers-reduced-motion: reduce) {
+		.env-chip,
+		.cm-frame {
+			transition: none;
+		}
 	}
 </style>

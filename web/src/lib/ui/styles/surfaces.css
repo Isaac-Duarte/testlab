@@ -35,44 +35,12 @@
 	background: var(--status-busy-soft);
 	color: var(--status-busy-text);
 }
-.badge.s-busy {
-	animation: tl-busy-breathe 2.2s ease-in-out infinite;
-}
 .s-busy svg {
 	color: var(--status-busy);
 }
 .status-svg {
 	overflow: visible;
 	pointer-events: none;
-}
-.status-pulse {
-	transform-box: fill-box;
-	transform-origin: center;
-	animation: tl-radar 2.4s cubic-bezier(0.2, 0.7, 0.25, 1) infinite;
-	pointer-events: none;
-}
-@keyframes tl-radar {
-	0% {
-		transform: scale(0.95);
-		opacity: 0.65;
-	}
-	65% {
-		transform: scale(1.9);
-		opacity: 0;
-	}
-	100% {
-		transform: scale(1.9);
-		opacity: 0;
-	}
-}
-@keyframes tl-busy-breathe {
-	0%,
-	100% {
-		box-shadow: 0 0 0 0 color-mix(in srgb, var(--status-busy) 0%, transparent);
-	}
-	50% {
-		box-shadow: 0 0 0 2px color-mix(in srgb, var(--status-busy) 24%, transparent);
-	}
 }
 .s-err {
 	background: var(--status-error-soft);
@@ -238,7 +206,7 @@
 .meter > span {
 	display: block;
 	height: 100%;
-	transition: width var(--t-slow) var(--ease-spring);
+	transition: width var(--t-slow) var(--ease-standard);
 }
 .m-used {
 	background: var(--meter-used);
@@ -322,7 +290,7 @@
 	background: var(--primary);
 	position: relative;
 	overflow: hidden;
-	transition: width var(--t-slow) var(--ease-spring);
+	transition: width var(--t-slow) var(--ease-standard);
 }
 .prog:not(.indeterminate) > span::after {
 	content: '';
@@ -430,7 +398,7 @@ fieldset {
 	color: var(--muted-foreground);
 }
 .trow:not(.head) {
-	transition: background var(--duration-instant) var(--ease-snappy);
+	transition: background var(--duration-instant) var(--ease-standard);
 }
 .trow:not(.head):hover {
 	background: var(--hover);

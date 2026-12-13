@@ -1,11 +1,7 @@
 <script lang="ts">
 	import type { Shape } from '#lib/domain/status.js';
 
-	let {
-		shape,
-		size = 10,
-		pulse = false
-	}: { shape: Shape; size?: number; pulse?: boolean } = $props();
+	let { shape, size = 10 }: { shape: Shape; size?: number } = $props();
 </script>
 
 <svg
@@ -16,17 +12,6 @@
 	aria-hidden="true"
 >
 	{#if shape === 'circle'}
-		{#if pulse}
-			<circle
-				class="status-pulse"
-				cx="5"
-				cy="5"
-				r="4"
-				fill="none"
-				stroke="currentColor"
-				stroke-width="1.2"
-			/>
-		{/if}
 		<circle cx="5" cy="5" r="4" fill="currentColor" />
 	{:else if shape === 'square'}
 		<rect x="1.5" y="1.5" width="7" height="7" rx="1.5" fill="currentColor" />

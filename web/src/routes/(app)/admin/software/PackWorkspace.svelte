@@ -887,9 +887,14 @@
 	.dirty-bar {
 		border-color: var(--ring);
 		background: var(--secondary);
-		animation: tl-rise-in var(--t-mid) var(--ease-spring) both;
+		animation: tl-fade-in 120ms var(--ease-enter) both;
 	}
 	.file-pick {
 		cursor: pointer;
+	}
+	@media (prefers-reduced-motion: reduce) {
+		.dirty-bar {
+			animation: none;
+		}
 	}
 </style>

@@ -144,7 +144,7 @@
 	}
 	.welcome-copy {
 		min-width: 0;
-		animation: welcome-enter 300ms var(--ease-spring, cubic-bezier(0.22, 1, 0.36, 1)) backwards;
+		animation: tl-fade-in 140ms var(--ease-enter) both;
 	}
 	.vm-stage {
 		position: relative;
@@ -154,7 +154,7 @@
 		border: 1px solid var(--border);
 		overflow: hidden;
 		pointer-events: none;
-		animation: welcome-enter 340ms var(--ease-spring, cubic-bezier(0.22, 1, 0.36, 1)) 70ms backwards;
+		animation: tl-fade-in 140ms var(--ease-enter) both;
 	}
 	.vm-grid {
 		position: absolute;
@@ -268,7 +268,6 @@
 		display: flex;
 		flex-direction: column;
 		overflow: hidden;
-		animation: vm-float-a 5.6s ease-in-out infinite;
 	}
 	.vm-win-bar {
 		height: 14px;
@@ -355,7 +354,6 @@
 		display: flex;
 		flex-direction: column;
 		overflow: hidden;
-		animation: vm-float-b 6.4s ease-in-out -1.8s infinite;
 	}
 	.vm-term-bar {
 		height: 13px;
@@ -379,7 +377,6 @@
 		border-radius: 9999px;
 		margin-left: auto;
 		background: var(--console-status-running);
-		animation: vm-pulse 2.6s ease-in-out infinite;
 	}
 	.vm-term-lines {
 		flex: 1;
@@ -446,7 +443,6 @@
 		height: 5px;
 		border-radius: 9999px;
 		background: var(--status-running);
-		animation: vm-pulse 2.6s ease-in-out infinite;
 	}
 	.vm-stand {
 		position: absolute;
@@ -456,34 +452,6 @@
 		height: 5px;
 		border-radius: 9999px;
 		background: var(--foreground);
-	}
-	@keyframes welcome-enter {
-		from {
-			opacity: 0;
-			transform: translateY(8px);
-		}
-		to {
-			opacity: 1;
-			transform: none;
-		}
-	}
-	@keyframes vm-float-a {
-		0%,
-		100% {
-			transform: translateY(0);
-		}
-		50% {
-			transform: translateY(-3px);
-		}
-	}
-	@keyframes vm-float-b {
-		0%,
-		100% {
-			transform: translateY(0);
-		}
-		50% {
-			transform: translateY(3px);
-		}
 	}
 	@keyframes vm-scan {
 		0%,
@@ -513,32 +481,17 @@
 			opacity: 0;
 		}
 	}
-	@keyframes vm-pulse {
-		0%,
-		100% {
-			opacity: 1;
-		}
-		50% {
-			opacity: 0.45;
-		}
-	}
 	@media (prefers-reduced-motion: reduce) {
 		.welcome-copy,
 		.vm-stage,
-		.vm-os-win,
-		.vm-term,
 		.vm-scan,
-		.vm-cursor,
-		.vm-term-led,
-		.vm-dock-dot {
+		.vm-cursor {
 			animation: none;
 		}
 		.vm-scan {
 			display: none;
 		}
-		.vm-cursor,
-		.vm-term-led,
-		.vm-dock-dot {
+		.vm-cursor {
 			opacity: 1;
 		}
 	}

@@ -177,23 +177,20 @@
 			{/if}
 		</div>
 	{:else}
-		{#key view}
-			<div class="grid">
-				{#each shown as m, i (m.id)}
-					<MachineCard
-						{m}
-						index={i}
-						job={jobs.activeFor(m.id)}
-						canAct={session.canUse(m)}
-						canManage={session.canManage(m)}
-						ownerName={session.nameOf(m.owner_id, m.owner_login)}
-						showOwner={view !== 'mine'}
-						isMine={m.owner_id === session.me.id}
-						fresh={m.id === freshId || batchIds.includes(m.id)}
-					/>
-				{/each}
-			</div>
-		{/key}
+		<div class="grid">
+			{#each shown as m (m.id)}
+				<MachineCard
+					{m}
+					job={jobs.activeFor(m.id)}
+					canAct={session.canUse(m)}
+					canManage={session.canManage(m)}
+					ownerName={session.nameOf(m.owner_id, m.owner_login)}
+					showOwner={view !== 'mine'}
+					isMine={m.owner_id === session.me.id}
+					fresh={m.id === freshId || batchIds.includes(m.id)}
+				/>
+			{/each}
+		</div>
 		{#if view === 'archived'}
 			<p class="sm muted">
 				Archived machines are stored compressed on the archive drive. They use no RAM and don’t

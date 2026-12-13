@@ -94,18 +94,13 @@
 		color: inherit;
 		text-align: left;
 		cursor: default;
-		transition:
-			background var(--duration-fast) var(--ease-snappy),
-			transform var(--duration-instant) var(--ease-snappy);
+		transition: background var(--duration-fast) var(--ease-standard);
 	}
 	.step.done {
 		cursor: pointer;
 	}
 	.step.done:hover {
 		background: var(--hover);
-	}
-	.step.done:active {
-		transform: scale(0.985);
 	}
 	.step-label {
 		font-weight: 600;
@@ -133,7 +128,7 @@
 	.dot-check {
 		display: grid;
 		place-items: center;
-		animation: step-check-in var(--t-mid) var(--ease-spring) both;
+		animation: tl-fade-in 120ms var(--ease-enter) both;
 	}
 	.done .dot {
 		background: var(--primary);
@@ -144,26 +139,6 @@
 		color: var(--primary);
 		border: 2px solid var(--primary);
 		box-shadow: 0 0 0 4px var(--accent);
-		animation: step-halo 2.4s ease-in-out infinite;
-	}
-	@keyframes step-check-in {
-		from {
-			opacity: 0;
-			transform: scale(0.55);
-		}
-		to {
-			opacity: 1;
-			transform: scale(1);
-		}
-	}
-	@keyframes step-halo {
-		0%,
-		100% {
-			box-shadow: 0 0 0 4px var(--accent);
-		}
-		50% {
-			box-shadow: 0 0 0 6px color-mix(in srgb, var(--primary) 16%, transparent);
-		}
 	}
 	.narrow {
 		display: none;
@@ -175,12 +150,8 @@
 		.dot {
 			transition: none;
 		}
-		.dot-check,
-		.cur .dot {
+		.dot-check {
 			animation: none;
-		}
-		.step.done:active {
-			transform: none;
 		}
 	}
 	@media (max-width: 640px) {

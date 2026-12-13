@@ -255,7 +255,7 @@
 		border: 1px solid var(--ring);
 		border-radius: var(--radius-lg);
 		background: var(--card);
-		animation: tl-rise-in var(--t-mid) var(--ease-spring) both;
+		animation: tl-fade-in 120ms var(--ease-enter) both;
 	}
 	.comp-title {
 		font-size: 14.5px;
@@ -284,5 +284,10 @@
 		border: 1px solid var(--border);
 		border-radius: var(--radius-md);
 		background: var(--muted);
+	}
+	@media (prefers-reduced-motion: reduce) {
+		.composer {
+			animation: none;
+		}
 	}
 </style>

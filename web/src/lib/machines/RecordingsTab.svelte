@@ -226,10 +226,7 @@
 		border-radius: 9999px;
 		background: var(--primary);
 		opacity: 0;
-		transform: scaleY(0.35);
-		transition:
-			opacity var(--duration-fast) var(--ease-snappy),
-			transform var(--t-mid) var(--ease-spring);
+		transition: opacity 120ms var(--ease-standard);
 	}
 	.rec-row:hover {
 		background: var(--hover);
@@ -240,7 +237,6 @@
 	}
 	.rec-row.selected::before {
 		opacity: 1;
-		transform: scaleY(1);
 	}
 	@media (prefers-reduced-motion: reduce) {
 		.rec-row,

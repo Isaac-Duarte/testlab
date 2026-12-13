@@ -334,9 +334,6 @@
 				<text class="hub-sub" x="50" y="44">WSS hub</text>
 				<line class="hub-rule" x1="14" y1="54" x2={DESKTOP_HUB_W - 14} y2="54" />
 				<g transform="translate(20, 66)">
-					{#if summary.connected > 0}
-						<circle class="pulse-ring ok" cx="0" cy="0" r="3.5" />
-					{/if}
 					<circle class="status-dot {summary.connected > 0 ? 'ok' : 'off'}" cx="0" cy="0" r="3.2" />
 				</g>
 				<text class="hub-meta" x="30" y="69">
@@ -367,10 +364,8 @@
 					<!-- Status indicator -->
 					<g transform="translate(18, 22)">
 						{#if st === 'online'}
-							<circle class="pulse-ring ok" cx="0" cy="0" r="4" />
 							<circle class="status-dot ok" cx="0" cy="0" r="3.8" />
 						{:else if st === 'draining'}
-							<circle class="pulse-ring warn" cx="0" cy="0" r="4.5" />
 							<rect class="status-dot warn" x="-3.5" y="-3.5" width="2.5" height="7" rx="0.8" />
 							<rect class="status-dot warn" x="1" y="-3.5" width="2.5" height="7" rx="0.8" />
 						{:else}
@@ -490,10 +485,8 @@
 
 					<g transform="translate(18, 21)">
 						{#if st === 'online'}
-							<circle class="pulse-ring ok" cx="0" cy="0" r="4" />
 							<circle class="status-dot ok" cx="0" cy="0" r="3.6" />
 						{:else if st === 'draining'}
-							<circle class="pulse-ring warn" cx="0" cy="0" r="4.4" />
 							<rect class="status-dot warn" x="-3.4" y="-3.4" width="2.4" height="6.8" rx="0.8" />
 							<rect class="status-dot warn" x="1" y="-3.4" width="2.4" height="6.8" rx="0.8" />
 						{:else}
@@ -795,7 +788,7 @@
 		fill: var(--status-busy);
 	}
 
-	/* Status dots & heartbeat halos */
+	/* Status dots */
 	.status-dot.ok {
 		fill: var(--status-running);
 	}
@@ -807,23 +800,6 @@
 	}
 	.status-dot.off {
 		fill: var(--status-stopped);
-	}
-
-	.pulse-ring {
-		fill: none;
-		stroke-width: 1.5;
-		transform-box: fill-box;
-		transform-origin: center;
-	}
-	.pulse-ring.ok {
-		stroke: var(--status-running);
-		animation: topo-heartbeat 2.4s var(--ease-spring, cubic-bezier(0.22, 1, 0.36, 1)) infinite;
-		animation-delay: var(--delay, 0s);
-	}
-	.pulse-ring.warn {
-		stroke: var(--status-busy);
-		animation: topo-drain-halo 2.8s var(--ease-snappy, cubic-bezier(0.16, 1, 0.3, 1)) infinite;
-		animation-delay: var(--delay, 0s);
 	}
 
 	@keyframes topo-dash {
@@ -844,50 +820,19 @@
 		}
 	}
 
-	@keyframes topo-heartbeat {
-		0% {
-			transform: scale(1);
-			opacity: 0.72;
-		}
-		70% {
-			transform: scale(2.45);
-			opacity: 0;
-		}
-		100% {
-			transform: scale(2.45);
-			opacity: 0;
-		}
-	}
-
-	@keyframes topo-drain-halo {
-		0%,
-		100% {
-			transform: scale(1.1);
-			opacity: 0.65;
-		}
-		50% {
-			transform: scale(1.95);
-			opacity: 0.14;
-		}
-	}
-
 	@media (prefers-reduced-motion: reduce) {
 		.state-online .link-flow,
 		.state-draining .link-flow,
 		.state-online .link-pulse,
 		.state-draining .link-pulse,
 		.state-online .link-pulse-core,
-		.state-draining .link-pulse-core,
-		.pulse-ring.ok,
-		.pulse-ring.warn {
+		.state-draining .link-pulse-core {
 			animation: none;
 		}
 		.state-online .link-pulse,
 		.state-draining .link-pulse,
 		.state-online .link-pulse-core,
-		.state-draining .link-pulse-core,
-		.pulse-ring.ok,
-		.pulse-ring.warn {
+		.state-draining .link-pulse-core {
 			opacity: 0;
 		}
 		.state-online .link-flow {

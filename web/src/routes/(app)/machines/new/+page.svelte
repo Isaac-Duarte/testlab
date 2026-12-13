@@ -1,7 +1,6 @@
 <script lang="ts">
 	// New machine wizard: orchestrates the 4 configuration steps (plus creation progress)
 	// and live summary sidebar using colocated MachineWizard state.
-	import { untrack } from 'svelte';
 	import { getSession } from '#lib/data/queries.svelte.js';
 	import Icon from '#lib/ui/Icon.svelte';
 	import Stepper from '#lib/ui/Stepper.svelte';
@@ -15,16 +14,6 @@
 
 	const session = getSession();
 	const w = new MachineWizard();
-
-	let prevStep = untrack(() => w.step);
-	let stepDir = $state<'forward' | 'back' | 'none'>('none');
-	$effect.pre(() => {
-		const cur = w.step;
-		if (cur !== prevStep) {
-			stepDir = cur > prevStep ? 'forward' : 'back';
-			prevStep = cur;
-		}
-	});
 </script>
 
 <svelte:head><title>New machine · Testlab</title></svelte:head>
@@ -55,7 +44,7 @@
 		<div class="split">
 			<section class="card grow stack wizard-panel g-20" aria-labelledby="wizard-step">
 				{#key w.step}
-					<div class="stack g-20 wizard-step-stage" data-dir={stepDir}>
+					<div class="stack g-20 wizard-step-stage">
 						{#if w.step === 1}
 							<SystemStep
 								bind:osId={w.osId}
@@ -214,49 +203,13 @@
 	}
 	.wizard-step-stage {
 		min-width: 0;
-	}
-	.wizard-step-stage[data-dir='forward'] {
-		animation: step-enter-fwd 220ms var(--ease-spring, cubic-bezier(0.22, 1, 0.36, 1)) backwards;
-	}
-	.wizard-step-stage[data-dir='back'] {
-		animation: step-enter-back 220ms var(--ease-spring, cubic-bezier(0.22, 1, 0.36, 1)) backwards;
+		animation: tl-fade-in 120ms var(--ease-enter) both;
 	}
 	.creating-stage {
-		animation: creating-enter 280ms var(--ease-spring, cubic-bezier(0.22, 1, 0.36, 1)) backwards;
-	}
-	@keyframes step-enter-fwd {
-		from {
-			opacity: 0;
-			transform: translateX(14px);
-		}
-		to {
-			opacity: 1;
-			transform: none;
-		}
-	}
-	@keyframes step-enter-back {
-		from {
-			opacity: 0;
-			transform: translateX(-14px);
-		}
-		to {
-			opacity: 1;
-			transform: none;
-		}
-	}
-	@keyframes creating-enter {
-		from {
-			opacity: 0;
-			transform: translateY(10px);
-		}
-		to {
-			opacity: 1;
-			transform: none;
-		}
+		animation: tl-fade-in 120ms var(--ease-enter) both;
 	}
 	@media (prefers-reduced-motion: reduce) {
-		.wizard-step-stage[data-dir='forward'],
-		.wizard-step-stage[data-dir='back'],
+		.wizard-step-stage,
 		.creating-stage {
 			animation: none;
 		}

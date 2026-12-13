@@ -136,14 +136,14 @@
 	--ease-standard: cubic-bezier(0.2, 0, 0, 1);
 	--ease-enter: cubic-bezier(0, 0, 0.2, 1);
 	--ease-exit: cubic-bezier(0.4, 0, 1, 1);
-	--ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
-	--ease-snappy: cubic-bezier(0.16, 1, 0.3, 1);
+	--ease-spring: cubic-bezier(0.2, 0, 0, 1);
+	--ease-snappy: cubic-bezier(0.2, 0, 0, 1);
 	--duration-instant: 80ms;
-	--duration-fast: 140ms;
-	--duration-base: 200ms;
+	--duration-fast: 100ms;
+	--duration-base: 150ms;
 	--duration-slow: 320ms;
-	--t-mid: 220ms;
-	--t-slow: 360ms;
+	--t-mid: 150ms;
+	--t-slow: 200ms;
 
 	/* Layers and layout */
 	--z-dropdown: 50;

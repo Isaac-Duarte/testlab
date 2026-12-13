@@ -455,9 +455,8 @@
 		gap: 2px;
 		font: 500 13px/1.25 var(--font-sans);
 		transition:
-			background var(--duration-fast) var(--ease-snappy),
-			color var(--duration-fast) var(--ease-snappy),
-			transform var(--duration-instant) var(--ease-snappy);
+			background var(--duration-fast) var(--ease-standard),
+			color var(--duration-fast) var(--ease-standard);
 	}
 	.rail-item::before {
 		content: '';
@@ -469,10 +468,7 @@
 		border-radius: 9999px;
 		background: var(--primary);
 		opacity: 0;
-		transform: scaleY(0.35);
-		transition:
-			opacity var(--duration-fast) var(--ease-snappy),
-			transform var(--t-mid) var(--ease-spring);
+		transition: opacity 120ms var(--ease-standard);
 	}
 	.rail-item:hover:not([aria-current='true']) {
 		background: var(--hover);
@@ -486,7 +482,6 @@
 	}
 	.rail-item[aria-current='true']::before {
 		opacity: 1;
-		transform: scaleY(1);
 	}
 	.rail-sub {
 		font-size: 11.5px;
@@ -534,5 +529,11 @@
 		border: 1px solid var(--border);
 		border-radius: var(--radius-sm);
 		background: var(--card);
+	}
+	@media (prefers-reduced-motion: reduce) {
+		.rail-item,
+		.rail-item::before {
+			transition: none;
+		}
 	}
 </style>

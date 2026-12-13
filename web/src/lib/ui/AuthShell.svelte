@@ -96,11 +96,11 @@
 		display: flex;
 		align-items: center;
 		gap: 8px;
-		animation: auth-rise 380ms var(--ease-spring, cubic-bezier(0.22, 1, 0.36, 1)) both;
+		animation: tl-fade-in 140ms var(--ease-enter) both;
 	}
 	.auth-card {
 		box-shadow: var(--shadow-md);
-		animation: auth-card-rise 440ms var(--ease-spring, cubic-bezier(0.22, 1, 0.36, 1)) 50ms both;
+		animation: tl-fade-in 140ms var(--ease-enter) both;
 	}
 	.auth-shell :global(.auth-heading) {
 		font-size: var(--text-xl);
@@ -113,28 +113,6 @@
 		}
 		to {
 			transform: translateX(26%);
-		}
-	}
-
-	@keyframes auth-rise {
-		from {
-			opacity: 0;
-			transform: translateY(8px);
-		}
-		to {
-			opacity: 1;
-			transform: translateY(0);
-		}
-	}
-
-	@keyframes auth-card-rise {
-		from {
-			opacity: 0;
-			transform: translateY(14px) scale(0.985);
-		}
-		to {
-			opacity: 1;
-			transform: translateY(0) scale(1);
 		}
 	}
 

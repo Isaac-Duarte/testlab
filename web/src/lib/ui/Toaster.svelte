@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { flip } from 'svelte/animate';
 	import { cubicOut } from 'svelte/easing';
-	import { fly } from 'svelte/transition';
+	import { fade } from 'svelte/transition';
 	import { joinSentences } from '#lib/api/errors.js';
 	import { jobs } from '#lib/data/jobs.svelte.js';
 	import { toasts, type Toast } from '#lib/data/toasts.svelte.js';
@@ -24,12 +24,12 @@
 
 	function toastIn(node: Element) {
 		if (reducedMotion()) return { duration: 0 };
-		return fly(node, { y: 12, x: 18, duration: 220, easing: cubicOut, opacity: 0 });
+		return fade(node, { duration: 130, easing: cubicOut });
 	}
 
 	function toastOut(node: Element) {
 		if (reducedMotion()) return { duration: 0 };
-		return fly(node, { x: 24, duration: 150, easing: cubicOut, opacity: 0 });
+		return fade(node, { duration: 110, easing: cubicOut });
 	}
 
 	// Screen readers: announce each new toast once, through regions that exist before the
@@ -90,7 +90,7 @@
 			class="toast"
 			in:toastIn
 			out:toastOut
-			animate:flip={{ duration: reducedMotion() ? 0 : 200, easing: cubicOut }}
+			animate:flip={{ duration: reducedMotion() ? 0 : 140, easing: cubicOut }}
 		>
 			<span style="padding-top:2px;flex:none">
 				{#if t.kind === 'job'}

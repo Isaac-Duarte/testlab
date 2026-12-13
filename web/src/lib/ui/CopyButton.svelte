@@ -63,18 +63,14 @@
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		transition: transform var(--t-fast) var(--ease-spring);
+		transition: color 120ms var(--ease-standard);
 	}
 	.is-copied .copy-ico {
 		color: var(--status-running-text);
-		transform: scale(1.12);
 	}
 	@media (prefers-reduced-motion: reduce) {
 		.copy-ico {
 			transition: none;
-		}
-		.is-copied .copy-ico {
-			transform: none;
 		}
 	}
 </style>

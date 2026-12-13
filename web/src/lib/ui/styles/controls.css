@@ -15,14 +15,10 @@
 	cursor: pointer;
 	text-decoration: none;
 	transition:
-		background var(--duration-fast) var(--ease-snappy),
-		color var(--duration-fast) var(--ease-snappy),
-		border-color var(--duration-fast) var(--ease-snappy),
-		box-shadow var(--duration-fast) var(--ease-snappy),
-		transform var(--duration-instant) var(--ease-snappy);
-}
-.btn:active:not(:disabled):not([aria-disabled='true']) {
-	transform: scale(0.98);
+		background var(--duration-fast) var(--ease-standard),
+		color var(--duration-fast) var(--ease-standard),
+		border-color var(--duration-fast) var(--ease-standard),
+		box-shadow var(--duration-fast) var(--ease-standard);
 }
 .btn svg {
 	flex: none;
@@ -156,8 +152,8 @@
 	font: 400 14px var(--font-sans);
 	width: 100%;
 	transition:
-		border-color var(--duration-fast) var(--ease-snappy),
-		box-shadow var(--duration-fast) var(--ease-snappy);
+		border-color var(--duration-fast) var(--ease-standard),
+		box-shadow var(--duration-fast) var(--ease-standard);
 }
 .input:focus,
 .input:focus-visible {
@@ -281,18 +277,13 @@ textarea.input {
 	box-shadow: var(--shadow-xs);
 	width: 100%;
 	transition:
-		border-color var(--duration-fast) var(--ease-snappy),
-		background var(--duration-fast) var(--ease-snappy),
-		box-shadow var(--duration-fast) var(--ease-snappy),
-		transform var(--duration-fast) var(--ease-spring);
+		border-color var(--duration-fast) var(--ease-standard),
+		background var(--duration-fast) var(--ease-standard),
+		box-shadow var(--duration-fast) var(--ease-standard);
 }
 .tile:hover {
 	border-color: var(--input);
-	transform: translateY(-1px);
 	box-shadow: var(--shadow-sm);
-}
-.tile:active:not(.off):not([data-disabled]) {
-	transform: translateY(0) scale(0.99);
 }
 .tile[aria-checked='true'],
 .tile[data-state='checked'],
@@ -314,7 +305,6 @@ textarea.input {
 .tile.off:hover,
 .tile[data-disabled]:hover {
 	border-color: var(--border);
-	transform: none;
 	box-shadow: none;
 }
 .radio {
@@ -326,18 +316,15 @@ textarea.input {
 	display: grid;
 	place-items: center;
 	flex: none;
-	transition: border-color var(--duration-fast) var(--ease-snappy);
+	transition: border-color var(--duration-fast) var(--ease-standard);
 }
 .radio > span {
 	width: 8px;
 	height: 8px;
 	border-radius: 9999px;
 	background: var(--primary);
-	transform: scale(0);
 	opacity: 0;
-	transition:
-		transform var(--t-mid) var(--ease-spring),
-		opacity var(--duration-fast) var(--ease-snappy);
+	transition: opacity 120ms var(--ease-standard);
 }
 [aria-checked='true'] .radio,
 [data-state='checked'] .radio {
@@ -346,7 +333,6 @@ textarea.input {
 [aria-checked='true'] .radio > span,
 [data-state='checked'] .radio > span {
 	background: var(--primary);
-	transform: scale(1);
 	opacity: 1;
 }
 
@@ -382,9 +368,9 @@ textarea.input {
 }
 .seg-pill.animated {
 	transition:
-		transform var(--t-mid) var(--ease-spring),
-		width var(--t-mid) var(--ease-spring),
-		height var(--t-mid) var(--ease-spring);
+		transform 130ms var(--ease-standard),
+		width 130ms var(--ease-standard),
+		height 130ms var(--ease-standard);
 }
 .seg button {
 	position: relative;
@@ -403,9 +389,9 @@ textarea.input {
 	gap: 6px;
 	align-items: center;
 	transition:
-		color var(--duration-fast) var(--ease-snappy),
-		background var(--duration-fast) var(--ease-snappy),
-		border-color var(--duration-fast) var(--ease-snappy);
+		color var(--duration-fast) var(--ease-standard),
+		background var(--duration-fast) var(--ease-standard),
+		border-color var(--duration-fast) var(--ease-standard);
 }
 .seg button:hover:not([aria-pressed='true']) {
 	color: var(--foreground);
@@ -475,7 +461,7 @@ textarea.input {
 	align-items: center;
 	white-space: nowrap;
 	flex: none;
-	transition: color var(--duration-fast) var(--ease-snappy);
+	transition: color var(--duration-fast) var(--ease-standard);
 }
 .tab::after {
 	content: '';
@@ -485,11 +471,8 @@ textarea.input {
 	bottom: 0;
 	height: 2px;
 	background: var(--primary);
-	transform: scaleX(0);
 	opacity: 0;
-	transition:
-		transform var(--t-mid) var(--ease-spring),
-		opacity var(--duration-fast) var(--ease-snappy);
+	transition: opacity 120ms var(--ease-standard);
 }
 .tab:hover {
 	color: var(--foreground);
@@ -500,11 +483,10 @@ textarea.input {
 }
 .tab[aria-selected='true']::after,
 .tab[data-state='active']::after {
-	transform: scaleX(1);
 	opacity: 1;
 }
 .tab-panel[data-state='active'] {
-	animation: tl-tab-rise 190ms var(--ease-spring) backwards;
+	animation: none;
 }
 .disclosure-btn {
 	appearance: none;
@@ -520,15 +502,11 @@ textarea.input {
 	font: 500 12.5px/1 var(--font-sans);
 	cursor: pointer;
 	transition:
-		background var(--duration-fast) var(--ease-snappy),
-		border-color var(--duration-fast) var(--ease-snappy),
-		transform var(--duration-instant) var(--ease-snappy);
+		background var(--duration-fast) var(--ease-standard),
+		border-color var(--duration-fast) var(--ease-standard);
 }
 .disclosure-btn:hover {
 	background: var(--hover);
-}
-.disclosure-btn:active {
-	transform: scale(0.98);
 }
 .disclosure-btn:focus-visible {
 	outline: none;
@@ -538,7 +516,7 @@ textarea.input {
 }
 .disclosure-btn svg {
 	flex: none;
-	transition: transform var(--t-mid) var(--ease-spring);
+	transition: transform var(--t-mid) var(--ease-standard);
 }
 .disclosure-btn[aria-expanded='true'] svg {
 	transform: rotate(180deg);

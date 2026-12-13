@@ -399,18 +399,13 @@
 		color: var(--foreground);
 		font: 500 12.5px/1 var(--font-sans);
 		cursor: pointer;
-		transition:
-			background var(--duration-fast) var(--ease-snappy),
-			transform var(--duration-instant) var(--ease-snappy);
+		transition: background var(--duration-fast) var(--ease-standard);
 	}
 	.disclosure-btn:hover {
 		background: var(--hover);
 	}
-	.disclosure-btn:active {
-		transform: scale(0.98);
-	}
 	.disclosure-btn :global(svg) {
-		transition: transform var(--t-mid) var(--ease-spring);
+		transition: transform var(--t-mid) var(--ease-standard);
 	}
 	.disclosure-btn[aria-expanded='true'] :global(svg) {
 		transform: rotate(180deg);
@@ -420,13 +415,13 @@
 		border: 1px solid var(--border);
 		border-radius: var(--radius-md);
 		background: var(--muted);
-		animation: tl-rise-in var(--t-mid) var(--ease-spring) both;
+		animation: tl-fade-in 120ms var(--ease-enter) both;
 	}
 	.checks-table {
 		border: 1px solid var(--border);
 		border-radius: var(--radius-sm);
 		overflow: hidden;
-		animation: tl-rise-in var(--t-mid) var(--ease-spring) both;
+		animation: tl-fade-in 120ms var(--ease-enter) both;
 	}
 	.check-row {
 		display: grid;
@@ -473,5 +468,15 @@
 	.logs-footer {
 		border-top: 1px solid var(--border);
 		padding-top: 10px;
+	}
+	@media (prefers-reduced-motion: reduce) {
+		.disclosure-btn,
+		.disclosure-btn :global(svg) {
+			transition: none;
+		}
+		.action-tray,
+		.checks-table {
+			animation: none;
+		}
 	}
 </style>

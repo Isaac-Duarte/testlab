@@ -159,9 +159,6 @@
 		border-radius: 5px;
 		background: var(--card);
 		box-shadow: var(--shadow-sm);
-		transition:
-			transform 320ms var(--ease-spring, cubic-bezier(0.22, 1, 0.36, 1)),
-			box-shadow 320ms var(--ease-spring, cubic-bezier(0.22, 1, 0.36, 1));
 	}
 	.win .bar {
 		height: 9px;
@@ -190,9 +187,6 @@
 		background: var(--card);
 		opacity: 0.85;
 		box-shadow: var(--shadow-sm);
-		transition:
-			transform 340ms var(--ease-spring, cubic-bezier(0.22, 1, 0.36, 1)),
-			opacity 240ms var(--ease-standard);
 	}
 	.task {
 		position: absolute;
@@ -201,18 +195,6 @@
 		bottom: 0;
 		height: 16px;
 		background: color-mix(in srgb, var(--foreground) 14%, transparent);
-		transition: background-color 240ms var(--ease-standard);
-	}
-	:global(.machine-card:hover) .win {
-		transform: translate(-3px, -4px) scale(1.02);
-		box-shadow: var(--shadow-md);
-	}
-	:global(.machine-card:hover) .win2 {
-		transform: translate(4px, 2px) scale(0.985);
-		opacity: 0.96;
-	}
-	:global(.machine-card:hover) .task {
-		background: color-mix(in srgb, var(--foreground) 18%, transparent);
 	}
 	.term-scan {
 		position: absolute;
@@ -372,10 +354,6 @@
 		}
 		.term .cursor {
 			opacity: 1;
-		}
-		:global(.machine-card:hover) .win,
-		:global(.machine-card:hover) .win2 {
-			transform: none;
 		}
 	}
 </style>

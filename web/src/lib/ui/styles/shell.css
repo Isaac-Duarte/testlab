@@ -107,9 +107,8 @@ html.console-page body {
 	text-decoration: none;
 	font-weight: 500;
 	transition:
-		background var(--duration-fast) var(--ease-snappy),
-		color var(--duration-fast) var(--ease-snappy),
-		transform var(--duration-instant) var(--ease-snappy);
+		background var(--duration-fast) var(--ease-standard),
+		color var(--duration-fast) var(--ease-standard);
 }
 .nav a::before {
 	content: '';
@@ -121,17 +120,11 @@ html.console-page body {
 	border-radius: 9999px;
 	background: var(--primary);
 	opacity: 0;
-	transform: scaleY(0.35);
-	transition:
-		opacity var(--duration-fast) var(--ease-snappy),
-		transform var(--t-mid) var(--ease-spring);
+	transition: opacity 120ms var(--ease-standard);
 }
 .nav a:hover {
 	background: var(--hover);
 	color: var(--sidebar-foreground);
-}
-.nav a:active {
-	transform: scale(0.985);
 }
 .nav a[aria-current='page'] {
 	background: var(--sidebar-accent);
@@ -139,12 +132,11 @@ html.console-page body {
 }
 .nav a[aria-current='page']::before {
 	opacity: 1;
-	transform: scaleY(1);
 }
 .nav svg {
 	flex: none;
 	opacity: 0.85;
-	transition: opacity var(--duration-fast) var(--ease-snappy);
+	transition: opacity var(--duration-fast) var(--ease-standard);
 }
 .nav a:hover svg,
 .nav a[aria-current='page'] svg {
@@ -191,7 +183,7 @@ html.console-page body {
 .crumb a {
 	color: var(--muted-foreground);
 	text-decoration: none;
-	transition: color var(--duration-fast) var(--ease-snappy);
+	transition: color var(--duration-fast) var(--ease-standard);
 }
 .crumb a:hover {
 	color: var(--foreground);

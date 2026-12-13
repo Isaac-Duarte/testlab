@@ -389,14 +389,12 @@
 		padding: 18px;
 		gap: 12px;
 		transition:
-			border-color var(--duration-fast) var(--ease-snappy),
-			box-shadow var(--duration-fast) var(--ease-snappy),
-			transform var(--duration-fast) var(--ease-spring);
+			border-color var(--duration-fast) var(--ease-standard),
+			box-shadow var(--duration-fast) var(--ease-standard);
 	}
 	.qs-card:hover {
 		border-color: var(--input);
 		box-shadow: var(--shadow-sm);
-		transform: translateY(-1px);
 	}
 	.art {
 		height: 96px;
@@ -486,7 +484,7 @@
 		margin-top: 8px;
 	}
 	.faq[open] p {
-		animation: tl-rise-in var(--duration-fast) var(--ease-spring) both;
+		animation: tl-fade-in 120ms var(--ease-enter) both;
 	}
 	.btn-row {
 		display: grid;
@@ -502,13 +500,12 @@
 	}
 	@media (prefers-reduced-motion: reduce) {
 		.qs-card,
+		.faq summary,
 		.faq-chev,
-		.faq[open] p {
+		.faq[open] p,
+		.btn-row {
 			animation: none;
 			transition: none;
-		}
-		.qs-card:hover {
-			transform: none;
 		}
 	}
 	@media (max-width: 560px) {

@@ -199,7 +199,33 @@ code,
 		transform: scale(1);
 	}
 }
+@keyframes tl-page-in {
+	from {
+		opacity: 0;
+		transform: translateY(5px);
+	}
+	to {
+		opacity: 1;
+		transform: none;
+	}
+}
+@keyframes tl-tab-rise {
+	from {
+		opacity: 0;
+		transform: translateY(6px);
+	}
+	to {
+		opacity: 1;
+		transform: none;
+	}
+}
 .reveal-rise {
 	animation: tl-rise-in var(--t-mid) var(--ease-spring) both;
 	animation-delay: calc(min(var(--i, 0), 8) * 35ms);
+}
+.tray-in {
+	animation: tl-rise-in var(--t-mid) var(--ease-spring) both;
+}
+.page-enter {
+	animation: tl-page-in 170ms var(--ease-spring) both;
 }

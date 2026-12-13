@@ -73,6 +73,7 @@ test('the three states: ready, installer but no base image, not automated', asyn
 	await expect(later.getByRole('button')).toHaveCount(0);
 
 	// The files table lists both files with their sizes.
+	await page.getByRole('tab', { name: /^Library files/ }).click();
 	const files = page.getByRole('table', { name: 'Files in the library' });
 	await expect(files.getByRole('row')).toHaveCount(3);
 	await expect(
@@ -99,6 +100,7 @@ test('a download fails without internet and says why, then can be tried again', 
 	await expect(virtio).not.toContainText('backend error');
 	await expect(virtio.getByText(/^Downloading .* failed/)).toBeVisible();
 	await expect(virtio.getByRole('button', { name: 'Download again' })).toBeVisible();
+	await page.getByRole('tab', { name: /^Library files/ }).click();
 	const files = page.getByRole('table', { name: 'Files in the library' });
 	await expect(files).not.toContainText('backend error');
 	await expect(files.getByRole('row').filter({ hasText: 'Didn’t work' })).toHaveCount(1);
@@ -111,9 +113,11 @@ test('first run: no base images yet, and a failed Ubuntu download', async ({ pag
 	await expect(page.getByRole('note').filter({ hasText: 'No base images yet.' })).toContainText(
 		'Ubuntu Server is quickest'
 	);
+	await page.getByRole('tab', { name: /^Library files/ }).click();
 	await expect(
 		page.getByRole('region', { name: 'Files in the library' }).getByText('No files yet.')
 	).toBeVisible();
+	await page.getByRole('tab', { name: /^OS setup/ }).click();
 	const ubuntu = step(page, 'Ubuntu Server 24.04', 'Base image');
 	// The page's one primary action.
 	const download = ubuntu.getByRole('button', { name: 'Download', exact: true });
@@ -168,8 +172,10 @@ test('use a file on the host: checks the path, then adds it; the base image can 
 	await expect(step(page, 'Windows 11', VIRTIO)).toContainText('Ready');
 	await expect(step(page, 'Windows 11', VIRTIO)).toContainText(file);
 	await expect(card(page, 'Windows 11').getByText('2 of 3 steps done.')).toBeVisible();
+	await page.getByRole('tab', { name: /^Library files/ }).click();
 	const files = page.getByRole('table', { name: 'Files in the library' });
 	await expect(files.getByRole('row').filter({ hasText: 'added from the host' })).toBeVisible();
+	await page.getByRole('tab', { name: /^OS setup/ }).click();
 
 	// The base image is now the next thing to do. Its dialog says what a build takes;
 	// fake mode can't really build one, so stop there.
@@ -188,7 +194,7 @@ test('use a file on the host: checks the path, then adds it; the base image can 
 
 test('delete an installer: asks first, then the step is open again', async ({ page }) => {
 	await loginAs(page, 'admin');
-	await page.goto('/images');
+	await page.goto('/images?tab=files');
 	const files = page.getByRole('table', { name: 'Files in the library' });
 	await files.getByRole('button', { name: 'Delete Windows 11' }).click();
 	const dialog = page.getByRole('alertdialog', { name: 'Delete Windows 11?' });
@@ -202,6 +208,7 @@ test('delete an installer: asks first, then the step is open again', async ({ pa
 	await expect(dialog).toBeHidden();
 	await expect(toasts(page).getByText('Windows 11 was removed from the library')).toBeVisible();
 	await expect(files.getByRole('row')).toHaveCount(2);
+	await page.getByRole('tab', { name: /^OS setup/ }).click();
 	await expect(step(page, 'Windows 11', 'Installer ISO')).toContainText('Not added yet');
 	await expect(
 		step(page, 'Windows 11', 'Installer ISO').getByRole('button', { name: 'Upload ISO…' })
@@ -225,9 +232,16 @@ test('a member sees the same states, read-only', async ({ page }) => {
 	// A ready OS doesn't show members its checklist; one that isn't says who can help.
 	await expect(steps(page, 'Ubuntu Server 24.04')).toHaveCount(0);
 	await expect(card(page, 'Windows 11').getByText('Not set up yet. Ask an admin.')).toBeVisible();
-	await expect(main.getByRole('button')).toHaveCount(0);
-	// No host paths for members.
+	await expect(
+		main.getByRole('button', {
+			name: /Build base image|Download|Add the file|Use a file on the host|Use host file|Upload ISO|Delete /
+		})
+	).toHaveCount(0);
+	// No host paths or delete buttons for members in Library files.
+	await page.getByRole('tab', { name: /^Library files/ }).click();
+	await expect(page.getByRole('table', { name: 'Files in the library' })).toBeVisible();
 	await expect(main).not.toContainText('/images/iso/');
+	await expect(main.getByRole('button', { name: /^Delete / })).toHaveCount(0);
 });
 
 for (const width of WIDTHS) {
@@ -266,6 +280,7 @@ test('a cancelled build says Cancelled and offers Build again', async ({ page, r
 	await expect(base).not.toContainText('Didn’t work');
 	await expect(base).not.toContainText('failed');
 	await expect(base.getByRole('button', { name: 'Build again…' })).toBeVisible();
+	await page.getByRole('tab', { name: /^Library files/ }).click();
 	await expect(
 		page
 			.getByRole('table', { name: 'Files in the library' })
@@ -296,7 +311,7 @@ test('an image in use names the machines that use it', async ({ page, request })
 	});
 	expect(r.ok(), await r.text()).toBe(true);
 	await waitForJobs(page.request, 'admin');
-	await page.goto('/images');
+	await page.goto('/images?tab=custom');
 	const made = page.getByRole('region', { name: 'Made from machines' });
 	await made.getByRole('button', { name: 'Delete Win11 first boot' }).click();
 	const dialog = page.getByRole('alertdialog', { name: 'Win11 first boot can’t be deleted yet' });

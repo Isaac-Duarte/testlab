@@ -7,13 +7,13 @@
 	import type { Role } from '#lib/api/types/Role.js';
 	import type { UserInvite } from '#lib/api/types/UserInvite.js';
 	import { attempt, refresh } from '#lib/data/actions.js';
-	import { copyToClipboard } from '#lib/data/clipboard.js';
 	import { clock } from '#lib/data/clock.svelte.js';
 	import { invitesQuery } from '#lib/data/queries.svelte.js';
 	import { keys } from '#lib/data/query.js';
 	import { toasts } from '#lib/data/toasts.svelte.js';
 	import { resolveInviteUrl } from '#lib/domain/auth.js';
 	import { dateTime, utcTitle } from '#lib/domain/format.js';
+	import CopyButton from '#lib/ui/CopyButton.svelte';
 	import ErrorNote from '#lib/ui/ErrorNote.svelte';
 	import Icon from '#lib/ui/Icon.svelte';
 	import Skeleton from '#lib/ui/Skeleton.svelte';
@@ -93,7 +93,7 @@
 
 	{#if created}
 		{@const fullUrl = resolveInviteUrl(created.invite_url)}
-		<div class="pad stack g-10" style="padding-top:0">
+		<div class="pad stack g-10 tray-in" style="padding-top:0">
 			<div class="note warn">
 				<Icon name="warning" />
 				<span>
@@ -107,25 +107,29 @@
 						{created.invite.purpose === 'invite' ? 'Invite link' : 'Password reset link'}
 					</span>
 					<div class="row g-6">
-						<button
-							type="button"
+						<CopyButton
+							text={fullUrl}
+							toastLabel="Link"
+							label="Copy link"
 							class="btn btn-sm cmdbox-copy"
-							onclick={() => void copyToClipboard(fullUrl, 'Link')}
-						>
-							<Icon name="clipboard" size={14} />Copy link
-						</button>
+						/>
 						<button type="button" class="btn btn-gh btn-sm" onclick={() => (created = null)}>
 							Dismiss
 						</button>
 					</div>
 				</div>
-				<pre class="cmd link-pre">{fullUrl}</pre>
+				<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+				<pre
+					class="cmd link-pre"
+					tabindex="0"
+					role="region"
+					aria-label="Invite link">{fullUrl}</pre>
 			</div>
 		</div>
 	{/if}
 
 	{#if showForm}
-		<form class="pad stack g-12 invite-form" onsubmit={submit}>
+		<form class="pad stack g-12 invite-form tray-in" onsubmit={submit}>
 			<div class="form-grid">
 				<div class="field">
 					<label class="label" for="inv-email">Email</label>

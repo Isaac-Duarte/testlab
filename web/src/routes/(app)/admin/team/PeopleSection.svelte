@@ -6,7 +6,6 @@
 	import type { Role } from '#lib/api/types/Role.js';
 	import type { User } from '#lib/api/types/User.js';
 	import { attempt, refresh } from '#lib/data/actions.js';
-	import { copyToClipboard } from '#lib/data/clipboard.js';
 	import { getSession, machinesQuery, usersQuery } from '#lib/data/queries.svelte.js';
 	import { keys } from '#lib/data/query.js';
 	import { updateTeamUser } from '#lib/data/team-actions.js';
@@ -14,6 +13,7 @@
 	import { resolveInviteUrl } from '#lib/domain/auth.js';
 	import { quotaUse } from '#lib/domain/capacity.js';
 	import { dateTime, gb, initials } from '#lib/domain/format.js';
+	import CopyButton from '#lib/ui/CopyButton.svelte';
 	import Dialog from '#lib/ui/Dialog.svelte';
 	import ErrorNote from '#lib/ui/ErrorNote.svelte';
 	import Icon from '#lib/ui/Icon.svelte';
@@ -173,7 +173,7 @@
 
 	{#if resetLink}
 		{@const fullUrl = resolveInviteUrl(resetLink.invite_url)}
-		<div class="pad stack g-10 body-pad">
+		<div class="pad stack g-10 body-pad tray-in">
 			<div class="note warn">
 				<Icon name="warning" />
 				<span>
@@ -185,19 +185,23 @@
 				<div class="cmdbox-head">
 					<span class="xs muted">Password reset link</span>
 					<div class="row g-6">
-						<button
-							type="button"
+						<CopyButton
+							text={fullUrl}
+							toastLabel="Link"
+							label="Copy link"
 							class="btn btn-sm cmdbox-copy"
-							onclick={() => void copyToClipboard(fullUrl, 'Link')}
-						>
-							<Icon name="clipboard" size={14} />Copy link
-						</button>
+						/>
 						<button type="button" class="btn btn-gh btn-sm" onclick={() => (resetLink = null)}>
 							Dismiss
 						</button>
 					</div>
 				</div>
-				<pre class="cmd reset-pre">{fullUrl}</pre>
+				<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+				<pre
+					class="cmd reset-pre"
+					tabindex="0"
+					role="region"
+					aria-label="Password reset link">{fullUrl}</pre>
 			</div>
 		</div>
 	{/if}

@@ -223,11 +223,8 @@
 			<h2 id="qs" style="font-size:22px;line-height:28px">Quick start</h2>
 			<a class="btn btn-pri" href="/machines/new"><Icon name="plus" />Create a machine</a>
 		</div>
-		<ol
-			class="plain"
-			style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:16px"
-		>
-			<li class="card stack" style="padding:18px;gap:12px">
+		<ol class="plain qs-grid">
+			<li class="card stack qs-card reveal-rise" style="--i:0">
 				<div aria-hidden="true" class="art" style="background:var(--muted)">
 					<OsIcon kind="win" /><OsIcon kind="linux" /><OsIcon kind="mac" />
 				</div>
@@ -241,7 +238,7 @@
 					prepares one on Images.
 				</p>
 			</li>
-			<li class="card stack" style="padding:18px;gap:12px">
+			<li class="card stack qs-card reveal-rise" style="--i:1">
 				<div
 					aria-hidden="true"
 					class="art"
@@ -269,7 +266,7 @@
 					toolbar.
 				</p>
 			</li>
-			<li class="card stack" style="padding:18px;gap:12px">
+			<li class="card stack qs-card reveal-rise" style="--i:2">
 				<div aria-hidden="true" class="art" style="background:var(--muted);padding:0 18px;gap:0">
 					<span class="tl-dot" style="background:var(--status-running);border:0"></span><span
 						class="tl-line"
@@ -291,7 +288,7 @@
 	</section>
 
 	<div class="split">
-		<section class="card grow" aria-labelledby="btns" style="overflow:hidden">
+		<section class="card grow clip-card reveal-rise" style="--i:3" aria-labelledby="btns">
 			<div class="pad" style="padding-bottom:8px">
 				<h2 id="btns" class="sec-title">What does this button do?</h2>
 				<p class="sm muted" style="margin-top:2px">
@@ -320,7 +317,7 @@
 		</section>
 
 		<div class="side-col stack" style="gap:20px;flex-basis:360px">
-			<section class="card pad stack" aria-labelledby="ask" style="gap:12px">
+			<section class="card pad stack reveal-rise" aria-labelledby="ask" style="gap:12px;--i:4">
 				<h2 id="ask" class="sec-title">Ask an admin</h2>
 				<p class="sm muted">
 					Admins manage invites, quotas, compute nodes, images, and software packs.
@@ -353,11 +350,16 @@
 					<p class="sm muted">Couldn’t load the admin list.</p>
 				{/if}
 			</section>
-			<section class="card pad stack" aria-labelledby="faq" style="gap:6px">
+			<section class="card pad stack reveal-rise" aria-labelledby="faq" style="gap:6px;--i:5">
 				<h2 id="faq" class="sec-title" style="margin-bottom:6px">FAQ</h2>
 				{#each faq as f (f.q)}
 					<details class="faq">
-						<summary>{f.q}</summary>
+						<summary>
+							<span>{f.q}</span>
+							<span class="faq-chev" aria-hidden="true">
+								<Icon name="chevronDown" size={14} />
+							</span>
+						</summary>
 						<p class="sm muted">{f.a} <LearnMore page={f.doc} about={f.about} /></p>
 					</details>
 				{/each}
@@ -378,6 +380,24 @@
 </div>
 
 <style>
+	.qs-grid {
+		display: grid;
+		grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr));
+		gap: 16px;
+	}
+	.qs-card {
+		padding: 18px;
+		gap: 12px;
+		transition:
+			border-color var(--duration-fast) var(--ease-snappy),
+			box-shadow var(--duration-fast) var(--ease-snappy),
+			transform var(--duration-fast) var(--ease-spring);
+	}
+	.qs-card:hover {
+		border-color: var(--input);
+		box-shadow: var(--shadow-sm);
+		transform: translateY(-1px);
+	}
 	.art {
 		height: 96px;
 		border-radius: 8px;
@@ -418,10 +438,26 @@
 		padding: 10px 0;
 	}
 	.faq summary {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 10px;
+		list-style: none;
 		cursor: pointer;
 		font-weight: 600;
 		font-size: 14px;
+		padding: 4px 6px;
+		margin: -4px -6px;
 		border-radius: 6px;
+		transition:
+			background var(--duration-fast) var(--ease-snappy),
+			color var(--duration-fast) var(--ease-snappy);
+	}
+	.faq summary::-webkit-details-marker {
+		display: none;
+	}
+	.faq summary:hover {
+		background: var(--hover);
 	}
 	.faq summary:focus-visible {
 		outline: none;
@@ -429,8 +465,28 @@
 			0 0 0 2px var(--card),
 			0 0 0 4px var(--ring);
 	}
+	.faq-chev {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		flex: none;
+		color: var(--muted-foreground);
+		transition:
+			transform var(--t-mid) var(--ease-spring),
+			color var(--duration-fast) var(--ease-snappy);
+	}
+	.faq summary:hover .faq-chev {
+		color: var(--foreground);
+	}
+	.faq[open] .faq-chev {
+		transform: rotate(180deg);
+		color: var(--foreground);
+	}
 	.faq p {
 		margin-top: 8px;
+	}
+	.faq[open] p {
+		animation: tl-rise-in var(--duration-fast) var(--ease-spring) both;
 	}
 	.btn-row {
 		display: grid;
@@ -439,6 +495,21 @@
 		align-items: start;
 		padding: 14px 20px;
 		border-top: 1px solid var(--border);
+		transition: background var(--duration-fast) var(--ease-snappy);
+	}
+	.btn-row:hover {
+		background: var(--hover);
+	}
+	@media (prefers-reduced-motion: reduce) {
+		.qs-card,
+		.faq-chev,
+		.faq[open] p {
+			animation: none;
+			transition: none;
+		}
+		.qs-card:hover {
+			transform: none;
+		}
 	}
 	@media (max-width: 560px) {
 		.btn-row {

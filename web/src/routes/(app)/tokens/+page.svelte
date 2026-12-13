@@ -6,7 +6,6 @@
 	import type { CreateTokenResponse } from '#lib/api/types/CreateTokenResponse.js';
 	import type { TokenScope } from '#lib/api/types/TokenScope.js';
 	import { attempt, refresh } from '#lib/data/actions.js';
-	import { copyToClipboard } from '#lib/data/clipboard.js';
 	import { clock } from '#lib/data/clock.svelte.js';
 	import { tokensQuery } from '#lib/data/queries.svelte.js';
 	import { keys } from '#lib/data/query.js';
@@ -23,9 +22,11 @@
 		validateTokenDraft,
 		type TokenDraft
 	} from '#lib/domain/tokens.js';
+	import CopyButton from '#lib/ui/CopyButton.svelte';
 	import Dialog from '#lib/ui/Dialog.svelte';
 	import ErrorNote from '#lib/ui/ErrorNote.svelte';
 	import Icon from '#lib/ui/Icon.svelte';
+	import Segmented from '#lib/ui/Segmented.svelte';
 	import Skeleton from '#lib/ui/Skeleton.svelte';
 	import StatusShape from '#lib/ui/StatusShape.svelte';
 
@@ -38,8 +39,17 @@
 		expiresDays: DEFAULT_EXPIRES_DAYS
 	});
 
+	type ExpiryPreset = '7' | '30' | '90' | 'custom';
+	const EXPIRY_PRESETS: { value: ExpiryPreset; label: string }[] = [
+		{ value: '7', label: '7 days' },
+		{ value: '30', label: '30 days' },
+		{ value: '90', label: '90 days' },
+		{ value: 'custom', label: 'Custom' }
+	];
+
 	let showForm = $state(false);
 	let draft = $state<TokenDraft>(emptyDraft());
+	let expiryPreset = $state<ExpiryPreset>('90');
 	let touched = $state(false);
 	let creating = $state(false);
 	let createError = $state<unknown>(null);
@@ -47,6 +57,7 @@
 	let revoking = $state<ApiToken | null>(null);
 	let revokeBusy = $state(false);
 	let nameInput = $state<HTMLInputElement>();
+	let expiresInput = $state<HTMLInputElement>();
 
 	const errors = $derived(validateTokenDraft(draft));
 	const invalid = $derived(hasTokenDraftErrors(errors));
@@ -66,10 +77,30 @@
 
 	function openForm() {
 		draft = emptyDraft();
+		expiryPreset = '90';
 		touched = false;
 		createError = null;
 		showForm = true;
 		queueMicrotask(() => nameInput?.focus());
+	}
+
+	function onExpiryPreset(next: ExpiryPreset) {
+		if (next === 'custom') {
+			queueMicrotask(() => {
+				expiresInput?.focus();
+				expiresInput?.select();
+			});
+			return;
+		}
+		draft.expiresDays = Number(next);
+	}
+
+	function onExpiryInput() {
+		const days = draft.expiresDays;
+		if (days === 7) expiryPreset = '7';
+		else if (days === 30) expiryPreset = '30';
+		else if (days === 90) expiryPreset = '90';
+		else expiryPreset = 'custom';
 	}
 
 	function closeForm() {
@@ -101,6 +132,7 @@
 			minted = res;
 			showForm = false;
 			draft = emptyDraft();
+			expiryPreset = '90';
 			touched = false;
 			toasts.success(`API token “${res.token.name}” created`);
 			void refresh(keys.tokens);
@@ -159,7 +191,7 @@
 	</div>
 
 	{#if minted}
-		<section class="card pad stack g-12" aria-labelledby="minted-t">
+		<section class="card pad stack g-12 tray-in" aria-labelledby="minted-t">
 			<div class="between">
 				<h2 id="minted-t" class="sec-title">Copy this token now</h2>
 				<button type="button" class="btn btn-gh btn-sm" onclick={() => (minted = null)}>
@@ -176,15 +208,14 @@
 			<div class="cmdbox">
 				<div class="cmdbox-head">
 					<span class="medium">{minted.token.name}</span>
-					<button
-						type="button"
-						class="btn btn-sm cmdbox-copy"
-						onclick={() => minted && void copyToClipboard(minted.secret, 'API token')}
-					>
-						<Icon name="clipboard" size={14} />Copy
-					</button>
+					<CopyButton text={minted.secret} toastLabel="API token" class="btn btn-sm cmdbox-copy" />
 				</div>
-				<pre class="cmd secret-text">{minted.secret}</pre>
+				<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+				<pre
+					class="cmd secret-text"
+					tabindex="0"
+					role="region"
+					aria-label="New API token">{minted.secret}</pre>
 			</div>
 			<div class="row xs muted g-12">
 				<span>Scopes: {minted.token.scopes.join(', ')}</span>
@@ -199,7 +230,7 @@
 	{/if}
 
 	{#if showForm}
-		<section class="card pad stack g-16" aria-labelledby="new-token-t">
+		<section class="card pad stack g-16 tray-in" aria-labelledby="new-token-t">
 			<div class="between">
 				<h2 id="new-token-t" class="sec-title">New API token</h2>
 				<button type="button" class="btn btn-gh btn-sm" onclick={closeForm}>Cancel</button>
@@ -277,17 +308,28 @@
 
 					<div class="field expires-field">
 						<label class="label" for="token-expires">Expires in (days)</label>
-						<input
-							id="token-expires"
-							class="input num"
-							type="number"
-							min="1"
-							max={MAX_EXPIRES_DAYS}
-							step="1"
-							bind:value={draft.expiresDays}
-							aria-invalid={touched && !!errors.expiresDays}
-							aria-describedby="token-expires-help"
-						/>
+						<div class="row g-8">
+							<Segmented
+								bind:value={expiryPreset}
+								options={EXPIRY_PRESETS}
+								label="Expiry preset"
+								wrap
+								onchange={onExpiryPreset}
+							/>
+							<input
+								bind:this={expiresInput}
+								id="token-expires"
+								class="input num expiry-input"
+								type="number"
+								min="1"
+								max={MAX_EXPIRES_DAYS}
+								step="1"
+								bind:value={draft.expiresDays}
+								oninput={onExpiryInput}
+								aria-invalid={touched && !!errors.expiresDays}
+								aria-describedby="token-expires-help"
+							/>
+						</div>
 						<span id="token-expires-help" class="help {touched && errors.expiresDays ? 'err' : ''}">
 							{(touched && errors.expiresDays) || `1 to ${MAX_EXPIRES_DAYS} days (default 90).`}
 						</span>
@@ -308,7 +350,7 @@
 		</section>
 	{/if}
 
-	<section class="card clip-card" aria-labelledby="tokens-list-t">
+	<section class="card clip-card reveal-rise" style="--i:0" aria-labelledby="tokens-list-t">
 		<div class="pad between list-head">
 			<div>
 				<h2 id="tokens-list-t" class="sec-title">Your tokens</h2>
@@ -483,8 +525,12 @@
 		min-width: 0;
 	}
 	.expires-field {
-		flex: 0 1 180px;
-		min-width: 140px;
+		flex: 1 1 320px;
+		min-width: 0;
+	}
+	.expiry-input {
+		width: 92px;
+		flex: 0 0 auto;
 	}
 	.secret-text {
 		user-select: all;

@@ -20,7 +20,11 @@
 	import Icon from '#lib/ui/Icon.svelte';
 	import NetPicker from './NetPicker.svelte';
 
-	let { m, canUse }: { m: Machine; canUse: boolean } = $props();
+	let {
+		m,
+		canUse,
+		revealIndex = 0
+	}: { m: Machine; canUse: boolean; revealIndex?: number } = $props();
 	const opts = networkOptionsQuery();
 	const presets = $derived(opts.data?.presets ?? []);
 	const current = $derived(m.network_condition ?? { mode: 'normal' as const });
@@ -82,7 +86,11 @@
 	}
 </script>
 
-<section class="card pad stack" style="gap:12px" aria-labelledby="net-t">
+<section
+	class="card pad stack reveal-rise"
+	style="--i:{revealIndex};gap:12px"
+	aria-labelledby="net-t"
+>
 	<div
 		style="display:flex;justify-content:space-between;align-items:baseline;gap:12px;flex-wrap:wrap"
 	>
@@ -112,7 +120,7 @@
 			     would block 512 kbit/s silently. -->
 			<form
 				novalidate
-				class="stack"
+				class="stack tray-in"
 				style="gap:12px"
 				onsubmit={(e) => {
 					e.preventDefault();
@@ -128,7 +136,7 @@
 					label="Network condition"
 				/>
 				<div class="row" style="gap:8px">
-					<button type="submit" class="btn btn-pri btn-sm" disabled={saving || blocked || same}>
+					<button type="submit" class="btn btn-sec btn-sm" disabled={saving || blocked || same}>
 						{saving ? 'Applying…' : 'Apply'}
 					</button>
 					<button type="button" class="btn btn-gh btn-sm" onclick={() => (editing = false)}>

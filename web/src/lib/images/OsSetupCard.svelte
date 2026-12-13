@@ -34,12 +34,14 @@
 		setup,
 		isAdmin,
 		hostname,
-		primary: isPrimaryCard = false
+		primary: isPrimaryCard = false,
+		index = 0
 	}: {
 		setup: OsSetup;
 		isAdmin: boolean;
 		hostname?: string;
 		/** This card holds the page's one primary button. */ primary?: boolean;
+		/** Stagger index for reveal-rise entrance animation. */ index?: number;
 	} = $props();
 	const os: CatalogOs = $derived(setup.os);
 	const choice = $derived(choiceFrom(os));
@@ -161,8 +163,8 @@
 
 <section
 	id="setup-{os.id}"
-	class="card pad stack"
-	style="gap:16px;scroll-margin-top:16px"
+	class="card pad stack reveal-rise"
+	style="--i:{index};gap:16px;scroll-margin-top:16px"
 	aria-labelledby="setup-{os.id}-t"
 >
 	<div style="display:flex;gap:14px;align-items:flex-start;flex-wrap:wrap">

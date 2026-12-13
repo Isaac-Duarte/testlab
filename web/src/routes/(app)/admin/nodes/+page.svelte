@@ -1,8 +1,9 @@
 <script lang="ts">
 	// Multi-node fleet management page (`/admin/nodes`):
 	// Live node cards with capacity bars, capabilities, version_status, cached images,
-	// Day-2 controls (drain/undrain, drain-VMs, edit, warm cache, revoke token, remove),
-	// Add Node modal, and active join tokens table.
+	// Day-2 controls (drain/undrain, drain-VMs, edit, inline warm cache tray, revoke token, remove),
+	// inline Add Node composer, and active join tokens table.
+	import { tick } from 'svelte';
 	import { nodesApi } from '#lib/api/nodes.js';
 	import type { DrainNodeVmsAction } from '#lib/api/types/DrainNodeVmsAction.js';
 	import type { NodeInfo } from '#lib/api/types/NodeInfo.js';
@@ -36,9 +37,9 @@
 	import Skeleton from '#lib/ui/Skeleton.svelte';
 	import StatusBadge from '#lib/ui/StatusBadge.svelte';
 	import StatusShape from '#lib/ui/StatusShape.svelte';
-	import AddNodeDialog from './AddNodeDialog.svelte';
+	import AddNodeComposer from './AddNodeComposer.svelte';
 	import EditNodeDialog from './EditNodeDialog.svelte';
-	import WarmCacheDialog from './WarmCacheDialog.svelte';
+	import WarmCacheTray from './WarmCacheTray.svelte';
 
 	const session = getSession();
 	const nodes = nodesQuery(() => session.isAdmin);
@@ -46,10 +47,10 @@
 	const machines = machinesQuery();
 
 	let addOpen = $state(false);
+	let composerAnchor = $state.raw<HTMLDivElement | null>(null);
 	let editingNode = $state<NodeInfo | null>(null);
 	let editOpen = $state(false);
-	let warmNode = $state<NodeInfo | null>(null);
-	let warmOpen = $state(false);
+	let warmingNodeId = $state<string | null>(null);
 
 	let drainTarget = $state<NodeInfo | null>(null);
 	let drainAction = $state<DrainNodeVmsAction>('stop');
@@ -62,6 +63,15 @@
 	let expandedCache = $state<Record<string, boolean>>({});
 
 	const lvl = (l: 'ok' | 'warn' | 'err') => (l === 'ok' ? 'used' : l);
+
+	async function openAddComposer() {
+		addOpen = true;
+		await tick();
+		const reduced =
+			typeof window !== 'undefined' &&
+			window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+		composerAnchor?.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'nearest' });
+	}
 
 	function pendingForNode(nodeId: string): number {
 		return (machines.data ?? [])
@@ -179,11 +189,10 @@
 				}
 			},
 			{
-				label: 'Warm image cache…',
+				label: warmingNodeId === n.id ? 'Hide warm cache' : 'Warm image cache',
 				disabled: !online,
 				run: () => {
-					warmNode = n;
-					warmOpen = true;
+					warmingNodeId = warmingNodeId === n.id ? null : n.id;
 				}
 			},
 			{
@@ -213,8 +222,8 @@
 			<h1>Compute nodes</h1>
 			<p class="lead">Connected KVM and Tart workers, capacity, image caches, and join tokens.</p>
 		</div>
-		{#if session.isAdmin}
-			<button type="button" class="btn btn-pri" onclick={() => (addOpen = true)}>
+		{#if session.isAdmin && !addOpen}
+			<button type="button" class="btn btn-pri" onclick={() => void openAddComposer()}>
 				<Icon name="plus" size={16} />Add node
 			</button>
 		{/if}
@@ -225,6 +234,11 @@
 			<span>Admins only. Ask an admin to manage compute nodes.</span>
 		</div>
 	{:else}
+		{#if addOpen}
+			<div bind:this={composerAnchor}>
+				<AddNodeComposer onclose={() => (addOpen = false)} />
+			</div>
+		{/if}
 		{#if nodes.isPending}
 			<div class="stack g-14" aria-busy="true">
 				<Skeleton h="160px" r="10px" />
@@ -239,14 +253,16 @@
 		{:else if !nodes.data || nodes.data.length === 0}
 			<section class="card pad stack g-12" style="align-items:flex-start">
 				<p class="sm muted">No compute nodes enrolled yet. Add a node to run machines.</p>
-				<button type="button" class="btn btn-sec btn-sm" onclick={() => (addOpen = true)}>
-					<Icon name="plus" size={15} />Add node
-				</button>
+				{#if !addOpen}
+					<button type="button" class="btn btn-sec btn-sm" onclick={() => void openAddComposer()}>
+						<Icon name="plus" size={15} />Add node
+					</button>
+				{/if}
 			</section>
 		{:else}
 			<FleetTopology nodes={nodes.data} machines={machines.data ?? []} />
 			<div class="stack g-16">
-				{#each nodes.data as n (n.id)}
+				{#each nodes.data as n, idx (n.id)}
 					{@const look = nodeStatusLook(n)}
 					{@const ver = versionStatusLook(n.version_status)}
 					{@const caps = enabledCapabilities(n.capabilities)}
@@ -254,7 +270,11 @@
 					{@const ram = n.status === 'online' && ncap ? nodeRam(ncap, pendingForNode(n.id)) : null}
 					{@const diskUsed = ncap ? Math.max(0, ncap.disk_total_gib - ncap.disk_free_gib) : 0}
 					{@const vmCount = vmCountForNode(n.id)}
-					<article class="card pad stack g-14" class:node-offline={n.status === 'offline'}>
+					<article
+						class="card pad stack g-14 reveal-rise"
+						class:node-offline={n.status === 'offline'}
+						style="--i:{idx}"
+					>
 						<div class="between">
 							<div class="stack g-6 min-0">
 								<div class="row g-8">
@@ -371,26 +391,27 @@
 											></span>
 										</div>
 									{/if}
-									<span class="xs muted">
-										{#if ncap.cached_images.length > 0}
-											<button
-												type="button"
-												class="link-btn xs"
-												aria-expanded={!!expandedCache[n.id]}
-												onclick={() => (expandedCache[n.id] = !expandedCache[n.id])}
-											>
+									{#if ncap.cached_images.length > 0}
+										<button
+											type="button"
+											class="disclosure-btn self-start"
+											aria-expanded={!!expandedCache[n.id]}
+											onclick={() => (expandedCache[n.id] = !expandedCache[n.id])}
+										>
+											<span>
 												{ncap.cached_images.length} cached
 												{ncap.cached_images.length === 1 ? 'image' : 'images'}
-											</button>
-										{:else}
-											0 cached images
-										{/if}
-									</span>
+											</span>
+											<Icon name="chevronDown" size={14} />
+										</button>
+									{:else}
+										<span class="xs muted">0 cached images</span>
+									{/if}
 								</div>
 							</div>
 
 							{#if expandedCache[n.id] && ncap.cached_images.length > 0}
-								<div class="row g-6 cache-list">
+								<div class="row g-6 cache-list tray-in">
 									{#each ncap.cached_images as img (img)}
 										<span class="chip mono">{img}</span>
 									{/each}
@@ -412,6 +433,10 @@
 								{/each}
 							</div>
 						{/if}
+
+						{#if warmingNodeId === n.id && n.status === 'online'}
+							<WarmCacheTray node={n} onclose={() => (warmingNodeId = null)} />
+						{/if}
 					</article>
 				{/each}
 			</div>
@@ -425,7 +450,7 @@
 						Single-use enrollment tokens for <code class="mono">lab-node join</code>.
 					</p>
 				</div>
-				<button type="button" class="btn btn-sec btn-sm" onclick={() => (addOpen = true)}>
+				<button type="button" class="btn btn-sec btn-sm" onclick={() => void openAddComposer()}>
 					<Icon name="plus" size={14} />Mint token
 				</button>
 			</div>
@@ -495,12 +520,8 @@
 	{/if}
 </div>
 
-<AddNodeDialog bind:open={addOpen} />
 {#if editingNode}
 	<EditNodeDialog bind:open={editOpen} node={editingNode} />
-{/if}
-{#if warmNode}
-	<WarmCacheDialog bind:open={warmOpen} node={warmNode} />
 {/if}
 
 <Dialog
@@ -627,7 +648,7 @@
 	}
 	.node-meters {
 		display: grid;
-		grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+		grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr));
 		gap: 16px 24px;
 	}
 	.cache-list {

@@ -153,8 +153,8 @@
 <div class="split">
 	<div class="grow stack" style="gap:20px">
 		<section
-			class="card"
-			style="padding:14px;display:flex;flex-direction:column;gap:10px"
+			class="card reveal-rise"
+			style="--i:0;padding:14px;display:flex;flex-direction:column;gap:10px"
 			aria-label="Screen"
 		>
 			{#if m.state === 'running' && canUse && !nodeOffline}
@@ -217,9 +217,13 @@
 			</div>
 		</section>
 
-		{#if canUse && !m.imported && m.state !== 'creating'}<GuestLogin {m} />{/if}
+		{#if canUse && !m.imported && m.state !== 'creating'}<GuestLogin {m} revealIndex={1} />{/if}
 
-		<section class="card pad stack" style="gap:14px" aria-labelledby="sw-summary-t">
+		<section
+			class="card pad stack reveal-rise"
+			style="--i:2;gap:14px"
+			aria-labelledby="sw-summary-t"
+		>
 			<div
 				style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap"
 			>
@@ -246,9 +250,9 @@
 			</div>
 		</section>
 
-		{#if !m.imported && m.state !== 'archived'}<NetworkControl {m} {canUse} />{/if}
+		{#if !m.imported && m.state !== 'archived'}<NetworkControl {m} {canUse} revealIndex={3} />{/if}
 
-		<section class="card pad stack" style="gap:10px" aria-labelledby="notes-t">
+		<section class="card pad stack reveal-rise" style="--i:4;gap:10px" aria-labelledby="notes-t">
 			<h2 id="notes-t" class="sec-title">Notes</h2>
 			{#if canManage}
 				<label for="notes" class="sr-only">Notes about {m.name}</label>
@@ -285,9 +289,9 @@
 
 		{#if canManage && !m.imported}
 			<section
-				class="card pad"
+				class="card pad reveal-rise"
 				aria-labelledby="arch-t"
-				style="display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap"
+				style="--i:5;display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap"
 			>
 				<div style="flex:1 1 320px">
 					<h2 id="arch-t" class="sec-title">Archive this machine</h2>
@@ -310,9 +314,9 @@
 
 		{#if canManage}
 			<section
-				class="card pad"
+				class="card pad reveal-rise"
 				aria-labelledby="del-t"
-				style="display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap;border-color:color-mix(in srgb, var(--status-error) 35%, var(--border))"
+				style="--i:6;display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap;border-color:color-mix(in srgb, var(--status-error) 35%, var(--border))"
 			>
 				<div style="flex:1 1 320px">
 					<h2 id="del-t" class="sec-title">Delete this machine</h2>
@@ -337,7 +341,11 @@
 		{/if}
 	</div>
 
-	<section class="card pad side-col stack" style="gap:2px" aria-labelledby="det-t">
+	<section
+		class="card pad side-col stack reveal-rise"
+		style="--i:1;gap:2px"
+		aria-labelledby="det-t"
+	>
 		<div class="between" style="margin-bottom:8px">
 			<h2 id="det-t" class="sec-title">Details</h2>
 			{#if canManage && !m.imported && m.state !== 'archived'}

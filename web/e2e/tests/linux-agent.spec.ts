@@ -82,7 +82,7 @@ test('Linux machine Software tab: guided checklist completion and runbook defaul
 
 	// Verify Runbooks section auto-selects the first compatible runbook AND seeds its default param.
 	const runbooks = page.getByRole('region', { name: 'Runbooks' });
-	await expect(runbooks.getByLabel('Runbook')).toHaveValue(/.+/);
+	await expect(runbooks.getByText('Linux quick check')).toBeVisible();
 	await expect(runbooks.getByLabel('Target host')).toHaveValue('localhost');
 
 	// Verify the guided pack card shows 1 of 2 done, then Mark all done completes it.

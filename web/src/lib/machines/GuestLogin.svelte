@@ -5,11 +5,11 @@
 	import type { Machine } from '#lib/api/types/Machine.js';
 	import type { MachineLogin } from '#lib/api/types/MachineLogin.js';
 	import { refresh } from '#lib/data/actions.js';
-	import { copyToClipboard } from '#lib/data/clipboard.js';
+	import CopyButton from '#lib/ui/CopyButton.svelte';
 	import ErrorNote from '#lib/ui/ErrorNote.svelte';
 	import Icon from '#lib/ui/Icon.svelte';
 
-	let { m }: { m: Machine } = $props();
+	let { m, revealIndex = 0 }: { m: Machine; revealIndex?: number } = $props();
 
 	let login = $state<MachineLogin | null>(null);
 	let busy = $state(false);
@@ -40,7 +40,11 @@
 	}
 </script>
 
-<section class="card pad stack" style="gap:12px" aria-labelledby="login-t">
+<section
+	class="card pad stack reveal-rise"
+	style="--i:{revealIndex};gap:12px"
+	aria-labelledby="login-t"
+>
 	<div
 		style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap"
 	>
@@ -54,23 +58,27 @@
 			No Testlab-created account on this machine. Use the account set up during install.
 		</p>
 	{:else if login}
-		<dl class="stack" style="gap:8px;margin:0">
+		<dl class="stack tray-in" style="gap:8px;margin:0">
 			{#each [{ k: 'User name', v: login.username }, { k: 'Password', v: login.password }, { k: m.os === 'windows' ? 'Computer name' : 'Host name', v: login.hostname }] as { k, v } (k)}
 				<div
-					style="display:grid;grid-template-columns:120px minmax(0,1fr) auto;gap:10px;align-items:center"
+					style="display:grid;grid-template-columns:120px minmax(0,1fr);gap:10px;align-items:center"
 				>
 					<dt class="sm muted">{k}</dt>
-					<dd class="mono" style="margin:0;overflow-wrap:anywhere;user-select:all">{v}</dd>
-					{#if k !== 'Computer name' && k !== 'Host name'}
-						<button
-							type="button"
-							class="btn btn-gh btn-sm"
-							onclick={() => void copyToClipboard(v, k)}
-							aria-label="Copy the {k.toLowerCase()}"
-						>
-							<Icon name="clipboard" />Copy
-						</button>
-					{:else}<span></span>{/if}
+					<dd
+						style="margin:0;display:flex;justify-content:space-between;align-items:center;gap:10px;min-width:0"
+					>
+						<span class="mono" style="overflow-wrap:anywhere;user-select:all;min-width:0">
+							{v}
+						</span>
+						{#if k !== 'Computer name' && k !== 'Host name'}
+							<CopyButton
+								text={v}
+								toastLabel={k}
+								class="btn btn-gh btn-sm"
+								ariaLabel="Copy the {k.toLowerCase()}"
+							/>
+						{/if}
+					</dd>
 				</div>
 			{/each}
 		</dl>

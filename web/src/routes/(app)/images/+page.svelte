@@ -1,10 +1,15 @@
 <script lang="ts">
-	// Image library. Top: each operating system's checklist (what it needs before
-	// machines can be created from it). Bottom: every file in the library, with delete.
-	// Admins manage it; members see the same page read-only.
+	// Image library tabbed workspace:
+	// - OS setup: per-OS checklists (download/upload/build) with gliding OS family filter
+	// - Made from machines: custom base images captured from VMs
+	// - Library files: host disk usage meter + full file inventory table
+	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
+	import { Tabs } from 'bits-ui';
+	import { tick } from 'svelte';
 	import { sentence } from '#lib/api/errors.js';
 	import type { Image } from '#lib/api/types/Image.js';
+	import type { OsFamily } from '#lib/api/types/OsFamily.js';
 	import { jobs } from '#lib/data/jobs.svelte.js';
 	import {
 		capacityQuery,
@@ -12,35 +17,51 @@
 		getSession,
 		imagesQuery
 	} from '#lib/data/queries.svelte.js';
-	import {
-		osSetup,
-		fileSize,
-		usedByLine,
-		deleteBlocker,
-		wasCancelled
-	} from '#lib/domain/images.js';
-	import { tick } from 'svelte';
-	import DeleteImageDialog from '#lib/images/DeleteImageDialog.svelte';
-	import EditImageDialog from '#lib/images/EditImageDialog.svelte';
 	import { meterKind } from '#lib/domain/capacity.js';
 	import { dateTime } from '#lib/domain/format.js';
+	import {
+		deleteBlocker,
+		fileSize,
+		osSetup,
+		usedByLine,
+		wasCancelled
+	} from '#lib/domain/images.js';
+	import type { StatusLook } from '#lib/domain/status.js';
+	import DeleteImageDialog from '#lib/images/DeleteImageDialog.svelte';
+	import EditImageDialog from '#lib/images/EditImageDialog.svelte';
 	import OsSetupCard from '#lib/images/OsSetupCard.svelte';
 	import ErrorNote from '#lib/ui/ErrorNote.svelte';
 	import Icon from '#lib/ui/Icon.svelte';
 	import LearnMore from '#lib/ui/LearnMore.svelte';
 	import Meter from '#lib/ui/Meter.svelte';
 	import Progress from '#lib/ui/Progress.svelte';
+	import Segmented from '#lib/ui/Segmented.svelte';
 	import Skeleton from '#lib/ui/Skeleton.svelte';
 	import StatusBadge from '#lib/ui/StatusBadge.svelte';
-	import type { StatusLook } from '#lib/domain/status.js';
 
 	const session = getSession();
 	const cat = catalogQuery();
 	const imgs = imagesQuery();
 	const cap = capacityQuery();
 
+	type ImagesTab = 'setup' | 'custom' | 'files';
+	const TABS: readonly ImagesTab[] = ['setup', 'custom', 'files'];
+
+	const activeTab = $derived.by<ImagesTab>(() => {
+		if (page.url.hash.startsWith('#setup-')) return 'setup';
+		const raw = page.url.searchParams.get('tab') as ImagesTab | null;
+		return raw && TABS.includes(raw) ? raw : 'setup';
+	});
+
+	function switchTab(next: string) {
+		const t = next as ImagesTab;
+		if (t === activeTab) return;
+		const target = t === 'setup' ? '/images' : `/images?tab=${t}`;
+		void goto(target, { replace: true, reset: false });
+	}
+
 	const catalog = $derived(cat.data);
-	// Base images made from machines have their own section; the table lists the rest.
+	// Base images made from machines have their own tab; Library files lists the rest.
 	const library = $derived(imgs.data?.filter((i) => !i.custom));
 	const customs = $derived(imgs.data?.filter((i) => i.custom) ?? []);
 	/** Its creator or an admin may rename or delete a custom image. */
@@ -53,11 +74,32 @@
 	);
 	const automated = $derived(setups.filter((s) => !s.manual));
 	const manual = $derived(setups.filter((s) => s.manual));
+
+	type OsFilter = 'all' | OsFamily;
+	let osFilter = $state<OsFilter>('all');
+	const availableFamilies = $derived.by(() => {
+		const seen: OsFamily[] = [];
+		for (const s of automated) {
+			if (!seen.includes(s.os.os)) seen.push(s.os.os);
+		}
+		return seen;
+	});
+	const filterOptions = $derived.by(() => {
+		const opts: { value: OsFilter; label: string }[] = [{ value: 'all', label: 'All' }];
+		if (availableFamilies.includes('windows')) opts.push({ value: 'windows', label: 'Windows' });
+		if (availableFamilies.includes('linux')) opts.push({ value: 'linux', label: 'Linux' });
+		if (availableFamilies.includes('mac_os')) opts.push({ value: 'mac_os', label: 'macOS' });
+		return opts;
+	});
+	const filteredAutomated = $derived(
+		osFilter === 'all' ? automated : automated.filter((s) => s.os.os === osFilter)
+	);
+
 	// The page's one primary button: the quickest thing not done yet (a download beats a build).
 	const primaryOs = $derived(
 		(
-			automated.find((s) => !s.ready && s.os.setup === 'download' && s.next) ??
-			automated.find((s) => !s.ready && s.next)
+			filteredAutomated.find((s) => !s.ready && s.os.setup === 'download' && s.next) ??
+			filteredAutomated.find((s) => !s.ready && s.next)
 		)?.os.id
 	);
 	const nothingReady = $derived(setups.length > 0 && !setups.some((s) => s.ready));
@@ -102,6 +144,7 @@
 	$effect(() => {
 		const hash = page.url.hash;
 		if (hash.length > 1 && setups.length) {
+			osFilter = 'all';
 			let targetId = hash.slice(1);
 			try {
 				targetId = decodeURIComponent(targetId);
@@ -163,238 +206,296 @@
 		</div>
 		<span class="sr-only" role="status">Loading the image library…</span>
 	{:else}
-		<div class="stack" style="gap:16px">
-			{#each automated as s (s.os.id)}
-				<OsSetupCard
-					setup={s}
-					isAdmin={session.isAdmin}
-					hostname={cap.data?.hostname}
-					primary={s.os.id === primaryOs}
-				/>
-			{/each}
-		</div>
+		<div class="img-tabs">
+			<Tabs.Root value={activeTab} onValueChange={switchTab}>
+				<Tabs.List class="tabs" aria-label="Image library sections">
+					<Tabs.Trigger class="tab" value="setup">
+						OS setup <span class="count">{automated.length}</span>
+					</Tabs.Trigger>
+					<Tabs.Trigger class="tab" value="custom">
+						Made from machines <span class="count">{customs.length}</span>
+					</Tabs.Trigger>
+					<Tabs.Trigger class="tab" value="files">
+						Library files <span class="count">{library.length}</span>
+					</Tabs.Trigger>
+				</Tabs.List>
 
-		<section class="card pad stack" style="gap:12px" aria-labelledby="custom-t">
-			<div class="stack" style="gap:4px">
-				<h2 id="custom-t" class="sec-title">Made from machines</h2>
-				<p class="sm muted">
-					Base images made from a Windows or Linux machine with Make base image… on its page. Anyone
-					can create machines from them in New machine. <LearnMore
-						page="fromMachine"
-						about="base images from machines"
-					/>
-				</p>
-			</div>
-			{#if customs.length === 0}
-				<p class="sm muted">None yet.</p>
-			{:else}
-				<ul class="plain stack" style="gap:0">
-					{#each customs as i (i.id)}
-						{@const c = i.custom!}
-						{@const j = i.job_id ? jobs.byId[i.job_id] : undefined}
-						<li class="custom-row">
-							<div class="stack" style="gap:3px;min-width:0;flex:1">
-								<div class="row" style="gap:8px">
-									<span style="font-weight:600;overflow-wrap:anywhere">{i.name}</span><StatusBadge
-										look={look(i)}
-										dense
-									/>
-								</div>
-								{#if c.description}<span class="sm" style="overflow-wrap:anywhere">
-										{c.description}
-									</span>{/if}
-								<span class="xs muted" style="overflow-wrap:anywhere">
-									{catalogName(i.catalog_id)}, from {c.source_machine_name}, by {session.nameOf(
-										c.created_by,
-										c.created_by_login
-									)}, {dateTime(i.created_at)}.
-									{c.disk_gib} GB disk{bakedPacksNote(i)}.
-								</span>
-								{#if i.state === 'pending'}
-									{#if j}
-										<Progress
-											size="hair"
-											value={j.state === 'queued' ? null : j.progress}
-											label="{i.name}: {j.message}"
-										/>
-										<span class="xs muted" style="overflow-wrap:anywhere">{j.message}</span>
-									{/if}
-									{#if c.source_machine_id}
-										<a
-											class="btn btn-sec btn-sm self-start"
-											style="margin-top:4px"
-											href="/machines/{encodeURIComponent(c.source_machine_id)}/console?watch=1"
-										>
-											<Icon name="eye" size={14} />Watch screen
-										</a>
-									{/if}
-								{:else if i.state === 'failed' && i.error}
-									<span class="xs err-text" style="overflow-wrap:anywhere">
-										{sentence(i.error)}
-									</span>
-								{:else if i.state === 'ready'}
-									<a class="sm" href="/machines/new?base={i.id}" style="align-self:flex-start">
-										New machine from it
-									</a>
-								{/if}
-							</div>
-							<div class="stack r" style="gap:2px;flex:none">
-								<span class="sm num">{fileSize(i.size_bytes) || '–'}</span>
-								<span class="xs muted">{usedByLine(i)}</span>
-							</div>
-							{#if mayChange(i)}
-								<div class="row" style="gap:2px;flex:none">
-									<button
-										type="button"
-										class="btn btn-gh btn-icon btn-sm"
-										aria-label="Edit {i.name}"
-										title="Rename or describe"
-										disabled={i.state === 'pending'}
-										onclick={() => ((toEdit = i), (editOpen = true))}
-									>
-										<Icon name="edit" />
-									</button>
-									<button
-										type="button"
-										class="btn btn-gh btn-icon btn-sm"
-										aria-label="Delete {i.name}{deleteBlocker(i) ? ' (can’t yet)' : ''}"
-										title={deleteBlocker(i) ?? 'Delete'}
-										onclick={() => ((toDelete = i), (deleteOpen = true))}
-									>
-										<Icon name="trash" />
-									</button>
-								</div>
-							{/if}
-						</li>
-					{/each}
-				</ul>
-			{/if}
-		</section>
-
-		{#if manual.length}
-			<section class="card pad stack" style="gap:10px" aria-labelledby="later-t">
-				<h2 id="later-t" class="sec-title">Not automated yet</h2>
-				<p class="sm muted">Listed in New machine as coming soon; can’t be created yet.</p>
-				<ul class="plain stack" style="gap:6px">
-					{#each manual as s (s.os.id)}
-						<li class="sm" style="display:flex;gap:8px;flex-wrap:wrap">
-							<span style="font-weight:600">{s.os.name}</span><span class="muted">
-								{s.os.reason ?? 'Not automated yet.'}
+				<!-- TAB 1: OS SETUP -->
+				<Tabs.Content value="setup" class="tab-panel stack g-16">
+					{#if filterOptions.length > 2}
+						<div class="between">
+							<span class="xs muted">
+								{automated.filter((s) => s.ready).length} of {automated.length} ready
 							</span>
-						</li>
-					{/each}
-				</ul>
-			</section>
-		{/if}
-
-		<section class="card stack" style="padding:16px 20px;gap:8px" aria-label="Disk on the host">
-			{#if cap.data}
-				{@const used = cap.data.disk_total_gib - cap.data.disk_free_gib}
-				<div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap">
-					<span style="font-weight:600">Disk on {cap.data.hostname}</span><span class="sm num">
-						{used} of {cap.data.disk_total_gib} GB used
-					</span>
-				</div>
-				<Meter
-					label="Disk on the host"
-					total={cap.data.disk_total_gib}
-					valueText="{used} of {cap.data.disk_total_gib} GB used"
-					segments={[{ value: used, kind: meterKind(used, cap.data.disk_total_gib) }]}
-				/>
-				<span class="xs muted">
-					{cap.data.disk_free_gib} GB free for images, machines and snapshots. The files below take {totalBytes
-						? fileSize(totalBytes)
-						: 'nothing yet'}{library.some((i) => !i.managed)
-						? ' (files added from the host aren’t moved)'
-						: ''}.
-				</span>
-			{:else}
-				<span class="sm muted">Checking the host’s disk…</span>
-			{/if}
-		</section>
-
-		<!-- Focusable so keyboard users can scroll the table sideways on narrow screens (axe: scrollable-region-focusable). -->
-		<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-		<section class="card scroll" aria-labelledby="files-t" tabindex="0">
-			<div style="padding:16px 20px 4px">
-				<h2 id="files-t" class="sec-title">Files in the library</h2>
-			</div>
-			{#if library.length === 0}
-				<p class="sm muted" style="padding:8px 20px 18px">No files yet.</p>
-			{:else}
-				<div role="table" aria-labelledby="files-t" style="min-width:760px">
-					<div role="row" class="trow head" style={cols}>
-						<span role="columnheader">File</span><span role="columnheader">Status</span><span
-							role="columnheader"
-							class="r"
-						>
-							Size
-						</span><span role="columnheader">Used by</span>
-						{#if session.isAdmin}<span role="columnheader">
-								<span class="sr-only">Delete</span>
-							</span>{/if}
-					</div>
-					{#each library as i (i.id)}
-						{@const j = i.job_id ? jobs.byId[i.job_id] : undefined}
-						<div role="row" class="trow" style={cols}>
-							<div role="cell" class="stack" style="gap:2px;min-width:0">
-								<span style="font-weight:600;overflow-wrap:anywhere">{i.name}</span>
-								<span class="xs muted">
-									{kindLabel(i)} for {catalogName(i.catalog_id)}{i.managed
-										? ''
-										: ', added from the host'}
-								</span>
-								{#if session.isAdmin && i.path}<span
-										class="xs muted mono"
-										style="overflow-wrap:anywhere"
-									>
-										{i.path}
-									</span>{/if}
-							</div>
-							<div role="cell" class="stack" style="gap:5px;min-width:0">
-								<StatusBadge look={look(i)} dense />
-								{#if i.state === 'pending' && j}
-									<Progress
-										size="hair"
-										value={j.state === 'queued' ? null : j.progress}
-										label="{i.name}: {j.message}"
-									/>
-									<span class="xs muted" style="overflow-wrap:anywhere">{j.message}</span>
-								{:else if i.state === 'failed' && i.error}
-									<span class="xs err-text" style="overflow-wrap:anywhere">
-										{sentence(i.error)}
-									</span>
-								{:else if i.state === 'ready'}
-									<span class="xs muted">{i.sha256 ? 'Checksum recorded' : ''}</span>
-								{/if}
-							</div>
-							<div role="cell" class="r num sm">{fileSize(i.size_bytes) || '–'}</div>
-							<div role="cell" class="sm">{usedByLine(i)}</div>
-							{#if session.isAdmin}
-								<div role="cell" class="r">
-									<button
-										type="button"
-										class="btn btn-gh btn-icon btn-sm"
-										aria-label="Delete {i.name}{deleteBlocker(i) ? ' (can’t yet)' : ''}"
-										title={deleteBlocker(i) ?? 'Delete'}
-										onclick={() => {
-											toDelete = i;
-											deleteOpen = true;
-										}}
-									>
-										<Icon name="trash" />
-									</button>
-								</div>
-							{/if}
+							<Segmented
+								bind:value={osFilter}
+								label="Filter by operating system"
+								options={filterOptions}
+							/>
 						</div>
-					{/each}
-				</div>
-			{/if}
-		</section>
-		<p class="sm muted">
-			A base image can’t be deleted while machines use it. An installer can’t be deleted while a
-			base image built from it exists.
-		</p>
+					{/if}
+
+					<div class="stack g-16">
+						{#each filteredAutomated as s, idx (s.os.id)}
+							<OsSetupCard
+								setup={s}
+								isAdmin={session.isAdmin}
+								hostname={cap.data?.hostname}
+								primary={s.os.id === primaryOs}
+								index={idx}
+							/>
+						{/each}
+					</div>
+
+					{#if manual.length && osFilter === 'all'}
+						<section
+							class="card pad stack g-10 reveal-rise"
+							style="--i:4"
+							aria-labelledby="later-t"
+						>
+							<h2 id="later-t" class="sec-title">Not automated yet</h2>
+							<p class="sm muted">Listed in New machine as coming soon; can’t be created yet.</p>
+							<ul class="plain stack g-6">
+								{#each manual as s (s.os.id)}
+									<li class="sm" style="display:flex;gap:8px;flex-wrap:wrap">
+										<span style="font-weight:600">{s.os.name}</span><span class="muted">
+											{s.os.reason ?? 'Not automated yet.'}
+										</span>
+									</li>
+								{/each}
+							</ul>
+						</section>
+					{/if}
+				</Tabs.Content>
+
+				<!-- TAB 2: MADE FROM MACHINES -->
+				<Tabs.Content value="custom" class="tab-panel stack g-16">
+					<section class="card pad stack g-12" aria-labelledby="custom-t">
+						<div class="stack g-4">
+							<h2 id="custom-t" class="sec-title">Made from machines</h2>
+							<p class="sm muted">
+								Base images made from a Windows or Linux machine with Make base image… on its page.
+								Anyone can create machines from them in New machine. <LearnMore
+									page="fromMachine"
+									about="base images from machines"
+								/>
+							</p>
+						</div>
+						{#if customs.length === 0}
+							<p class="sm muted">None yet.</p>
+						{:else}
+							<ul class="plain stack" style="gap:0">
+								{#each customs as i, idx (i.id)}
+									{@const c = i.custom!}
+									{@const j = i.job_id ? jobs.byId[i.job_id] : undefined}
+									<li class="custom-row reveal-rise" style="--i:{idx}">
+										<div class="stack" style="gap:3px;min-width:0;flex:1">
+											<div class="row g-8">
+												<span style="font-weight:600;overflow-wrap:anywhere">
+													{i.name}
+												</span><StatusBadge look={look(i)} dense />
+											</div>
+											{#if c.description}<span class="sm" style="overflow-wrap:anywhere">
+													{c.description}
+												</span>{/if}
+											<span class="xs muted" style="overflow-wrap:anywhere">
+												{catalogName(i.catalog_id)}, from {c.source_machine_name}, by {session.nameOf(
+													c.created_by,
+													c.created_by_login
+												)}, {dateTime(i.created_at)}.
+												{c.disk_gib} GB disk{bakedPacksNote(i)}.
+											</span>
+											{#if i.state === 'pending'}
+												{#if j}
+													<Progress
+														size="hair"
+														value={j.state === 'queued' ? null : j.progress}
+														label="{i.name}: {j.message}"
+													/>
+													<span class="xs muted" style="overflow-wrap:anywhere">{j.message}</span>
+												{/if}
+												{#if c.source_machine_id}
+													<a
+														class="btn btn-sec btn-sm self-start"
+														style="margin-top:4px"
+														href="/machines/{encodeURIComponent(
+															c.source_machine_id
+														)}/console?watch=1"
+													>
+														<Icon name="eye" size={14} />Watch screen
+													</a>
+												{/if}
+											{:else if i.state === 'failed' && i.error}
+												<span class="xs err-text" style="overflow-wrap:anywhere">
+													{sentence(i.error)}
+												</span>
+											{:else if i.state === 'ready'}
+												<a
+													class="sm"
+													href="/machines/new?base={i.id}"
+													style="align-self:flex-start"
+												>
+													New machine from it
+												</a>
+											{/if}
+										</div>
+										<div class="stack r" style="gap:2px;flex:none">
+											<span class="sm num">{fileSize(i.size_bytes) || '–'}</span>
+											<span class="xs muted">{usedByLine(i)}</span>
+										</div>
+										{#if mayChange(i)}
+											<div class="row" style="gap:2px;flex:none">
+												<button
+													type="button"
+													class="btn btn-gh btn-icon btn-sm"
+													aria-label="Edit {i.name}"
+													title="Rename or describe"
+													disabled={i.state === 'pending'}
+													onclick={() => ((toEdit = i), (editOpen = true))}
+												>
+													<Icon name="edit" />
+												</button>
+												<button
+													type="button"
+													class="btn btn-gh btn-icon btn-sm"
+													aria-label="Delete {i.name}{deleteBlocker(i) ? ' (can’t yet)' : ''}"
+													title={deleteBlocker(i) ?? 'Delete'}
+													onclick={() => ((toDelete = i), (deleteOpen = true))}
+												>
+													<Icon name="trash" />
+												</button>
+											</div>
+										{/if}
+									</li>
+								{/each}
+							</ul>
+						{/if}
+					</section>
+				</Tabs.Content>
+
+				<!-- TAB 3: LIBRARY FILES & DISK -->
+				<Tabs.Content value="files" class="tab-panel stack g-16">
+					<section
+						class="card stack reveal-rise"
+						style="--i:0;padding:16px 20px;gap:8px"
+						aria-label="Disk on the host"
+					>
+						{#if cap.data}
+							{@const used = cap.data.disk_total_gib - cap.data.disk_free_gib}
+							<div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap">
+								<span style="font-weight:600">Disk on {cap.data.hostname}</span><span
+									class="sm num"
+								>
+									{used} of {cap.data.disk_total_gib} GB used
+								</span>
+							</div>
+							<Meter
+								label="Disk on the host"
+								total={cap.data.disk_total_gib}
+								valueText="{used} of {cap.data.disk_total_gib} GB used"
+								segments={[{ value: used, kind: meterKind(used, cap.data.disk_total_gib) }]}
+							/>
+							<span class="xs muted">
+								{cap.data.disk_free_gib} GB free for images, machines and snapshots. The files below take
+								{totalBytes ? fileSize(totalBytes) : 'nothing yet'}{library.some((i) => !i.managed)
+									? ' (files added from the host aren’t moved)'
+									: ''}.
+							</span>
+						{:else}
+							<span class="sm muted">Checking the host’s disk…</span>
+						{/if}
+					</section>
+
+					<!-- Focusable so keyboard users can scroll the table sideways on narrow screens (axe: scrollable-region-focusable). -->
+					<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+					<section
+						class="card scroll reveal-rise"
+						style="--i:1"
+						aria-labelledby="files-t"
+						tabindex="0"
+					>
+						<div style="padding:16px 20px 4px">
+							<h2 id="files-t" class="sec-title">Files in the library</h2>
+						</div>
+						{#if library.length === 0}
+							<p class="sm muted" style="padding:8px 20px 18px">No files yet.</p>
+						{:else}
+							<div role="table" aria-labelledby="files-t" style="min-width:760px">
+								<div role="row" class="trow head" style={cols}>
+									<span role="columnheader">File</span><span role="columnheader">Status</span><span
+										role="columnheader"
+										class="r"
+									>
+										Size
+									</span><span role="columnheader">Used by</span>
+									{#if session.isAdmin}<span role="columnheader">
+											<span class="sr-only">Delete</span>
+										</span>{/if}
+								</div>
+								{#each library as i (i.id)}
+									{@const j = i.job_id ? jobs.byId[i.job_id] : undefined}
+									<div role="row" class="trow" style={cols}>
+										<div role="cell" class="stack" style="gap:2px;min-width:0">
+											<span style="font-weight:600;overflow-wrap:anywhere">{i.name}</span>
+											<span class="xs muted">
+												{kindLabel(i)} for {catalogName(i.catalog_id)}{i.managed
+													? ''
+													: ', added from the host'}
+											</span>
+											{#if session.isAdmin && i.path}<span
+													class="xs muted mono"
+													style="overflow-wrap:anywhere"
+												>
+													{i.path}
+												</span>{/if}
+										</div>
+										<div role="cell" class="stack" style="gap:5px;min-width:0">
+											<StatusBadge look={look(i)} dense />
+											{#if i.state === 'pending' && j}
+												<Progress
+													size="hair"
+													value={j.state === 'queued' ? null : j.progress}
+													label="{i.name}: {j.message}"
+												/>
+												<span class="xs muted" style="overflow-wrap:anywhere">{j.message}</span>
+											{:else if i.state === 'failed' && i.error}
+												<span class="xs err-text" style="overflow-wrap:anywhere">
+													{sentence(i.error)}
+												</span>
+											{:else if i.state === 'ready'}
+												<span class="xs muted">{i.sha256 ? 'Checksum recorded' : ''}</span>
+											{/if}
+										</div>
+										<div role="cell" class="r num sm">{fileSize(i.size_bytes) || '–'}</div>
+										<div role="cell" class="sm">{usedByLine(i)}</div>
+										{#if session.isAdmin}
+											<div role="cell" class="r">
+												<button
+													type="button"
+													class="btn btn-gh btn-icon btn-sm"
+													aria-label="Delete {i.name}{deleteBlocker(i) ? ' (can’t yet)' : ''}"
+													title={deleteBlocker(i) ?? 'Delete'}
+													onclick={() => {
+														toDelete = i;
+														deleteOpen = true;
+													}}
+												>
+													<Icon name="trash" />
+												</button>
+											</div>
+										{/if}
+									</div>
+								{/each}
+							</div>
+						{/if}
+					</section>
+					<p class="sm muted">
+						A base image can’t be deleted while machines use it. An installer can’t be deleted while
+						a base image built from it exists.
+					</p>
+				</Tabs.Content>
+			</Tabs.Root>
+		</div>
 	{/if}
 </div>
 
@@ -405,6 +506,9 @@
 {#if toEdit && mayChange(toEdit)}<EditImageDialog bind:open={editOpen} img={toEdit} />{/if}
 
 <style>
+	.img-tabs :global(.tab-panel) {
+		padding-top: 20px;
+	}
 	.custom-row {
 		display: flex;
 		gap: 16px;

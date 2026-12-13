@@ -59,7 +59,9 @@
 
 <div class="stack" style="gap:18px">
 	{#if active && canUse}
-		<RecordingPlayer recording={active} onclose={() => (active = null)} />
+		<div class="tray-in">
+			<RecordingPlayer recording={active} onclose={() => (active = null)} />
+		</div>
 	{/if}
 
 	<section class="card pad stack" style="gap:16px" aria-labelledby="recs-t">
@@ -92,10 +94,10 @@
 			</p>
 		{:else}
 			<ul class="rec-list">
-				{#each list as r (r.id)}
+				{#each list as r, idx (r.id)}
 					{@const live = r.ended_at === null}
 					{@const isPlaying = active?.id === r.id}
-					<li class="rec-row" class:selected={isPlaying}>
+					<li class="rec-row reveal-rise" class:selected={isPlaying} style="--i:{idx}">
 						<div class="rec-meta min-0">
 							<div class="row g-8">
 								<span class="rec-date" title={utcTitle(r.started_at)}>
@@ -200,18 +202,51 @@
 		gap: 8px;
 	}
 	.rec-row {
+		position: relative;
 		display: flex;
 		justify-content: space-between;
 		align-items: center;
 		gap: 12px;
 		flex-wrap: wrap;
-		padding: 12px 14px;
+		padding: 12px 14px 12px 16px;
 		border: 1px solid var(--border);
 		border-radius: 10px;
 		background: var(--card);
+		transition:
+			background var(--duration-fast) var(--ease-snappy),
+			border-color var(--duration-fast) var(--ease-snappy);
+	}
+	.rec-row::before {
+		content: '';
+		position: absolute;
+		left: 3px;
+		top: 10px;
+		bottom: 10px;
+		width: 2.5px;
+		border-radius: 9999px;
+		background: var(--primary);
+		opacity: 0;
+		transform: scaleY(0.35);
+		transition:
+			opacity var(--duration-fast) var(--ease-snappy),
+			transform var(--t-mid) var(--ease-spring);
+	}
+	.rec-row:hover {
+		background: var(--hover);
 	}
 	.rec-row.selected {
-		border-color: var(--primary);
+		background: var(--accent);
+		border-color: var(--input);
+	}
+	.rec-row.selected::before {
+		opacity: 1;
+		transform: scaleY(1);
+	}
+	@media (prefers-reduced-motion: reduce) {
+		.rec-row,
+		.rec-row::before {
+			transition: none;
+		}
 	}
 	.rec-meta {
 		display: flex;

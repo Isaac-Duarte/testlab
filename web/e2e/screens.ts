@@ -36,8 +36,6 @@ export interface Screen {
 
 const h1 = (page: Page, name: string | RegExp) =>
 	expect(page.getByRole('heading', { level: 1, name })).toBeVisible();
-/** Storage meters on Team show the real free space of the temp folder's disk. */
-const storageMeters = (page: Page) => [page.getByRole('meter', { name: /: space used$/ })];
 
 export const SCREENS: Screen[] = [
 	{
@@ -98,7 +96,8 @@ export const SCREENS: Screen[] = [
 		open: async (page) => {
 			await page.goto('/images');
 			await h1(page, 'Images');
-			await expect(page.getByRole('heading', { name: 'Files in the library' })).toBeVisible();
+			await expect(page.getByRole('tablist', { name: 'Image library sections' })).toBeVisible();
+			await expect(page.getByRole('region', { name: /^Ubuntu Server 24.04/ })).toBeVisible();
 		}
 	},
 	{
@@ -129,6 +128,7 @@ export const SCREENS: Screen[] = [
 		open: async (page) => {
 			await page.goto('/settings/security');
 			await h1(page, 'Security');
+			await expect(page.getByRole('tablist', { name: 'Security sections' })).toBeVisible();
 		}
 	},
 	{
@@ -148,10 +148,9 @@ export const SCREENS: Screen[] = [
 		open: async (page) => {
 			await page.goto('/admin/team');
 			await h1(page, 'Team and invites');
-			await expect(page.getByRole('table', { name: 'Audit log' })).toBeVisible();
-			await expect(page.getByRole('meter', { name: /: space used$/ })).toHaveCount(3);
-		},
-		mask: storageMeters
+			await expect(page.getByRole('tablist', { name: 'Team management sections' })).toBeVisible();
+			await expect(page.getByRole('table', { name: 'People and quotas' })).toBeVisible();
+		}
 	},
 	{
 		name: 'help',
@@ -210,10 +209,9 @@ export const SCREENS: Screen[] = [
 		open: async (page) => {
 			await page.goto('/admin/team');
 			await h1(page, 'Team and invites');
-			await expect(page.getByRole('table', { name: 'Audit log' })).toBeVisible();
-			await expect(page.getByRole('meter', { name: /: space used$/ })).toHaveCount(3);
-		},
-		mask: storageMeters
+			await expect(page.getByRole('tablist', { name: 'Team management sections' })).toBeVisible();
+			await expect(page.getByRole('table', { name: 'People and quotas' })).toBeVisible();
+		}
 	},
 	// Base images made from machines (fixtures/base-images.json).
 	{
@@ -221,7 +219,7 @@ export const SCREENS: Screen[] = [
 		fixture: 'base-images',
 		who: 'member',
 		open: async (page) => {
-			await page.goto('/images');
+			await page.goto('/images?tab=custom');
 			await h1(page, 'Images');
 			await expect(
 				page

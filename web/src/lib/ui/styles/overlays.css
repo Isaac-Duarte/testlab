@@ -335,6 +335,16 @@
 	color: var(--console-muted);
 	font-size: 12px;
 }
+.cmdbox-head .muted {
+	color: var(--console-muted);
+}
+.cmdbox-head .btn-gh {
+	color: var(--console-foreground);
+}
+.cmdbox-head .btn-gh:hover {
+	background: rgb(255 255 255 / 0.08);
+	color: var(--console-foreground-strong);
+}
 .cmdbox .cmd {
 	border: 0;
 	border-radius: 0;
@@ -419,6 +429,9 @@ code.mono {
 	.spin,
 	.skel,
 	.reveal-rise,
+	.tray-in,
+	.page-enter,
+	.tab-panel[data-state='active'],
 	.prog.indeterminate > span,
 	.prog:not(.indeterminate) > span::after,
 	.m-add.stripes,
@@ -453,6 +466,8 @@ code.mono {
 	.seg button,
 	.tab,
 	.tab::after,
+	.disclosure-btn,
+	.disclosure-btn svg,
 	.nav a,
 	.nav a::before,
 	.nav svg,

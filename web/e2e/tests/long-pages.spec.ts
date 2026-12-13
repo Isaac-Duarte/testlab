@@ -111,13 +111,14 @@ for (const width of WIDTHS) {
 			await page.goto('/settings/security');
 			await expect(page.getByRole('heading', { level: 1, name: 'Security' })).toBeVisible();
 			await expectNoOverflow(page);
+			await page.getByRole('tab', { name: /^Active sessions/ }).click();
+			await expectNoOverflow(page);
 		});
 
 		test('Team and invites: people, quotas, audit log', async ({ page }) => {
 			await loginAs(page, ADMIN);
 			await page.goto('/admin/team');
 			await expect(page.getByRole('table', { name: 'People and quotas' })).toBeVisible();
-			await expect(page.getByRole('table', { name: 'Audit log' })).toBeVisible();
 			await expectNoOverflow(page);
 			await page
 				.getByRole('button', {
@@ -125,11 +126,20 @@ for (const width of WIDTHS) {
 				})
 				.click();
 			await expectNoOverflow(page);
+			await page.getByRole('tab', { name: 'Host & defaults' }).click();
+			await expect(page.getByRole('region', { name: 'Team defaults' })).toBeVisible();
+			await expectNoOverflow(page);
+			await page.getByRole('tab', { name: 'Audit log' }).click();
+			await expect(page.getByRole('table', { name: 'Audit log' })).toBeVisible();
+			await expectNoOverflow(page);
 		});
 
 		test('Images and Help', async ({ page }) => {
 			await loginAs(page, ADMIN);
 			await page.goto('/images');
+			await expect(page.getByRole('tablist', { name: 'Image library sections' })).toBeVisible();
+			await expectNoOverflow(page);
+			await page.getByRole('tab', { name: /^Library files/ }).click();
 			await expect(page.getByRole('heading', { name: 'Files in the library' })).toBeVisible();
 			await expectNoOverflow(page);
 			await page.goto('/help');

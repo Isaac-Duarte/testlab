@@ -503,6 +503,46 @@ textarea.input {
 	transform: scaleX(1);
 	opacity: 1;
 }
+.tab-panel[data-state='active'] {
+	animation: tl-tab-rise 190ms var(--ease-spring) backwards;
+}
+.disclosure-btn {
+	appearance: none;
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	height: var(--control-height-sm);
+	padding: 0 10px;
+	border-radius: var(--radius-md);
+	border: 1px solid var(--border);
+	background: transparent;
+	color: var(--foreground);
+	font: 500 12.5px/1 var(--font-sans);
+	cursor: pointer;
+	transition:
+		background var(--duration-fast) var(--ease-snappy),
+		border-color var(--duration-fast) var(--ease-snappy),
+		transform var(--duration-instant) var(--ease-snappy);
+}
+.disclosure-btn:hover {
+	background: var(--hover);
+}
+.disclosure-btn:active {
+	transform: scale(0.98);
+}
+.disclosure-btn:focus-visible {
+	outline: none;
+	box-shadow:
+		0 0 0 2px var(--card),
+		0 0 0 4px var(--ring);
+}
+.disclosure-btn svg {
+	flex: none;
+	transition: transform var(--t-mid) var(--ease-spring);
+}
+.disclosure-btn[aria-expanded='true'] svg {
+	transform: rotate(180deg);
+}
 @media (max-width: 760px) {
 	.tabs {
 		flex-wrap: nowrap;

@@ -186,6 +186,10 @@ test('machine activity and machine audit log paginate via server limit/offset wi
 	]);
 
 	// Admin machine audit log paginates independently.
+	await page
+		.getByRole('group', { name: 'Activity view' })
+		.getByRole('button', { name: /^Audit log/ })
+		.click();
 	const auditSection = page.getByRole('region', { name: 'Audit log for this machine' });
 	const auditTable = page.getByRole('table', { name: 'Audit log for ada-server' });
 	const auditPager = page.getByRole('navigation', { name: 'Machine audit log pagination' });
@@ -226,8 +230,14 @@ test('machine activity renders live paginated responses from labd', async ({ pag
 
 	// Real endpoints respond cleanly without mocking.
 	await expect(page.getByRole('heading', { name: 'Activity' })).toBeVisible();
-	await expect(page.getByRole('heading', { name: 'Audit log for this machine' })).toBeVisible();
 	await expect(page.locator('[aria-busy="true"]')).toHaveCount(0);
 	await expect(page.getByText('Couldn’t load the activity')).toHaveCount(0);
+
+	await page
+		.getByRole('group', { name: 'Activity view' })
+		.getByRole('button', { name: /^Audit log/ })
+		.click();
+	await expect(page.getByRole('region', { name: 'Audit log for this machine' })).toBeVisible();
+	await expect(page.locator('[aria-busy="true"]')).toHaveCount(0);
 	await expect(page.getByText('Couldn’t load the audit log')).toHaveCount(0);
 });

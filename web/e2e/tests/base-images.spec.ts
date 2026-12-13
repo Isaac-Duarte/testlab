@@ -49,12 +49,15 @@ test('the owner makes a base image from a running Windows machine', async ({ pag
 	});
 	await expect(page.getByRole('main').getByText('Status: Running', { exact: true })).toBeVisible();
 
-	await page.goto('/images');
+	await page.goto('/images?tab=custom');
 	const made = page.getByRole('region', { name: 'Made from machines' });
 	await expect(made.getByText('Win11 e2e image', { exact: true })).toBeVisible();
 	await expect(made.getByText('Made by the browser test.')).toBeVisible();
 	// Not mixed into the catalog files.
-	await expect(page.getByRole('table').getByText('Win11 e2e image')).toHaveCount(0);
+	await page.getByRole('tab', { name: /^Library files/ }).click();
+	await expect(
+		page.getByRole('table', { name: 'Files in the library' }).getByText('Win11 e2e image')
+	).toHaveCount(0);
 });
 
 test('a name already in use is refused in the dialog', async ({ page }) => {
@@ -95,7 +98,7 @@ test('the owner makes a base image from a running Linux machine', async ({ page 
 	});
 	await expect(page.getByRole('main').getByText('Status: Running', { exact: true })).toBeVisible();
 
-	await page.goto('/images');
+	await page.goto('/images?tab=custom');
 	const made = page.getByRole('region', { name: 'Made from machines' });
 	await expect(made.getByText('Ubuntu e2e image', { exact: true })).toBeVisible();
 	await expect(made.getByText('Docker and test tools.')).toBeVisible();
@@ -146,7 +149,7 @@ test('the Software tab renders cleanly and offers Make base image via More actio
 
 test('images: the creator edits their own, others only see it', async ({ page }) => {
 	await loginAs(page, 'member');
-	await page.goto('/images');
+	await page.goto('/images?tab=custom');
 	const made = page.getByRole('region', { name: 'Made from machines' });
 	await expect(made.getByText('Win11 with Office', { exact: true })).toBeVisible();
 	await expect(made.getByText(/from max-win, by Max Member/)).toBeVisible();
@@ -184,14 +187,14 @@ test('new machine from a base image made from a machine', async ({ page }) => {
 
 	// The image is in use now: it can't be deleted.
 	await loginAs(page, 'member');
-	await page.goto('/images');
+	await page.goto('/images?tab=custom');
 	const made = page.getByRole('region', { name: 'Made from machines' });
 	await expect(made.getByText('Used by 1 machine')).toBeVisible();
 });
 
 test('New machine from it opens the wizard with the image picked', async ({ page }) => {
 	await loginAs(page, 'olga');
-	await page.goto('/images');
+	await page.goto('/images?tab=custom');
 	const made = page.getByRole('region', { name: 'Made from machines' });
 	await made
 		.getByRole('listitem')
@@ -213,7 +216,7 @@ for (const width of WIDTHS) {
 	}) => {
 		await page.setViewportSize({ width, height: 900 });
 		await loginAs(page, 'member');
-		await page.goto('/images');
+		await page.goto('/images?tab=custom');
 		await expect(
 			page
 				.getByRole('region', { name: 'Made from machines' })
@@ -269,7 +272,7 @@ test.describe('custom base images and software tab accessibility', () => {
 		page
 	}) => {
 		await loginAs(page, 'member');
-		await page.goto('/images');
+		await page.goto('/images?tab=custom');
 		const made = page.getByRole('region', { name: 'Made from machines' });
 		await expect(made.getByText('Win11 first boot', { exact: true })).toBeVisible();
 		await expect(made.getByText('Win11 registered', { exact: true })).toBeVisible();

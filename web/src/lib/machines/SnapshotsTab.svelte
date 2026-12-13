@@ -136,6 +136,7 @@
 
 		{#if formOpen}
 			<form
+				class="tray-in"
 				onsubmit={save}
 				style="border:1px solid var(--border);border-radius:10px;padding:16px;display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:14px;align-items:start;background:var(--muted)"
 			>
@@ -177,7 +178,7 @@
 					/>
 				</div>
 				<div class="row" style="grid-column:1 / -1">
-					<button type="submit" class="btn btn-pri" disabled={saving}>
+					<button type="submit" class="btn btn-sec" disabled={saving}>
 						{saving ? 'Saving…' : 'Save snapshot'}
 					</button>
 					<button
@@ -217,12 +218,12 @@
 						</div>
 					</div>
 				</li>
-				{#each list as s (s.name)}
+				{#each list as s, idx (s.name)}
 					{@const clean = s.name === 'clean'}
 					{@const delLabel = clean
 						? 'The clean snapshot can’t be deleted: Reset to clean needs it'
 						: `Delete snapshot ${s.name}`}
-					<li class={clean ? 'clean' : ''}>
+					<li class="reveal-rise" class:clean class:current={s.is_current} style="--i:{idx}">
 						<span class="dot" aria-hidden="true"></span>
 						<div class="body">
 							<div class="stack" style="gap:3px;flex:1 1 260px;min-width:0">
@@ -427,11 +428,15 @@
 		border: 0;
 		background: var(--primary);
 	}
+	.current .dot {
+		border-color: var(--primary);
+	}
 	.clean .dot {
 		border: 0;
 		background: var(--status-running);
 	}
 	.body {
+		position: relative;
 		padding: 10px 0 14px;
 		display: flex;
 		justify-content: space-between;
@@ -439,6 +444,19 @@
 		align-items: flex-start;
 		flex-wrap: wrap;
 		border-bottom: 1px solid var(--border);
+	}
+	.current .body {
+		padding-left: 12px;
+	}
+	.current .body::before {
+		content: '';
+		position: absolute;
+		left: 0;
+		top: 10px;
+		bottom: 14px;
+		width: 2.5px;
+		border-radius: 9999px;
+		background: var(--primary);
 	}
 	.timeline li:last-child .body {
 		border-bottom: 0;

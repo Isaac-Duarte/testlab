@@ -27,10 +27,12 @@ test('an admin has admin navigation', async ({ page }) => {
 test('Images: actions are for admins only', async ({ page }) => {
 	await loginAs(page, 'admin');
 	await page.goto('/images');
-	await expect(page.getByRole('heading', { name: 'Files in the library' })).toBeVisible();
+	await expect(page.getByRole('tablist', { name: 'Image library sections' })).toBeVisible();
 	// The Windows systems still need their drivers disc: admins can add it (one button each).
 	await expect(page.getByRole('button', { name: 'Download', exact: true }).first()).toBeVisible();
 	await expect(page.getByRole('button', { name: 'Use a file on the host…' }).first()).toBeVisible();
+	await page.getByRole('tab', { name: /^Library files/ }).click();
+	await expect(page.getByRole('heading', { name: 'Files in the library' })).toBeVisible();
 	await expect(page.getByRole('button', { name: /^Delete Ubuntu Server/ })).toBeVisible();
 
 	await loginAs(page, 'member');
@@ -38,12 +40,13 @@ test('Images: actions are for admins only', async ({ page }) => {
 	await expect(page.getByRole('heading', { name: 'Files in the library' })).toBeVisible();
 	await expect(page.getByText('Only admins can add, build or delete images.')).toBeVisible();
 	const main = page.getByRole('main');
+	await expect(main.getByRole('button', { name: /^Delete / })).toHaveCount(0);
+	await page.getByRole('tab', { name: /^OS setup/ }).click();
 	await expect(
 		main.getByRole('button', {
 			name: /Build base image|Download|Add the file|Use a file on the host/
 		})
 	).toHaveCount(0);
-	await expect(main.getByRole('button', { name: /^Delete / })).toHaveCount(0);
 });
 
 test('Software management is for admins only', async ({ page }) => {

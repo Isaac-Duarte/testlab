@@ -15,11 +15,11 @@
 	import type { SoftwarePack } from '#lib/api/types/SoftwarePack.js';
 	import type { UploadProgress } from '#lib/api/uploads.js';
 	import { attempt, refresh } from '#lib/data/actions.js';
-	import { copyToClipboard } from '#lib/data/clipboard.js';
 	import { keys } from '#lib/data/query.js';
 	import { toasts } from '#lib/data/toasts.svelte.js';
 	import { fileSize } from '#lib/domain/images.js';
 	import { PACK_OSES, packModeLabel } from '#lib/domain/packs.js';
+	import CopyButton from '#lib/ui/CopyButton.svelte';
 	import Dialog from '#lib/ui/Dialog.svelte';
 	import ErrorNote from '#lib/ui/ErrorNote.svelte';
 	import Icon from '#lib/ui/Icon.svelte';
@@ -389,15 +389,9 @@
 				placeholder={isSet ? 'Leave blank to keep stored secret' : 'Enter secret value'}
 			/>
 			{#if isRevealed}
-				<div class="reveal-strip between">
+				<div class="reveal-strip between tray-in">
 					<code class="mono xs wrap-any">{revealed[def.key]}</code>
-					<button
-						type="button"
-						class="btn btn-sec btn-sm"
-						onclick={() => void copyToClipboard(revealed[def.key] ?? '', def.label)}
-					>
-						<Icon name="clipboard" size={14} />Copy
-					</button>
+					<CopyButton text={revealed[def.key] ?? ''} toastLabel={def.label} />
 				</div>
 			{/if}
 			{#if isSet}

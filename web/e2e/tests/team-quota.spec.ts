@@ -99,7 +99,7 @@ test('one running machine at most: every size is over quota until one is stopped
 
 test('an admin changes the default quota; the audit log says so in words', async ({ page }) => {
 	await loginAs(page, 'admin');
-	await page.goto('/admin/team');
+	await page.goto('/admin/team?tab=host');
 	const card = page.getByRole('region', { name: 'Team defaults' });
 	await expect(card.getByText('Audit log kept:')).toBeVisible();
 	await expect(card).toContainText('1 year');
@@ -112,13 +112,14 @@ test('an admin changes the default quota; the audit log says so in words', async
 	await card.getByRole('button', { name: 'Save' }).click();
 	await expect(card).toContainText(/New members get:\s*6 vCPU/);
 	await expect(card).toContainText('2 years');
+	await page.getByRole('tab', { name: 'Audit log' }).click();
 	const audit = page.getByRole('table', { name: 'Audit log' });
 	await expect(audit.getByText('Changed team defaults').first()).toBeVisible();
 	await expect(page.getByRole('main')).not.toContainText('team.settings');
 
 	// Members see the defaults but can't change them.
 	await loginAs(page, 'member');
-	await page.goto('/admin/team');
+	await page.goto('/admin/team?tab=host');
 	await expect(page.getByRole('button', { name: 'Change team defaults' })).toHaveCount(0);
 });
 

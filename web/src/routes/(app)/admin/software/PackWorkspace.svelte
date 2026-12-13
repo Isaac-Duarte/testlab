@@ -852,24 +852,6 @@
 	.ws-tabs :global(.tab-panel) {
 		padding-top: 20px;
 	}
-	.ws-tabs :global(.tab-panel[data-state='active']) {
-		animation: tab-rise 190ms var(--ease-spring, cubic-bezier(0.22, 1, 0.36, 1)) backwards;
-	}
-	@keyframes tab-rise {
-		from {
-			opacity: 0;
-			transform: translateY(6px);
-		}
-		to {
-			opacity: 1;
-			transform: none;
-		}
-	}
-	@media (prefers-reduced-motion: reduce) {
-		.ws-tabs :global(.tab-panel[data-state='active']) {
-			animation: none;
-		}
-	}
 	.matrix {
 		display: grid;
 		grid-template-columns: repeat(3, minmax(0, 1fr));

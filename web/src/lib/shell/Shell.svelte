@@ -1,5 +1,6 @@
 <script lang="ts">
 	// The signed-in app: sets the session context, starts live updates, renders the sidebar.
+	import { page } from '$app/state';
 	import { useQueryClient } from '@tanstack/svelte-query';
 	import { onMount, type Snippet } from 'svelte';
 	import type { Machine } from '#lib/api/types/Machine.js';
@@ -56,7 +57,11 @@
 <div class="app">
 	<Sidebar {session} machines={machines.data} />
 	<main class="main" id="main" tabindex="-1">
-		{@render children()}
+		{#key page.url.pathname}
+			<div class="page-enter">
+				{@render children()}
+			</div>
+		{/key}
 	</main>
 </div>
 <Tour />

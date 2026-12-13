@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { capacity, GIB, machine, node, nodeCapacity, user } from '#lib/test-fixtures.js';
 import {
 	activeProviderCount,
+	formatRamDisplay,
 	howManyFit,
 	hostRam,
 	meterKind,
@@ -9,6 +10,7 @@ import {
 	nodeRam,
 	pendingMib,
 	pendingMibFor,
+	pendingMibForNode,
 	quotaUse,
 	sizeCost,
 	tartNode
@@ -342,5 +344,76 @@ describe('meterLevel', () => {
 		expect(meterKind(80, 100)).toBe('warn');
 		expect(meterKind(95, 100)).toBe('err');
 		expect(meterKind(1, 0)).toBe('used');
+	});
+});
+
+describe('formatRamDisplay and pendingMibForNode', () => {
+	it('reconciles used + free === pool and pool + reserved === total on fractional GiB hosts', () => {
+		// Reproduces 62.6 GiB host with 8 GiB reserved and ~30.25 GiB free:
+		// independent rounding used to show "24 of 55 GB" + "30 GB free" (24 + 30 = 54 != 55).
+		const tumbleweed = nodeRam(
+			nodeCapacity({
+				memory_total_mib: 64_100,
+				memory_available_mib: 39_168,
+				memory_reserved_mib: 8 * GIB
+			})
+		);
+		const d = formatRamDisplay(tumbleweed);
+		expect(d).toEqual({
+			total: '63 GB',
+			reserved: '8 GB',
+			pool: '55 GB',
+			used: '25 GB',
+			usedShort: '25',
+			free: '30 GB'
+		});
+
+		// Same host with 16 GiB reserve (~22.25 GiB free): 25 + 22 = 47, 47 + 16 = 63.
+		const host16 = hostRam(
+			capacity({
+				memory_total_mib: 64_100,
+				memory_available_mib: 39_168,
+				memory_reserved_mib: 16 * GIB
+			})
+		);
+		const d16 = formatRamDisplay(host16);
+		expect(d16).toEqual({
+			total: '63 GB',
+			reserved: '16 GB',
+			pool: '47 GB',
+			used: '25 GB',
+			usedShort: '25',
+			free: '22 GB'
+		});
+	});
+
+	it('preserves MB precision when under 1 GB is free on a large host', () => {
+		const tight = hostRam(
+			capacity({
+				memory_total_mib: 64 * GIB,
+				memory_available_mib: 16 * GIB + 512,
+				memory_reserved_mib: 16 * GIB
+			})
+		);
+		const d = formatRamDisplay(tight);
+		expect(d.pool).toBe('48 GB');
+		expect(d.free).toBe('512 MB');
+		expect(d.used).toBe('47.5 GB');
+	});
+
+	it('isolates pending RAM per node_id so sibling KVM nodes do not double-count', () => {
+		const ms = [
+			machine({ id: 'm1', node_id: 'kvm-a', state: 'creating' }),
+			machine({
+				id: 'm2',
+				node_id: 'kvm-b',
+				state: 'starting',
+				resources: { vcpus: 2, memory_mib: 4 * GIB, disk_gib: 40 }
+			}),
+			machine({ id: 'm3', node_id: 'kvm-a', state: 'running' })
+		];
+		expect(pendingMibForNode(ms, 'kvm-a')).toBe(8 * GIB);
+		expect(pendingMibForNode(ms, 'kvm-b')).toBe(4 * GIB);
+		expect(pendingMibForNode(ms, 'kvm-c')).toBe(0);
 	});
 });

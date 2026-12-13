@@ -4,8 +4,8 @@
 	// detailed for the Team host section.
 	import type { NodeInfo } from '#lib/api/types/NodeInfo.js';
 	import { clock } from '#lib/data/clock.svelte.js';
-	import { meterLevel, nodeRam } from '#lib/domain/capacity.js';
-	import { ago, gb, utcTitle } from '#lib/domain/format.js';
+	import { formatRamDisplay, meterLevel, nodeRam } from '#lib/domain/capacity.js';
+	import { ago, utcTitle } from '#lib/domain/format.js';
 	import { nodeStatusLook, versionStatusLook } from '#lib/domain/nodes.js';
 	import Meter from '#lib/ui/Meter.svelte';
 	import StatusBadge from '#lib/ui/StatusBadge.svelte';
@@ -25,6 +25,7 @@
 	const ver = $derived(versionStatusLook(node.version_status));
 	const ncap = $derived(node.capacity ?? null);
 	const ram = $derived(online && ncap ? nodeRam(ncap, pending) : null);
+	const ramFmt = $derived(ram ? formatRamDisplay(ram) : null);
 	const diskUsed = $derived(ncap ? Math.max(0, ncap.disk_total_gib - ncap.disk_free_gib) : 0);
 	const lvl = (l: 'ok' | 'warn' | 'err') => (l === 'ok' ? 'used' : l);
 	const slotLabel = $derived(
@@ -61,24 +62,24 @@
 			{/if}
 		</div>
 
-		{#if online && ncap && ram}
+		{#if online && ncap && ram && ramFmt}
 			<div class="node-meters">
 				<div class="stack meter-col">
 					<div class="between-sm">
 						<span class="sm semi">RAM for {isMacNode ? 'macOS' : 'machines'}</span>
 						<span class="sm num">
-							{gb(ram.usedMib).replace(' GB', '')} of {gb(ram.poolMib)} used
+							{ramFmt.usedShort} of {ramFmt.pool} used
 						</span>
 					</div>
 					<Meter
 						size="mid"
 						label="RAM on {node.name}"
 						total={ram.poolMib}
-						valueText="{gb(ram.usedMib)} of {gb(ram.poolMib)} used, {gb(ram.freeMib)} free"
+						valueText="{ramFmt.used} of {ramFmt.pool} used, {ramFmt.free} free"
 						segments={[{ value: ram.usedMib, kind: lvl(meterLevel(ram.usedMib, ram.poolMib)) }]}
 					/>
 					<span class="xs {ram.freeMib < 8192 ? 'err-text' : 'muted'}">
-						{gb(ram.freeMib)} free ({gb(ncap.memory_total_mib)} total, {gb(ram.reservedMib)} held back).
+						{ramFmt.free} free ({ramFmt.total} total, {ramFmt.reserved} held back).
 					</span>
 				</div>
 				<div class="stack meter-col">
@@ -122,19 +123,19 @@
 				<span class="semi">{node.name}</span>
 				<StatusBadge {look} style="height:22px" />
 			</div>
-			{#if online && ncap && ram}
-				<span class="sm num">{gb(ram.usedMib).replace(' GB', '')} of {gb(ram.poolMib)} RAM</span>
+			{#if online && ncap && ram && ramFmt}
+				<span class="sm num">{ramFmt.usedShort} of {ramFmt.pool} RAM</span>
 			{/if}
 		</div>
-		{#if online && ncap && ram}
+		{#if online && ncap && ram && ramFmt}
 			<Meter
 				label="RAM on {node.name}"
 				total={ram.poolMib}
-				valueText="{gb(ram.usedMib)} of {gb(ram.poolMib)} used, {gb(ram.freeMib)} free"
+				valueText="{ramFmt.used} of {ramFmt.pool} used, {ramFmt.free} free"
 				segments={[{ value: ram.usedMib, kind: lvl(meterLevel(ram.usedMib, ram.poolMib)) }]}
 			/>
 			<span class="xs {ram.freeMib < 8192 || slotsFull ? 'err-text' : 'muted'}">
-				{gb(ram.freeMib)} free · {ncap.disk_free_gib} GB disk free · {slotLabel}.
+				{ramFmt.free} free · {ncap.disk_free_gib} GB disk free · {slotLabel}.
 			</span>
 		{:else if !online}
 			<span class="xs muted" title={node.last_seen_at ? utcTitle(node.last_seen_at) : undefined}>

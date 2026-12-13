@@ -58,6 +58,13 @@ export function pendingMibFor(machines: Machine[], provider: ProviderKind): numb
 		.reduce((n, m) => n + m.resources.memory_mib, 0);
 }
 
+/** RAM promised to creating/starting machines scheduled on a specific compute node. */
+export function pendingMibForNode(machines: Machine[], nodeId: string): number {
+	return machines
+		.filter((m) => m.node_id === nodeId && (m.state === 'creating' || m.state === 'starting'))
+		.reduce((n, m) => n + m.resources.memory_mib, 0);
+}
+
 /** Count of active (running/creating/starting/paused) machines on a specific provider. */
 export function activeProviderCount(machines: Machine[], provider: ProviderKind): number {
 	return machines.filter((m) => m.provider === provider && isActive(m)).length;
@@ -70,6 +77,92 @@ export function hostRam(cap: HostCapacity, pending = 0): HostRam {
 /** Usable RAM pool on a remote compute node (e.g. an Apple Silicon Mac Tart node). */
 export function nodeRam(cap: NodeCapacity, pending = 0): HostRam {
 	return ramFrom(cap.memory_total_mib, cap.memory_available_mib, cap.memory_reserved_mib, pending);
+}
+
+export interface RamDisplay {
+	/** Formatted total RAM, e.g. `"63 GB"`. */
+	total: string;
+	/** Formatted reserved RAM, e.g. `"8 GB"`. */
+	reserved: string;
+	/** Formatted machine-usable pool (`total - reserved`), e.g. `"55 GB"`. */
+	pool: string;
+	/** Formatted used RAM (`pool - free`), e.g. `"25 GB"`. */
+	used: string;
+	/** Used amount without unit when it shares `pool`'s unit, e.g. `"25"` for `"25 of 55 GB"`. */
+	usedShort: string;
+	/** Formatted free RAM, e.g. `"30 GB"`. */
+	free: string;
+}
+
+function fmtTenthsGb(tenths: number): string {
+	return tenths % 10 === 0 ? `${tenths / 10}` : (tenths / 10).toFixed(1);
+}
+
+/**
+ * Format a `HostRam` breakdown so displayed numbers always reconcile (`used + free === pool` and
+ * `pool + reserved === total`), preventing off-by-1 GB rounding drift when values are rounded
+ * independently.
+ */
+export function formatRamDisplay(ram: HostRam): RamDisplay {
+	if (ram.poolMib >= 10 * 1024) {
+		const totalGb = Math.round(ram.totalMib / 1024);
+		const reservedGb = Math.min(totalGb, Math.round(ram.reservedMib / 1024));
+		const poolGb = Math.max(0, totalGb - reservedGb);
+		if (ram.freeMib > 0 && ram.freeMib < 1024) {
+			const freeMb = Math.round(ram.freeMib);
+			const usedTenths = Math.max(0, Math.round(((poolGb * 1024 - freeMb) / 1024) * 10));
+			const usedNum = fmtTenthsGb(usedTenths);
+			return {
+				total: `${totalGb} GB`,
+				reserved: `${reservedGb} GB`,
+				pool: `${poolGb} GB`,
+				used: `${usedNum} GB`,
+				usedShort: usedNum,
+				free: `${freeMb} MB`
+			};
+		}
+		const freeGb = Math.min(poolGb, Math.round(ram.freeMib / 1024));
+		const usedGb = Math.max(0, poolGb - freeGb);
+		return {
+			total: `${totalGb} GB`,
+			reserved: `${reservedGb} GB`,
+			pool: `${poolGb} GB`,
+			used: `${usedGb} GB`,
+			usedShort: `${usedGb}`,
+			free: `${freeGb} GB`
+		};
+	}
+
+	if (ram.poolMib >= 1024) {
+		const totalTenths = Math.round((ram.totalMib / 1024) * 10);
+		const reservedTenths = Math.min(totalTenths, Math.round((ram.reservedMib / 1024) * 10));
+		const poolTenths = Math.max(0, totalTenths - reservedTenths);
+		const freeTenths = Math.min(poolTenths, Math.round((ram.freeMib / 1024) * 10));
+		const usedTenths = Math.max(0, poolTenths - freeTenths);
+		const usedNum = fmtTenthsGb(usedTenths);
+		return {
+			total: `${fmtTenthsGb(totalTenths)} GB`,
+			reserved: `${fmtTenthsGb(reservedTenths)} GB`,
+			pool: `${fmtTenthsGb(poolTenths)} GB`,
+			used: `${usedNum} GB`,
+			usedShort: usedNum,
+			free: `${fmtTenthsGb(freeTenths)} GB`
+		};
+	}
+
+	const totalMb = Math.round(ram.totalMib);
+	const reservedMb = Math.min(totalMb, Math.round(ram.reservedMib));
+	const poolMb = Math.max(0, totalMb - reservedMb);
+	const freeMb = Math.min(poolMb, Math.round(ram.freeMib));
+	const usedMb = Math.max(0, poolMb - freeMb);
+	return {
+		total: gb(ram.totalMib),
+		reserved: gb(ram.reservedMib),
+		pool: `${poolMb} MB`,
+		used: `${usedMb} MB`,
+		usedShort: `${usedMb}`,
+		free: `${freeMb} MB`
+	};
 }
 
 /** First configured Tart remote node in `HostCapacity`, if any. */

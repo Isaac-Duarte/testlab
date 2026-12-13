@@ -18,8 +18,8 @@
 	} from '#lib/data/queries.svelte.js';
 	import { keys } from '#lib/data/query.js';
 	import { toasts } from '#lib/data/toasts.svelte.js';
-	import { meterLevel, nodeRam } from '#lib/domain/capacity.js';
-	import { ago, dateTime, gb, utcTitle } from '#lib/domain/format.js';
+	import { formatRamDisplay, meterLevel, nodeRam } from '#lib/domain/capacity.js';
+	import { ago, dateTime, utcTitle } from '#lib/domain/format.js';
 	import {
 		enabledCapabilities,
 		joinTokenState,
@@ -308,6 +308,7 @@
 					{@const caps = enabledCapabilities(n.capabilities)}
 					{@const ncap = n.capacity}
 					{@const ram = n.status === 'online' && ncap ? nodeRam(ncap, pendingForNode(n.id)) : null}
+					{@const ramFmt = ram ? formatRamDisplay(ram) : null}
 					{@const diskUsed = ncap ? Math.max(0, ncap.disk_total_gib - ncap.disk_free_gib) : 0}
 					{@const vmCount = vmCountForNode(n.id)}
 					<article
@@ -360,27 +361,26 @@
 							</div>
 						</div>
 
-						{#if n.status === 'online' && ncap && ram}
+						{#if n.status === 'online' && ncap && ram && ramFmt}
 							<div class="node-meters">
 								<div class="stack g-6">
 									<div class="between-sm">
 										<span class="sm semi">RAM</span>
 										<span class="xs num muted">
-											{gb(ram.usedMib).replace(' GB', '')} of {gb(ram.poolMib)} used
+											{ramFmt.usedShort} of {ramFmt.pool} used
 										</span>
 									</div>
 									<Meter
 										size="mid"
 										label="RAM on {n.name}"
 										total={ram.poolMib}
-										valueText="{gb(ram.usedMib)} of {gb(ram.poolMib)} used"
+										valueText="{ramFmt.used} of {ramFmt.pool} used"
 										segments={[
 											{ value: ram.usedMib, kind: lvl(meterLevel(ram.usedMib, ram.poolMib)) }
 										]}
 									/>
 									<span class="xs muted">
-										{gb(ram.freeMib)} free ({gb(ncap.memory_total_mib)} total, {gb(ram.reservedMib)}
-										reserved)
+										{ramFmt.free} free ({ramFmt.total} total, {ramFmt.reserved} reserved)
 									</span>
 								</div>
 

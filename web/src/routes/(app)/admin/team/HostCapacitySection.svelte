@@ -3,7 +3,7 @@
 	// CPU threads, disk meters, and storage locations.
 	import { capacityQuery, machinesQuery } from '#lib/data/queries.svelte.js';
 	import { updateHostMemoryReserve } from '#lib/data/team-actions.js';
-	import { isActive, meterKind, pendingMibFor } from '#lib/domain/capacity.js';
+	import { isActive, meterKind, pendingMibForNode } from '#lib/domain/capacity.js';
 	import { gb } from '#lib/domain/format.js';
 	import StorageSection from '#lib/host/StorageSection.svelte';
 	import RemoteNodeCard from '#lib/machines/RemoteNodeCard.svelte';
@@ -189,16 +189,14 @@
 		{#if nodes.length > 0}
 			<div class="stack nodes-section">
 				<div>
-					<h3 class="nodes-title">Remote nodes</h3>
-					<p class="sm muted nodes-sub">
-						Connected compute nodes (e.g. Apple Silicon Macs running macOS VMs via Tart).
-					</p>
+					<h3 class="nodes-title">Compute nodes</h3>
+					<p class="sm muted nodes-sub">Connected Linux KVM and macOS Tart worker nodes.</p>
 				</div>
-				<ul class="nodes-list" aria-label="Remote compute nodes">
+				<ul class="nodes-list" aria-label="Compute nodes">
 					{#each nodes as node (node.id)}
 						<RemoteNodeCard
 							{node}
-							pending={pendingMibFor(machines.data ?? [], node.provider)}
+							pending={pendingMibForNode(machines.data ?? [], node.id)}
 							detailed
 						/>
 					{/each}

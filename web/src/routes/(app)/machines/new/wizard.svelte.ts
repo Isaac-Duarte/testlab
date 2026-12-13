@@ -26,6 +26,7 @@ import {
 	howManyFit,
 	nodeRam,
 	pendingMibFor,
+	pendingMibForNode,
 	sizeCost,
 	tartNode
 } from '#lib/domain/capacity.js';
@@ -185,7 +186,11 @@ export class MachineWizard {
 	provider = $derived<ProviderKind>(this.isMac ? 'tart' : 'libvirt');
 	owned = $derived(this.session.mine(this.machines.data));
 	takenNames = $derived(this.owned.map((m) => m.name));
-	pending = $derived(pendingMibFor(this.machines.data ?? [], this.provider));
+	pending = $derived(
+		this.selectedNode
+			? pendingMibForNode(this.machines.data ?? [], this.selectedNode.id)
+			: pendingMibFor(this.machines.data ?? [], this.provider)
+	);
 	activeTartVms = $derived(activeProviderCount(this.machines.data ?? [], 'tart'));
 	ctx = $derived({
 		cap: this.cap.data,

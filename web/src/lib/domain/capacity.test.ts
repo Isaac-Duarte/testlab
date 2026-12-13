@@ -239,6 +239,96 @@ describe('remote Mac node capacity', () => {
 	});
 });
 
+describe('remote Linux KVM node capacity', () => {
+	const linuxMedium = { vcpus: 4, memory_mib: 8 * GIB, disk_gib: 80 };
+
+	it('treats max_vms === 0 as unlimited on libvirt nodes instead of 0 of 0 macOS VMs', () => {
+		const kvm = node({
+			id: 'kvm-1',
+			name: 'izzy-msi-ms7d31',
+			provider: 'libvirt',
+			arch: 'x86_64',
+			max_vms: undefined,
+			capacity: nodeCapacity({
+				memory_total_mib: 64 * GIB,
+				memory_available_mib: 48 * GIB,
+				memory_reserved_mib: 8 * GIB,
+				max_vms: 0,
+				running_vms: 0
+			})
+		});
+		const c = sizeCost(linuxMedium, {
+			cap: capacity({ nodes: [kvm] }),
+			me: user({ role: 'admin' }),
+			owned: [],
+			node: kvm
+		});
+		expect(c.fits).toBe(true);
+		expect(c.problems).toEqual([]);
+		expect(c.line).toBe('Uses 8 GB of 40 GB free on izzy-msi-ms7d31');
+	});
+
+	it('uses generic VM/node wording (never macOS/Mac) for libvirt slot, RAM, and offline errors', () => {
+		const capped = node({
+			id: 'kvm-2',
+			name: 'izzy-msi-ms7d31',
+			provider: 'libvirt',
+			arch: 'x86_64',
+			max_vms: 2,
+			capacity: nodeCapacity({
+				memory_total_mib: 64 * GIB,
+				memory_available_mib: 48 * GIB,
+				memory_reserved_mib: 8 * GIB,
+				max_vms: 2,
+				running_vms: 2
+			})
+		});
+		const full = sizeCost(linuxMedium, {
+			cap: capacity({ nodes: [capped] }),
+			me: user({ role: 'admin' }),
+			owned: [],
+			node: capped
+		});
+		expect(full.fits).toBe(false);
+		expect(full.problems[0]?.message).toBe(
+			'izzy-msi-ms7d31 already has 2 of 2 VMs running. Stop one first.'
+		);
+
+		const tight = node({
+			...capped,
+			max_vms: undefined,
+			capacity: nodeCapacity({
+				memory_total_mib: 16 * GIB,
+				memory_available_mib: 12 * GIB,
+				memory_reserved_mib: 8 * GIB,
+				max_vms: 0,
+				running_vms: 0
+			})
+		});
+		const oom = sizeCost(linuxMedium, {
+			cap: capacity({ nodes: [tight] }),
+			me: user({ role: 'admin' }),
+			owned: [],
+			node: tight
+		});
+		expect(oom.fits).toBe(false);
+		expect(oom.problems[0]?.message).toBe(
+			'Needs 8 GB, but only 4 GB is free on izzy-msi-ms7d31. Stop a machine to free RAM.'
+		);
+
+		const offline = sizeCost(linuxMedium, {
+			cap: capacity({ nodes: [{ ...tight, status: 'offline' }] }),
+			me: user({ role: 'admin' }),
+			owned: [],
+			node: { ...tight, status: 'offline' }
+		});
+		expect(offline.fits).toBe(false);
+		expect(offline.problems[0]?.message).toBe(
+			'izzy-msi-ms7d31 is offline. Reconnect this node or pick another node.'
+		);
+	});
+});
+
 describe('meterLevel', () => {
 	it('is amber from 80% and red from 95%', () => {
 		expect(meterLevel(79, 100)).toBe('ok');

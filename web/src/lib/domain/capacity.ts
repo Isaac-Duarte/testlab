@@ -195,7 +195,9 @@ function evaluateTarget(
 		problems.push({
 			kind: 'node-offline',
 			message: node
-				? `${node.name} is offline. Reconnect the Mac node to create or start macOS machines.`
+				? node.provider === 'tart'
+					? `${node.name} is offline. Reconnect the Mac node to create or start macOS machines.`
+					: `${node.name} is offline. Reconnect this node or pick another node.`
 				: 'No Mac node is connected. Connect a Tart Mac node to run macOS machines.'
 		});
 		return { ram: null, fits: false, targetLabel: node?.name ?? 'the Mac node', offline: true };
@@ -206,25 +208,34 @@ function evaluateTarget(
 		return { ram: null, fits: true, targetLabel: node.name, offline: false };
 	}
 
+	const isTart = node.provider === 'tart';
+	const vmKind = isTart ? 'macOS ' : '';
+	const maxVmsLimit = ncap.max_vms > 0 ? ncap.max_vms : null;
+
 	const ram = nodeRam(ncap, ctx.pending ?? 0);
 	const running = Math.max(ncap.running_vms, ctx.nodeActive ?? 0);
-	const slotsFree = Math.max(0, ncap.max_vms - running);
-	const slotsFit = count <= slotsFree;
-	if (!slotsFit) {
-		problems.push({
-			kind: 'node-slots',
-			message:
-				slotsFree === 0
-					? `${node.name} already has ${running} of ${ncap.max_vms} macOS ${ncap.max_vms === 1 ? 'VM' : 'VMs'} running. Stop one first.`
-					: `${node.name} only has room for ${slotsFree} more macOS ${slotsFree === 1 ? 'VM' : 'VMs'} (${running} of ${ncap.max_vms} running).`
-		});
+	let slotsFit = true;
+	if (maxVmsLimit !== null) {
+		const slotsFree = Math.max(0, maxVmsLimit - running);
+		slotsFit = count <= slotsFree;
+		if (!slotsFit) {
+			problems.push({
+				kind: 'node-slots',
+				message:
+					slotsFree === 0
+						? `${node.name} already has ${running} of ${maxVmsLimit} ${vmKind}${maxVmsLimit === 1 ? 'VM' : 'VMs'} running. Stop one first.`
+						: `${node.name} only has room for ${slotsFree} more ${vmKind}${slotsFree === 1 ? 'VM' : 'VMs'} (${running} of ${maxVmsLimit} running).`
+			});
+		}
 	}
 
 	const ramFits = addMib <= ram.freeMib;
 	if (!ramFits) {
 		problems.push({
 			kind: 'host-ram',
-			message: `Needs ${gb(addMib)}, but only ${gb(ram.freeMib)} is free on ${node.name}. Stop a macOS machine or free RAM on the Mac.`
+			message: isTart
+				? `Needs ${gb(addMib)}, but only ${gb(ram.freeMib)} is free on ${node.name}. Stop a macOS machine or free RAM on the Mac.`
+				: `Needs ${gb(addMib)}, but only ${gb(ram.freeMib)} is free on ${node.name}. Stop a machine to free RAM.`
 		});
 	}
 

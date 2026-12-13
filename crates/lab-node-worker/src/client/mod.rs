@@ -155,8 +155,6 @@ pub struct NodeClientConfig {
     pub supported_os: Vec<OsFamily>,
     /// Bearer node token (`labnode_<8hex>_<secret>`), zeroized on drop.
     pub token: Zeroizing<String>,
-    /// Optional Cloudflare Access Service Token `(client_id, client_secret)`.
-    pub cf_service_token: Option<(String, Zeroizing<String>)>,
     /// Optional custom PEM CA certificate path (`--ca-cert`) for TLS verification.
     pub ca_cert: Option<PathBuf>,
     /// Optional local max VM cap hint (`None` = unlimited).
@@ -193,7 +191,6 @@ impl NodeClientConfig {
             update_report: None,
             supported_os,
             token: Zeroizing::new(token.into()),
-            cf_service_token: None,
             ca_cert: None,
             max_vms: None,
             staging_dir: std::env::temp_dir().join("lab-node-xfer"),
@@ -278,11 +275,7 @@ impl NodeClient {
             }
 
             let started = Instant::now();
-            let req = build_ws_request(
-                &self.config.server_url,
-                &self.config.token,
-                self.config.cf_service_token.as_ref(),
-            )?;
+            let req = build_ws_request(&self.config.server_url, &self.config.token)?;
             tracing::info!(
                 url = %self.config.server_url,
                 node_id = %self.config.node_id,
@@ -401,7 +394,6 @@ impl NodeClient {
 fn build_ws_request(
     url: &str,
     token: &str,
-    cf_token: Option<&(String, Zeroizing<String>)>,
 ) -> LabResult<tokio_tungstenite::tungstenite::http::Request<()>> {
     let mut req = url.into_client_request().map_err(|e| {
         LabError::invalid(
@@ -419,19 +411,6 @@ fn build_ws_request(
         "User-Agent",
         HeaderValue::from_static(concat!("lab-node/", env!("CARGO_PKG_VERSION"))),
     );
-    if let Some((cid, csec)) = cf_token {
-        headers.insert(
-            "CF-Access-Client-Id",
-            HeaderValue::from_str(cid).map_err(|e| {
-                LabError::invalid(format!("Invalid CF-Access-Client-Id header: {e}"), None)
-            })?,
-        );
-        let mut cf_secret = HeaderValue::from_str(csec).map_err(|e| {
-            LabError::invalid(format!("Invalid CF-Access-Client-Secret header: {e}"), None)
-        })?;
-        cf_secret.set_sensitive(true);
-        headers.insert("CF-Access-Client-Secret", cf_secret);
-    }
     Ok(req)
 }
 
@@ -566,26 +545,11 @@ mod tests {
     }
 
     #[test]
-    fn build_ws_request_marks_auth_headers_sensitive() {
-        let cf = (
-            "client-id-123".to_owned(),
-            Zeroizing::new("super-secret-cf".to_owned()),
-        );
-        let req =
-            build_ws_request("wss://testlab.example/api/node/ws", "tok-abc", Some(&cf)).unwrap();
+    fn build_ws_request_marks_auth_header_sensitive() {
+        let req = build_ws_request("wss://testlab.example/api/node/ws", "tok-abc").unwrap();
         assert!(
             req.headers()
                 .get("Authorization")
-                .is_some_and(HeaderValue::is_sensitive)
-        );
-        assert!(
-            req.headers()
-                .get("CF-Access-Client-Secret")
-                .is_some_and(HeaderValue::is_sensitive)
-        );
-        assert!(
-            !req.headers()
-                .get("CF-Access-Client-Id")
                 .is_some_and(HeaderValue::is_sensitive)
         );
     }

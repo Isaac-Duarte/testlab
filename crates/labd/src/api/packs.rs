@@ -10,7 +10,7 @@ use lab_core::{
     GuidedPackCompleteRequest, GuidedStepTickRequest, ImportTomlRequest, InstallPackRequest, Job,
     LabError, LabResult, MachinePackDetail, PackArtifactInfo, PackImportQuery, PackProfile,
     PackSyncResponse, RevealPackSecretResponse, RunPackActionRequest, SoftwarePack,
-    SoftwarePackSummary, UpdatePackProfileRequest, UpdatePackRequest, UploadPackArtifactQuery,
+    SoftwarePackSummary, UpdatePackProfileRequest, UpdatePackRequest,
 };
 use serde::Deserialize;
 use utoipa::IntoParams;
@@ -212,29 +212,6 @@ pub async fn sync_packs(
     Ok(ApiJson(svc::sync_packs(&st, &user).await?))
 }
 
-/// Upload a pack-level installer artifact (< 64 MiB direct PUT; pack owner, admin, or global operator human session).
-#[utoipa::path(put, path = "/api/packs/{id}/artifacts/{os}", tag = "packs",
-    params(
-        ("id" = Uuid, Path, description = "Software pack ID"),
-        ("os" = String, Path, description = "windows, linux, or mac_os"),
-        UploadPackArtifactQuery,
-    ),
-    request_body(content = Vec<u8>, content_type = "application/octet-stream"),
-    responses((status = 200, body = PackArtifactInfo), (status = 400, body = lab_core::ApiError),
-        (status = 403, body = lab_core::ApiError)))]
-pub async fn upload_pack_artifact(
-    State(st): State<AppState>,
-    user: CurrentUser,
-    ApiPath((id, os)): ApiPath<(Uuid, String)>,
-    ApiQuery(q): ApiQuery<UploadPackArtifactQuery>,
-    body: Body,
-) -> AppResult<ApiJson<PackArtifactInfo>> {
-    user.require_human_session()?;
-    Ok(ApiJson(
-        svc::upload_pack_artifact(&st, &user, id, &os, &q.file_name, body).await?,
-    ))
-}
-
 /// Download and cache a pack-level installer artifact from its configured URL (pack owner, admin, or global operator human session).
 #[utoipa::path(post, path = "/api/packs/{id}/artifacts/{os}/download", tag = "packs",
     params(
@@ -347,29 +324,6 @@ pub async fn reveal_secret(
     user.require_human_session()?;
     Ok(ApiJson(
         svc::reveal_profile_secret(&st, &user, id, &key).await?,
-    ))
-}
-
-/// Upload a profile-level artifact override (< 64 MiB direct PUT; profile owner, admin, or global operator human session).
-#[utoipa::path(put, path = "/api/pack-profiles/{id}/artifacts/{os}", tag = "packs",
-    params(
-        ("id" = Uuid, Path, description = "Pack profile ID"),
-        ("os" = String, Path, description = "windows, linux, or mac_os"),
-        UploadPackArtifactQuery,
-    ),
-    request_body(content = Vec<u8>, content_type = "application/octet-stream"),
-    responses((status = 200, body = PackArtifactInfo), (status = 400, body = lab_core::ApiError),
-        (status = 403, body = lab_core::ApiError)))]
-pub async fn upload_profile_artifact(
-    State(st): State<AppState>,
-    user: CurrentUser,
-    ApiPath((id, os)): ApiPath<(Uuid, String)>,
-    ApiQuery(q): ApiQuery<UploadPackArtifactQuery>,
-    body: Body,
-) -> AppResult<ApiJson<PackArtifactInfo>> {
-    user.require_human_session()?;
-    Ok(ApiJson(
-        svc::upload_profile_artifact(&st, &user, id, &os, &q.file_name, body).await?,
     ))
 }
 

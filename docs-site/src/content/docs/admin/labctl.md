@@ -1,18 +1,14 @@
 ---
-title: labctl, doctor, and MCP
-description: Run controller and node readiness checks, drive Testlab from the CLI, and connect AI agents over remote Streamable HTTP MCP or local stdio MCP.
+title: labctl and MCP
+description: Run compute node readiness checks with lab-node doctor, drive Testlab from the CLI, and connect AI agents over remote Streamable HTTP MCP or local stdio MCP.
 ---
 
-`labctl` is the HTTP CLI client for `labd` (runs on Linux and macOS) plus controller readiness checks (`labctl doctor`) and a local stdio MCP bridge (`labctl mcp`). Hypervisor-specific readiness checks on compute hosts run via `lab-node doctor`. See the full [labctl command reference](/docs/reference/labctl/).
+`labctl` is the HTTP CLI client for `labd` (runs on Linux and macOS) plus a local stdio MCP bridge (`labctl mcp`). Hypervisor-specific readiness checks on compute hosts run via `lab-node doctor`. See the full [labctl command reference](/docs/reference/labctl/).
 
-## Readiness checks (`labctl doctor` & `lab-node doctor`)
+## Compute node readiness checks (`lab-node doctor`)
 
 ```sh
-# Controller checks (PostgreSQL, key file, storage/R2, guacd, labd health):
-labctl doctor
-labctl --json doctor
-
-# Compute worker checks (run on each Linux KVM or macOS Tart worker host):
+# Run on each Linux KVM or macOS Tart worker host:
 sudo lab-node doctor   # Linux KVM: /dev/kvm, libvirt, qemu-img, xorriso, swtpm, OVMF, DOCKER-USER, save space
 lab-node doctor        # macOS Tart: Apple Silicon, tart binary, APFS space, sleep settings
 ```
@@ -32,9 +28,6 @@ Or configure environment variables / `~/.config/labctl/config.toml` (mode `0600`
 ```toml
 url = "https://testlab.example.com"
 token = "lab_..."
-# Optional: only needed when Testlab sits behind Cloudflare Access
-# cf_access_client_id = "<client-id>.access"
-# cf_access_client_secret = "<client-secret>"
 # Optional: custom corporate / proxy root CA bundle (PEM)
 # ca_cert = "/path/to/corporate-ca.pem"
 ```
@@ -121,8 +114,6 @@ chmod 700 ~/.config/testlab/mcp-headers.sh
   }
 }
 ```
-
-*(If your controller uses optional `--profile cloudflared` with Cloudflare Access Service Tokens, include `"CF-Access-Client-Id"` and `"CF-Access-Client-Secret"` in `mcp-headers.sh`.)*
 
 ## Local stdio MCP (`labctl mcp`)
 

@@ -12,7 +12,7 @@ path = "src/lib.rs"
 
 [[bin]]
 # Browser-test / demo server (fake VMs, test identity header, `/__test/reset`). Never
-# built by default for production or by deploy/install.sh: `cargo build -p labd-e2e --bin labd-e2e`.
+# built by default for production: `cargo build -p labd-e2e --bin labd-e2e`.
 name = "labd-e2e"
 path = "src/main.rs"
 

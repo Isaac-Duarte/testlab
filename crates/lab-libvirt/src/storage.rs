@@ -5,9 +5,6 @@
 //!   byte), [`strip_missing_media`].
 //! * `qemu-img` wrappers: flatten/compress with progress ([`convert`]), [`measure_required`],
 //!   [`backing_of`], [`rebase_unsafe`], [`check`].
-//! * [`Host`]: a plain libvirt connection for `labd migrate-storage`, which runs while labd
-//!   is stopped: list domains, read a definition (with its snapshots), and define it again
-//!   with new paths.
 //! * Archive export/import for [`crate::LibvirtProvider`] (see [`lab_core::ArchiveProvider::export`]).
 
 use std::collections::HashSet;
@@ -22,9 +19,7 @@ use virt::connect::Connect;
 use virt::domain::Domain;
 use virt::sys;
 
-use crate::connection::{
-    Inner, facts, has_managed_save, hibernated_conflict, is_active, lookup, lookup_for, open,
-};
+use crate::connection::{Inner, has_managed_save, hibernated_conflict, is_active, lookup_for};
 use crate::error::from_virt;
 use crate::firmware::FirmwareSet;
 use crate::xml::esc;
@@ -723,170 +718,6 @@ pub fn allocated_bytes(path: &Path) -> u64 {
     std::fs::metadata(path).map_or(0, |m| m.blocks() * 512)
 }
 
-// -------------------------------------------------------- definitions ---
-
-/// A domain's persistent definition and its snapshots' metadata, read with secrets (VNC
-/// passwords) so it can be defined again unchanged except for paths.
-#[derive(Debug, Clone, PartialEq)]
-pub struct SavedDefinition {
-    pub name: String,
-    pub xml: String,
-    /// `(snapshot XML, is current)`, oldest first.
-    pub snapshots: Vec<(String, bool)>,
-}
-
-impl SavedDefinition {
-    /// The same definition with paths moved (see [`rewrite_paths`]).
-    #[must_use]
-    pub fn rewritten(&self, map: &[(PathBuf, PathBuf)]) -> Self {
-        Self {
-            name: self.name.clone(),
-            xml: rewrite_paths(&self.xml, map),
-            snapshots: self
-                .snapshots
-                .iter()
-                .map(|(x, c)| (rewrite_paths(x, map), *c))
-                .collect(),
-        }
-    }
-}
-
-fn snapshot_created(xml: &str) -> i64 {
-    Document::parse(xml)
-        .ok()
-        .and_then(|d| {
-            d.root_element()
-                .children()
-                .find(|c| c.has_tag_name("creationTime"))
-                .and_then(|c| c.text())
-                .and_then(|t| t.trim().parse().ok())
-        })
-        .unwrap_or(0)
-}
-
-pub(crate) fn read_definition(conn: &Connect, name: &str) -> LabResult<SavedDefinition> {
-    let dom = lookup(conn, name)?;
-    let xml = dom
-        .xml_desc(sys::VIR_DOMAIN_XML_INACTIVE | sys::VIR_DOMAIN_XML_SECURE)
-        .map_err(|e| from_virt(&e, &format!("read the definition of '{name}'")))?;
-    let mut snapshots = Vec::new();
-    for s in dom
-        .list_all_snapshots(0)
-        .map_err(|e| from_virt(&e, &format!("list the snapshots of '{name}'")))?
-    {
-        let x = s
-            .xml_desc(sys::VIR_DOMAIN_SNAPSHOT_XML_SECURE)
-            .map_err(|e| from_virt(&e, &format!("read a snapshot of '{name}'")))?;
-        let current = s.is_current(0).unwrap_or(false);
-        snapshots.push((x, current));
-    }
-    snapshots.sort_by_key(|(x, _)| snapshot_created(x));
-    Ok(SavedDefinition {
-        name: name.to_owned(),
-        xml,
-        snapshots,
-    })
-}
-
-/// Define `def` (replacing the domain's persistent definition; the domain must be shut
-/// off) and redefine its snapshots' metadata, the current one last.
-pub(crate) fn apply_definition(conn: &Connect, def: &SavedDefinition) -> LabResult<()> {
-    let name = &def.name;
-    let dom = conn
-        .define_domain_xml_flags(&def.xml, sys::VIR_DOMAIN_DEFINE_VALIDATE)
-        .map_err(|e| from_virt(&e, &format!("define '{name}' with its new paths")))?;
-    let mut snaps: Vec<&(String, bool)> = def.snapshots.iter().collect();
-    snaps.sort_by_key(|(_, current)| *current);
-    for (x, current) in snaps {
-        let mut flags = sys::VIR_DOMAIN_SNAPSHOT_CREATE_REDEFINE;
-        if *current {
-            flags |= sys::VIR_DOMAIN_SNAPSHOT_CREATE_CURRENT;
-        }
-        dom.create_snapshot_xml(x, flags)
-            .map_err(|e| from_virt(&e, &format!("update a snapshot of '{name}'")))?;
-    }
-    Ok(())
-}
-
-/// Every file a definition refers to: disk and cdrom sources, backing files, NVRAM.
-pub fn referenced_files(xml: &str) -> LabResult<Vec<PathBuf>> {
-    let f = crate::inspect::parse_domain(xml)?;
-    let mut out: Vec<PathBuf> = Vec::new();
-    for d in &f.disks {
-        out.extend(d.source.iter().cloned());
-        out.extend(d.backing.iter().cloned());
-    }
-    out.extend(f.nvram);
-    Ok(out)
-}
-
-/// A plain libvirt connection, for `labd migrate-storage` (labd itself is stopped then).
-pub struct Host {
-    conn: Connect,
-}
-
-impl Host {
-    pub fn connect(uri: &str) -> LabResult<Self> {
-        virt::error::clear_error_callback();
-        Ok(Self { conn: open(uri)? })
-    }
-
-    /// Every domain: `(name, running or paused)`.
-    pub fn domains(&self) -> LabResult<Vec<(String, bool)>> {
-        let doms = self
-            .conn
-            .list_all_domains(0)
-            .map_err(|e| from_virt(&e, "list the virtual machines"))?;
-        let mut out = Vec::new();
-        for d in doms {
-            let name = d.name().unwrap_or_default();
-            out.push((name, d.is_active().unwrap_or(true)));
-        }
-        out.sort();
-        Ok(out)
-    }
-
-    pub fn read_definition(&self, name: &str) -> LabResult<SavedDefinition> {
-        read_definition(&self.conn, name)
-    }
-
-    /// Who a domain belongs to (see [`crate::guard::classify`]), from its persistent
-    /// definition.
-    pub fn class(
-        &self,
-        name: &str,
-        prefix: &str,
-        instance: &str,
-    ) -> LabResult<crate::guard::DomainClass> {
-        let dom = lookup(&self.conn, name)?;
-        let f = facts(&dom, sys::VIR_DOMAIN_XML_INACTIVE, name)?;
-        Ok(crate::guard::classify(
-            name,
-            f.testlab.as_ref(),
-            prefix,
-            instance,
-        ))
-    }
-
-    /// Define `def` again (see [`SavedDefinition::rewritten`]). Refuses running or hibernated domains.
-    pub fn apply_definition(&self, def: &SavedDefinition) -> LabResult<()> {
-        let dom = lookup(&self.conn, &def.name)?;
-        if dom.is_active().unwrap_or(true) {
-            return Err(LabError::conflict(
-                format!("'{}' is running", def.name),
-                Some("Stop it first."),
-            ));
-        }
-        if has_managed_save(&dom) {
-            return Err(hibernated_conflict(
-                &def.name,
-                "Resume and stop it, or discard its saved state first.",
-            ));
-        }
-        apply_definition(&self.conn, def)
-    }
-}
-
 // ------------------------------------------------------- export/import ---
 
 /// Trim a rolling UTF-8 progress buffer without panicking on multi-byte character boundaries.
@@ -1562,22 +1393,6 @@ mod tests {
         );
         assert_eq!(parse_progress("nothing"), None);
         assert_eq!(parse_progress("(100.00/100%)"), Some(1.0));
-    }
-
-    #[test]
-    fn saved_definitions_rewrite_snapshots_too() {
-        let d = SavedDefinition {
-            name: "tl-x".into(),
-            xml: "<domain><source file='/old/a'/></domain>".into(),
-            snapshots: vec![(
-                "<domainsnapshot><domain><source file='/old/a'/></domain></domainsnapshot>".into(),
-                true,
-            )],
-        };
-        let r = d.rewritten(&map(&[("/old", "/new")]));
-        assert!(r.xml.contains("'/new/a'"));
-        assert!(r.snapshots[0].0.contains("'/new/a'"));
-        assert!(r.snapshots[0].1);
     }
 
     #[test]

@@ -31,7 +31,7 @@ fn page() -> String {
          Everything the web UI does goes through this API. The full, machine-readable description \
          (request and response shapes) is served by labd itself at [`/api/openapi.json`](/api/openapi.json).\n\n\
          - **Authentication**: human browser sessions authenticate via invite-only local accounts \
-         (with optional TOTP 2FA), OIDC, or optional Cloudflare Access (`Cf-Access-Jwt-Assertion`), \
+         (with optional TOTP 2FA) or OIDC, \
          while CLI (`labctl`) and remote MCP (`/mcp`) clients authenticate via scoped Bearer API tokens (`Authorization: Bearer lab_...`). \
          Only `/api/health` and the public sign-in/bootstrap endpoints (`/api/auth/*`, `/api/node/install-node.sh`, `/api/node/join`) answer without a session or API token.\n\
          - **Errors**: every non-2xx answer is `{\"code\", \"message\", \"hint\"}`.\n\

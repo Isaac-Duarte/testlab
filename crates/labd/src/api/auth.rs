@@ -59,12 +59,7 @@ fn session_ttl(st: &AppState) -> Duration {
 }
 
 fn client_ip(st: &AppState, peer: Option<SocketAddr>, headers: &HeaderMap) -> String {
-    resolve_client_ip(
-        peer,
-        headers,
-        &st.trusted_proxies,
-        st.config.auth.cloudflare_access.is_some(),
-    )
+    resolve_client_ip(peer, headers, &st.trusted_proxies)
 }
 
 fn format_invite_fragment_url(
@@ -121,16 +116,12 @@ pub async fn auth_status(State(st): State<AppState>) -> AppResult<ApiJson<AuthSt
     if st.oidc.is_some() {
         modes.push("oidc".into());
     }
-    if st.config.auth.cloudflare_access.is_some() {
-        modes.push("cloudflare_access".into());
-    }
     let user_count = db::count_users(&st.db).await?;
     Ok(ApiJson(AuthStatusResponse {
         modes,
         local_enabled: st.config.auth.local.enabled,
         oidc_enabled: st.oidc.is_some(),
         oidc_provider_name: st.oidc.as_ref().map(|o| o.provider_name().to_owned()),
-        cloudflare_access_enabled: st.config.auth.cloudflare_access.is_some(),
         bootstrap_required: st.config.auth.local.enabled && user_count == 0,
         allow_insecure_lan_cookie: st.config.auth.local.allow_insecure_lan_cookie,
     }))

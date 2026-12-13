@@ -7,7 +7,6 @@ use std::time::{Duration, SystemTime};
 
 use sha2::{Digest as _, Sha256};
 use tokio_util::sync::CancellationToken;
-use zeroize::Zeroizing;
 
 use lab_node_proto::WelcomeInfo;
 use lab_node_proto::fsutil::part_path_for;
@@ -63,7 +62,7 @@ async fn ctrl_redirect_handler(
 }
 
 async fn r2_object_handler(State(st): State<MockR2State>, headers: HeaderMap) -> Response {
-    if headers.contains_key(header::AUTHORIZATION) || headers.contains_key("CF-Access-Client-Id") {
+    if headers.contains_key(header::AUTHORIZATION) {
         st.saw_auth_on_object.fetch_add(1, Ordering::SeqCst);
     }
     let hit = st.object_hits.fetch_add(1, Ordering::SeqCst);
@@ -146,7 +145,6 @@ async fn r2_302_presigned_range_resume_no_bearer_leak_and_single_flight() {
     let ctrl_base = spawn_router(ctrl_app).await;
 
     let mut client_cfg = ArtifactClientConfig::new(&ctrl_base, "labnode_test_secret");
-    client_cfg.cf_service_token = Some(("cid".into(), Zeroizing::new("csec".into())));
     client_cfg.welcome_storage_origin = Some(r2_origin.clone());
     client_cfg.allow_storage_origin = Some(r2_origin);
     client_cfg.retry_min_delay = Duration::from_millis(5);
@@ -186,7 +184,7 @@ async fn r2_302_presigned_range_resume_no_bearer_leak_and_single_flight() {
         }
     }
 
-    // Zero bearer or CF auth headers ever reached object storage!
+    // Zero bearer auth headers ever reached object storage!
     assert_eq!(saw_auth.load(Ordering::SeqCst), 0);
     // Attempt 1: truncated at 20 KiB; Attempt 2: 403 expired; Attempt 3: 206 resume completes.
     // Only ONE caller ran this sequence (3 hits total, NOT 4 * 3 = 12)!
@@ -294,7 +292,7 @@ async fn localfs_206_range_resume_works_directly_on_control_client() {
 }
 
 #[tokio::test]
-async fn local_artifact_dir_sparse_copy_and_symlink_refusal() {
+async fn install_local_file_sparse_copy_and_symlink_refusal() {
     let tmp = tempfile::tempdir().unwrap();
     let local_dir = tmp.path().join("local-goldens");
     std::fs::create_dir_all(&local_dir).unwrap();
@@ -314,23 +312,11 @@ async fn local_artifact_dir_sparse_copy_and_symlink_refusal() {
         f.write_all(&[0xBB; 4096]).unwrap();
     }
     // Keep src writable (0644) so hardlink is bypassed and we exercise copy_sparse or reflink.
-    let mut cfg = ArtifactCacheConfig::new(tmp.path().join("node-data"));
-    cfg.local_artifact_dir = Some(local_dir.clone());
+    let cfg = ArtifactCacheConfig::new(tmp.path().join("node-data"));
     let cache = NodeArtifactCache::new(cfg);
 
-    // Dummy clients (never contacted on local_artifact_dir fast path).
-    let clients =
-        ArtifactHttpClients::new(ArtifactClientConfig::new("http://127.0.0.1:9", "tok")).unwrap();
-
-    let cached = cache
-        .ensure_artifact(
-            &clients,
-            &sha,
-            "qcow2",
-            sparse_data.len() as u64,
-            &TransferObserver::noop(),
-            &CancellationToken::new(),
-        )
+    let (cached, _method) = cache
+        .install_local_file(&src_path, &sha, "qcow2", &CancellationToken::new())
         .await
         .unwrap();
     assert!(
@@ -341,7 +327,7 @@ async fn local_artifact_dir_sparse_copy_and_symlink_refusal() {
     );
     assert_eq!(std::fs::read(&cached).unwrap(), sparse_data);
 
-    // Symlink inside local_artifact_dir must be strictly refused.
+    // Symlink source must be strictly refused via O_NOFOLLOW.
     #[cfg(unix)]
     {
         let target = tmp.path().join("outside.qcow2");
@@ -351,17 +337,10 @@ async fn local_artifact_dir_sparse_copy_and_symlink_refusal() {
         std::os::unix::fs::symlink(&target, &sym_path).unwrap();
 
         let err = cache
-            .ensure_artifact(
-                &clients,
-                &sym_sha,
-                "qcow2",
-                14,
-                &TransferObserver::noop(),
-                &CancellationToken::new(),
-            )
+            .install_local_file(&sym_path, &sym_sha, "qcow2", &CancellationToken::new())
             .await
             .unwrap_err();
-        assert_eq!(err.code(), "invalid");
+        assert_eq!(err.code(), "forbidden");
         assert!(err.to_string().contains("symlink"), "{err}");
     }
 }

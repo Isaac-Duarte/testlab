@@ -53,9 +53,6 @@ pub struct ArtifactClientConfig {
     pub server_url: String,
     /// Persistent node bearer token (`labnode_...`), sent ONLY on `control_client`.
     pub token: Zeroizing<String>,
-    /// Optional Cloudflare Access Service Token `(client_id, client_secret)`, sent ONLY on
-    /// `control_client`.
-    pub cf_service_token: Option<(String, Zeroizing<String>)>,
     /// Optional PEM CA certificate bundle path (`--ca-cert`).
     pub ca_cert: Option<PathBuf>,
     /// Allow plaintext `http://` to non-loopback `server_url` (`--insecure-http`).
@@ -78,7 +75,6 @@ impl ArtifactClientConfig {
         Self {
             server_url: server_url.into(),
             token: Zeroizing::new(token.into()),
-            cf_service_token: None,
             ca_cert: None,
             insecure_http: false,
             allow_storage_origin: None,
@@ -93,7 +89,7 @@ impl ArtifactClientConfig {
 /// Dual `reqwest::Client` SSRF boundary (§8.2):
 ///
 /// 1. `control_client`: pinned to `server_url` (HTTPS, loopback HTTP, or `--insecure-http`),
-///    sends `Authorization: Bearer labnode_...` (and optional CF Service Token), and uses
+///    sends `Authorization: Bearer labnode_...`, and uses
 ///    `redirect::Policy::none()` so `302` presigned redirects never leak bearer credentials.
 /// 2. `object_client`: zero auth headers, `redirect::Policy::none()`, HTTPS-only, and ALWAYS
 ///    wired with [`SafeDnsResolver`]. A separate `local_object_client` (still zero auth headers
@@ -103,7 +99,6 @@ impl ArtifactClientConfig {
 pub struct ArtifactHttpClients {
     server_base: String,
     token: Zeroizing<String>,
-    cf_service_token: Option<(String, Zeroizing<String>)>,
     allow_storage_origin: Option<String>,
     welcome_storage_origin: RwLock<Option<String>>,
     artifact_chunk_bytes: AtomicU64,
@@ -138,7 +133,6 @@ impl ArtifactHttpClients {
         Ok(Self {
             server_base,
             token: cfg.token,
-            cf_service_token: cfg.cf_service_token,
             allow_storage_origin,
             welcome_storage_origin: RwLock::new(cfg.welcome_storage_origin),
             artifact_chunk_bytes: AtomicU64::new(DEFAULT_ARTIFACT_CHUNK_BYTES),
@@ -177,8 +171,8 @@ impl ArtifactHttpClients {
         &self.server_base
     }
 
-    /// Build a controller request on `control_client` with `Authorization: Bearer ...` and
-    /// optional Cloudflare Service Token headers (marked sensitive so they are never logged).
+    /// Build a controller request on `control_client` with `Authorization: Bearer ...`
+    /// (marked sensitive so it is never logged).
     pub fn control_request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
         let url = format!("{}/{}", self.server_base, path.trim_start_matches('/'));
         let bearer = Zeroizing::new(format!("Bearer {}", self.token.as_str()));
@@ -188,15 +182,6 @@ impl ArtifactHttpClients {
             req = req.header(AUTHORIZATION, val);
         } else {
             req = req.header(AUTHORIZATION, bearer.as_str());
-        }
-        if let Some((cid, csec)) = &self.cf_service_token {
-            req = req.header("CF-Access-Client-Id", cid.as_str());
-            if let Ok(mut val) = HeaderValue::from_str(csec.as_str()) {
-                val.set_sensitive(true);
-                req = req.header("CF-Access-Client-Secret", val);
-            } else {
-                req = req.header("CF-Access-Client-Secret", csec.as_str());
-            }
         }
         req
     }
@@ -268,8 +253,8 @@ impl ArtifactHttpClients {
 }
 
 /// Build a controller HTTP client (`redirect::Policy::none()`, explicit connect/read/request
-/// timeouts, optional `--ca-cert` PEM bundle) so `Authorization: Bearer ...` and Cloudflare Access
-/// Service Token headers never leak on `302` redirects.
+/// timeouts, optional `--ca-cert` PEM bundle) so `Authorization: Bearer ...` never leaks on
+/// `302` redirects.
 pub fn build_control_client(
     ca_cert: Option<&Path>,
     request_timeout: Option<Duration>,
@@ -434,12 +419,8 @@ mod tests {
     }
 
     #[test]
-    fn control_request_marks_auth_and_cf_secret_headers_sensitive() {
-        let mut cfg = ArtifactClientConfig::new("http://127.0.0.1:7610", "labnode_secret_token");
-        cfg.cf_service_token = Some((
-            "cf-id".to_owned(),
-            Zeroizing::new("cf-secret-value".to_owned()),
-        ));
+    fn control_request_marks_auth_header_sensitive() {
+        let cfg = ArtifactClientConfig::new("http://127.0.0.1:7610", "labnode_secret_token");
         let clients = ArtifactHttpClients::new(cfg).unwrap();
         let req = clients
             .control_request(reqwest::Method::GET, "/api/health")
@@ -448,11 +429,6 @@ mod tests {
         assert!(
             req.headers()
                 .get(AUTHORIZATION)
-                .is_some_and(HeaderValue::is_sensitive)
-        );
-        assert!(
-            req.headers()
-                .get("CF-Access-Client-Secret")
                 .is_some_and(HeaderValue::is_sensitive)
         );
     }

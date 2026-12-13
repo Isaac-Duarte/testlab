@@ -11,7 +11,7 @@ use std::sync::atomic::Ordering;
 use anyhow::Context;
 use clap::Parser;
 use lab_core::TokenScope;
-use labd::auth::{CloudflareAccessAuth, CompositeAuth, DevIdentity, IdentityResolver};
+use labd::auth::{CompositeAuth, DevIdentity, IdentityResolver};
 use labd::auth_local::LocalAuthState;
 use labd::capacity::SystemProbe;
 use labd::catalog::Catalog;
@@ -21,7 +21,7 @@ use labd::secrets::{self, KeyOrigin, SecretBox};
 use labd::{AppState, Deps, StartupBackends, db, providers, reconciler};
 use tracing_subscriber::EnvFilter;
 
-/// Testlab daemon: JSON API, Streamable HTTP MCP, jobs, Cloudflare Access & token auth, embedded web UI.
+/// Testlab daemon: JSON API, Streamable HTTP MCP, jobs, local/OIDC & token auth, embedded web UI.
 #[derive(Parser)]
 #[command(version, about)]
 struct Args {
@@ -74,28 +74,6 @@ enum Cmd {
     User {
         #[command(subcommand)]
         command: UserCmd,
-    },
-    /// Move a storage location to another folder or disk (labd must be stopped; run as
-    /// root). Copies, verifies, re-points VMs and the database, updates labd.toml, and
-    /// keeps the old copy until you remove it. See /docs/admin/storage/ on your Testlab.
-    #[command(group(clap::ArgGroup::new("what").required(true).args(["data_dir", "library_dir", "archive_dir"])))]
-    MigrateStorage {
-        /// New folder for `data_dir` (VM disks, golden images). Must stay fast (NVMe/SSD).
-        #[arg(long)]
-        data_dir: Option<PathBuf>,
-        /// New folder for `library_dir` (ISOs and downloaded installers).
-        #[arg(long)]
-        library_dir: Option<PathBuf>,
-        /// New folder for `archive_dir` (machine archives, golden-image backups).
-        #[arg(long)]
-        archive_dir: Option<PathBuf>,
-        /// The removable drive's mountpoint the new folder is on (library/archive only):
-        /// labd then never writes there while the drive is missing.
-        #[arg(long)]
-        mount: Option<PathBuf>,
-        /// Print what would happen; change nothing.
-        #[arg(long)]
-        dry_run: bool,
     },
     /// Manage scoped Bearer API tokens directly against the PostgreSQL database (for headless bootstrap).
     Token {
@@ -257,30 +235,6 @@ async fn main() -> anyhow::Result<()> {
     if let Some(Cmd::User { command }) = args.command {
         return run_user_cmd(command, config).await;
     }
-    if let Some(Cmd::MigrateStorage {
-        data_dir,
-        library_dir,
-        archive_dir,
-        mount,
-        dry_run,
-    }) = args.command
-    {
-        use lab_core::StorageKind;
-        let (kind, to) = match (data_dir, library_dir, archive_dir) {
-            (Some(p), _, _) => (StorageKind::Data, p),
-            (_, Some(p), _) => (StorageKind::Library, p),
-            (_, _, Some(p)) => (StorageKind::Archive, p),
-            _ => unreachable!("clap requires one"),
-        };
-        let req = labd::storage::migrate::Request {
-            config_path: path,
-            kind,
-            to,
-            mount,
-            dry_run,
-        };
-        return migrate_storage(req, config).await;
-    }
     if let Some(Cmd::Token { command }) = args.command {
         return run_token_cmd(command, config).await;
     }
@@ -341,25 +295,19 @@ async fn main() -> anyhow::Result<()> {
     let auth: Arc<dyn IdentityResolver> = if let Some(login) = &config.dev_user {
         for _ in 0..3 {
             tracing::warn!(
-                "!!! DEV MODE: dev_user = {login:?}: EVERY request is treated as this user, with no local/OIDC/Cloudflare Access or API token check. Never use this in production. !!!"
+                "!!! DEV MODE: dev_user = {login:?}: EVERY request is treated as this user, with no local/OIDC or API token check. Never use this in production. !!!"
             );
         }
         Arc::new(DevIdentity::new(login))
     } else {
-        let cf = if let Some(cf_cfg) = &config.auth.cloudflare_access {
-            Some(CloudflareAccessAuth::new(cf_cfg.clone())?)
-        } else {
-            None
-        };
         let session_cookies_enabled = config.auth.local.enabled || config.auth.oidc.is_some();
-        if cf.is_none() && !session_cookies_enabled {
+        if !session_cookies_enabled {
             tracing::warn!(
-                "neither local/OIDC auth nor auth.cloudflare_access is enabled: browser sessions will be rejected (only Bearer API tokens will authenticate)"
+                "neither local nor OIDC auth is enabled: browser sessions will be rejected (only Bearer API tokens will authenticate)"
             );
         }
         Arc::new(CompositeAuth::with_options(
             db.clone(),
-            cf,
             session_cookies_enabled,
             config.auth.local.allow_insecure_lan_cookie,
         ))
@@ -550,35 +498,6 @@ async fn wait_for_signal() {
     }
     #[cfg(not(unix))]
     let _ = ctrl_c.await;
-}
-
-/// `labd migrate-storage`: see `labd::storage::migrate`.
-async fn migrate_storage(
-    req: labd::storage::migrate::Request,
-    config: Config,
-) -> anyhow::Result<()> {
-    use labd::storage::migrate::NoDomains;
-    if !rustix::process::geteuid().is_root() {
-        anyhow::bail!(
-            "migrate-storage must run as root (it copies files owned by labd, and changes labd.toml); stop labd, then run `sudo labd migrate-storage ...` (add --dry-run to see the plan first)"
-        );
-    }
-    if !req.config_path.is_file() {
-        anyhow::bail!(
-            "{} doesn't exist; migrate-storage changes the config file, so pass the one labd uses with --config",
-            req.config_path.display()
-        );
-    }
-    let mut out = std::io::stdout();
-    labd::storage::migrate::run(
-        &req,
-        &config,
-        &labd::storage::fs::RealFs,
-        &NoDomains,
-        &mut out,
-    )
-    .await?;
-    Ok(())
 }
 
 /// `labd token create|list|revoke`: local host CLI for bootstrapping and managing API tokens.

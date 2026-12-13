@@ -738,7 +738,7 @@ async fn node_join_crud_revoke_warm_cache_and_bearer_isolation() {
         config: state.config.clone(),
         db: pool.clone(),
         nodes: state.nodes.clone(),
-        auth: Arc::new(CompositeAuth::new(pool.clone(), None)),
+        auth: Arc::new(CompositeAuth::new(pool.clone())),
         probe: probe.clone(),
         images: Arc::new(FakeImages),
         secrets: state.secrets.clone(),
@@ -889,13 +889,13 @@ async fn node_join_crud_revoke_warm_cache_and_bearer_isolation() {
     // IP rate limit behind a trusted Caddy Docker bridge proxy (172.18.0.2):
     // 5 failed join attempts from XFF client 198.51.100.42 -> 6th returns 429 with Retry-After,
     // while a DIFFERENT worker IP behind the same Caddy proxy is NOT rate-limited, and spoofed
-    // `CF-Connecting-IP` is ignored when Cloudflare Access mode is disabled (§7.2 / §8.2).
+    // `CF-Connecting-IP` is always ignored (§7.2 / §8.2).
     let caddy_peer = axum::extract::ConnectInfo(SocketAddr::from(([172, 18, 0, 2], 54321)));
     let mut saw_429 = false;
     for i in 0..7 {
         let mut req = Request::post("/api/node/join")
             .header("x-forwarded-for", "198.51.100.42")
-            // Varying spoofed CF-Connecting-IP must NOT bypass rate limiting outside CF mode.
+            // Varying spoofed CF-Connecting-IP must NEVER bypass rate limiting.
             .header("cf-connecting-ip", format!("203.0.113.{}", 10 + i))
             .header(header::AUTHORIZATION, "Bearer labjoin_deadbeef_invalid")
             .header(header::CONTENT_TYPE, "application/json")

@@ -12,12 +12,11 @@ use tower::ServiceExt as _;
 use super::harness::{connect_fake_node, default_mac_capacity, tart_env};
 use crate::{ALICE, get};
 use labd::auth::CompositeAuth;
-use labd::config::CloudflareAccessConfig;
 use labd::db;
 use labd::images::FakeImages;
 use labd::providers::NodeHandle;
 use labd::state::{AppState, Deps};
-use labd::test_support::{composite_test_app, sign_cf_jwt, test_app};
+use labd::test_support::{composite_test_app, test_app};
 
 #[tokio::test]
 async fn node_ws_security_and_auth_boundaries() {
@@ -37,16 +36,9 @@ async fn node_ws_security_and_auth_boundaries() {
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 
     // 2. Build an app with real CompositeAuth + DB-enrolled node to verify strict token isolation.
-    let env = composite_test_app(Arc::new(FakeImages), |c| {
-        c.auth.cloudflare_access = Some(CloudflareAccessConfig {
-            team_domain: "team.cloudflareaccess.com".into(),
-            aud: vec!["aud-1".into()],
-            allowed_emails: vec![ALICE.into()],
-        });
-    })
-    .await;
+    let env = composite_test_app(Arc::new(FakeImages), |_| {}).await;
     let db = &env.app.state.db;
-    let (alice, _) = db::upsert_user(db, ALICE, "alice").await.unwrap();
+    let (alice, human_cookie) = env.session_cookie(ALICE).await;
     let (_, raw_join) = db::create_join_token(
         db,
         alice.id,
@@ -79,13 +71,6 @@ async fn node_ws_security_and_auth_boundaries() {
     .await
     .unwrap();
 
-    let human_jwt = sign_cf_jwt(
-        &env.rsa_keypair,
-        "team.cloudflareaccess.com",
-        "aud-1",
-        ALICE,
-    );
-
     let session_cfg = NodeSessionConfig::new(&rec.id, &rec.name, "inst-1")
         .with_expected_provider(ProviderKind::Tart)
         .with_max_vms(Some(1))
@@ -112,9 +97,9 @@ async fn node_ws_security_and_auth_boundaries() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 
-    // Human CF Access JWT and user `lab_...` API token are rejected with 401 on /api/node/ws.
+    // Human session cookie and user `lab_...` API token are rejected with 401 on /api/node/ws.
     for (hdr, val) in [
-        (labd::auth::CF_ACCESS_JWT_HEADER, human_jwt.as_str()),
+        (header::COOKIE.as_str(), human_cookie.as_str()),
         (
             header::AUTHORIZATION.as_str(),
             &format!("Bearer {user_token}"),
@@ -170,7 +155,7 @@ async fn node_ws_security_and_auth_boundaries() {
             .clone()
             .oneshot(
                 Request::get("/api/node/ws")
-                    .header("cf-connecting-ip", "203.0.113.9")
+                    .header("x-forwarded-for", "203.0.113.9")
                     .header(header::AUTHORIZATION, "Bearer labnode_deadbeef_wrong")
                     .body(Body::empty())
                     .unwrap(),
@@ -286,7 +271,7 @@ async fn nodes_api_host_capacity_and_token_scopes() {
         config: env.app.state.config.clone(),
         db: env.app.state.db.clone(),
         nodes: env.app.state.nodes.clone(),
-        auth: Arc::new(CompositeAuth::new(env.app.state.db.clone(), None)),
+        auth: Arc::new(CompositeAuth::new(env.app.state.db.clone())),
         probe: env.app.probe.clone(),
         images: Arc::new(FakeImages),
         secrets: env.app.state.secrets.clone(),

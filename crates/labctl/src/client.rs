@@ -31,10 +31,6 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct ClientAuth {
     /// Bearer API token (`Authorization: Bearer <token>`).
     pub token: Option<String>,
-    /// Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`).
-    pub cf_client_id: Option<String>,
-    /// Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`).
-    pub cf_client_secret: Option<String>,
     /// Optional path to an extra PEM CA bundle (merged with OS native roots via `rustls-platform-verifier`).
     pub ca_cert: Option<PathBuf>,
 }
@@ -132,17 +128,6 @@ impl Client {
     fn apply_auth(&self, mut req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         if let Some(tok) = self.auth.token.as_deref().filter(|s| !s.is_empty()) {
             req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {tok}"));
-        }
-        if let Some(id) = self.auth.cf_client_id.as_deref().filter(|s| !s.is_empty()) {
-            req = req.header("CF-Access-Client-Id", id);
-        }
-        if let Some(secret) = self
-            .auth
-            .cf_client_secret
-            .as_deref()
-            .filter(|s| !s.is_empty())
-        {
-            req = req.header("CF-Access-Client-Secret", secret);
         }
         req
     }
@@ -662,13 +647,13 @@ pub(crate) mod tests {
             error: ApiError {
                 code: "unauthenticated".into(),
                 message: "Couldn't identify you".into(),
-                hint: Some("Sign in through Cloudflare Access or pass a Bearer API token".into()),
+                hint: Some("Sign in or pass a Bearer API token".into()),
                 field: None,
             },
         };
         let r = e.render();
         assert!(r.starts_with(
-            "error: Couldn't identify you\n  hint: Sign in through Cloudflare Access or pass a Bearer API token\n  note: "
+            "error: Couldn't identify you\n  hint: Sign in or pass a Bearer API token\n  note: "
         ));
         let e = ClientError::Unreachable {
             url: "http://127.0.0.1:1".into(),
@@ -852,8 +837,6 @@ pub(crate) mod tests {
             &format!("http://{api_addr}"),
             ClientAuth {
                 token: Some("lab_secret_tok".into()),
-                cf_client_id: Some("cf-id-secret".into()),
-                cf_client_secret: Some("cf-secret-val".into()),
                 ca_cert: None,
             },
         )
@@ -891,16 +874,7 @@ pub(crate) mod tests {
                 let auth = headers
                     .get(reqwest::header::AUTHORIZATION)
                     .and_then(|v| v.to_str().ok());
-                let cf_id = headers
-                    .get("cf-access-client-id")
-                    .and_then(|v| v.to_str().ok());
-                let cf_sec = headers
-                    .get("cf-access-client-secret")
-                    .and_then(|v| v.to_str().ok());
-                if auth != Some("Bearer lab_download_tok")
-                    || cf_id != Some("cf-id-1")
-                    || cf_sec != Some("cf-sec-1")
-                {
+                if auth != Some("Bearer lab_download_tok") {
                     return (
                         StatusCode::UNAUTHORIZED,
                         r#"{"code":"unauthenticated","message":"missing auth"}"#,
@@ -918,8 +892,6 @@ pub(crate) mod tests {
             &format!("http://{addr}"),
             ClientAuth {
                 token: Some("lab_download_tok".into()),
-                cf_client_id: Some("cf-id-1".into()),
-                cf_client_secret: Some("cf-sec-1".into()),
                 ca_cert: None,
             },
         )

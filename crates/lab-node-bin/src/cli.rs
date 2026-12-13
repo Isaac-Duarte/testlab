@@ -29,10 +29,6 @@ pub struct Cli {
     #[arg(long, global = true, env = "LAB_NODE_ALLOW_STORAGE_ORIGIN")]
     pub allow_storage_origin: Option<String>,
 
-    /// Read-only local artifact directory for co-located `LocalFS` fast-path cloning.
-    #[arg(long, global = true, env = "LAB_NODE_LOCAL_ARTIFACT_DIR")]
-    pub local_artifact_dir: Option<PathBuf>,
-
     /// Node data directory for VM disks, cached images (`cache/sha256/`), and transfer staging.
     #[arg(long, global = true, env = "LAB_NODE_DATA_DIR")]
     pub data_dir: Option<PathBuf>,
@@ -90,14 +86,6 @@ pub struct JoinArgs {
     /// Where to write the persistent `0600` node token file.
     #[arg(long)]
     pub token_file: Option<PathBuf>,
-
-    /// Optional Cloudflare Access Service Token Client ID.
-    #[arg(long)]
-    pub cf_client_id: Option<String>,
-
-    /// Optional path to a `0600` file containing the Cloudflare Access Service Token Secret.
-    #[arg(long)]
-    pub cf_client_secret_file: Option<PathBuf>,
 
     /// Skip preflight `lab-node doctor` checks before enrolling.
     #[arg(long)]
@@ -204,9 +192,6 @@ impl Cli {
         if let Some(origin) = &self.allow_storage_origin {
             cfg.allow_storage_origin = Some(origin.clone());
         }
-        if let Some(local) = &self.local_artifact_dir {
-            cfg.local_artifact_dir = Some(local.clone());
-        }
         if let Some(data_dir) = &self.data_dir {
             cfg.data_dir.clone_from(data_dir);
         }
@@ -257,11 +242,8 @@ pub async fn dispatch(
                     ca_cert: cli.ca_cert.clone(),
                     insecure_http: cli.insecure_http,
                     allow_storage_origin: cli.allow_storage_origin.clone(),
-                    local_artifact_dir: cli.local_artifact_dir.clone(),
                     memory_reserve_mib: cli.memory_reserve_mib,
                     max_vms: cli.max_vms,
-                    cf_client_id: args.cf_client_id.clone(),
-                    cf_client_secret_file: args.cf_client_secret_file.clone(),
                     skip_doctor: args.skip_doctor,
                     no_service: args.no_service,
                 },
@@ -345,8 +327,8 @@ pub async fn dispatch(
                         "controller server_url is required (pass --server-url https://... or configure config.toml)"
                     );
                 }
-                let (node_token, cf_service_token) = if args.dry_run {
-                    (None, None)
+                let node_token = if args.dry_run {
+                    None
                 } else {
                     let tok = crate::config::read_secret_file(&cfg.token_file).map_err(|e| {
                         anyhow::anyhow!(
@@ -354,19 +336,11 @@ pub async fn dispatch(
                             cfg.token_file.display()
                         )
                     })?;
-                    let cf = match (&cfg.cf_client_id, &cfg.cf_client_secret_file) {
-                        (Some(id), Some(path)) => {
-                            let sec = crate::config::read_secret_file(path)?;
-                            Some((id.clone(), sec))
-                        }
-                        _ => None,
-                    };
-                    (Some(tok), cf)
+                    Some(tok)
                 };
                 upgrade::run_upgrade(
                     &cfg.server_url,
                     node_token.as_ref(),
-                    cf_service_token.as_ref(),
                     &args.target_version,
                     args.allow_downgrade,
                     args.dry_run,

@@ -140,11 +140,7 @@ impl MockS3Server {
 }
 
 fn check_presigned_no_bearer(headers: &HeaderMap, st: &MockS3State, is_presigned: bool) {
-    if is_presigned
-        && (headers.contains_key(header::AUTHORIZATION)
-            || headers.contains_key("cf-access-client-id")
-            || headers.contains_key("cf-access-client-secret"))
-    {
+    if is_presigned && headers.contains_key(header::AUTHORIZATION) {
         st.leaked_auth_headers.fetch_add(1, Ordering::SeqCst);
     }
 }
@@ -921,7 +917,7 @@ impl LoopbackCluster {
         let probe = Arc::new(FixedProbe::new(roomy_host()));
         let auth = Arc::new(HeaderOrTokenAuth {
             header: HeaderIdentity,
-            composite: CompositeAuth::new(pool.clone(), None),
+            composite: CompositeAuth::new(pool.clone()),
         });
         let images: Arc<dyn labd::images::ImageCatalog> = if opts.use_real_library {
             for (cat_id, name) in [
@@ -1480,7 +1476,7 @@ async fn loopback_ws_cold_image_pull_dedupe_r2_302_and_localfs_range_206_and_sco
     assert_eq!(
         mock_s3.state.leaked_auth_headers.load(Ordering::SeqCst),
         0,
-        "object_client must NEVER leak Bearer or CF-Access headers to presigned R2 URLs"
+        "object_client must NEVER leak Authorization headers to presigned R2 URLs"
     );
 
     // Scoped authorization check: an active restore archive assigned to node-a must be 302 for
@@ -2777,41 +2773,6 @@ async fn loopback_ws_r2_browser_uploads_without_upfront_sha256_and_direct_pack_p
             .all(|k| !k.starts_with("packs/pending/")),
         "pending pack key must be deleted after server-side copy"
     );
-
-    // 4. Direct PUT `/api/packs/{id}/artifacts/linux` in R2 mode replicates to R2 and serves 302!
-    let direct_bytes = b"#!/bin/sh\necho replicated-to-r2\n".to_vec();
-    let direct_sha = hex::encode(Sha256::digest(&direct_bytes));
-    let put_req = Request::builder()
-        .method("PUT")
-        .uri(format!(
-            "/api/packs/{pack_id}/artifacts/linux?file_name=install.sh"
-        ))
-        .header(TEST_USER_HEADER, ALICE)
-        .body(Body::from(direct_bytes.clone()))
-        .unwrap();
-    let put_resp = cluster.app.router.clone().oneshot(put_req).await.unwrap();
-    assert_eq!(put_resp.status(), StatusCode::OK);
-    let direct_key = labd::artifacts::pack_key(&direct_sha).unwrap();
-    assert_eq!(
-        mock_s3.get_object(&direct_key).await.as_deref(),
-        Some(direct_bytes.as_slice()),
-        "direct PUT pack artifact must replicate to R2"
-    );
-    let dl_pack = cluster
-        .worker_a
-        .clients
-        .control_request(
-            reqwest::Method::GET,
-            &format!("/api/node/artifacts/pack/{direct_sha}"),
-        )
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(
-        dl_pack.status(),
-        StatusCode::FOUND,
-        "worker pack download must 302 to R2 after direct PUT"
-    );
 }
 
 #[tokio::test]
@@ -3052,23 +3013,63 @@ script = "echo installed"
     .unwrap();
     let pack_id = pack_val["id"].as_str().unwrap();
 
-    // Upload pack artifact via direct PUT (replicates to R2 and deletes local blob).
+    // Upload pack artifact via resumable R2 multipart session.
     let art_bytes = b"#!/bin/sh\necho r2-pack-blob\n".to_vec();
     let art_sha = hex::encode(Sha256::digest(&art_bytes));
-    let put_req = Request::builder()
-        .method("PUT")
-        .uri(format!(
-            "/api/packs/{pack_id}/artifacts/linux?file_name=install.sh"
-        ))
-        .header(TEST_USER_HEADER, ALICE)
-        .body(Body::from(art_bytes.clone()))
+    let (s, start_val) = post(
+        &cluster.app,
+        "/api/packs/uploads",
+        ALICE,
+        json!({
+            "purpose": "pack_artifact",
+            "pack_id": pack_id,
+            "os": "linux",
+            "file_name": "install.sh",
+            "size_bytes": art_bytes.len(),
+            "sha256": art_sha,
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{start_val}");
+    let upload_id = start_val["upload_id"].as_str().unwrap();
+    let (s, sign_val) = post(
+        &cluster.app,
+        &format!("/api/packs/uploads/{upload_id}/parts"),
+        ALICE,
+        json!({ "part_numbers": [1] }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{sign_val}");
+    let part_url = sign_val["parts"][0]["url"].as_str().unwrap();
+    let put_part = reqwest::Client::new()
+        .put(part_url)
+        .body(art_bytes.clone())
+        .send()
+        .await
         .unwrap();
-    let put_resp = cluster.app.router.clone().oneshot(put_req).await.unwrap();
-    assert_eq!(put_resp.status(), StatusCode::OK);
+    assert!(put_part.status().is_success());
+    let etag = put_part
+        .headers()
+        .get(reqwest::header::ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let (s, complete_val) = post(
+        &cluster.app,
+        &format!("/api/packs/uploads/{upload_id}/complete"),
+        ALICE,
+        json!({
+            "sha256": art_sha,
+            "parts": [{ "part_number": 1, "etag": etag }],
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{complete_val}");
     let local_blob = labd::packs::artifact_blob_path(&cluster.app.state.config.data_dir, &art_sha);
     assert!(
         !local_blob.exists(),
-        "replicate_pack_blob_to_r2 removes local blob in R2 mode"
+        "R2 multipart upload never writes a local pack blob"
     );
     assert_eq!(
         mock_s3

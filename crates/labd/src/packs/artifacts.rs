@@ -1,10 +1,10 @@
 //! Content-addressed pack artifact storage, SSRF-safe download, magic-byte validation,
-//! direct `PUT` upload (< 64 MiB), TTL caching with stale-cache fallback, and ref-counted GC.
+//! TTL caching with stale-cache fallback, and ref-counted GC.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use axum::body::{Body, Bytes};
+use axum::body::Bytes;
 use futures_util::{Stream, StreamExt as _, stream};
 use lab_core::{
     ArtifactSource, LabError, LabResult, MAX_PACK_ARTIFACT_BYTES, MagicCheck, OsFamily,
@@ -17,9 +17,6 @@ use uuid::Uuid;
 use super::{artifact_blob_path, os_label, packs_root, store, validate_file_name};
 use crate::db::{self, Db};
 use crate::error::internal;
-
-/// Maximum direct `PUT` body size for pack/profile artifact uploads (64 MiB).
-pub const MAX_DIRECT_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
 
 /// Windows Installer packages are OLE Compound Files.
 const MSI_MAGIC: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
@@ -360,68 +357,6 @@ pub async fn download_artifact(
         chunks,
         |limit| net_err(format!("file exceeds max_bytes ({limit})")),
         || net_err("server returned an empty response".into()),
-    )
-    .await
-}
-
-/// Stream a direct `PUT` artifact upload (< 64 MiB), validate magic bytes & `sha256_pin`,
-/// store under `<data_dir>/packs/artifacts/sha256/<hex>`, upsert `pack_artifacts`, and GC old blob.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "explicit inputs keep upload limits and validation transparent"
-)]
-pub async fn upload_artifact(
-    db: &Db,
-    data_dir: &Path,
-    pack_id: Uuid,
-    profile_id: Option<Uuid>,
-    os: OsFamily,
-    raw_file_name: &str,
-    spec: &PackArtifactSpec,
-    body: Body,
-) -> LabResult<PackArtifactInfo> {
-    let file_name = validate_file_name(raw_file_name)?;
-    let max_bytes = spec
-        .max_bytes
-        .min(MAX_DIRECT_UPLOAD_BYTES as u64)
-        .min(MAX_PACK_ARTIFACT_BYTES);
-
-    let chunks = body.into_data_stream().map(|res| {
-        res.map_err(|e| {
-            LabError::invalid(
-                format!("upload stream failed: {e}"),
-                Some("Retry uploading the artifact file."),
-            )
-        })
-    });
-
-    stage_verify_and_store(
-        StageArtifactParams {
-            db,
-            data_dir,
-            pack_id,
-            profile_id,
-            os,
-            source: ArtifactSource::Upload,
-            file_name,
-            download_url: None,
-            spec,
-            max_bytes,
-            stage_prefix: "up",
-        },
-        chunks,
-        |limit| {
-            LabError::invalid(
-                format!("uploaded artifact exceeds maximum size of {limit} bytes"),
-                Some("Use a smaller file or increase artifact.max_bytes in the pack manifest."),
-            )
-        },
-        || {
-            LabError::invalid(
-                "uploaded artifact file is empty",
-                Some("Select a non-empty installer file."),
-            )
-        },
     )
     .await
 }

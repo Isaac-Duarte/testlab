@@ -7,18 +7,13 @@ Back up two items together and store copies off-host:
 
 | Item | Location | Holds |
 | --- | --- | --- |
-| **PostgreSQL 17 database** | `postgres` container (`postgres_data`) or system PostgreSQL | Users, sessions, invites, nodes, machines, snapshots, images, Software Packs, profiles, runbooks, settings, audit log |
-| **SecretBox encryption key** | `deploy/secrets/labd_key` (Compose) or `/etc/labd/key` (bare metal), mode `0600` | ChaCha20-Poly1305 key sealing pack/runbook secrets, TOTP secrets, and guest passwords |
+| **PostgreSQL 17 database** | `postgres` container (`postgres_data` volume) | Users, sessions, invites, nodes, machines, snapshots, images, Software Packs, profiles, runbooks, settings, audit log |
+| **SecretBox encryption key** | `deploy/secrets/labd_key` (mode `0600`) | ChaCha20-Poly1305 key sealing pack/runbook secrets, TOTP secrets, and guest passwords |
 
 ```sh
-# Docker Compose:
 cp -p deploy/secrets/labd_key /backup/labd_key
 docker compose -f deploy/compose.yaml exec -T postgres \
   pg_dump -U testlab -Fc testlab > /backup/testlab.dump
-
-# Bare metal:
-sudo cp -p /etc/labd/key /backup/labd_key
-sudo -u postgres pg_dump -Fc testlab > /backup/testlab.dump
 ```
 
 `pg_dump` is safe online while `labd` runs.

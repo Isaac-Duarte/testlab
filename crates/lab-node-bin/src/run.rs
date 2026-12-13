@@ -200,7 +200,6 @@ pub struct UpdateNodeHooks {
     config_path: PathBuf,
     http_base: String,
     node_token: Zeroizing<String>,
-    cf_service_token: Option<(String, Zeroizing<String>)>,
     current_version: String,
     target_triple: String,
     public_keys: Vec<String>,
@@ -218,7 +217,6 @@ impl UpdateNodeHooks {
         config_path: PathBuf,
         http_base: String,
         node_token: Zeroizing<String>,
-        cf_service_token: Option<(String, Zeroizing<String>)>,
     ) -> Self {
         Self {
             inner,
@@ -226,7 +224,6 @@ impl UpdateNodeHooks {
             config_path,
             http_base,
             node_token,
-            cf_service_token,
             current_version: CURRENT_VERSION.to_owned(),
             target_triple: host_target_triple().to_owned(),
             public_keys: EMBEDDED_RELEASE_PUBLIC_KEYS
@@ -567,7 +564,6 @@ impl NodeHooks for UpdateNodeHooks {
             &StageReleaseParams {
                 controller_http_base: &self.http_base,
                 node_token: Some(&self.node_token),
-                cf_service_token: self.cf_service_token.as_ref(),
                 ca_cert: self.cfg.ca_cert.as_deref(),
                 data_dir: &self.cfg.data_dir,
                 current_version: &current,
@@ -1033,7 +1029,6 @@ pub async fn run_worker(
     let token = cfg
         .load_token()
         .context("failed to load persistent node token (run `lab-node join` first)")?;
-    let cf_service_token = cfg.load_cf_service_token()?;
     let ws_url = cfg.ws_url()?;
     let http_base = cfg.http_base_url()?;
 
@@ -1050,9 +1045,6 @@ pub async fn run_worker(
     ));
 
     let mut artifact_http_cfg = ArtifactClientConfig::new(&http_base, token.as_str());
-    artifact_http_cfg
-        .cf_service_token
-        .clone_from(&cf_service_token);
     artifact_http_cfg.ca_cert.clone_from(&cfg.ca_cert);
     artifact_http_cfg.insecure_http = cfg.insecure_http;
     artifact_http_cfg
@@ -1063,10 +1055,7 @@ pub async fn run_worker(
             .map_err(|e| anyhow::anyhow!("failed to configure artifact HTTP clients: {e}"))?,
     );
 
-    let mut cache_cfg = ArtifactCacheConfig::new(&cfg.data_dir);
-    cache_cfg
-        .local_artifact_dir
-        .clone_from(&cfg.local_artifact_dir);
+    let cache_cfg = ArtifactCacheConfig::new(&cfg.data_dir);
     let cache = Arc::new(NodeArtifactCache::new(cache_cfg));
     let machines_dir = cfg.data_dir.join("machines");
     let max_cache_bytes = cfg
@@ -1093,7 +1082,6 @@ pub async fn run_worker(
         config_path.to_path_buf(),
         http_base,
         token.clone(),
-        cf_service_token.clone(),
     ));
 
     let mut client_cfg = NodeClientConfig::new(
@@ -1105,7 +1093,6 @@ pub async fn run_worker(
     );
     env!("CARGO_PKG_VERSION").clone_into(&mut client_cfg.node_version);
     client_cfg.ca_cert = cfg.ca_cert.clone();
-    client_cfg.cf_service_token = cf_service_token;
     client_cfg.max_vms = cfg.max_vms;
     client_cfg.staging_dir = cfg.data_dir.join("xfer");
 
@@ -1172,7 +1159,6 @@ mod tests {
             tmp.path().join("config.toml"),
             "http://127.0.0.1:1".into(),
             Zeroizing::new("labnode_tok".into()),
-            None,
         );
         hooks.transient_ready_grace = Duration::from_millis(25);
         hooks.current_version = "0.3.0".into();
@@ -1285,7 +1271,6 @@ mod tests {
             tmp.path().join("config.toml"),
             "http://127.0.0.1:1".into(),
             Zeroizing::new("labnode_tok".into()),
-            None,
         );
         hooks.current_version = "0.3.0".into();
 

@@ -15,7 +15,7 @@
 //! * **Slow**: `tc` on the host side of the NIC (the tap, `vnetN`): `netem` (latency,
 //!   jitter, loss) as the root qdisc with a `tbf` child (bandwidth to the machine), and an
 //!   ingress `police` filter (bandwidth from the machine). Needs `CAP_NET_ADMIN`
-//!   (deploy/labd.service). The tap name comes from the live definition of the domain
+//!   (`lab-node.service`). The tap name comes from the live definition of the domain
 //!   itself (never from user input), so only that domain's tap is touched.
 //!
 //! Only domains this labd created ([`DomainClass::Ours`](crate::guard::DomainClass)) are
@@ -317,8 +317,8 @@ pub fn tc_commands(dev: &str, shaping: Option<&NetShaping>) -> LabResult<Vec<TcC
 }
 
 /// The hint for a `tc` that isn't allowed to change the device.
-pub const TC_PERMISSION_HINT: &str = "labd needs the CAP_NET_ADMIN capability for slow networks: \
-     apply the current deploy/labd.service (re-run sudo deploy/install.sh), or ask an admin.";
+pub const TC_PERMISSION_HINT: &str = "lab-node needs the CAP_NET_ADMIN capability for slow networks: \
+     re-run `sudo lab-node service install` or ask an admin.";
 
 /// Run `cmds` with `program` (+ `prefix` arguments), in order. Stops at the first failure
 /// that isn't allowed to fail.

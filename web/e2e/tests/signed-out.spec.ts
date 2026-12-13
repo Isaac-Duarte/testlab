@@ -1,29 +1,28 @@
-// No identity or expired Cloudflare Access session: sign-in screen, and nothing else.
+// No identity or expired session: sign-in screen, and nothing else.
 import { expect, loginAs, logout, test } from '../support';
 
-const PROXY_ONLY_AUTH_STATUS = {
-	modes: ['cloudflare_access'],
+const NO_BROWSER_AUTH_STATUS = {
+	modes: [],
 	local_enabled: false,
 	oidc_enabled: false,
-	cloudflare_access_enabled: true,
 	bootstrap_required: false,
 	allow_insecure_lan_cookie: false
 };
 
-test('without an identity under proxy-only auth, Testlab asks to sign in', async ({ page }) => {
+test('without an identity when no browser sign-in is enabled, Testlab asks to sign in', async ({
+	page
+}) => {
 	await page.route('**/api/auth/status', (route) =>
 		route.fulfill({
 			status: 200,
 			contentType: 'application/json',
-			body: JSON.stringify(PROXY_ONLY_AUTH_STATUS)
+			body: JSON.stringify(NO_BROWSER_AUTH_STATUS)
 		})
 	);
 	await page.goto('/');
 	await expect(page.getByRole('heading', { level: 1, name: 'Sign in required' })).toBeVisible();
 	await expect(
-		page.getByText(
-			'Sign in required. Open Testlab through Cloudflare Access, or reload to sign in again.'
-		)
+		page.getByText('Sign in to continue, or reload if your session expired.')
 	).toBeVisible();
 	await expect(page.getByRole('navigation', { name: 'Main' })).toHaveCount(0);
 	await expect(page.getByText('ada-server')).toHaveCount(0);
@@ -42,28 +41,26 @@ test('without an identity under proxy-only auth, Testlab asks to sign in', async
 	await expect(page.getByRole('heading', { level: 1, name: 'Sign in required' })).toBeVisible();
 });
 
-test('a 302 redirect on /api/me surfaces the session-expired screen under proxy-only auth', async ({
+test('a 302 redirect on /api/me surfaces the session-expired screen when no browser sign-in is enabled', async ({
 	page
 }) => {
 	await page.route('**/api/auth/status', (route) =>
 		route.fulfill({
 			status: 200,
 			contentType: 'application/json',
-			body: JSON.stringify(PROXY_ONLY_AUTH_STATUS)
+			body: JSON.stringify(NO_BROWSER_AUTH_STATUS)
 		})
 	);
 	await page.route('**/api/me', (route) =>
 		route.fulfill({
 			status: 302,
-			headers: { location: 'https://example.cloudflareaccess.com/cdn-cgi/access/login' }
+			headers: { location: 'https://auth.example.com/login' }
 		})
 	);
 	await page.goto('/');
 	await expect(page.getByRole('heading', { level: 1, name: 'Session expired' })).toBeVisible();
 	await expect(
-		page.getByText(
-			'Sign in required. Open Testlab through Cloudflare Access, or reload to sign in again.'
-		)
+		page.getByText('Sign in to continue, or reload if your session expired.')
 	).toBeVisible();
 	await expect(page.getByRole('button', { name: 'Sign in' })).toBeVisible();
 });
@@ -78,7 +75,7 @@ test('signed-out console redirects to /login?next=... when local auth is enabled
 	await expect(page.getByRole('heading', { level: 1, name: 'Sign in' })).toBeVisible();
 });
 
-test('signed-out console shows Sign in required under proxy-only auth', async ({
+test('signed-out console shows Sign in required when no browser sign-in is enabled', async ({
 	page,
 	seeded
 }) => {
@@ -86,7 +83,7 @@ test('signed-out console shows Sign in required under proxy-only auth', async ({
 		route.fulfill({
 			status: 200,
 			contentType: 'application/json',
-			body: JSON.stringify(PROXY_ONLY_AUTH_STATUS)
+			body: JSON.stringify(NO_BROWSER_AUTH_STATUS)
 		})
 	);
 	await page.goto(`/machines/${seeded.machines['max-server']}/console`);

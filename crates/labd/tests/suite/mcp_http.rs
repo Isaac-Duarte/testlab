@@ -1,26 +1,14 @@
 //! Tests for the native Streamable HTTP MCP endpoint (`POST /mcp`).
 
-use aws_lc_rs::signature::RsaKeyPair;
 use axum::http::header;
 use lab_core::TokenScope;
 
 use super::*;
-use labd::auth::CF_ACCESS_JWT_HEADER;
-use labd::config::CloudflareAccessConfig;
-
-fn sign_human_jwt(kp: &RsaKeyPair, email: &str) -> String {
-    sign_cf_jwt(kp, "your-team.cloudflareaccess.com", "aud-web", email)
-}
 
 async fn mcp_app_with_provider() -> CompositeTestApp {
     composite_test_app(Arc::new(FakeImages), |c| {
         c.allowed_hosts = vec!["testlab.example.com".into()];
         c.public_origin = Some("https://testlab.example.com".into());
-        c.auth.cloudflare_access = Some(CloudflareAccessConfig {
-            team_domain: "your-team.cloudflareaccess.com".into(),
-            aud: vec!["aud-web".into()],
-            allowed_emails: vec![ALICE.into()],
-        });
     })
     .await
 }
@@ -59,7 +47,6 @@ async fn mcp_post(
 async fn mcp_http_auth_methods_and_405() {
     let env = mcp_app().await;
     let router = env.app.router.clone();
-    let kp = env.rsa_keypair;
 
     // GET and DELETE /mcp -> 405 Method Not Allowed.
     for method in ["GET", "DELETE"] {
@@ -73,11 +60,12 @@ async fn mcp_http_auth_methods_and_405() {
         assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
     }
 
-    // Cloudflare Access browser JWT is rejected on /mcp (Bearer token ONLY).
-    let jwt = sign_human_jwt(&kp, ALICE);
+    // Human browser session cookie is rejected on /mcp (Bearer token ONLY).
+    let (_alice, cookie) = env.session_cookie(ALICE).await;
     let req = Request::post("/mcp")
         .header(header::HOST, "testlab.example.com")
-        .header(CF_ACCESS_JWT_HEADER, jwt)
+        .header(header::ORIGIN, "https://testlab.example.com")
+        .header(header::COOKIE, &cookie)
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#))
         .unwrap();
@@ -266,14 +254,14 @@ async fn mcp_http_guest_unlock_and_send_keys_enforce_scope_and_prefix() {
     let router = env.app.router.clone();
     let state = &env.app.state;
     let provider = &env.app.provider;
-    let kp = env.rsa_keypair;
-    let jwt = sign_human_jwt(&kp, ALICE);
+    let (_alice, cookie) = env.session_cookie(ALICE).await;
 
     let mut ids = Vec::new();
     for name in ["ai-win-1", "corp-win-1"] {
         let req = Request::post("/api/machines")
             .header(header::HOST, "testlab.example.com")
-            .header(CF_ACCESS_JWT_HEADER, &jwt)
+            .header(header::ORIGIN, "https://testlab.example.com")
+            .header(header::COOKIE, &cookie)
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
                 json!({
@@ -565,13 +553,13 @@ async fn mcp_http_batch_lifecycle_cancel_and_progress_streaming() {
     let router = env.app.router.clone();
     let state = &env.app.state;
     let provider = &env.app.provider;
-    let kp = env.rsa_keypair;
-    let jwt = sign_human_jwt(&kp, ALICE);
+    let (_alice, cookie) = env.session_cookie(ALICE).await;
 
-    // Create one machine outside the `ai-` prefix as Alice via Cloudflare Access JWT.
+    // Create one machine outside the `ai-` prefix as Alice via browser session cookie.
     let req = Request::post("/api/machines")
         .header(header::HOST, "testlab.example.com")
-        .header(CF_ACCESS_JWT_HEADER, &jwt)
+        .header(header::ORIGIN, "https://testlab.example.com")
+        .header(header::COOKIE, &cookie)
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(
             json!({
@@ -944,8 +932,7 @@ async fn mcp_http_guest_wait_clean_exec_interactive_and_reboot_wait() {
     let router = env.app.router.clone();
     let state = &env.app.state;
     let provider = &env.app.provider;
-    let kp = env.rsa_keypair;
-    let jwt = sign_human_jwt(&kp, ALICE);
+    let (_alice, cookie) = env.session_cookie(ALICE).await;
 
     // Create one Windows machine inside `ai-` and one Linux machine outside `ai-`.
     let mut created_ids = Vec::new();
@@ -955,7 +942,8 @@ async fn mcp_http_guest_wait_clean_exec_interactive_and_reboot_wait() {
     ] {
         let req = Request::post("/api/machines")
             .header(header::HOST, "testlab.example.com")
-            .header(CF_ACCESS_JWT_HEADER, &jwt)
+            .header(header::ORIGIN, "https://testlab.example.com")
+            .header(header::COOKIE, &cookie)
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
                 json!({
@@ -1215,8 +1203,7 @@ async fn mcp_http_ui_tree_clipboard_and_screenshot_grid_crop() {
     let router = env.app.router.clone();
     let state = &env.app.state;
     let provider = &env.app.provider;
-    let kp = env.rsa_keypair;
-    let jwt = sign_human_jwt(&kp, ALICE);
+    let (_alice, cookie) = env.session_cookie(ALICE).await;
 
     let mut created_ids = Vec::new();
     for (name, os, variant) in [
@@ -1225,7 +1212,8 @@ async fn mcp_http_ui_tree_clipboard_and_screenshot_grid_crop() {
     ] {
         let req = Request::post("/api/machines")
             .header(header::HOST, "testlab.example.com")
-            .header(CF_ACCESS_JWT_HEADER, &jwt)
+            .header(header::ORIGIN, "https://testlab.example.com")
+            .header(header::COOKIE, &cookie)
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
                 json!({

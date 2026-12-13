@@ -36,7 +36,7 @@ pub fn summary(results: &[CheckResult]) -> String {
         0 => format!("All {p} checks passed. This host is ready for Testlab."),
         1 => format!("{counts}. Testlab will work; the warnings only limit optional features."),
         _ => format!(
-            "{counts}. Fix the ✖ items above (each has a Fix: line), then run `labctl doctor` again."
+            "{counts}. Fix the ✖ items above (each has a Fix: line), then run `lab-node doctor` again."
         ),
     }
 }

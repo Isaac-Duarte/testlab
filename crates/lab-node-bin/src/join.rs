@@ -45,11 +45,8 @@ pub struct JoinOptions {
     pub ca_cert: Option<PathBuf>,
     pub insecure_http: bool,
     pub allow_storage_origin: Option<String>,
-    pub local_artifact_dir: Option<PathBuf>,
     pub memory_reserve_mib: Option<u64>,
     pub max_vms: Option<u32>,
-    pub cf_client_id: Option<String>,
-    pub cf_client_secret_file: Option<PathBuf>,
     pub skip_doctor: bool,
     pub no_service: bool,
 }
@@ -155,8 +152,8 @@ pub fn local_hostname() -> String {
 /// Origin-pin `NodeJoinResponse.ws_url` against the operator-supplied `http_base` server URL.
 ///
 /// Enforces matching `(host, port)` and requires `wss://` whenever `http_base` uses `https://`
-/// so a compromised response or misconfigured proxy cannot redirect `node_token` and
-/// `CF-Access-Client-Secret` to an attacker-controlled or unintended origin.
+/// so a compromised response or misconfigured proxy cannot redirect `node_token` to an
+/// attacker-controlled or unintended origin.
 pub fn pin_ws_url_to_server(
     http_base: &str,
     joined_ws_url: &str,
@@ -238,22 +235,10 @@ pub async fn run_join(
         labels: Vec::new(),
     };
 
-    let mut req = client
+    let req = client
         .post(&join_url)
         .bearer_auth(join_token.as_str())
         .json(&body);
-
-    let cf_service_token = match (&opts.cf_client_id, &opts.cf_client_secret_file) {
-        (Some(cid), Some(sec_path)) => {
-            let secret = crate::config::read_secret_file(sec_path)?;
-            req = req
-                .header("CF-Access-Client-Id", cid)
-                .header("CF-Access-Client-Secret", secret.as_str());
-            Some((cid.clone(), secret))
-        }
-        (None, None) => None,
-        _ => bail!("both --cf-client-id and --cf-client-secret-file must be provided together"),
-    };
 
     let resp = req
         .send()
@@ -288,26 +273,22 @@ pub async fn run_join(
         ca_cert: opts.ca_cert.clone(),
         insecure_http: opts.insecure_http,
         allow_storage_origin: opts.allow_storage_origin.clone(),
-        local_artifact_dir: opts.local_artifact_dir.clone(),
         data_dir: opts.data_dir.clone(),
         memory_reserve_mib,
         max_vms,
-        cf_client_id: opts.cf_client_id.clone(),
-        cf_client_secret_file: opts.cf_client_secret_file.clone(),
         ..WorkerConfig::default()
     };
     cfg.validate()?;
     cfg.save(&opts.config_path)?;
 
     // 4. Verify live WebSocket Hello -> Welcome handshake (15s bound), strictly origin-pinned to
-    //    `http_base` so `node_token` and `CF-Access-Client-Secret` are never sent to another host/port.
+    //    `http_base` so `node_token` is never sent to another host/port.
     let ws_url = pin_ws_url_to_server(&http_base, &joined.ws_url, opts.insecure_http)?;
     let welcome_instance_id = verify_live_ws_handshake(
         &ws_url,
         &cfg.node_id,
         &cfg.node_name,
         &joined.node_token,
-        cf_service_token.as_ref(),
         cfg.ca_cert.as_deref(),
         &hostname,
         memory_reserve_mib,
@@ -344,7 +325,6 @@ pub async fn verify_live_ws_handshake(
     node_id: &str,
     node_name: &str,
     node_token: &str,
-    cf_token: Option<&(String, Zeroizing<String>)>,
     ca_cert: Option<&std::path::Path>,
     hostname: &str,
     memory_reserve_mib: u64,
@@ -365,16 +345,6 @@ pub async fn verify_live_ws_handshake(
         "User-Agent",
         HeaderValue::from_static(concat!("lab-node/", env!("CARGO_PKG_VERSION"))),
     );
-    if let Some((cid, csec)) = cf_token {
-        headers.insert(
-            "CF-Access-Client-Id",
-            HeaderValue::from_str(cid).context("invalid CF-Access-Client-Id")?,
-        );
-        headers.insert(
-            "CF-Access-Client-Secret",
-            HeaderValue::from_str(csec.as_str()).context("invalid CF-Access-Client-Secret")?,
-        );
-    }
 
     let tls_connector = match ca_cert {
         Some(path) => {
@@ -619,11 +589,8 @@ mod tests {
                 ca_cert: None,
                 insecure_http: false,
                 allow_storage_origin: None,
-                local_artifact_dir: None,
                 memory_reserve_mib: Some(4096),
                 max_vms: None,
-                cf_client_id: None,
-                cf_client_secret_file: None,
                 skip_doctor: true,
                 no_service: true,
             },

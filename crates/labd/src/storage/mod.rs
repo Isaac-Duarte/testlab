@@ -22,9 +22,8 @@
 //! All filesystem access goes through [`Fs`], so tests can fake mounts, free space and
 //! `/sys/block` (`FakeFs`, available under `test` / `test-support`).
 
-pub mod copy;
+pub(crate) mod copy;
 pub mod fs;
-pub mod migrate;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -214,7 +213,7 @@ impl Storage {
         self.fs().create_dir_all(&p).map_err(|e| {
             LabError::backend(
                 format!("can't create {}: {e}", p.display()),
-                Some("Check the folder's owner and permissions (it must be writable by the user labd runs as), or run `labctl doctor`."),
+                Some("Check the folder's owner and permissions (it must be writable by the user labd runs as)."),
             )
         })?;
         Ok(p)
@@ -514,7 +513,7 @@ pub fn check(fs: &dyn Fs, loc: &Location) -> Status {
         st.usable = Err((
             format!("{} can't be used: {what}", capitalize(label(loc.kind))),
             format!(
-                "Make it writable by the user labd runs as (e.g. `sudo install -d -o labd -g labd {}`), and re-run `sudo deploy/install.sh` so the service may write there. `labctl doctor` checks this.",
+                "Make {} writable by the user labd runs as (check bind-mount ownership and permissions).",
                 loc.path.display()
             ),
         ));
@@ -671,7 +670,7 @@ archive_mount = "/srv/labstore"
         let s = Storage::new(&Config::from_toml("data_dir = \"/fast/tl\"").unwrap(), fs);
         let (reason, hint) = s.status(StorageKind::Library).usable.unwrap_err();
         assert!(reason.contains("isn't writable"), "{reason}");
-        assert!(hint.contains("deploy/install.sh"), "{hint}");
+        assert!(hint.contains("writable by the user labd runs as"), "{hint}");
     }
 
     #[test]

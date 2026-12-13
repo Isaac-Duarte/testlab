@@ -25,7 +25,7 @@ const NOT_BUILT: &str = r#"<!doctype html>
 code{background:#eee;padding:.1rem .3rem;border-radius:4px}</style></head>
 <body><h1>Testlab docs</h1>
 <p>The docs weren't built into this labd: run <code>npm ci &amp;&amp; npm run build</code> in
-<code>docs-site/</code>, then rebuild labd (<code>deploy/install.sh</code> does both).</p>
+<code>docs-site/</code>, then rebuild labd.</p>
 <p><a href="/">Back to Testlab</a></p>
 </body></html>"#;
 

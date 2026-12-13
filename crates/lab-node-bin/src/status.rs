@@ -56,9 +56,6 @@ pub async fn run_status_with_overrides(
     writeln!(out, "  node_id:   {} ({})", cfg.node_id, cfg.node_name)?;
     writeln!(out, "  server:    {}", cfg.server_url)?;
     writeln!(out, "  data_dir:  {}", cfg.data_dir.display())?;
-    if let Some(local) = &cfg.local_artifact_dir {
-        writeln!(out, "  local_art: {}", local.display())?;
-    }
     match cfg.load_token() {
         Ok(_) => writeln!(out, "  token:     present ({})", cfg.token_file.display())?,
         Err(e) => writeln!(out, "  token:     MISSING ({e})")?,
@@ -67,12 +64,7 @@ pub async fn run_status_with_overrides(
     let http_base = cfg.http_base_url()?;
     let client = build_control_client(cfg.ca_cert.as_deref())?;
     let health_url = format!("{http_base}/api/health");
-    let mut req = client.get(&health_url).timeout(STATUS_PROBE_TIMEOUT);
-    if let Ok(Some((cid, csec))) = cfg.load_cf_service_token() {
-        req = req
-            .header("CF-Access-Client-Id", cid)
-            .header("CF-Access-Client-Secret", csec.as_str());
-    }
+    let req = client.get(&health_url).timeout(STATUS_PROBE_TIMEOUT);
     match req.send().await {
         Ok(resp) if resp.status().is_success() => {
             writeln!(out, "  controller: reachable (HTTP {})", resp.status())?;

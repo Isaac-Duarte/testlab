@@ -343,7 +343,7 @@ async fn unauthenticated_explains_token_auth() {
 }
 
 #[tokio::test]
-async fn cli_sends_bearer_and_cf_service_token_headers() {
+async fn cli_sends_bearer_token_header() {
     use axum::extract::Request;
     use axum::http::StatusCode;
     use axum::routing::get;
@@ -354,40 +354,22 @@ async fn cli_sends_bearer_and_cf_service_token_headers() {
         "/api/me",
         get(move |req: Request| {
             let mut v = seen_c.lock().unwrap();
-            for h in [
-                "authorization",
-                "cf-access-client-id",
-                "cf-access-client-secret",
-            ] {
-                if let Some(val) = req.headers().get(h).and_then(|x| x.to_str().ok()) {
-                    v.push((h.to_owned(), val.to_owned()));
-                }
+            if let Some(val) = req
+                .headers()
+                .get("authorization")
+                .and_then(|x| x.to_str().ok())
+            {
+                v.push(("authorization".to_owned(), val.to_owned()));
             }
             async { (StatusCode::UNAUTHORIZED, "") }
         }),
     );
     let url = serve(router).await;
-    let _ = labctl(
-        &url,
-        &[
-            "--token",
-            "lab_deadbeef_secret",
-            "--cf-client-id",
-            "cf-id-1",
-            "--cf-client-secret",
-            "cf-sec-2",
-            "me",
-        ],
-    )
-    .await;
+    let _ = labctl(&url, &["--token", "lab_deadbeef_secret", "me"]).await;
     let got = seen.lock().unwrap().clone();
     assert_eq!(
         got,
-        vec![
-            ("authorization".into(), "Bearer lab_deadbeef_secret".into()),
-            ("cf-access-client-id".into(), "cf-id-1".into()),
-            ("cf-access-client-secret".into(), "cf-sec-2".into()),
-        ]
+        vec![("authorization".into(), "Bearer lab_deadbeef_secret".into())]
     );
 }
 
@@ -439,27 +421,6 @@ async fn unreachable_and_non_labd_servers() {
         o.stderr,
         "error: labd answered HTTP 502 Bad Gateway without an error body\n  hint: Check that --url points at labd (not another service).\n"
     );
-}
-
-#[tokio::test]
-async fn doctor_json_against_this_host_is_well_formed() {
-    // Runs the real probes (whatever this machine has); only the shape is asserted.
-    let (_app, url) = labd_as_alice().await;
-    let o = labctl(&url, &["doctor", "--json", "--data-dir", "/tmp"]).await;
-    assert!((0..=2).contains(&o.code));
-    let v: Vec<Value> = serde_json::from_str(&o.stdout).unwrap();
-    let ids: Vec<&str> = v.iter().map(|c| c["id"].as_str().unwrap()).collect();
-    assert_eq!(ids, labctl::doctor::checks::CHECK_IDS);
-    for c in &v {
-        let obj = c.as_object().unwrap();
-        let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
-        keys.sort_unstable();
-        assert_eq!(keys, ["detail", "fix", "id", "status", "title"]);
-        assert!(["pass", "warn", "fail"].contains(&c["status"].as_str().unwrap()));
-    }
-    // labd is up (the test server), so that check passes.
-    let labd = v.iter().find(|c| c["id"] == "labd").unwrap();
-    assert_eq!(labd["status"], "pass", "{labd}");
 }
 
 /// A fake Windows guest for the software pack & runbook commands: simulates `GuestScriptRunner`
@@ -588,16 +549,42 @@ async fn packs_profiles_software_and_runbook_cli_flow() {
         .unwrap();
     let pack_id = pack["id"].as_str().unwrap();
 
+    let msi_bytes = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1MSI".to_vec();
+    let msi_sha = {
+        use sha2::{Digest as _, Sha256};
+        hex::encode(Sha256::digest(&msi_bytes))
+    };
+    let start = c
+        .request(
+            reqwest::Method::POST,
+            "/api/packs/uploads",
+            Some(json!({
+                "purpose": "pack_artifact",
+                "pack_id": pack_id,
+                "os": "windows",
+                "file_name": "sample.msi",
+                "size_bytes": msi_bytes.len(),
+                "sha256": msi_sha
+            })),
+        )
+        .await
+        .unwrap();
+    let upload_id = start["upload_id"].as_str().unwrap();
     reqwest::Client::new()
-        .put(format!(
-            "{url}/api/packs/{pack_id}/artifacts/windows?file_name=sample.msi"
-        ))
-        .body(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1MSI".to_vec())
+        .patch(format!("{url}/api/packs/uploads/{upload_id}?offset=0"))
+        .body(msi_bytes)
         .send()
         .await
         .unwrap()
         .error_for_status()
         .unwrap();
+    c.request(
+        reqwest::Method::POST,
+        &format!("/api/packs/uploads/{upload_id}/complete"),
+        Some(json!({ "sha256": msi_sha })),
+    )
+    .await
+    .unwrap();
 
     c.request(
         reqwest::Method::POST,

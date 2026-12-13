@@ -18,7 +18,7 @@ done
 [[ "${CI_SKIP_E2E:-}" == 1 ]] && e2e=0
 
 # Shell scripts checked by `bash -n` and `shellcheck`.
-SHELL_SCRIPTS=(ci.sh deploy/backup.sh deploy/install.sh deploy/install-node.sh deploy/release-node.sh deploy/uninstall.sh deploy/libexec/testlab-docker-user)
+SHELL_SCRIPTS=(ci.sh deploy/backup.sh deploy/install-node.sh deploy/release-node.sh deploy/libexec/testlab-docker-user)
 
 for s in "${SHELL_SCRIPTS[@]}"; do
   bash -n "$s"
@@ -83,7 +83,7 @@ fi
 # Where cargo puts binaries (honours CARGO_TARGET_DIR, e.g. a target dir on another disk).
 target_dir="${CARGO_TARGET_DIR:-target}"
 
-# The default build (what deploy/install.sh ships) must not contain fake mode.
+# The default production build must not contain fake mode.
 cargo build --quiet -p labd --bin labd
 for m in "${FAKE_MODE_MARKERS[@]}"; do
   if grep -aqF -- "$m" "$target_dir/debug/labd"; then

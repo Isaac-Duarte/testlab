@@ -24,7 +24,7 @@ api_type! {
 
     /// Public auth capabilities returned by `GET /api/auth/status` (no secrets).
     pub struct AuthStatusResponse {
-        /// Active human authentication modes configured on this server (e.g. `local`, `oidc`, `cloudflare_access`, `dev`).
+        /// Active human authentication modes configured on this server (e.g. `local`, `oidc`, `dev`).
         pub modes: Vec<String>,
         /// Whether built-in invite-only local password auth is enabled.
         pub local_enabled: bool,
@@ -34,8 +34,6 @@ api_type! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         pub oidc_provider_name: Option<String>,
-        /// Whether Cloudflare Access JWT authentication is configured.
-        pub cloudflare_access_enabled: bool,
         /// `true` when zero users exist in the database and a one-time bootstrap token is required.
         pub bootstrap_required: bool,
         /// `true` when plain-HTTP LAN cookie mode is explicitly enabled.

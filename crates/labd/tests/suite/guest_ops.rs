@@ -1707,7 +1707,6 @@ async fn hitl_pause_blocks_mouse_until_human_cookie_resume_and_rejects_bearer() 
     use lab_core::TokenScope;
 
     let env = composite_test_app(Arc::new(FakeImages), |c| {
-        c.auth.cloudflare_access = None;
         c.auth.local.enabled = true;
         c.auth.local.allow_insecure_lan_cookie = true;
     })

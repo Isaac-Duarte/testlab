@@ -1126,7 +1126,6 @@ async fn build_console_allows_admin_cookie_and_blocks_bearer_token() {
     use lab_core::TokenScope;
 
     let env = composite_test_app(Arc::new(FakeImages), |c| {
-        c.auth.cloudflare_access = None;
         c.auth.local.enabled = true;
         c.auth.local.allow_insecure_lan_cookie = true;
     })

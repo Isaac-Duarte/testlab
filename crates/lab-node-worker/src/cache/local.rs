@@ -1,9 +1,9 @@
-//! Co-located `local_artifact_dir` cloning (reflink / safe hardlink / sparse copy),
+//! Local artifact cloning for post-build cache warming (reflink / safe hardlink / sparse copy),
 //! streaming SHA-256 hashing, and cache filesystem helpers.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use lab_core::{LabError, LabResult};
 use lab_node_proto::fsutil::{
@@ -13,7 +13,7 @@ pub use lab_node_proto::normalize_sha256;
 use sha2::{Digest as _, Sha256};
 use tokio_util::sync::CancellationToken;
 
-/// Strategy used to import a verified artifact from a co-located `local_artifact_dir`.
+/// Strategy used to install a verified local image into the worker artifact cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LocalCloneMethod {
     /// Linux copy-on-write reflink via safe `rustix::fs::ioctl_ficlone`.
@@ -22,48 +22,6 @@ pub enum LocalCloneMethod {
     Hardlink,
     /// Hole-preserving sparse copy (`SEEK_DATA` / `SEEK_HOLE`).
     SparseCopy,
-}
-
-/// Locate a candidate file for `sha256` inside `local_artifact_dir`, strictly rejecting symlinks.
-pub(super) fn find_local_artifact(
-    local_dir: &Path,
-    sha256: &str,
-    ext: &str,
-) -> LabResult<Option<PathBuf>> {
-    let candidates = [
-        local_dir.join("sha256").join(format!("{sha256}.{ext}")),
-        local_dir.join(format!("{sha256}.{ext}")),
-        local_dir.join("sha256").join(sha256),
-        local_dir.join(sha256),
-    ];
-    for candidate in candidates {
-        match std::fs::symlink_metadata(&candidate) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(LabError::invalid(
-                        format!(
-                            "Refusing symlink in local_artifact_dir: {}",
-                            candidate.display()
-                        ),
-                        Some(
-                            "Symlinks are strictly forbidden in local_artifact_dir and node caches.",
-                        ),
-                    ));
-                }
-                if meta.file_type().is_file() {
-                    return Ok(Some(candidate));
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(LabError::backend(
-                    format!("Couldn't inspect {}: {e}", candidate.display()),
-                    None,
-                ));
-            }
-        }
-    }
-    Ok(None)
 }
 
 /// Compute SHA-256 directly from an already-opened file descriptor starting at offset 0.

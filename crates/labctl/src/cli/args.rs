@@ -11,23 +11,18 @@ use uuid::Uuid;
 const AUTH_HELP: &str = "\
 Authentication:
   labctl authenticates to labd using a scoped Bearer API token (minted in the Testlab web
-  portal or on the host via `labd token create`), plus Cloudflare Access Service Token headers
-  when labd sits behind Cloudflare Access:
+  portal or on the host via `labd token create`):
   - Pass --url / LABCTL_URL (e.g. https://testlab.example.com) and --token / LABCTL_TOKEN.
-  - When behind Cloudflare Access, also pass --cf-client-id / CF_ACCESS_CLIENT_ID and
-    --cf-client-secret / CF_ACCESS_CLIENT_SECRET.
   - Or store defaults in ~/.config/labctl/config.toml (mode 0600) with keys `url`, `token`,
-    `cf_access_client_id`, and `cf_access_client_secret`.
+    and optional `ca_cert` (via `labctl login <url>`).
   - For local development without auth, run labd with `dev_user = \"you@example.com\"`
     (LABD_DEV_USER=you@example.com). Never use dev mode in production.
 
-  `labctl doctor` needs none of this: it checks the host directly (labd is optional).
-
-Exit codes: 0 = OK. doctor: 1 = warnings only, 2 = at least one failure.
+Exit codes: 0 = OK.
             exec: propagates the guest command's exit code (1 if the request failed).
             Other commands: 1 = the request failed (the error and a hint are printed).";
 
-/// Testlab command-line tool: check the host (`doctor`) and drive labd's API.
+/// Testlab command-line tool: drive labd's API and run a local stdio MCP server.
 #[derive(Debug, Parser)]
 #[command(name = "labctl", version, after_long_help = AUTH_HELP)]
 pub struct Cli {
@@ -37,22 +32,6 @@ pub struct Cli {
     /// Scoped Bearer API token (`Authorization: Bearer ...`).
     #[arg(long, global = true, env = "LABCTL_TOKEN", hide_env_values = true)]
     pub token: Option<String>,
-    /// Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`).
-    #[arg(
-        long,
-        global = true,
-        env = "CF_ACCESS_CLIENT_ID",
-        hide_env_values = true
-    )]
-    pub cf_client_id: Option<String>,
-    /// Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`).
-    #[arg(
-        long,
-        global = true,
-        env = "CF_ACCESS_CLIENT_SECRET",
-        hide_env_values = true
-    )]
-    pub cf_client_secret: Option<String>,
     /// Print raw JSON instead of tables (for scripts).
     #[arg(long, global = true)]
     pub json: bool,
@@ -79,22 +58,6 @@ pub enum CliExecShell {
     reason = "top-level clap Subcommand enum is parsed once at CLI startup"
 )]
 pub enum Command {
-    /// Check that this controller host is ready for Testlab (storage, Cloudflare Access, Docker,
-    /// `labd` health...), with a "Fix:" line for anything that isn't. For hypervisor checks on
-    /// compute workers, run `lab-node doctor`.
-    ///
-    /// Exit code 0 = all passed, 1 = warnings only, 2 = at least one failure. Run with sudo if
-    /// `/etc/labd/labd.toml` is only readable by root/labd.
-    Doctor {
-        /// Where Testlab keeps controller storage (labd's `data_dir`). Default: `data_dir` from
-        /// --config, else /var/lib/testlab.
-        #[arg(long)]
-        data_dir: Option<PathBuf>,
-        /// labd's config, read (if readable) for `data_dir`, `library_dir`, `archive_dir`,
-        /// their drives, and `[auth.cloudflare_access]`.
-        #[arg(long, default_value = "/etc/labd/labd.toml")]
-        config: PathBuf,
-    },
     /// Who labd thinks you are, and your quota.
     Me,
     /// List machines visible to you (private machines, group machines, and shared machines).
@@ -696,17 +659,6 @@ pub enum Command {
         #[command(subcommand)]
         command: RunbookCommand,
     },
-    /// Move `data_dir`, `library_dir` or `archive_dir` to another folder or disk (runs
-    /// `labd migrate-storage`; stop labd first and run with sudo). Example:
-    /// `sudo labctl migrate-storage --library-dir /mnt/labstore/library --mount /mnt/labstore --dry-run`.
-    /// See /docs/admin/storage/ on your Testlab.
-    #[command(disable_help_flag = true)]
-    MigrateStorage {
-        /// Passed to `labd migrate-storage` (--data-dir, --library-dir, --archive-dir,
-        /// --mount, --dry-run, --config; --help for details).
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
-    },
     /// Run a stdio Model Context Protocol (MCP) server for AI-driven VM and software testing.
     ///
     /// Speaks newline-delimited JSON-RPC 2.0 on stdin/stdout; diagnostics go to stderr.
@@ -907,25 +859,6 @@ pub enum NodeCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn migrate_storage_help_has_no_host_paths() {
-        use clap::CommandFactory;
-        let mut cmd = Cli::command();
-        let help = cmd
-            .find_subcommand_mut("migrate-storage")
-            .unwrap()
-            .render_long_help()
-            .to_string();
-        assert!(
-            help.contains("/mnt/labstore") && help.contains("/docs/admin/storage/"),
-            "{help}"
-        );
-        assert!(
-            !help.contains("/srv/labstore") && !help.contains("docs/storage.md"),
-            "{help}"
-        );
-    }
 
     #[test]
     fn resize_arg_parsing() {

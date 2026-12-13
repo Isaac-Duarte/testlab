@@ -114,12 +114,9 @@ async fn write_json<T: Serialize>(path: &Path, v: &T) -> LabResult<()> {
 
 async fn dir_size(dir: &Path) -> u64 {
     let dir = dir.to_owned();
-    tokio::task::spawn_blocking(move || {
-        crate::storage::copy::walk(&dir, &|_| true)
-            .map_or(0, |e| crate::storage::copy::allocated(&e))
-    })
-    .await
-    .unwrap_or(0)
+    tokio::task::spawn_blocking(move || crate::storage::copy::allocated_dir_size(&dir))
+        .await
+        .unwrap_or(0)
 }
 
 /// Remove a folder only if its canonical path sits strictly inside `root`.
@@ -1020,7 +1017,7 @@ async fn copy_and_check(
                 "the copy of {} doesn't match the original (SHA-256)",
                 src.display()
             ),
-            Some("The disk may be failing. Run `labctl doctor` and try again."),
+            Some("The disk may be failing. Check host storage health and try again."),
         ));
     }
     Ok(())

@@ -11,8 +11,8 @@ use std::time::Duration;
 const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Build the controller HTTP client (`redirect::Policy::none()`, explicit connect/request
-/// timeouts, optional `--ca-cert`) so `Authorization: Bearer labnode_...` and Cloudflare Access
-/// Service Token headers never leak on `302` redirects.
+/// timeouts, optional `--ca-cert`) so `Authorization: Bearer labnode_...` never leaks on `302`
+/// redirects.
 pub fn build_control_client(ca_cert: Option<&Path>) -> anyhow::Result<reqwest::Client> {
     lab_node_worker::build_control_client(ca_cert, Some(HTTP_REQUEST_TIMEOUT))
         .map_err(|e| anyhow::anyhow!("{e}"))

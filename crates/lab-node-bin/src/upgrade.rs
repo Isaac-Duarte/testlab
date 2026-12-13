@@ -743,7 +743,7 @@ fn apply_ca_cert(
 /// (`GET {controller}/api/node/releases/v{ver}/{filename}`).
 ///
 /// Enforces `redirect::Policy::none()`, `.no_proxy()`, explicit connect/read/total timeouts, and
-/// optional `--ca-cert` so Bearer tokens and Cloudflare Service Tokens never leak on redirects.
+/// optional `--ca-cert` so Bearer tokens never leak on redirects.
 pub fn build_controller_release_client(ca_cert: Option<&Path>) -> anyhow::Result<reqwest::Client> {
     let builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -817,7 +817,6 @@ impl StageProgressSink {
 pub struct StageReleaseParams<'a> {
     pub controller_http_base: &'a str,
     pub node_token: Option<&'a Zeroizing<String>>,
-    pub cf_service_token: Option<&'a (String, Zeroizing<String>)>,
     pub ca_cert: Option<&'a Path>,
     pub data_dir: &'a Path,
     pub current_version: &'a Version,
@@ -843,15 +842,9 @@ pub struct StagedReleaseResult {
 fn attach_controller_auth(
     mut req: reqwest::RequestBuilder,
     token: Option<&Zeroizing<String>>,
-    cf_token: Option<&(String, Zeroizing<String>)>,
 ) -> reqwest::RequestBuilder {
     if let Some(tok) = token {
         req = req.bearer_auth(tok.as_str());
-    }
-    if let Some((cid, csec)) = cf_token {
-        req = req
-            .header("CF-Access-Client-Id", cid)
-            .header("CF-Access-Client-Secret", csec.as_str());
     }
     req
 }
@@ -1070,11 +1063,7 @@ async fn fetch_release_responses(
     sink.log(format!("Checking controller release mirror for {filename}"))
         .await;
 
-    let sig_req = attach_controller_auth(
-        ctrl_client.get(&sig_url),
-        params.node_token,
-        params.cf_service_token,
-    );
+    let sig_req = attach_controller_auth(ctrl_client.get(&sig_url), params.node_token);
     let sig_resp = send_cancellable(sig_req, cancel, &sig_url).await?;
     if sig_resp.status() == reqwest::StatusCode::NOT_FOUND {
         bail!(
@@ -1093,11 +1082,7 @@ async fn fetch_release_responses(
     let minisig_text = String::from_utf8(sig_bytes)
         .context("controller release .minisig body is not valid UTF-8")?;
 
-    let bin_req = attach_controller_auth(
-        ctrl_client.get(&bin_url),
-        params.node_token,
-        params.cf_service_token,
-    );
+    let bin_req = attach_controller_auth(ctrl_client.get(&bin_url), params.node_token);
     let bin_resp = send_cancellable(bin_req, cancel, &bin_url).await?;
     if bin_resp.status() == reqwest::StatusCode::NOT_FOUND {
         bail!(
@@ -1119,14 +1104,9 @@ async fn fetch_release_responses(
 /// (`GET {controller}/api/node/releases/v{ver}/{filename}`) to a sibling temp file, verify
 /// signature + trusted comment + semver monotonicity + binary magic (+ macOS `codesign -v`),
 /// and atomically swap.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "CLI upgrade entry point passes explicit controller auth, target version, and output sink"
-)]
 pub async fn run_upgrade(
     controller_http_base: &str,
     node_token: Option<&Zeroizing<String>>,
-    cf_service_token: Option<&(String, Zeroizing<String>)>,
     target_version_str: &str,
     allow_downgrade: bool,
     dry_run: bool,
@@ -1160,7 +1140,7 @@ pub async fn run_upgrade(
 
     let cancel = CancellationToken::new();
     let client = build_controller_release_client(ca_cert)?;
-    let sig_req = attach_controller_auth(client.get(&sig_url), node_token, cf_service_token);
+    let sig_req = attach_controller_auth(client.get(&sig_url), node_token);
     let sig_resp = send_cancellable(sig_req, &cancel, &sig_url).await?;
     if sig_resp.status() == reqwest::StatusCode::NOT_FOUND {
         bail!(
@@ -1197,7 +1177,7 @@ pub async fn run_upgrade(
         );
     }
 
-    let bin_req = attach_controller_auth(client.get(&bin_url), node_token, cf_service_token);
+    let bin_req = attach_controller_auth(client.get(&bin_url), node_token);
     let bin_resp = send_cancellable(bin_req, &cancel, &bin_url).await?;
     if !bin_resp.status().is_success() {
         bail!(
@@ -1770,7 +1750,7 @@ mod tests {
         let (pubkey_b64, minisig) =
             make_test_keypair_and_sig([4, 5, 6, 7, 8, 9, 10, 11], &payload, &trusted);
 
-        // Mock controller server that hosts v0.4.0 only when Authorized with Bearer + CF headers.
+        // Mock controller server that hosts v0.4.0 only when Authorized with Bearer header.
         let ctrl_bin = payload.clone();
         let ctrl_sig = minisig.clone();
         let ctrl_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1785,14 +1765,6 @@ mod tests {
                     async move {
                         if headers.get("authorization").and_then(|v| v.to_str().ok())
                             != Some("Bearer labnode_test_tok")
-                            || headers
-                                .get("cf-access-client-id")
-                                .and_then(|v| v.to_str().ok())
-                                != Some("cf-id")
-                            || headers
-                                .get("cf-access-client-secret")
-                                .and_then(|v| v.to_str().ok())
-                                != Some("cf-sec")
                         {
                             return (StatusCode::UNAUTHORIZED, Vec::new());
                         }
@@ -1827,7 +1799,6 @@ mod tests {
 
         let tmp = tempfile::tempdir().unwrap();
         let tok = Zeroizing::new("labnode_test_tok".to_owned());
-        let cf = ("cf-id".to_owned(), Zeroizing::new("cf-sec".to_owned()));
         let sink = StageProgressSink::default();
         let cancel = CancellationToken::new();
 
@@ -1838,7 +1809,6 @@ mod tests {
             &StageReleaseParams {
                 controller_http_base: &ctrl_base,
                 node_token: Some(&tok),
-                cf_service_token: Some(&cf),
                 ca_cert: None,
                 data_dir: tmp.path(),
                 current_version: &current,
@@ -1880,7 +1850,6 @@ mod tests {
             &StageReleaseParams {
                 controller_http_base: &empty_base,
                 node_token: Some(&tok),
-                cf_service_token: None,
                 ca_cert: None,
                 data_dir: tmp.path(),
                 current_version: &current,

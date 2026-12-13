@@ -85,7 +85,7 @@ export const SESSION_EXPIRED_ERROR: ApiError = {
 	hint: 'Sign in again to continue.'
 };
 
-/** True when a request failed because the user is signed out or their CF Access session expired. */
+/** True when a request failed because the user is signed out or their session expired. */
 export function isUnauthenticated(err: unknown): boolean {
 	return (
 		err instanceof LabApiError &&
@@ -117,8 +117,8 @@ export function queryString(q: Query | undefined): string {
 
 /** Turn a non-2xx response into a LabApiError, tolerating bodies that aren't ApiError JSON. */
 export async function errorFromResponse(res: Response): Promise<LabApiError> {
-	// Cloudflare Access returns a 302 redirect (seen as opaqueredirect with redirect:'manual')
-	// when the browser's CF_Authorization cookie has expired.
+	// An upstream auth proxy or session gate may return a 302 redirect (seen as opaqueredirect
+	// with redirect:'manual') when the browser session has expired.
 	if (res.type === 'opaqueredirect' || res.status === 302) {
 		return new LabApiError(401, { ...SESSION_EXPIRED_ERROR });
 	}

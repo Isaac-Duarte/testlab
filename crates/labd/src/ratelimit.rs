@@ -216,16 +216,13 @@ pub fn rightmost_untrusted_xff(headers: &HeaderMap, trusted_proxies: &[IpNet]) -
 /// Resolve the client IP for rate limiting and security logging using `trusted_proxies`.
 ///
 /// - Untrusted TCP peers always resolve directly to the peer IP (headers are ignored).
-/// - `CF-Connecting-IP` is honored **only** when `trust_cf_connecting_ip` is `true` (i.e.
-///   `[auth.cloudflare_access]` is enabled) AND the TCP peer is in `trusted_proxies`.
-/// - Otherwise, when the TCP peer is in `trusted_proxies`, extracts the rightmost untrusted hop
+/// - When the TCP peer is in `trusted_proxies`, extracts the rightmost untrusted hop
 ///   from `X-Forwarded-For`, falling back to the peer IP.
 #[must_use]
 pub fn resolve_client_ip(
     peer: Option<SocketAddr>,
     headers: &HeaderMap,
     trusted_proxies: &[IpNet],
-    trust_cf_connecting_ip: bool,
 ) -> String {
     let Some(p) = peer else {
         return "local".to_owned();
@@ -233,16 +230,6 @@ pub fn resolve_client_ip(
     let peer_ip = p.ip().to_canonical();
     if !is_trusted_proxy(peer_ip, trusted_proxies) {
         return peer_ip.to_string();
-    }
-    if trust_cf_connecting_ip
-        && let Some(cf_ip) = headers
-            .get("cf-connecting-ip")
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .and_then(|s| IpAddr::from_str(s).ok())
-            .map(|ip| ip.to_canonical())
-    {
-        return cf_ip.to_string();
     }
     if let Some(xff_ip) = rightmost_untrusted_xff(headers, trusted_proxies) {
         return xff_ip.to_string();

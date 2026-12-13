@@ -41,7 +41,7 @@
 			{#if redirectTarget}
 				Sign in to continue.
 			{:else}
-				Sign in required. Open Testlab through Cloudflare Access, or reload to sign in again.
+				Sign in to continue, or reload if your session expired.
 			{/if}
 		</p>
 		<div class="row g-8">

@@ -17,8 +17,6 @@ pub const DEFAULT_KEY_FILE: &str = "/etc/labd/key";
 pub struct AuthConfig {
     /// Built-in invite-only local human authentication (`[auth.local]`).
     pub local: LocalAuthConfig,
-    /// Cloudflare Access JWT verification settings (`[auth.cloudflare_access]`).
-    pub cloudflare_access: Option<CloudflareAccessConfig>,
     /// Generic `OpenID` Connect (OIDC) + PKCE human authentication (`[auth.oidc]`).
     pub oidc: Option<OidcConfig>,
 }
@@ -276,18 +274,6 @@ impl ArtifactsConfig {
     }
 }
 
-/// Cloudflare Access Zero Trust JWT authentication (`[auth.cloudflare_access]`).
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct CloudflareAccessConfig {
-    /// Cloudflare Access team domain, e.g. `your-team.cloudflareaccess.com`.
-    pub team_domain: String,
-    /// Expected JWT audience (`aud`) tags for allowed Access application(s).
-    pub aud: Vec<String>,
-    /// Mandatory non-empty email allowlist (lowercased). Unlisted emails are rejected with 403.
-    pub allowed_emails: Vec<String>,
-}
-
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -322,11 +308,11 @@ pub struct Config {
     /// Trusted reverse-proxy IP/CIDR list used for rightmost-untrusted `X-Forwarded-For` and
     /// `X-Forwarded-Proto` extraction (defaults to loopback + Docker bridge `172.16.0.0/12`).
     pub trusted_proxies: Vec<String>,
-    /// Authentication settings (`[auth.local]`, `[auth.cloudflare_access]`, `[auth.oidc]`).
+    /// Authentication settings (`[auth.local]`, `[auth.oidc]`).
     pub auth: AuthConfig,
     /// Central artifact storage settings (`[artifacts]`: Cloudflare R2 primary or `local_fs` fallback).
     pub artifacts: ArtifactsConfig,
-    /// DEV ONLY: treat every request as this email and skip local/OIDC/Cloudflare Access and token checks.
+    /// DEV ONLY: treat every request as this email and skip local/OIDC and token checks.
     pub dev_user: Option<String>,
     /// DEV ONLY: register an in-memory fake libvirt provider (no real VMs).
     pub dev_fake_provider: bool,
@@ -582,43 +568,6 @@ impl Config {
                     .provider_name = Some(trimmed.to_owned());
             }
         }
-        if let Some(v) = get("LABD_CF_TEAM_DOMAIN") {
-            let domain = v.trim().to_owned();
-            if !domain.is_empty() {
-                self.auth
-                    .cloudflare_access
-                    .get_or_insert_with(CloudflareAccessConfig::default)
-                    .team_domain = domain;
-            }
-        }
-        if let Some(v) = get("LABD_CF_AUD") {
-            let aud: Vec<String> = v
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .collect();
-            if !aud.is_empty() {
-                self.auth
-                    .cloudflare_access
-                    .get_or_insert_with(CloudflareAccessConfig::default)
-                    .aud = aud;
-            }
-        }
-        if let Some(v) = get("LABD_ALLOWED_EMAILS") {
-            let emails: Vec<String> = v
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_lowercase)
-                .collect();
-            if !emails.is_empty() {
-                self.auth
-                    .cloudflare_access
-                    .get_or_insert_with(CloudflareAccessConfig::default)
-                    .allowed_emails = emails;
-            }
-        }
         if let Some(v) = get("LABD_DEV_USER") {
             self.dev_user = if v.trim().is_empty() {
                 None
@@ -852,26 +801,6 @@ impl Config {
                 bail!("auth.oidc.redirect_url must be an http(s) URL (got {redir:?})");
             }
         }
-        if let Some(cf) = &self.auth.cloudflare_access {
-            let domain = cf.team_domain.trim();
-            if domain.is_empty() || domain.contains('/') || domain.contains("://") {
-                bail!(
-                    "auth.cloudflare_access.team_domain must be a bare hostname like <team>.cloudflareaccess.com (got {:?})",
-                    cf.team_domain
-                );
-            }
-            if cf.aud.is_empty() || cf.aud.iter().any(|a| a.trim().is_empty()) {
-                bail!("auth.cloudflare_access.aud must list at least one non-empty AUD tag");
-            }
-            if cf.allowed_emails.is_empty()
-                || cf
-                    .allowed_emails
-                    .iter()
-                    .any(|e| e.trim().is_empty() || !e.contains('@'))
-            {
-                bail!("auth.cloudflare_access.allowed_emails must list at least one email address");
-            }
-        }
         if let Some(u) = &self.dev_user
             && !u.contains('@')
         {
@@ -996,9 +925,6 @@ mod tests {
             "LABD_LISTEN" => Some("127.0.0.1:9999".into()),
             "LABD_ALLOWED_HOSTS" => Some("testlab.example.com, 127.0.0.1:9999".into()),
             "LABD_PUBLIC_ORIGIN" => Some("https://testlab.example.com/".into()),
-            "LABD_CF_TEAM_DOMAIN" => Some("team.cloudflareaccess.com".into()),
-            "LABD_CF_AUD" => Some("aud1, aud2".into()),
-            "LABD_ALLOWED_EMAILS" => Some("Bob@Example.com".into()),
             "LABD_DEV_USER" => Some("bob@example.com".into()),
             "LABD_GUACD_ADDR" => Some(" 127.0.0.1:14822 ".into()),
             "LABD_CONSOLE_IDLE_TIMEOUT_SECS" => Some("600".into()),
@@ -1023,10 +949,6 @@ mod tests {
             c.public_origin.as_deref(),
             Some("https://testlab.example.com")
         );
-        let cf = c.auth.cloudflare_access.as_ref().unwrap();
-        assert_eq!(cf.team_domain, "team.cloudflareaccess.com");
-        assert_eq!(cf.aud, vec!["aud1", "aud2"]);
-        assert_eq!(cf.allowed_emails, vec!["bob@example.com"]);
         assert_eq!(c.dev_user.as_deref(), Some("bob@example.com"));
     }
 

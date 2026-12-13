@@ -201,10 +201,7 @@ async fn clone_rbac_allows_owner_admin_and_shared_members() {
 
 #[tokio::test]
 async fn clone_enforces_token_scope_and_machine_prefix_on_new_name() {
-    let env = composite_test_app(Arc::new(FakeImages), |c| {
-        c.auth.cloudflare_access = None;
-    })
-    .await;
+    let env = composite_test_app(Arc::new(FakeImages), |_| {}).await;
     let state = &env.app.state;
     let bearer_router = &env.app.router;
 
@@ -425,10 +422,7 @@ async fn clone_missing_snapshot_and_provider_failure_cleanup() {
 
 #[tokio::test]
 async fn mcp_clone_machine_enforces_prefix_and_forks_snapshot() {
-    let env = composite_test_app(Arc::new(FakeImages), |c| {
-        c.auth.cloudflare_access = None;
-    })
-    .await;
+    let env = composite_test_app(Arc::new(FakeImages), |_| {}).await;
     let state = &env.app.state;
     let router = &env.app.router;
 

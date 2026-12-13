@@ -45,16 +45,13 @@ pub mod webhooks;
 
 /// Default body size cap for `/api/*` requests (1 MiB).
 const DEFAULT_API_BODY_LIMIT_BYTES: usize = 1024 * 1024;
-/// Direct `PUT` body size cap for pack/profile artifact uploads (64 MiB).
-const PACK_ARTIFACT_DIRECT_BODY_LIMIT_BYTES: usize =
-    crate::packs::artifacts::MAX_DIRECT_UPLOAD_BYTES;
 
 #[derive(OpenApi)]
 #[openapi(
     info(
         title = "Testlab API",
         description = "labd JSON API. Human browser sessions authenticate via local accounts \
-                       (with optional TOTP 2FA), OIDC, or optional Cloudflare Access JWTs; \
+                       (with optional TOTP 2FA) or OIDC; \
                        CLI (`labctl`) and remote MCP (`/mcp`) clients authenticate via scoped \
                        Bearer API tokens. Every non-2xx response body is an ApiError.",
     ),
@@ -256,7 +253,6 @@ const PACK_ARTIFACT_DIRECT_BODY_LIMIT_BYTES: usize =
         packs::import_pack,
         packs::export_pack,
         packs::sync_packs,
-        packs::upload_pack_artifact,
         packs::download_pack_artifact,
         packs::list_profiles,
         packs::get_profile,
@@ -264,7 +260,6 @@ const PACK_ARTIFACT_DIRECT_BODY_LIMIT_BYTES: usize =
         packs::update_profile,
         packs::delete_profile,
         packs::reveal_secret,
-        packs::upload_profile_artifact,
         packs::download_profile_artifact,
         packs::list_machine_packs,
         packs::install_pack,
@@ -909,12 +904,6 @@ pub(crate) fn protected_routes(state: AppState) -> Router<AppState> {
         )
         .route("/packs/{id}/export", get(packs::export_pack))
         .route(
-            "/packs/{id}/artifacts/{os}",
-            axum::routing::put(packs::upload_pack_artifact).layer(
-                axum::extract::DefaultBodyLimit::max(PACK_ARTIFACT_DIRECT_BODY_LIMIT_BYTES),
-            ),
-        )
-        .route(
             "/packs/{id}/artifacts/{os}/download",
             post(packs::download_pack_artifact),
         )
@@ -932,12 +921,6 @@ pub(crate) fn protected_routes(state: AppState) -> Router<AppState> {
         .route(
             "/pack-profiles/{id}/secrets/{key}/reveal",
             post(packs::reveal_secret),
-        )
-        .route(
-            "/pack-profiles/{id}/artifacts/{os}",
-            axum::routing::put(packs::upload_profile_artifact).layer(
-                axum::extract::DefaultBodyLimit::max(PACK_ARTIFACT_DIRECT_BODY_LIMIT_BYTES),
-            ),
         )
         .route(
             "/pack-profiles/{id}/artifacts/{os}/download",

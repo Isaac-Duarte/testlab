@@ -284,11 +284,9 @@ fn print_next_steps(opts: &InitOptions, out: &mut dyn Write) -> anyhow::Result<(
             "  2. Run `tailscale serve --bg http://{}` to expose Testlab over Tailscale HTTPS.",
             opts.listen
         )?,
-        ExposureMode::Cloudflared => writeln!(
-            out,
-            "  2. Point `cloudflared` at http://{} (and optionally configure `[auth.cloudflare_access]`).",
-            opts.listen
-        )?,
+        ExposureMode::Cloudflared => {
+            writeln!(out, "  2. Point `cloudflared` at http://{}.", opts.listen)?;
+        }
         ExposureMode::LanHttp => writeln!(
             out,
             "  2. WARNING: `allow_insecure_lan_cookie = true` is enabled for plain-HTTP LAN only. Switch to HTTPS before exposing outside your LAN."

@@ -48,7 +48,6 @@ pub struct SystemdUnitOptions {
     pub binary_path: PathBuf,
     pub config_path: PathBuf,
     pub data_dir: PathBuf,
-    pub local_artifact_dir: Option<PathBuf>,
     pub user: String,
     pub group: String,
 }
@@ -60,7 +59,6 @@ impl SystemdUnitOptions {
             binary_path,
             config_path,
             data_dir: cfg.data_dir.clone(),
-            local_artifact_dir: cfg.local_artifact_dir.clone(),
             user: "lab-node".into(),
             group: "lab-node".into(),
         }
@@ -78,12 +76,6 @@ pub struct LaunchAgentOptions {
 /// Render a hardened systemd service unit for `lab-node` on Linux KVM hosts.
 pub fn render_systemd_unit(opts: &SystemdUnitOptions) -> String {
     let read_write_paths = opts.data_dir.display().to_string();
-
-    let read_only_line = opts
-        .local_artifact_dir
-        .as_ref()
-        .map(|d| format!("ReadOnlyPaths={}\n", d.display()))
-        .unwrap_or_default();
 
     format!(
         "\
@@ -113,7 +105,7 @@ CapabilityBoundingSet=CAP_NET_ADMIN
 AmbientCapabilities=CAP_NET_ADMIN
 ProtectSystem=strict
 ReadWritePaths={rw}
-{ro}ProtectHome=read-only
+ProtectHome=read-only
 PrivateTmp=yes
 PrivateDevices=yes
 ProtectKernelTunables=yes
@@ -143,7 +135,6 @@ WantedBy=multi-user.target
         bin = opts.binary_path.display(),
         cfg = opts.config_path.display(),
         rw = read_write_paths,
-        ro = read_only_line,
     )
 }
 
@@ -746,18 +737,6 @@ async fn ensure_linux_service_ownership(
                     format!("failed to preserve 0600 on {}", cfg.token_file.display())
                 })?;
         }
-        if let Some(cf_secret) = &cfg.cf_client_secret_file
-            && std::fs::symlink_metadata(cf_secret).is_ok()
-        {
-            let secret_str = cf_secret.to_string_lossy().into_owned();
-            if let Err(e) = run_service_cmd("chown", &[&owner_spec, &secret_str]).await {
-                tracing::warn!(
-                    path = %cf_secret.display(),
-                    error = %e,
-                    "couldn't chown cf_client_secret_file to service user"
-                );
-            }
-        }
         let _ = config_path;
     }
     #[cfg(not(unix))]
@@ -854,7 +833,6 @@ mod tests {
             binary_path: PathBuf::from("/usr/local/bin/lab-node"),
             config_path: PathBuf::from("/etc/lab-node/config.toml"),
             data_dir: PathBuf::from("/var/lib/lab-node"),
-            local_artifact_dir: Some(PathBuf::from("/var/lib/testlab/goldens")),
             user: "lab-node".into(),
             group: "lab-node".into(),
         });
@@ -864,7 +842,6 @@ mod tests {
         assert!(unit.contains("AmbientCapabilities=CAP_NET_ADMIN"));
         assert!(unit.contains("ProtectSystem=strict"));
         assert!(unit.contains("ReadWritePaths=/var/lib/lab-node"));
-        assert!(unit.contains("ReadOnlyPaths=/var/lib/testlab/goldens"));
         assert!(
             unit.contains(
                 "ExecStart=/usr/local/bin/lab-node run --config /etc/lab-node/config.toml"
@@ -951,7 +928,6 @@ mod tests {
             binary_path: PathBuf::from("/usr/local/bin/lab-node"),
             config_path: PathBuf::from("/etc/lab-node/config.toml"),
             data_dir: PathBuf::from("/var/lib/lab-node"),
-            local_artifact_dir: None,
             user: "lab-node".into(),
             group: "lab-node".into(),
         };

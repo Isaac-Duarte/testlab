@@ -1,11 +1,11 @@
 ---
 title: Auth, tokens, and roles
-description: Invite-only local auth with TOTP 2FA, OIDC + PKCE, optional Cloudflare Access, scoped Bearer API tokens, and HTTP security controls.
+description: Invite-only local auth with TOTP 2FA, OIDC + PKCE, scoped Bearer API tokens, and HTTP security controls.
 ---
 
 ## Human authentication modes
 
-Testlab ships with **invite-only local authentication** enabled by default (requiring zero external IdP or tunnel), plus optional **OIDC + PKCE** and **Cloudflare Access** adapters behind the same `IdentityResolver`:
+Testlab ships with **invite-only local authentication** enabled by default (requiring zero external IdP or tunnel), plus optional **OIDC + PKCE** behind the same `IdentityResolver`:
 
 ### 1. Invite-only local auth & TOTP 2FA (primary default)
 
@@ -18,10 +18,6 @@ Testlab ships with **invite-only local authentication** enabled by default (requ
 ### 2. Generic OIDC + PKCE (`S256`)
 
 Configure `[auth.oidc]` (issuer URL, client ID, client secret file, redirect URI, optional allowed email domains/emails) to sign in with Authentik, Keycloak, Entra ID, Okta, or Google Workspace. Successful callbacks establish the same DB-revocable `user_sessions` cookie.
-
-### 3. Cloudflare Access (optional adapter)
-
-When deploying behind `--profile cloudflared`, `[auth.cloudflare_access]` verifies `Cf-Access-Jwt-Assertion` (RS256 against team JWKS) with `iss`, `aud`, `type == "app"`, and mandatory `allowed_emails`. Cloudflare Service Token JWTs lack human `sub`/`email` and can never impersonate a human browser session.
 
 ## Scoped API tokens (CLI and remote MCP)
 
@@ -36,7 +32,7 @@ labd --config /etc/labd/labd.toml token create \
   --expires-days 90
 ```
 
-Token secrets are shown once; `labd` stores only SHA-256 hashes and checks expiry, revocation, and user `disabled_at` on every request. Bearer tokens never fall back to cookies or Cloudflare Access, and `/mcp` rejects browser session cookies (`AuthMethod::LocalSession`).
+Token secrets are shown once; `labd` stores only SHA-256 hashes and checks expiry, revocation, and user `disabled_at` on every request. Bearer tokens never fall back to cookies, and `/mcp` rejects browser session cookies (`AuthMethod::LocalSession`).
 
 ### Token scopes & guardrails
 
@@ -53,7 +49,7 @@ Token secrets are shown once; `labd` stores only SHA-256 hashes and checks expir
 ## HTTP & host security controls
 
 - **Three-profile CSP & headers:** Strict `default-src 'none'; sandbox` + `Cache-Control: no-store` on `/api/*` and `/mcp`; startup-hashed `script-src 'self' 'sha256-...'` (zero `'unsafe-inline'` scripts) on the SvelteKit SPA; Starlight/Pagefind WASM policy on `/docs/*`; plus `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `COOP`, `CORP`, and `Permissions-Policy`.
-- **Origin, proxy & rate-limit guards:** Exact `Host` (`allowed_hosts`) and `Origin` (`public_origin`) enforcement (mandatory on `/api/console/ws` to stop CSWSH), `Sec-Fetch-Site: cross-site` rejection on cookie mutations, rightmost-untrusted `X-Forwarded-For` parsing against `trusted_proxies` (with `CF-Connecting-IP` stripped by Caddy), and per-IP + per-account rate limits.
+- **Origin, proxy & rate-limit guards:** Exact `Host` (`allowed_hosts`) and `Origin` (`public_origin`) enforcement (mandatory on `/api/console/ws` to stop CSWSH), `Sec-Fetch-Site: cross-site` rejection on cookie mutations, rightmost-untrusted `X-Forwarded-For` parsing against `trusted_proxies`, and per-IP + per-account rate limits.
 - **Concurrency & SSRF isolation:** Separate bounded semaphores isolate `/api/node/ws` and bulk artifact routes from the 256-permit API guard. Shared `SafeDnsResolver` blocks loopback, private, link-local, metadata, and DNS-rebound targets across redirects.
 
 ## Roles, groups & audit log

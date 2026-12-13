@@ -5,7 +5,7 @@
 //!
 //! - `POST /mcp` (optional `?profile=full|cua|infra` or `x-testlab-mcp-profile` header):
 //!   requires Bearer API token authentication (or `dev_user` in local dev);
-//!   rejects browser session cookies and Cloudflare Access JWTs with `401`.
+//!   rejects browser session cookies with `401`.
 //! - `GET /mcp` and `DELETE /mcp`: return `405 Method Not Allowed` (stateless).
 //! - Long-running tool calls stream `text/event-stream` with 15s `: keep-alive\n\n` heartbeats
 //!   when the client sends `Accept: text/event-stream` (defeating Cloudflare's 100s timeout).
@@ -202,12 +202,7 @@ async fn handle_mcp_post(
     body: axum::body::Bytes,
 ) -> Response {
     let peer = extensions.get::<ConnectInfo<SocketAddr>>().map(|c| c.0);
-    let ip_key = resolve_client_ip(
-        peer,
-        &headers,
-        &st.trusted_proxies,
-        st.config.auth.cloudflare_access.is_some(),
-    );
+    let ip_key = resolve_client_ip(peer, &headers, &st.trusted_proxies);
     let raw_bearer = extract_bearer(&headers);
     let plausible_prefix = raw_bearer.and_then(plausible_api_token_prefix);
     let prefix_key = plausible_prefix
@@ -235,11 +230,11 @@ async fn handle_mcp_post(
     }
 
     // 1. Authenticate strictly via Bearer API token (or Dev mode for local development/tests).
-    // Browser local/OIDC session cookies and Cloudflare Access JWTs are never accepted on `/mcp`.
+    // Browser local/OIDC session cookies are never accepted on `/mcp`.
     let resolved = match st.auth.identify(peer, &headers).await {
         Ok(Some(r)) => match r.method {
             AuthMethod::ApiToken(_) | AuthMethod::Dev => r,
-            AuthMethod::LocalSession { .. } | AuthMethod::CloudflareAccess => {
+            AuthMethod::LocalSession { .. } => {
                 if let Some(retry) = limited_retry {
                     if let Some(ref probe_key) = lockout_probe_key {
                         let _ = st.ratelimit.auth_failures.check(probe_key);
@@ -415,11 +410,9 @@ async fn handle_mcp_post(
                 );
             }
         },
-        AuthMethod::Dev | AuthMethod::CloudflareAccess | AuthMethod::LocalSession { .. } => {
-            McpConfig::default()
-                .with_server_name("labd")
-                .with_profile(profile)
-        }
+        AuthMethod::Dev | AuthMethod::LocalSession { .. } => McpConfig::default()
+            .with_server_name("labd")
+            .with_profile(profile),
     };
     if !stream_sse {
         mcp_cfg = mcp_cfg.with_max_sync_wait_secs(JSON_ONLY_MAX_WAIT_SECS);
@@ -824,7 +817,7 @@ mod tests {
             provider.clone(),
             config.memory_reserve_mib,
         )));
-        let auth = Arc::new(CompositeAuth::new(db.clone(), None));
+        let auth = Arc::new(CompositeAuth::new(db.clone()));
         let state = AppState::try_new(Deps {
             config,
             db: db.clone(),

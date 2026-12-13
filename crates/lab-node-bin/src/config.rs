@@ -125,7 +125,7 @@ const fn default_auto_update() -> bool {
 
 /// Persistent worker configuration stored in TOML (secrets live in `0600` files, never inline).
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct WorkerConfig {
     /// Controller base URL (`https://testlab.example.com` or loopback `http://127.0.0.1:7610`).
     pub server_url: String,
@@ -144,9 +144,6 @@ pub struct WorkerConfig {
     /// Optional explicit storage origin opt-in (`--allow-storage-origin`) for LAN MinIO/Garage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_storage_origin: Option<String>,
-    /// Optional read-only local artifact directory for co-located `LocalFS` fast-path cloning.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub local_artifact_dir: Option<PathBuf>,
     /// Optional maximum node image cache size in GiB before safe LRU eviction runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_cache_gib: Option<u64>,
@@ -171,12 +168,6 @@ pub struct WorkerConfig {
     pub display: String,
     /// Pass `--suspendable` to `tart run` on macOS (default `true`).
     pub suspendable: bool,
-    /// Optional Cloudflare Access Service Token client ID.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cf_client_id: Option<String>,
-    /// Optional path to a `0600` file containing the Cloudflare Access Service Token secret.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cf_client_secret_file: Option<PathBuf>,
     /// Allow controller-orchestrated remote updates when the OS updater is ready (default `true`).
     #[serde(default = "default_auto_update")]
     pub auto_update: bool,
@@ -195,7 +186,6 @@ impl fmt::Debug for WorkerConfig {
             .field("ca_cert", &self.ca_cert)
             .field("insecure_http", &self.insecure_http)
             .field("allow_storage_origin", &self.allow_storage_origin)
-            .field("local_artifact_dir", &self.local_artifact_dir)
             .field("max_cache_gib", &self.max_cache_gib)
             .field("data_dir", &self.data_dir)
             .field("memory_reserve_mib", &self.memory_reserve_mib)
@@ -207,11 +197,6 @@ impl fmt::Debug for WorkerConfig {
             .field("tart_bin", &self.tart_bin)
             .field("display", &self.display)
             .field("suspendable", &self.suspendable)
-            .field("cf_client_id", &self.cf_client_id)
-            .field(
-                "cf_client_secret_file",
-                &self.cf_client_secret_file.as_ref().map(|_| "<configured>"),
-            )
             .field("auto_update", &self.auto_update)
             .field("update_source", &self.update_source)
             .finish()
@@ -233,7 +218,6 @@ impl Default for WorkerConfig {
             ca_cert: None,
             insecure_http: false,
             allow_storage_origin: None,
-            local_artifact_dir: None,
             max_cache_gib: None,
             data_dir: default_data_dir(),
             memory_reserve_mib,
@@ -245,8 +229,6 @@ impl Default for WorkerConfig {
             tart_bin: "tart".into(),
             display: "1440x900".into(),
             suspendable: true,
-            cf_client_id: None,
-            cf_client_secret_file: None,
             auto_update: true,
             update_source: UpdateSource::Controller,
         }
@@ -335,9 +317,6 @@ impl WorkerConfig {
         if let Some(v) = get("LAB_NODE_ALLOW_STORAGE_ORIGIN").and_then(non_empty) {
             self.allow_storage_origin = Some(v);
         }
-        if let Some(v) = get("LAB_NODE_LOCAL_ARTIFACT_DIR").and_then(non_empty) {
-            self.local_artifact_dir = Some(PathBuf::from(v));
-        }
         if let Some(v) = get("LAB_NODE_MAX_CACHE_GIB").and_then(non_empty) {
             self.max_cache_gib = Some(
                 v.parse()
@@ -354,12 +333,6 @@ impl WorkerConfig {
         }
         if let Some(v) = get("LAB_NODE_MAX_VMS").and_then(non_empty) {
             self.max_vms = Some(v.parse().context("LAB_NODE_MAX_VMS must be an integer")?);
-        }
-        if let Some(v) = get("CF_ACCESS_CLIENT_ID").and_then(non_empty) {
-            self.cf_client_id = Some(v);
-        }
-        if let Some(v) = get("CF_ACCESS_CLIENT_SECRET_FILE").and_then(non_empty) {
-            self.cf_client_secret_file = Some(PathBuf::from(v));
         }
         if let Some(v) = get("LAB_NODE_AUTO_UPDATE").and_then(non_empty) {
             self.auto_update = parse_env_bool(&v, "LAB_NODE_AUTO_UPDATE")?;
@@ -404,20 +377,6 @@ impl WorkerConfig {
     /// Load the persistent node bearer token from `token_file`.
     pub fn load_token(&self) -> anyhow::Result<Zeroizing<String>> {
         read_secret_file(&self.token_file)
-    }
-
-    /// Load optional Cloudflare Access Service Token `(client_id, client_secret)`.
-    pub fn load_cf_service_token(&self) -> anyhow::Result<Option<(String, Zeroizing<String>)>> {
-        match (&self.cf_client_id, &self.cf_client_secret_file) {
-            (Some(cid), Some(sec_path)) => {
-                let secret = read_secret_file(sec_path)?;
-                Ok(Some((cid.clone(), secret)))
-            }
-            (None, None) => Ok(None),
-            _ => bail!(
-                "both cf_client_id and cf_client_secret_file must be set together when using Cloudflare Access Service Tokens"
-            ),
-        }
     }
 }
 
@@ -686,7 +645,6 @@ mod tests {
             node_name: "KVM Host 1".into(),
             token_file: tok_path,
             data_dir: tmp.path().join("data"),
-            local_artifact_dir: Some(tmp.path().join("goldens")),
             ..WorkerConfig::default()
         };
         cfg.save(&cfg_path).unwrap();
@@ -736,5 +694,22 @@ update_source = "auto"
             cfg.apply_env(|k| (k == "LAB_NODE_UPDATE_SOURCE").then(|| "s3".into()))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn from_toml_ignores_removed_legacy_fields_on_upgrade() {
+        let cfg = WorkerConfig::from_toml(
+            r#"
+server_url = "https://lab.example.com"
+node_id = "kvm-1"
+node_name = "KVM 1"
+local_artifact_dir = "/var/lib/testlab/artifacts"
+legacy_removed_key = "ignored"
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.server_url, "https://lab.example.com");
+        assert_eq!(cfg.node_id, "kvm-1");
+        assert_eq!(cfg.node_name, "KVM 1");
     }
 }

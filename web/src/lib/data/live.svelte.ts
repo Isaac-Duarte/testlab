@@ -1,7 +1,7 @@
 // Live updates: one EventSource on /api/events that patches the query caches.
 // Reconnects with backoff; after any gap it resyncs (we may have missed events).
-// After 2 consecutive EventSource errors, probes /api/me so an expired Cloudflare Access
-// session stops reconnecting and surfaces the sign-in screen instead of spinning forever.
+// After 2 consecutive EventSource errors, probes /api/me so an expired session
+// stops reconnecting and surfaces the sign-in screen instead of spinning forever.
 import type { QueryClient } from '@tanstack/svelte-query';
 import { api, isUnauthenticated } from '#lib/api/client.js';
 import { applyEvent, parseEvent } from './apply-event.js';

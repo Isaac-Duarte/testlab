@@ -8,7 +8,7 @@ export function buildLoginHref(url: Pick<URL, 'pathname' | 'search'>): string {
 
 /**
  * Where a signed-out visitor should be redirected based on the server's auth config.
- * Returns `null` when only external proxy auth (e.g. Cloudflare Access) is active.
+ * Returns `null` when auth status is not loaded or no browser sign-in method is enabled.
  */
 export function signedOutRedirectTarget(
 	cfg: AuthStatusResponse | undefined,

@@ -251,8 +251,7 @@ pub async fn harden(State(st): State<AppState>, req: Request, next: Next) -> Res
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|c| c.0);
-    let trust_cf = st.config.auth.cloudflare_access.is_some();
-    let client_ip = resolve_client_ip(peer, req.headers(), &st.trusted_proxies, trust_cf);
+    let client_ip = resolve_client_ip(peer, req.headers(), &st.trusted_proxies);
 
     let mut resp = 'handle: {
         // 0. Concurrency guard: bulk artifact transfers, resumable uploads, and worker WebSockets

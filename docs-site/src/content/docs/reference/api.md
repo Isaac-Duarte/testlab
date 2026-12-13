@@ -7,7 +7,7 @@ description: labd's JSON API, generated from its OpenAPI document.
 
 Everything the web UI does goes through this API. The full, machine-readable description (request and response shapes) is served by labd itself at [`/api/openapi.json`](/api/openapi.json).
 
-- **Authentication**: human browser sessions authenticate via invite-only local accounts (with optional TOTP 2FA), OIDC, or optional Cloudflare Access (`Cf-Access-Jwt-Assertion`), while CLI (`labctl`) and remote MCP (`/mcp`) clients authenticate via scoped Bearer API tokens (`Authorization: Bearer lab_...`). Only `/api/health` and the public sign-in/bootstrap endpoints (`/api/auth/*`, `/api/node/install-node.sh`, `/api/node/join`) answer without a session or API token.
+- **Authentication**: human browser sessions authenticate via invite-only local accounts (with optional TOTP 2FA) or OIDC, while CLI (`labctl`) and remote MCP (`/mcp`) clients authenticate via scoped Bearer API tokens (`Authorization: Bearer lab_...`). Only `/api/health` and the public sign-in/bootstrap endpoints (`/api/auth/*`, `/api/node/install-node.sh`, `/api/node/join`) answer without a session or API token.
 - **Errors**: every non-2xx answer is `{"code", "message", "hint"}`.
 - **Jobs**: long operations answer with a job; follow it at `/api/jobs/{id}` or the live `/api/events` stream.
 - **labctl** wraps the common calls: see [labctl commands](/docs/reference/labctl/).
@@ -212,7 +212,7 @@ Host capacity, the RAM reserve, expiry and idle stop.
 | `POST` | `/api/node/artifacts/uploads/{id}/complete` | Worker node: finalize a multipart or chunked upload, verify SHA-256 / `HeadObject.size`, and record the promoted artifact for the awaiting controller job. |
 | `POST` | `/api/node/artifacts/uploads/{id}/parts` | Worker node: request short-lived (15-min) presigned R2 `UploadPart` URLs. |
 | `GET` | `/api/node/artifacts/{sha256}` | Worker node download for content-addressed golden images, ISOs, or an active archive restore explicitly assigned to the authenticated `node_id` (§6.2, §8.2). Returns `302 Found` to a 15-minute presigned R2 `GET` URL in R2 mode, or streams `200`/`206` RFC 9110 `Range`/`If-Range`/`HEAD` responses via `tower-http/fs` `ServeFile` in `LocalFS` mode. |
-| `GET` | `/api/node/install-node.sh` | Download the self-contained `install-node.sh` worker installer script. Mounted unauthenticated under `/api/node/*` so operators on fresh worker hosts (including behind a `/api/node/*` Cloudflare Access bypass) can download and run the installer without cloning the Testlab repository. |
+| `GET` | `/api/node/install-node.sh` | Download the self-contained `install-node.sh` worker installer script. Mounted unauthenticated under `/api/node/*` so operators on fresh worker hosts can download and run the installer without cloning the Testlab repository. |
 | `POST` | `/api/node/join` | One-time worker enrollment endpoint (`POST /api/node/join`, §7.3, §8.1). Mounted outside `require_user`: - Rejects any request carrying an `Origin` header (`403`). - IP rate-limited (`5 fails / 5 min`, `429` + `Retry-After`). - Atomically claims `Authorization: Bearer labjoin_...` inside a single PostgreSQL transaction using RFC 3339 `$now` and FK-safe insert order, minting a persistent `labnode_...` secret and hydrating the node immediately in `NodeRegistry` with zero restart. |
 | `GET` | `/api/node/releases/latest` | Resolve the latest controller-hosted signed `lab-node` release version for a target triple (`GET /api/node/releases/latest?target=<triple>`). Mounted outside `require_user`; authenticates with `Authorization: Bearer labnode_...` or an unused `labjoin_...` join token, rejects any `Origin` header (`403`), and enforces `node_auth_failures` IP rate limiting. |
 | `GET` | `/api/node/releases/{version}/{asset}` | Worker node machine-to-machine download for controller-hosted signed `lab-node` release binaries and `.minisig` files (`GET /api/node/releases/{version}/{asset}`). Mounted outside `require_user`; authenticates strictly with `Authorization: Bearer labnode_...` or an unused `labjoin_...` join token, rejects any `Origin` header (`403`), enforces `node_auth_failures` IP rate limiting, and streams bytes directly (`200 OK`, zero redirects). |
@@ -305,7 +305,6 @@ Generic software packs, profiles, artifacts, and machine software lifecycle.
 | `GET` | `/api/pack-profiles/{id}` | Inspect one pack profile (secrets are never returned; non-`member_visible` params stripped for members/tokens). |
 | `PATCH` | `/api/pack-profiles/{id}` | Update a pack profile (owner, admin, or global operator human session). |
 | `DELETE` | `/api/pack-profiles/{id}` | Delete a pack profile (owner, admin, or global operator human session). |
-| `PUT` | `/api/pack-profiles/{id}/artifacts/{os}` | Upload a profile-level artifact override (< 64 MiB direct PUT; profile owner, admin, or global operator human session). |
 | `POST` | `/api/pack-profiles/{id}/artifacts/{os}/download` | Download and cache a profile-level artifact override (profile owner, admin, or global operator human session). |
 | `POST` | `/api/pack-profiles/{id}/secrets/{key}/reveal` | Reveal one sealed secret parameter on a pack profile (profile owner or global admin/operator human session; audited). |
 | `GET` | `/api/packs` | List all software packs visible to the caller (sanitized summaries). |
@@ -319,7 +318,6 @@ Generic software packs, profiles, artifacts, and machine software lifecycle.
 | `GET` | `/api/packs/{id}` | Inspect one software pack (script bodies stripped unless owner, admin, or global operator human session). |
 | `PATCH` | `/api/packs/{id}` | Update a software pack (owner, admin, or global operator human session; `GitOps` manifests are read-only). |
 | `DELETE` | `/api/packs/{id}` | Delete a software pack (owner, admin, or global operator human session). |
-| `PUT` | `/api/packs/{id}/artifacts/{os}` | Upload a pack-level installer artifact (< 64 MiB direct PUT; pack owner, admin, or global operator human session). |
 | `POST` | `/api/packs/{id}/artifacts/{os}/download` | Download and cache a pack-level installer artifact from its configured URL (pack owner, admin, or global operator human session). |
 | `GET` | `/api/packs/{id}/export` | Export a software pack as canonical `.pack.toml` (owner, admin, or global operator human session). |
 

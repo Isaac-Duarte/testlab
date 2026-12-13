@@ -61,7 +61,7 @@ describe('live SSE session expiry detection', () => {
 					new Response('[]', { status: 200, headers: { 'content-type': 'application/json' } })
 				);
 			}
-			// Simulate Cloudflare Access 302 redirect (opaqueredirect under redirect:'manual').
+			// Simulate a 302 redirect (opaqueredirect under redirect:'manual') from an expired session.
 			return Promise.resolve({
 				type: 'opaqueredirect',
 				status: 0,

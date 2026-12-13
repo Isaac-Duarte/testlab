@@ -881,15 +881,6 @@ api_type! {
         pub bundle_size_bytes: Option<u64>,
     }
 
-    /// Query parameters for `PUT /api/packs/{id}/artifacts/{os}` and
-    /// `PUT /api/pack-profiles/{id}/artifacts/{os}` (admin human session only).
-    #[derive(Default, utoipa::IntoParams)]
-    #[into_params(parameter_in = Query)]
-    pub struct UploadPackArtifactQuery {
-        /// Plain file name to keep for the uploaded artifact (e.g. `installer.msi`).
-        pub file_name: String,
-    }
-
     /// Optional JSON body for `POST /api/packs/{id}/artifacts/{os}/download` and
     /// `POST /api/pack-profiles/{id}/artifacts/{os}/download`.
     #[derive(Default)]

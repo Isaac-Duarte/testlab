@@ -340,7 +340,7 @@ async fn every_api_backed_labctl_command_works_with_scoped_bearer_tokens() {
         db: pool.clone(),
         nodes,
         // Real production CompositeAuth — no DevUser / TEST_USER_HEADER bypass!
-        auth: Arc::new(CompositeAuth::new(pool.clone(), None)),
+        auth: Arc::new(CompositeAuth::new(pool.clone())),
         probe: Arc::new(FixedProbe::new(roomy_host())),
         images: Arc::new(lib),
         secrets: Arc::new(labd::secrets::SecretBox::ephemeral()),
@@ -821,12 +821,10 @@ async fn every_api_backed_labctl_command_works_with_scoped_bearer_tokens() {
     // exercised against `CompositeAuth` above, so future CLI additions can never drift into 403.
     let mut all_leaves = BTreeSet::new();
     collect_leaf_commands(&Cli::command(), "", &mut all_leaves);
-    for local_only in ["doctor", "migrate-storage", "mcp"] {
-        assert!(
-            all_leaves.remove(local_only),
-            "expected local command `{local_only}` in CLI"
-        );
-    }
+    assert!(
+        all_leaves.remove("mcp"),
+        "expected local command `mcp` in CLI"
+    );
     assert_eq!(
         exercised, all_leaves,
         "every API-backed labctl leaf command must be verified against CompositeAuth Bearer tokens"

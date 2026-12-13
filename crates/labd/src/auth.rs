@@ -1,52 +1,31 @@
 //! Multi-method authentication and authorization:
 //!
 //! - **Human browser sessions**: DB-backed session cookies from invite-only local accounts
-//!   (Argon2id + optional TOTP 2FA) or OIDC + PKCE, plus optional Cloudflare Access RS256 JWTs
-//!   from `Cf-Access-Jwt-Assertion` verified against cached JWKS
-//!   (`https://<team>/cdn-cgi/access/certs`) with a mandatory `allowed_emails` allowlist
-//!   (never trusts `Cf-Access-Authenticated-User-Email`).
+//!   (Argon2id + optional TOTP 2FA) or OIDC + PKCE.
 //! - **Remote MCP & CLI (`labctl`)**: scoped Bearer API tokens (`Authorization: Bearer lab_...`)
 //!   backed by SHA-256 hashes in PostgreSQL (`api_tokens`), with constant-time verification,
 //!   per-request revocation/expiry checks, granular scopes (`lab:read`, `lab:vm`, `lab:packs`,
 //!   `lab:guest`), server-enforced `machine_prefix`, and hard-blocked admin/sensitive routes.
 
-use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::RwLock;
-use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use aws_lc_rs::signature::{RSA_PKCS1_2048_8192_SHA256, RsaPublicKeyComponents};
 use axum::extract::{ConnectInfo, FromRequestParts, Request, State};
 use axum::http::{HeaderMap, Method, header, request::Parts};
 use axum::middleware::Next;
 use axum::response::Response;
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use lab_core::{Image, LabError, LabResult, Machine, Role, TokenScope, User};
-use serde::Deserialize;
 use serde_json::Value;
 use subtle::ConstantTimeEq as _;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::auth_local::LocalSessionAuth;
-use crate::config::CloudflareAccessConfig;
 use crate::db::{self, Db};
 use crate::error::AppError;
 use crate::error::rate_limited_response;
 use crate::ratelimit::resolve_client_ip;
 use crate::state::AppState;
-
-/// Header populated by Cloudflare Access containing the signed RS256 identity JWT.
-pub const CF_ACCESS_JWT_HEADER: &str = "cf-access-jwt-assertion";
-
-/// JWKS cache TTL (24 hours).
-const JWKS_CACHE_TTL: Duration = Duration::from_hours(24);
-/// Minimum interval between outbound JWKS refreshes triggered by an unknown `kid`.
-const JWKS_REFRESH_COOLDOWN: Duration = Duration::from_secs(60);
-/// Clock skew leeway for JWT `exp` / `iat` / `nbf` validation.
-const JWT_LEEWAY_SECS: i64 = 60;
 
 /// Who is making a request, as reported by the identity source.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,8 +50,6 @@ pub struct TokenClaims {
 pub enum AuthMethod {
     /// Human browser session backed by PostgreSQL `user_sessions` (local password/TOTP or OIDC).
     LocalSession { session_id: Uuid },
-    /// Human browser session verified via Cloudflare Access RS256 JWT.
-    CloudflareAccess,
     /// Scoped Bearer API token (`Authorization: Bearer lab_...`).
     ApiToken(TokenClaims),
     /// Dev / test identity (`dev_user` or test harness).
@@ -84,7 +61,6 @@ impl AuthMethod {
     pub const fn audit_label(&self) -> &'static str {
         match self {
             Self::LocalSession { .. } => "local_session",
-            Self::CloudflareAccess => "cf_access",
             Self::ApiToken(_) => "api_token",
             Self::Dev => "dev",
         }
@@ -145,503 +121,6 @@ impl IdentityResolver for DevIdentity {
             method: AuthMethod::Dev,
         }))
     }
-}
-
-/// Decoded RSA public key components from a JWK (`kty: "RSA"`).
-#[derive(Debug, Clone)]
-pub struct RsaPublicKeyJwk {
-    pub n: Vec<u8>,
-    pub e: Vec<u8>,
-}
-
-#[derive(Debug, Default)]
-struct JwksCache {
-    keys: HashMap<String, RsaPublicKeyJwk>,
-    fetched_at: Option<Instant>,
-    last_refresh_attempt: Option<Instant>,
-    static_only: bool,
-}
-
-/// Verifies Cloudflare Access RS256 JWTs from `Cf-Access-Jwt-Assertion` against cached JWKS.
-pub struct CloudflareAccessAuth {
-    team_domain: String,
-    expected_iss: String,
-    aud: Vec<String>,
-    allowed_emails: Vec<String>,
-    jwks_url: String,
-    client: reqwest::Client,
-    jwks: RwLock<JwksCache>,
-    refresh_lock: tokio::sync::Mutex<()>,
-}
-
-impl CloudflareAccessAuth {
-    /// Construct a production Cloudflare Access JWT verifier fetching JWKS from
-    /// `https://<team_domain>/cdn-cgi/access/certs`.
-    pub fn new(cfg: CloudflareAccessConfig) -> anyhow::Result<Self> {
-        let team_domain = cfg.team_domain.trim().to_ascii_lowercase();
-        let expected_iss = format!("https://{team_domain}");
-        let jwks_url = format!("{expected_iss}/cdn-cgi/access/certs");
-        let allowed_emails = cfg
-            .allowed_emails
-            .into_iter()
-            .map(|e| e.trim().to_lowercase())
-            .collect();
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(10))
-            .connect_timeout(Duration::from_secs(5))
-            .user_agent(concat!("labd/", env!("CARGO_PKG_VERSION")))
-            .build()?;
-        Ok(Self {
-            team_domain,
-            expected_iss,
-            aud: cfg.aud,
-            allowed_emails,
-            jwks_url,
-            client,
-            jwks: RwLock::new(JwksCache::default()),
-            refresh_lock: tokio::sync::Mutex::new(()),
-        })
-    }
-
-    /// Construct a verifier pre-loaded with static RSA keys (no outbound JWKS network fetches;
-    /// intended for deterministic unit and security tests).
-    pub fn with_static_keys(
-        cfg: CloudflareAccessConfig,
-        keys: HashMap<String, RsaPublicKeyJwk>,
-    ) -> Self {
-        let team_domain = cfg.team_domain.trim().to_ascii_lowercase();
-        let expected_iss = format!("https://{team_domain}");
-        let jwks_url = format!("{expected_iss}/cdn-cgi/access/certs");
-        let allowed_emails = cfg
-            .allowed_emails
-            .into_iter()
-            .map(|e| e.trim().to_lowercase())
-            .collect();
-        Self {
-            team_domain,
-            expected_iss,
-            aud: cfg.aud,
-            allowed_emails,
-            jwks_url,
-            client: reqwest::Client::new(),
-            jwks: RwLock::new(JwksCache {
-                keys,
-                fetched_at: Some(Instant::now()),
-                last_refresh_attempt: Some(Instant::now()),
-                static_only: true,
-            }),
-            refresh_lock: tokio::sync::Mutex::new(()),
-        }
-    }
-
-    #[cfg(test)]
-    fn with_jwks_url(cfg: CloudflareAccessConfig, jwks_url: String) -> Self {
-        let team_domain = cfg.team_domain.trim().to_ascii_lowercase();
-        let expected_iss = format!("https://{team_domain}");
-        let allowed_emails = cfg
-            .allowed_emails
-            .into_iter()
-            .map(|e| e.trim().to_lowercase())
-            .collect();
-        Self {
-            team_domain,
-            expected_iss,
-            aud: cfg.aud,
-            allowed_emails,
-            jwks_url,
-            client: reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(10))
-                .connect_timeout(Duration::from_secs(5))
-                .build()
-                .expect("test reqwest client"),
-            jwks: RwLock::new(JwksCache::default()),
-            refresh_lock: tokio::sync::Mutex::new(()),
-        }
-    }
-
-    async fn get_key(&self, kid: &str) -> LabResult<Option<RsaPublicKeyJwk>> {
-        // Fast path: warm cache hit without contending on the refresh mutex.
-        {
-            let cache = crate::read_unpoison(&self.jwks);
-            let stale = cache
-                .fetched_at
-                .is_none_or(|t| t.elapsed() >= JWKS_CACHE_TTL);
-            if !stale && let Some(k) = cache.keys.get(kid) {
-                return Ok(Some(k.clone()));
-            }
-            if cache.static_only {
-                return Ok(cache.keys.get(kid).cloned());
-            }
-        }
-
-        // Slow path: serialize outbound JWKS refresh so concurrent cold-start / key-rotation
-        // requests wait for the in-flight fetch instead of observing an empty cache.
-        let _refresh_guard = self.refresh_lock.lock().await;
-
-        let needs_refresh = {
-            let cache = crate::read_unpoison(&self.jwks);
-            let stale = cache
-                .fetched_at
-                .is_none_or(|t| t.elapsed() >= JWKS_CACHE_TTL);
-            if !stale && let Some(k) = cache.keys.get(kid) {
-                return Ok(Some(k.clone()));
-            }
-            if cache.static_only {
-                return Ok(cache.keys.get(kid).cloned());
-            }
-            cache
-                .last_refresh_attempt
-                .is_none_or(|t| t.elapsed() >= JWKS_REFRESH_COOLDOWN)
-        };
-
-        if needs_refresh {
-            self.refresh_jwks().await?;
-        }
-
-        let cache = crate::read_unpoison(&self.jwks);
-        Ok(cache.keys.get(kid).cloned())
-    }
-
-    async fn refresh_jwks(&self) -> LabResult<()> {
-        /// Hard upper bound for a Cloudflare Access JWKS response body (512 KiB).
-        const MAX_JWKS_RESPONSE_BYTES: usize = 512 * 1024;
-
-        // Caller holds `self.refresh_lock`.
-        {
-            let mut cache = crate::write_unpoison(&self.jwks);
-            if cache.static_only {
-                return Ok(());
-            }
-            if let Some(last) = cache.last_refresh_attempt
-                && last.elapsed() < JWKS_REFRESH_COOLDOWN
-            {
-                return Ok(());
-            }
-            // Record the attempt timestamp before the outbound request so network errors,
-            // non-200 responses, and invalid payloads still obey the refresh cooldown.
-            cache.last_refresh_attempt = Some(Instant::now());
-        }
-
-        let mut resp = self.client.get(&self.jwks_url).send().await.map_err(|e| {
-            tracing::warn!(error = %e, team = %self.team_domain, "Cloudflare Access JWKS fetch failed");
-            LabError::backend(
-                "Couldn't fetch Cloudflare Access signing keys",
-                Some("Check outbound HTTPS connectivity to your Cloudflare Access team domain."),
-            )
-        })?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            tracing::warn!(%status, team = %self.team_domain, "Cloudflare Access JWKS non-200");
-            return Err(LabError::backend(
-                "Couldn't fetch Cloudflare Access signing keys",
-                Some("Verify auth.cloudflare_access.team_domain in labd.toml."),
-            ));
-        }
-        if resp
-            .content_length()
-            .is_some_and(|len| len > MAX_JWKS_RESPONSE_BYTES as u64)
-        {
-            tracing::warn!(
-                team = %self.team_domain,
-                content_length = ?resp.content_length(),
-                "Cloudflare Access JWKS response exceeded size cap"
-            );
-            return Err(LabError::backend(
-                "Cloudflare Access signing keys response was too large",
-                None,
-            ));
-        }
-        let mut body = Vec::new();
-        while let Some(chunk) = resp.chunk().await.map_err(|e| {
-            tracing::warn!(error = %e, team = %self.team_domain, "Cloudflare Access JWKS body read failed");
-            LabError::backend(
-                "Couldn't read Cloudflare Access signing keys",
-                Some("Check outbound HTTPS connectivity to your Cloudflare Access team domain."),
-            )
-        })? {
-            if body.len().saturating_add(chunk.len()) > MAX_JWKS_RESPONSE_BYTES {
-                tracing::warn!(
-                    team = %self.team_domain,
-                    "Cloudflare Access JWKS stream exceeded size cap"
-                );
-                return Err(LabError::backend(
-                    "Cloudflare Access signing keys response was too large",
-                    None,
-                ));
-            }
-            body.extend_from_slice(&chunk);
-        }
-        let doc: JwksDoc = serde_json::from_slice(&body).map_err(|e| {
-            tracing::warn!(error = %e, "Cloudflare Access JWKS decode failed");
-            LabError::backend("Cloudflare Access signing keys were invalid JSON", None)
-        })?;
-
-        let mut parsed = HashMap::new();
-        for jwk in doc.keys {
-            if jwk.kty != "RSA" {
-                continue;
-            }
-            let (Some(kid), Some(n_b64), Some(e_b64)) = (jwk.kid, jwk.n, jwk.e) else {
-                continue;
-            };
-            if let (Ok(n), Ok(e)) = (
-                URL_SAFE_NO_PAD.decode(&n_b64),
-                URL_SAFE_NO_PAD.decode(&e_b64),
-            ) {
-                parsed.insert(kid, RsaPublicKeyJwk { n, e });
-            }
-        }
-        let now = Instant::now();
-        let mut cache = crate::write_unpoison(&self.jwks);
-        cache.last_refresh_attempt = Some(now);
-        if !parsed.is_empty() {
-            cache.keys = parsed;
-            cache.fetched_at = Some(now);
-        }
-        Ok(())
-    }
-
-    /// Validate a raw Cloudflare Access JWT string.
-    ///
-    /// Returns:
-    /// - `Ok(Some(ResolvedAuth))` on valid allowlisted human JWT
-    /// - `Ok(None)` on missing/malformed/invalid-signature/expired/service-token JWT (`401`)
-    /// - `Err(LabError::Forbidden)` when the JWT is cryptographically valid for an email not in
-    ///   `allowed_emails` (`403`)
-    pub async fn verify_jwt(&self, token: &str) -> LabResult<Option<ResolvedAuth>> {
-        let mut parts = token.trim().split('.');
-        let (Some(h_b64), Some(p_b64), Some(s_b64), None) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
-        else {
-            tracing::debug!(reason = "malformed_jwt", "Cloudflare Access JWT rejected");
-            return Ok(None);
-        };
-
-        let Ok(h_bytes) = URL_SAFE_NO_PAD.decode(h_b64) else {
-            tracing::debug!(
-                reason = "invalid_header_b64",
-                "Cloudflare Access JWT rejected"
-            );
-            return Ok(None);
-        };
-        let Ok(header) = serde_json::from_slice::<JwtHeader>(&h_bytes) else {
-            tracing::debug!(
-                reason = "invalid_header_json",
-                "Cloudflare Access JWT rejected"
-            );
-            return Ok(None);
-        };
-        // Reject alg=none, HS256, etc.: only RS256 is accepted.
-        if header.alg != "RS256" {
-            tracing::warn!(
-                reason = "unsupported_alg",
-                alg = %header.alg,
-                "Cloudflare Access JWT rejected"
-            );
-            return Ok(None);
-        }
-        let Some(kid) = header.kid.as_deref().filter(|k| !k.is_empty()) else {
-            tracing::debug!(reason = "missing_kid", "Cloudflare Access JWT rejected");
-            return Ok(None);
-        };
-
-        let Some(key) = self.get_key(kid).await? else {
-            tracing::warn!(
-                reason = "kid_not_found",
-                kid,
-                "Cloudflare Access JWT rejected"
-            );
-            return Ok(None);
-        };
-
-        let Ok(sig) = URL_SAFE_NO_PAD.decode(s_b64) else {
-            tracing::debug!(reason = "invalid_sig_b64", "Cloudflare Access JWT rejected");
-            return Ok(None);
-        };
-        let signing_input = format!("{h_b64}.{p_b64}");
-        let verifier = RsaPublicKeyComponents {
-            n: key.n.as_slice(),
-            e: key.e.as_slice(),
-        };
-        if verifier
-            .verify(&RSA_PKCS1_2048_8192_SHA256, signing_input.as_bytes(), &sig)
-            .is_err()
-        {
-            tracing::warn!(
-                reason = "bad_signature",
-                kid,
-                "Cloudflare Access JWT rejected"
-            );
-            return Ok(None);
-        }
-
-        let Ok(p_bytes) = URL_SAFE_NO_PAD.decode(p_b64) else {
-            tracing::debug!(
-                reason = "invalid_payload_b64",
-                "Cloudflare Access JWT rejected"
-            );
-            return Ok(None);
-        };
-        let Ok(claims) = serde_json::from_slice::<CfAccessClaims>(&p_bytes) else {
-            tracing::debug!(
-                reason = "invalid_payload_json",
-                "Cloudflare Access JWT rejected"
-            );
-            return Ok(None);
-        };
-
-        // Validate issuer.
-        if claims.iss.as_deref() != Some(self.expected_iss.as_str()) {
-            tracing::warn!(
-                reason = "iss_mismatch",
-                expected = %self.expected_iss,
-                got = ?claims.iss,
-                "Cloudflare Access JWT rejected"
-            );
-            return Ok(None);
-        }
-        // Validate audience (string or array).
-        let aud_ok = match &claims.aud {
-            Some(AudClaim::One(a)) => self.aud.iter().any(|expected| expected == a),
-            Some(AudClaim::Many(list)) => list
-                .iter()
-                .any(|a| self.aud.iter().any(|expected| expected == a)),
-            None => false,
-        };
-        if !aud_ok {
-            tracing::warn!(reason = "aud_mismatch", "Cloudflare Access JWT rejected");
-            return Ok(None);
-        }
-
-        // Validate exp / iat / nbf with 60s leeway.
-        let now_ts = OffsetDateTime::now_utc().unix_timestamp();
-        let Some(exp) = claims.exp else {
-            tracing::warn!(reason = "missing_exp", "Cloudflare Access JWT rejected");
-            return Ok(None);
-        };
-        if now_ts > exp + JWT_LEEWAY_SECS {
-            tracing::warn!(
-                reason = "expired",
-                exp,
-                now = now_ts,
-                "Cloudflare Access JWT rejected"
-            );
-            return Ok(None);
-        }
-        let Some(iat) = claims.iat else {
-            tracing::warn!(reason = "missing_iat", "Cloudflare Access JWT rejected");
-            return Ok(None);
-        };
-        if iat > now_ts + JWT_LEEWAY_SECS {
-            tracing::warn!(
-                reason = "iat_future",
-                iat,
-                now = now_ts,
-                "Cloudflare Access JWT rejected"
-            );
-            return Ok(None);
-        }
-        if let Some(nbf) = claims.nbf
-            && nbf > now_ts + JWT_LEEWAY_SECS
-        {
-            tracing::warn!(
-                reason = "nbf_future",
-                nbf,
-                now = now_ts,
-                "Cloudflare Access JWT rejected"
-            );
-            return Ok(None);
-        }
-
-        // Require human app JWT: reject Service Token JWTs (which lack `sub` and `email`).
-        if claims.token_type.as_deref() != Some("app") {
-            tracing::warn!(
-                reason = "non_app_token",
-                token_type = ?claims.token_type,
-                "Cloudflare Access JWT rejected"
-            );
-            return Ok(None);
-        }
-        if claims.sub.as_deref().is_none_or(|s| s.trim().is_empty()) {
-            tracing::warn!(reason = "missing_sub", "Cloudflare Access JWT rejected");
-            return Ok(None);
-        }
-        let Some(email) = claims
-            .email
-            .as_deref()
-            .map(|e| e.trim().to_lowercase())
-            .filter(|e| !e.is_empty() && e.contains('@'))
-        else {
-            tracing::warn!(reason = "missing_email", "Cloudflare Access JWT rejected");
-            return Ok(None);
-        };
-
-        // Mandatory allowlist: no open signup.
-        if !self.allowed_emails.iter().any(|allowed| allowed == &email) {
-            tracing::warn!(
-                reason = "email_not_allowed",
-                email = %email,
-                "Cloudflare Access JWT forbidden"
-            );
-            return Err(LabError::forbidden(
-                "Your account is not authorized to use this Testlab instance",
-                Some("Ask the Testlab administrator to add your email to allowed_emails."),
-            ));
-        }
-
-        let display_name = email.split('@').next().unwrap_or(&email).to_owned();
-        Ok(Some(ResolvedAuth {
-            identity: Identity {
-                login: email,
-                display_name,
-            },
-            method: AuthMethod::CloudflareAccess,
-        }))
-    }
-}
-
-#[derive(Deserialize)]
-struct JwksDoc {
-    #[serde(default)]
-    keys: Vec<JwkKey>,
-}
-
-#[derive(Deserialize)]
-struct JwkKey {
-    #[serde(default)]
-    kty: String,
-    kid: Option<String>,
-    n: Option<String>,
-    e: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct JwtHeader {
-    #[serde(default)]
-    alg: String,
-    kid: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum AudClaim {
-    One(String),
-    Many(Vec<String>),
-}
-
-#[derive(Deserialize)]
-struct CfAccessClaims {
-    iss: Option<String>,
-    aud: Option<AudClaim>,
-    exp: Option<i64>,
-    iat: Option<i64>,
-    nbf: Option<i64>,
-    #[serde(rename = "type")]
-    token_type: Option<String>,
-    sub: Option<String>,
-    email: Option<String>,
 }
 
 /// Authenticates `Authorization: Bearer lab_...` API tokens against PostgreSQL `api_tokens`.
@@ -728,28 +207,24 @@ pub fn extract_bearer(headers: &HeaderMap) -> Option<&str> {
 
 /// Production composite resolver:
 /// 1. If `Authorization: Bearer ...` is present, authenticates strictly via [`ApiTokenAuth`]
-///    (never falls back to Cloudflare Access or session cookies on a bad/revoked Bearer token).
-/// 2. Otherwise, if `Cf-Access-Jwt-Assertion` is present and [`CloudflareAccessAuth`] is
-///    configured, authenticates via Cloudflare Access JWT verification.
-/// 3. Otherwise, if DB-backed human sessions (local or OIDC) are enabled, authenticates via
+///    (never falls back to session cookies on a bad/revoked Bearer token).
+/// 2. Otherwise, if DB-backed human sessions (local or OIDC) are enabled, authenticates via
 ///    [`LocalSessionAuth`] session cookie.
 pub struct CompositeAuth {
     tokens: ApiTokenAuth,
-    cf_access: Option<CloudflareAccessAuth>,
     local: Option<LocalSessionAuth>,
 }
 
 impl CompositeAuth {
     /// Construct a production resolver with DB-backed local sessions enabled (secure cookies)
-    /// alongside API tokens and optional Cloudflare Access.
-    pub fn new(db: Db, cf_access: Option<CloudflareAccessAuth>) -> Self {
-        Self::with_options(db, cf_access, true, false)
+    /// alongside API tokens.
+    pub fn new(db: Db) -> Self {
+        Self::with_options(db, true, false)
     }
 
     /// Construct a resolver with explicit local/OIDC session cookie settings.
     pub fn with_options(
         db: Db,
-        cf_access: Option<CloudflareAccessAuth>,
         session_cookies_enabled: bool,
         allow_insecure_lan_cookie: bool,
     ) -> Self {
@@ -757,7 +232,6 @@ impl CompositeAuth {
             .then(|| LocalSessionAuth::new(db.clone(), allow_insecure_lan_cookie));
         Self {
             tokens: ApiTokenAuth::new(db),
-            cf_access,
             local,
         }
     }
@@ -787,15 +261,6 @@ impl IdentityResolver for CompositeAuth {
                 .verify_bearer_with_user(bearer)
                 .await?
                 .map(|(resolved, user)| (resolved, Some(user))));
-        }
-        if let Some(cf) = &self.cf_access
-            && let Some(jwt) = headers
-                .get(CF_ACCESS_JWT_HEADER)
-                .and_then(|v| v.to_str().ok())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        {
-            return Ok(cf.verify_jwt(jwt).await?.map(|r| (r, None)));
         }
         if let Some(local) = &self.local {
             return Ok(local.verify_headers(headers).await?.map(|r| (r, None)));
@@ -901,7 +366,7 @@ impl CurrentUser {
         }
     }
 
-    /// Require a human browser session (local/OIDC cookie, Cloudflare Access, or dev/test mode);
+    /// Require a human browser session (local/OIDC cookie or dev/test mode);
     /// refuses Bearer API tokens.
     pub fn require_human_session(&self) -> LabResult<()> {
         match &self.1 {
@@ -909,9 +374,7 @@ impl CurrentUser {
                 "API tokens cannot access this endpoint",
                 Some("Sign in through the Testlab web portal instead."),
             )),
-            AuthMethod::LocalSession { .. } | AuthMethod::CloudflareAccess | AuthMethod::Dev => {
-                Ok(())
-            }
+            AuthMethod::LocalSession { .. } | AuthMethod::Dev => Ok(()),
         }
     }
 
@@ -1304,7 +767,7 @@ pub(crate) fn plausible_api_token_prefix(raw_token: &str) -> Option<String> {
 }
 
 /// Subscribe synchronously to revocation events for `user` across ALL authentication methods:
-/// - `SessionRevocation::User(user.0.id)` terminates live sessions for local, Cloudflare Access,
+/// - `SessionRevocation::User(user.0.id)` terminates live sessions for local/OIDC,
 ///   API token, and dev users (e.g. account disablement or role demotion).
 /// - `SessionRevocation::Session(sid)` and `UserExcept` apply to `AuthMethod::LocalSession`.
 /// - Token revocation events (`db::subscribe_token_revocations`) terminate live streams for
@@ -1384,33 +847,13 @@ pub fn watch_auth_revoked(
 
 /// Returns `true` only when the session cookie carries a syntactically plausible 256-bit
 /// URL-safe base64 session token (43 chars), rejecting trivial dummy values like `x` before
-/// invoking DB/JWKS auth under IP lockout.
+/// invoking DB auth under IP lockout.
 fn has_plausible_session_cookie(headers: &HeaderMap, allow_insecure_lan_cookie: bool) -> bool {
     crate::auth_local::extract_session_cookie(headers, allow_insecure_lan_cookie).is_some_and(|v| {
         v.len() == 43
             && v.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     })
-}
-
-/// Returns `true` when Cloudflare Access is enabled and the request carries a syntactically
-/// plausible 3-segment JWT in `Cf-Access-Jwt-Assertion`.
-fn has_plausible_cf_jwt(headers: &HeaderMap, cf_enabled: bool) -> bool {
-    if !cf_enabled {
-        return false;
-    }
-    headers
-        .get(CF_ACCESS_JWT_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .is_some_and(|jwt| {
-            let mut parts = jwt.split('.');
-            matches!(
-                (parts.next(), parts.next(), parts.next(), parts.next()),
-                (Some(a), Some(b), Some(c), None)
-                    if !a.is_empty() && !b.is_empty() && !c.is_empty()
-            )
-        })
 }
 
 /// Middleware for every protected `/api` route.
@@ -1423,8 +866,7 @@ pub async fn require_user(
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|c| c.0);
-    let cf_enabled = st.config.auth.cloudflare_access.is_some();
-    let ip_key = resolve_client_ip(peer, req.headers(), &st.trusted_proxies, cf_enabled);
+    let ip_key = resolve_client_ip(peer, req.headers(), &st.trusted_proxies);
 
     let raw_bearer = extract_bearer(req.headers());
     let bearer_prefix = raw_bearer.and_then(plausible_api_token_prefix);
@@ -1451,23 +893,21 @@ pub async fn require_user(
     });
     if let Some(retry) = limited_retry {
         // Keep unauthenticated and malformed Bearer brute-force traffic hard-blocked by IP
-        // lockout, while allowing already signed-in browser sessions (256-bit session cookie or
-        // Cloudflare Access JWT) or syntactically plausible 256-bit `lab_...` API tokens to
-        // authenticate so another device/tab behind the same NAT cannot lock out an active user
-        // or agent. Bogus probes during lockout are capped tightly via `lockout_probe_key` and
-        // per-prefix buckets.
+        // lockout, while allowing already signed-in browser sessions (256-bit session cookie)
+        // or syntactically plausible 256-bit `lab_...` API tokens to authenticate so another
+        // device/tab behind the same NAT cannot lock out an active user or agent. Bogus probes
+        // during lockout are capped tightly via `lockout_probe_key` and per-prefix buckets.
         let has_cookie = !has_auth_header
             && has_plausible_session_cookie(
                 req.headers(),
                 st.config.auth.local.allow_insecure_lan_cookie,
             );
-        let has_cf_jwt = !has_auth_header && has_plausible_cf_jwt(req.headers(), cf_enabled);
         let has_plausible_bearer = has_auth_header && bearer_prefix.is_some();
         let probe_limited = lockout_probe_key
             .as_deref()
             .and_then(|k| st.ratelimit.auth_failures.is_limited(k))
             .is_some();
-        if (!has_cookie && !has_cf_jwt && !has_plausible_bearer) || probe_limited {
+        if (!has_cookie && !has_plausible_bearer) || probe_limited {
             return Ok(rate_limited_response(
                 retry,
                 "Too many failed authentication attempts",
@@ -1482,7 +922,7 @@ pub async fn require_user(
         }
         if let Some(retry) = limited_retry {
             // Penalize failed plausible-credential probes during IP lockout (2 tokens -> max 5
-            // probes/60s) so even syntactically valid fake cookies/JWTs/tokens cannot hammer DB.
+            // probes/60s) so even syntactically valid fake cookies/tokens cannot hammer DB.
             if let Some(ref probe_key) = lockout_probe_key {
                 let _ = st.ratelimit.auth_failures.check(probe_key);
                 let _ = st.ratelimit.auth_failures.check(probe_key);
@@ -1596,222 +1036,10 @@ pub async fn require_user(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
-    use crate::test_support::{sign_rs256_jwt as sign_jwt, test_rsa_keypair};
     use axum::http::StatusCode;
-
-    fn cf_auth(kid: &str, jwk: RsaPublicKeyJwk) -> CloudflareAccessAuth {
-        let mut keys = HashMap::new();
-        keys.insert(kid.to_owned(), jwk);
-        CloudflareAccessAuth::with_static_keys(
-            CloudflareAccessConfig {
-                team_domain: "your-team.cloudflareaccess.com".into(),
-                aud: vec!["aud-web-123".into()],
-                allowed_emails: vec!["isaac@example.com".into()],
-            },
-            keys,
-        )
-    }
-
-    #[tokio::test]
-    async fn cloudflare_access_jwt_validation_cases() {
-        let (kp, jwk) = test_rsa_keypair();
-        let auth = cf_auth("k1", jwk);
-        let now = OffsetDateTime::now_utc().unix_timestamp();
-
-        // Valid human JWT succeeds.
-        let jwt = sign_jwt(
-            &kp,
-            &serde_json::json!({ "alg": "RS256", "kid": "k1" }),
-            &serde_json::json!({
-                "iss": "https://your-team.cloudflareaccess.com",
-                "aud": ["aud-web-123"],
-                "exp": now + 300,
-                "iat": now - 10,
-                "type": "app",
-                "sub": "user-sub-1",
-                "email": "Isaac@Example.com",
-            }),
-        );
-        let res = auth.verify_jwt(&jwt).await.unwrap().unwrap();
-        assert_eq!(res.identity.login, "isaac@example.com");
-        assert_eq!(res.method, AuthMethod::CloudflareAccess);
-
-        // Service Token JWT (sub: "", no email, only common_name) is rejected as None (401).
-        let svc_jwt = sign_jwt(
-            &kp,
-            &serde_json::json!({ "alg": "RS256", "kid": "k1" }),
-            &serde_json::json!({
-                "iss": "https://your-team.cloudflareaccess.com",
-                "aud": ["aud-web-123"],
-                "exp": now + 300,
-                "iat": now - 10,
-                "type": "app",
-                "sub": "",
-                "common_name": "client-id.access",
-            }),
-        );
-        assert!(auth.verify_jwt(&svc_jwt).await.unwrap().is_none());
-
-        // Valid JWT for an unlisted email returns 403 Forbidden (not 401).
-        let stranger_jwt = sign_jwt(
-            &kp,
-            &serde_json::json!({ "alg": "RS256", "kid": "k1" }),
-            &serde_json::json!({
-                "iss": "https://your-team.cloudflareaccess.com",
-                "aud": ["aud-web-123"],
-                "exp": now + 300,
-                "iat": now - 10,
-                "type": "app",
-                "sub": "stranger-1",
-                "email": "mallory@example.com",
-            }),
-        );
-        let err = auth.verify_jwt(&stranger_jwt).await.unwrap_err();
-        assert_eq!(err.code(), "forbidden");
-
-        // Wrong aud rejected.
-        let wrong_aud = sign_jwt(
-            &kp,
-            &serde_json::json!({ "alg": "RS256", "kid": "k1" }),
-            &serde_json::json!({
-                "iss": "https://your-team.cloudflareaccess.com",
-                "aud": ["other-aud"],
-                "exp": now + 300,
-                "iat": now - 10,
-                "type": "app",
-                "sub": "u1",
-                "email": "isaac@example.com",
-            }),
-        );
-        assert!(auth.verify_jwt(&wrong_aud).await.unwrap().is_none());
-
-        // Expired JWT rejected.
-        let expired = sign_jwt(
-            &kp,
-            &serde_json::json!({ "alg": "RS256", "kid": "k1" }),
-            &serde_json::json!({
-                "iss": "https://your-team.cloudflareaccess.com",
-                "aud": ["aud-web-123"],
-                "exp": now - 120,
-                "iat": now - 300,
-                "type": "app",
-                "sub": "u1",
-                "email": "isaac@example.com",
-            }),
-        );
-        assert!(auth.verify_jwt(&expired).await.unwrap().is_none());
-
-        // alg=none unsigned JWT rejected.
-        let unsigned = format!(
-            "{}.{}.",
-            URL_SAFE_NO_PAD.encode(br#"{"alg":"none","kid":"k1"}"#),
-            URL_SAFE_NO_PAD.encode(
-                serde_json::to_vec(&serde_json::json!({
-                    "iss": "https://your-team.cloudflareaccess.com",
-                    "aud": ["aud-web-123"],
-                    "exp": now + 300,
-                    "iat": now - 10,
-                    "type": "app",
-                    "sub": "u1",
-                    "email": "isaac@example.com",
-                }))
-                .unwrap()
-            )
-        );
-        assert!(auth.verify_jwt(&unsigned).await.unwrap().is_none());
-    }
-
-    #[tokio::test]
-    async fn concurrent_cold_start_coalesces_single_jwks_fetch() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        use axum::Router;
-        use axum::routing::get;
-
-        let (kp, jwk) = test_rsa_keypair();
-        let jwks_body = serde_json::json!({
-            "keys": [{
-                "kty": "RSA",
-                "kid": "k1",
-                "n": URL_SAFE_NO_PAD.encode(&jwk.n),
-                "e": URL_SAFE_NO_PAD.encode(&jwk.e),
-            }]
-        })
-        .to_string();
-
-        let hits = Arc::new(AtomicUsize::new(0));
-        let hits_clone = hits.clone();
-        let body_clone = jwks_body.clone();
-        let app = Router::new().route(
-            "/cdn-cgi/access/certs",
-            get(move || {
-                let hits = hits_clone.clone();
-                let body = body_clone.clone();
-                async move {
-                    hits.fetch_add(1, Ordering::SeqCst);
-                    // Simulate real HTTPS latency so concurrent callers pile up while in flight.
-                    tokio::time::sleep(Duration::from_millis(60)).await;
-                    ([(header::CONTENT_TYPE, "application/json")], body)
-                }
-            }),
-        );
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-
-        let auth = Arc::new(CloudflareAccessAuth::with_jwks_url(
-            CloudflareAccessConfig {
-                team_domain: "your-team.cloudflareaccess.com".into(),
-                aud: vec!["aud-web-123".into()],
-                allowed_emails: vec!["isaac@example.com".into()],
-            },
-            format!("http://{addr}/cdn-cgi/access/certs"),
-        ));
-
-        let now = OffsetDateTime::now_utc().unix_timestamp();
-        let jwt = sign_jwt(
-            &kp,
-            &serde_json::json!({ "alg": "RS256", "kid": "k1" }),
-            &serde_json::json!({
-                "iss": "https://your-team.cloudflareaccess.com",
-                "aud": ["aud-web-123"],
-                "exp": now + 300,
-                "iat": now - 10,
-                "type": "app",
-                "sub": "user-123",
-                "email": "isaac@example.com",
-            }),
-        );
-
-        let mut tasks = Vec::new();
-        for _ in 0..8 {
-            let auth = auth.clone();
-            let jwt = jwt.clone();
-            tasks.push(tokio::spawn(async move { auth.verify_jwt(&jwt).await }));
-        }
-
-        for task in tasks {
-            let resolved = task
-                .await
-                .unwrap()
-                .expect("verify_jwt should not error")
-                .expect("concurrent cold-start caller must not return None (401)");
-            assert_eq!(resolved.identity.login, "isaac@example.com");
-            assert_eq!(resolved.method, AuthMethod::CloudflareAccess);
-        }
-
-        assert_eq!(
-            hits.load(Ordering::SeqCst),
-            1,
-            "all concurrent cold-start callers must coalesce onto a single JWKS fetch"
-        );
-        server.abort();
-    }
 
     #[test]
     fn token_route_policy_blocks_admin_and_enforces_scopes() {
@@ -2069,135 +1297,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cloudflare_jwks_records_cooldown_on_error_and_enforces_no_redirect_and_size_cap() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        let hits = Arc::new(AtomicUsize::new(0));
-        let hits_clone = hits.clone();
-        let app = axum::Router::new()
-            .route(
-                "/err",
-                axum::routing::get(move || {
-                    let hits = hits_clone.clone();
-                    async move {
-                        hits.fetch_add(1, Ordering::SeqCst);
-                        StatusCode::INTERNAL_SERVER_ERROR
-                    }
-                }),
-            )
-            .route(
-                "/redirect",
-                axum::routing::get(|| async {
-                    (
-                        StatusCode::FOUND,
-                        [(header::LOCATION, "https://evil.example.com/jwks")],
-                    )
-                }),
-            )
-            .route(
-                "/huge",
-                axum::routing::get(|| async { "x".repeat(600 * 1024) }),
-            );
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let srv = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-
-        let base_cfg = || CloudflareAccessConfig {
-            team_domain: "example.cloudflareaccess.com".into(),
-            aud: vec!["aud-1".into()],
-            allowed_emails: vec!["alice@example.com".into()],
-        };
-
-        // 1. HTTP 500 records last_refresh_attempt so immediate retries obey cooldown.
-        let cf_err = CloudflareAccessAuth::with_jwks_url(base_cfg(), format!("http://{addr}/err"));
-        assert!(cf_err.get_key("k1").await.is_err());
-        assert_eq!(hits.load(Ordering::SeqCst), 1);
-        assert!(
-            crate::read_unpoison(&cf_err.jwks)
-                .last_refresh_attempt
-                .is_some(),
-            "failed JWKS refresh must record last_refresh_attempt"
-        );
-        // Second call within cooldown must NOT hit the server again.
-        assert!(cf_err.get_key("k1").await.unwrap().is_none());
-        assert_eq!(hits.load(Ordering::SeqCst), 1);
-
-        // 2. Redirect response is refused (Policy::none()).
-        let cf_redir =
-            CloudflareAccessAuth::with_jwks_url(base_cfg(), format!("http://{addr}/redirect"));
-        assert!(cf_redir.get_key("k1").await.is_err());
-
-        // 3. Oversized JWKS payload (> 512 KiB) is rejected.
-        let cf_huge =
-            CloudflareAccessAuth::with_jwks_url(base_cfg(), format!("http://{addr}/huge"));
-        let err = cf_huge.get_key("k1").await.unwrap_err().to_string();
-        assert!(err.contains("too large"), "{err}");
-
-        srv.abort();
-    }
-
-    #[tokio::test]
-    async fn lockout_blocks_dummy_cookie_bypass_and_allows_valid_cf_access_jwt() {
+    async fn lockout_blocks_dummy_cookie_bypass_and_allows_valid_session_and_token() {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         use axum::body::Body;
         use tower::ServiceExt as _;
 
-        struct CountingCfResolver {
+        struct CountingCompositeResolver {
             calls: Arc<AtomicUsize>,
-            cf: CloudflareAccessAuth,
+            inner: CompositeAuth,
         }
 
         #[async_trait]
-        impl IdentityResolver for CountingCfResolver {
+        impl IdentityResolver for CountingCompositeResolver {
             async fn identify(
                 &self,
-                _: Option<SocketAddr>,
+                peer: Option<SocketAddr>,
                 headers: &HeaderMap,
             ) -> LabResult<Option<ResolvedAuth>> {
                 self.calls.fetch_add(1, Ordering::SeqCst);
-                if let Some(jwt) = headers
-                    .get(CF_ACCESS_JWT_HEADER)
-                    .and_then(|v| v.to_str().ok())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    return self.cf.verify_jwt(jwt).await;
-                }
-                Ok(None)
+                self.inner.identify(peer, headers).await
             }
         }
-
-        let (kp, jwk) = test_rsa_keypair();
-        let cf_cfg = CloudflareAccessConfig {
-            team_domain: "your-team.cloudflareaccess.com".into(),
-            aud: vec!["aud-web-123".into()],
-            allowed_emails: vec!["isaac@example.com".into()],
-        };
-        let mut keys = HashMap::new();
-        keys.insert("k1".to_owned(), jwk);
-        let cf = CloudflareAccessAuth::with_static_keys(cf_cfg.clone(), keys);
 
         let tdb = db::TestDb::create().await.unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
-        let mut cfg = crate::config::Config {
+        let cfg = crate::config::Config {
             data_dir: tmp.path().to_path_buf(),
             ..crate::config::Config::default()
         };
-        cfg.auth.cloudflare_access = Some(cf_cfg);
         let st = AppState::try_new(crate::state::Deps {
             config: cfg,
             db: tdb.pool.clone(),
             nodes: Arc::new(crate::providers::NodeRegistry::new()),
-            auth: Arc::new(CountingCfResolver {
+            auth: Arc::new(CountingCompositeResolver {
                 calls: calls.clone(),
-                cf,
+                inner: CompositeAuth::new(tdb.pool.clone()),
             }),
             probe: Arc::new(crate::capacity::FixedProbe::new(
                 crate::test_support::roomy_host(),
@@ -2207,8 +1344,25 @@ mod tests {
         })
         .unwrap();
 
+        let (user, _) = db::upsert_user(&tdb, "isaac@example.com", "Isaac")
+            .await
+            .unwrap();
+        let (_session, raw_cookie) = db::create_session(&tdb, user.id, time::Duration::hours(24))
+            .await
+            .unwrap();
+        let (_tok, raw_bearer) = db::create_token(
+            &tdb,
+            user.id,
+            "lockout-tok",
+            &[TokenScope::Read],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
         // Exhaust `auth_failures` for the resolved fallback IP so IP lockout is active.
-        let ip_key = resolve_client_ip(None, &HeaderMap::new(), &[], true);
+        let ip_key = resolve_client_ip(None, &HeaderMap::new(), &[]);
         while st.ratelimit.auth_failures.check(&ip_key).is_ok() {}
         assert!(st.ratelimit.auth_failures.is_limited(&ip_key).is_some());
 
@@ -2233,41 +1387,52 @@ mod tests {
             "dummy session cookie must not bypass early 429 lockout"
         );
 
-        // 2. Valid CF Access user behind the same locked-out NAT IP MUST succeed (200 OK).
-        let now = OffsetDateTime::now_utc().unix_timestamp();
-        let valid_jwt = sign_jwt(
-            &kp,
-            &serde_json::json!({ "alg": "RS256", "kid": "k1" }),
-            &serde_json::json!({
-                "iss": "https://your-team.cloudflareaccess.com",
-                "aud": ["aud-web-123"],
-                "exp": now + 300,
-                "iat": now - 10,
-                "type": "app",
-                "sub": "user-sub-1",
-                "email": "isaac@example.com",
-            }),
-        );
-        let cf_resp = app
+        // 2. Valid LocalSession cookie behind the same locked-out NAT IP MUST succeed (200 OK).
+        let cookie_resp = app
+            .clone()
             .oneshot(
                 axum::http::Request::builder()
                     .uri("/api/me")
-                    .header(CF_ACCESS_JWT_HEADER, valid_jwt)
+                    .header(
+                        header::COOKIE,
+                        format!(
+                            "{}={raw_cookie}",
+                            crate::auth_local::SECURE_SESSION_COOKIE_NAME
+                        ),
+                    )
                     .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
         assert_eq!(
-            cf_resp.status(),
+            cookie_resp.status(),
             StatusCode::OK,
-            "valid CF Access user behind locked-out NAT IP should not be blocked"
+            "valid session cookie behind locked-out NAT IP should not be blocked"
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // 3. Valid Bearer API token behind the same locked-out NAT IP MUST succeed (200 OK).
+        let token_resp = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/me")
+                    .header(header::AUTHORIZATION, format!("Bearer {raw_bearer}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            token_resp.status(),
+            StatusCode::OK,
+            "valid Bearer API token behind locked-out NAT IP should not be blocked"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
-    async fn watch_auth_revoked_fires_for_cf_access_disable_and_api_token_revoke() {
+    async fn watch_auth_revoked_fires_for_local_session_disable_and_api_token_revoke() {
         use std::sync::Arc;
 
         let tdb = db::TestDb::create().await.unwrap();
@@ -2288,19 +1453,27 @@ mod tests {
         })
         .unwrap();
 
-        let (user, _) = db::upsert_user(&tdb, "cf@example.com", "CF User")
+        let (user, _) = db::upsert_user(&tdb, "alice@example.com", "Alice")
             .await
             .unwrap();
 
-        // 1. CF Access user disablement triggers `watch_auth_revoked`.
-        let cf_user = CurrentUser::new(user.clone(), AuthMethod::CloudflareAccess);
-        let cf_watch = watch_auth_revoked(&st, &cf_user);
+        // 1. User-wide disablement triggers `watch_auth_revoked` for an active LocalSession.
+        let session_id = Uuid::new_v4();
+        let local_user = CurrentUser::new(user.clone(), AuthMethod::LocalSession { session_id });
+        let user_watch = watch_auth_revoked(&st, &local_user);
         st.session_revocations.revoke_user(user.id);
-        tokio::time::timeout(Duration::from_secs(1), cf_watch)
+        tokio::time::timeout(Duration::from_secs(1), user_watch)
             .await
-            .expect("disabling CF Access user must trigger watch_auth_revoked");
+            .expect("disabling LocalSession user must trigger watch_auth_revoked");
 
-        // 2. API token revocation triggers `watch_auth_revoked`.
+        // 2. Single-session revocation triggers `watch_auth_revoked`.
+        let session_watch = watch_auth_revoked(&st, &local_user);
+        st.session_revocations.revoke_session(session_id);
+        tokio::time::timeout(Duration::from_secs(1), session_watch)
+            .await
+            .expect("revoking LocalSession must trigger watch_auth_revoked");
+
+        // 3. API token revocation triggers `watch_auth_revoked`.
         let (tok, _secret) =
             db::create_token(&tdb, user.id, "sse-tok", &[TokenScope::Read], None, None)
                 .await

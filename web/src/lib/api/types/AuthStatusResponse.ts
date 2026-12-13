@@ -5,7 +5,7 @@
  */
 export type AuthStatusResponse = { 
 /**
- * Active human authentication modes configured on this server (e.g. `local`, `oidc`, `cloudflare_access`, `dev`).
+ * Active human authentication modes configured on this server (e.g. `local`, `oidc`, `dev`).
  */
 modes: Array<string>, 
 /**
@@ -20,10 +20,6 @@ oidc_enabled: boolean,
  * Optional human-friendly label for the OIDC button (e.g. `"Authentik"`, `"Okta"`).
  */
 oidc_provider_name?: string, 
-/**
- * Whether Cloudflare Access JWT authentication is configured.
- */
-cloudflare_access_enabled: boolean, 
 /**
  * `true` when zero users exist in the database and a one-time bootstrap token is required.
  */

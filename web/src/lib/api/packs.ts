@@ -1,5 +1,5 @@
 // Typed API client for ADR-0008 Generic Software Packs, Profiles, Artifacts, Machine Packs, and Runbooks.
-import { fetchChecked, queryString, request, requestText } from './client.js';
+import { queryString, request, requestText } from './client.js';
 import type { CreatePackProfileRequest } from './types/CreatePackProfileRequest.js';
 import type { CreatePackRequest } from './types/CreatePackRequest.js';
 import type { CreateRunbookRequest } from './types/CreateRunbookRequest.js';
@@ -24,7 +24,7 @@ import type { SoftwarePackSummary } from './types/SoftwarePackSummary.js';
 import type { UpdatePackProfileRequest } from './types/UpdatePackProfileRequest.js';
 import type { UpdatePackRequest } from './types/UpdatePackRequest.js';
 import type { UpdateRunbookRequest } from './types/UpdateRunbookRequest.js';
-import { DEFAULT_PART_SIZE_BYTES, uploadArtifact, type UploadProgress } from './uploads.js';
+import { uploadArtifact, type UploadProgress } from './uploads.js';
 
 const enc = encodeURIComponent;
 
@@ -163,9 +163,8 @@ export const packsApi = {
 };
 
 /**
- * Upload a pack or profile installer artifact.
- * Uses direct `PUT` for files < 64 MiB and automatically switches to the resumable 64 MiB
- * multipart/chunked upload endpoint (`/api/packs/uploads/*`) for larger files (or when forced).
+ * Upload a pack or profile installer artifact via the unified resumable upload session flow
+ * (`/api/packs/uploads/*`).
  */
 export async function uploadPackOrProfileArtifact(opts: {
 	packId: string;
@@ -174,47 +173,19 @@ export async function uploadPackOrProfileArtifact(opts: {
 	file: File;
 	onProgress?: (p: UploadProgress) => void;
 	signal?: AbortSignal;
-	forceResumable?: boolean;
 }): Promise<PackArtifactInfo> {
-	const { packId, profileId, os, file, onProgress, signal, forceResumable = false } = opts;
-	if (forceResumable || file.size >= DEFAULT_PART_SIZE_BYTES) {
-		return uploadArtifact<PackArtifactInfo>({
-			endpoint: '/packs/uploads',
-			file,
-			start: {
-				purpose: 'pack_artifact',
-				pack_id: packId,
-				...(profileId ? { profile_id: profileId } : {}),
-				os,
-				file_name: file.name
-			},
-			onProgress,
-			signal
-		});
-	}
-
-	onProgress?.({
-		loaded: 0,
-		total: file.size,
-		part: 1,
-		totalParts: 1,
-		phase: 'uploading'
-	});
-	const path = profileId
-		? `/pack-profiles/${enc(profileId)}/artifacts/${enc(os)}?file_name=${enc(file.name)}`
-		: `/packs/${enc(packId)}/artifacts/${enc(os)}?file_name=${enc(file.name)}`;
-	const res = await fetchChecked(path, {
-		method: 'PUT',
-		headers: { 'content-type': 'application/octet-stream' },
-		body: file,
+	const { packId, profileId, os, file, onProgress, signal } = opts;
+	return uploadArtifact<PackArtifactInfo>({
+		endpoint: '/packs/uploads',
+		file,
+		start: {
+			purpose: 'pack_artifact',
+			pack_id: packId,
+			...(profileId ? { profile_id: profileId } : {}),
+			os,
+			file_name: file.name
+		},
+		onProgress,
 		signal
 	});
-	onProgress?.({
-		loaded: file.size,
-		total: file.size,
-		part: 1,
-		totalParts: 1,
-		phase: 'completing'
-	});
-	return (await res.json()) as PackArtifactInfo;
 }

@@ -121,8 +121,7 @@ export function buildClientSetupGuide(
 					}
 				],
 				notes: [
-					`Endpoint: POST ${mcpUrl}. Sends Authorization: Bearer only; cookies are rejected with 401.`,
-					'Behind Cloudflare Access? Add CF-Access-Client-Id and CF-Access-Client-Secret keys to mcp-headers.sh.'
+					`Endpoint: POST ${mcpUrl}. Sends Authorization: Bearer only; cookies are rejected with 401.`
 				]
 			};
 		}
@@ -162,8 +161,7 @@ export function buildClientSetupGuide(
 					}
 				],
 				notes: [
-					'Keep tokens in user-level config or environment variables rather than committed repository files.',
-					'Behind Cloudflare Access? Add CF-Access-Client-Id and CF-Access-Client-Secret headers.'
+					'Keep tokens in user-level config or environment variables rather than committed repository files.'
 				]
 			};
 		}
@@ -196,7 +194,7 @@ export function buildClientSetupGuide(
 				],
 				notes: [
 					'Codex reads TESTLAB_TOKEN at startup so the secret stays out of config.toml.',
-					'Behind Cloudflare Access or using a stdio-only client? Use labctl mcp under labctl CLI.'
+					'Using a stdio-only client? Use labctl mcp under labctl CLI.'
 				]
 			};
 		}
@@ -204,13 +202,9 @@ export function buildClientSetupGuide(
 		case 'labctl': {
 			const loginCmd = [`labctl login ${shellQuote(baseUrl)}`, 'labctl me'].join('\n');
 
-			const configToml = [
-				`url = ${tomlString(baseUrl)}`,
-				'token = "lab_<prefix>_<secret>"',
-				'# Optional, only behind Cloudflare Access:',
-				'# cf_access_client_id = "<client-id>.access"',
-				'# cf_access_client_secret = "<client-secret>"'
-			].join('\n');
+			const configToml = [`url = ${tomlString(baseUrl)}`, 'token = "lab_<prefix>_<secret>"'].join(
+				'\n'
+			);
 
 			const mcpArgs = ['mcp', '--url', baseUrl];
 			if (prefix) {

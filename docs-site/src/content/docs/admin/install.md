@@ -1,13 +1,13 @@
 ---
 title: Install and upgrade
-description: Deploy the Testlab control plane with Docker Compose (PostgreSQL 17, guacd, Caddy auto-TLS) or bare-metal labd init, then join lab-node workers.
+description: Deploy the Testlab control plane with Docker Compose (PostgreSQL 17, guacd, Caddy auto-TLS), then join lab-node workers.
 ---
 
-Testlab separates the **central control plane (`labd`)** from **compute worker nodes (`lab-node`)**. `labd` has zero `libvirt`, `qemu-img`, `xorriso`, or `CAP_NET_ADMIN` dependencies and runs cleanly in Docker Compose or native systemd.
+Testlab separates the **central control plane (`labd`)** from **compute worker nodes (`lab-node`)**. `labd` has zero `libvirt`, `qemu-img`, `xorriso`, or `CAP_NET_ADMIN` dependencies and runs in Docker Compose.
 
 ![Testlab Distributed Topology](/docs/images/distributed-topology.svg)
 
-## Option 1: Docker Compose (recommended)
+## Docker Compose control plane
 
 `deploy/compose.yaml` launches four tightly coupled services (plus optional `cloudflared`):
 
@@ -55,53 +55,22 @@ Open the one-time admin bootstrap URL printed in the startup logs (`https://<TES
 
 ### 3. Optional exposure modes
 
-- **Cloudflare Tunnel (`--profile cloudflared`):** Set `CF_TUNNEL_TOKEN` (and optional `LABD_CF_*` vars for Cloudflare Access) in `deploy/.env`, route `https://<TESTLAB_DOMAIN>` → `http://labd:7610`, and start without `caddy` so ports 80/443 stay unbound: `docker compose -f deploy/compose.yaml --profile cloudflared up -d postgres labd guacd cloudflared`.
+- **Cloudflare Tunnel (`--profile cloudflared`, ingress-only):** Set `CF_TUNNEL_TOKEN` in `deploy/.env`, route `https://<TESTLAB_DOMAIN>` → `http://labd:7610`, and start without `caddy` so ports 80/443 stay unbound: `docker compose -f deploy/compose.yaml --profile cloudflared up -d postgres labd guacd cloudflared`. Authentication still uses Testlab’s built-in local accounts or OIDC.
 - **Bring-your-own reverse proxy or Tailscale:** Start `docker compose -f deploy/compose.yaml up -d postgres labd guacd` and proxy to `127.0.0.1:7610` with WebSocket support and unbuffered SSE.
 
 ### 4. Join compute worker nodes
 
 Enroll one or more Linux KVM or Apple Silicon macOS nodes (including a co-located KVM worker on the same host via `http://127.0.0.1:7610`). See [Multi-node compute fleet](/docs/admin/nodes/).
 
-## Option 2: Bare-metal controller (`labd init` & `deploy/install.sh`)
-
-Prepare PostgreSQL 17 and run either the interactive wizard or the scripted installer:
-
-```sh
-# Interactive wizard (controller + auto-enrolled local KVM node, or controller-only):
-sudo labd init --all-in-one
-sudo labd init --controller
-
-# Or scripted install:
-deploy/install.sh --dry-run
-sudo deploy/install.sh \
-  --public-url https://testlab.example.com \
-  --database-url postgres://testlab:<password>@127.0.0.1:5432/testlab
-```
-
-`deploy/install.sh` installs pure-controller `labd` and `labctl` into `/usr/local/bin/`, creates `/etc/labd/labd.toml` (`0640`) and `/etc/labd/key` (`0600`), configures hardened `labd.service` (no `libvirt` group, no `CAP_NET_ADMIN`, `After=postgresql.service`), starts loopback `guacd` when Docker is present, copies a ready-to-use Caddy snippet to `/usr/local/share/testlab/labd.Caddyfile` (with setup instructions), and optionally configures `cloudflared` (`--expose cloudflared`).
-
-### Uninstall (bare metal)
-
-```sh
-sudo /usr/local/share/testlab/uninstall.sh          # keeps /etc/labd and data_dir
-sudo /usr/local/share/testlab/uninstall.sh --purge  # deletes /etc/labd, data_dir, and user labd
-```
-
-`uninstall.sh` never touches VMs, PostgreSQL databases, R2 buckets, or a co-located `lab-node` worker (run `sudo lab-node leave` separately to remove a worker).
-
 ## Upgrade
 
 Always upgrade in **controller-first order**: upgrade `labd` first, then update `lab-node` compute workers. Existing Protocol v2 workers remain connected while `labd` restarts and can be updated immediately afterward.
 
-1. **Upgrade `labd` (Docker Compose):**
+1. **Upgrade `labd`:**
    ```sh
    docker compose -f deploy/compose.yaml pull
    docker compose -f deploy/compose.yaml up -d
    # Include `-f deploy/compose.r2.yaml` (or set COMPOSE_FILE) if Cloudflare R2 is enabled.
-   ```
-   **Or bare metal:**
-   ```sh
-   git pull && sudo deploy/install.sh
    ```
 2. **Publish signed worker binaries (self-hosted):** Build and Minisign-sign `lab-node` locally with `deploy/release-node.sh` and upload via **Admin → Nodes → Updates** (`/admin/nodes?tab=updates`) or `labd node release import <binary> <minisig>`. See [Self-hosted releases](/docs/admin/nodes/#self-hosted-releases).
 3. **Update `lab-node` workers:** Trigger one-click per-node or rolling fleet updates from **Admin → Nodes**, enable opt-in automatic updates under **Admin → Nodes → Updates**, or run `sudo lab-node upgrade --version <semver>` manually on hosts where remote updates are disabled. See [Controller-managed worker updates](/docs/admin/nodes/#controller-managed-worker-updates).
@@ -120,5 +89,5 @@ PostgreSQL schema migrations apply automatically on `labd` startup. Upgrading re
 | `trusted_proxies` | loopback + bridge CIDRs | Trusted reverse-proxy CIDRs for rightmost-untrusted `X-Forwarded-For` |
 | `guacd_addr` | `127.0.0.1:4822` | Loopback `guacd` console proxy |
 | `[artifacts]` | `backend = "local_fs"` | `r2` (bucket, account/endpoint, credentials) or `local_fs` (`data_dir`, `library_dir`, `archive_dir`) |
-| `[auth]` | `local` | Built-in invite-only local auth (+ TOTP), optional `[auth.oidc]`, optional `[auth.cloudflare_access]` |
+| `[auth]` | `local` | Built-in invite-only local auth (+ TOTP) and optional `[auth.oidc]` |
 | `packs_dir` | *(unset)* | Optional read-only GitOps directory for `*.pack.toml` and `*.runbook.toml` |

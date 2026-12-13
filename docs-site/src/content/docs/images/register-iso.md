@@ -21,7 +21,7 @@ On **Images**, press **Upload ISO…** next to the catalog item and pick the `.i
 
 ## Register a file already on a `LocalFS` controller host
 
-On bare-metal `LocalFS` deployments (`storage_backend = "local_fs"`), open **Images** in the Web UI and register a **Controller local path** already readable by `labd` in place without copying (`POST /api/images/register`, human Admin or Operator session). On object-storage deployments (`R2` / S3), controller local-path registration is hidden and browser uploads stream directly to object storage.
+On `LocalFS` deployments (`storage_backend = "local_fs"`), open **Images** in the Web UI and register a **Controller local path** already readable by `labd` in place without copying (`POST /api/images/register`, human Admin or Operator session). On object-storage deployments (`R2` / S3), controller local-path registration is hidden and browser uploads stream directly to object storage.
 
 Testlab verifies SHA-256 and never moves, alters, or deletes registered host files.
 

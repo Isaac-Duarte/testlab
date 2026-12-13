@@ -1,14 +1,10 @@
 # Testlab Caddyfile (primary ingress — automatic Let's Encrypt HTTPS).
 #
-# Works out of the box in both deployment modes:
-# - Docker Compose (`deploy/compose.yaml`): sets `TESTLAB_DOMAIN` and `TESTLAB_UPSTREAM=labd:7610`.
-# - Bare-metal host (`deploy/install.sh`): defaults `TESTLAB_UPSTREAM` to `127.0.0.1:7610`
-#   (replace `testlab.example.com` or export `TESTLAB_DOMAIN` in Caddy's environment).
+# Used by Docker Compose (`deploy/compose.yaml`), which sets `TESTLAB_DOMAIN` and
+# `TESTLAB_UPSTREAM=labd:7610` (defaults to `127.0.0.1:7610` if run standalone).
 #
 # Security & streaming invariants:
 # - Automatic HTTPS on ports 80/443 with HTTP->HTTPS redirect (no Nginx template required).
-# - Strips client-supplied `CF-Connecting-IP` on every route so direct-Caddy clients cannot
-#   spoof IP-based rate limits (`ratelimit::client_ip_key`).
 # - Preserves HTTP/1.1 WebSocket upgrades for `/api/node/ws` (worker nodes) and
 #   `/api/console/ws` (browser VNC/RDP/SSH consoles).
 # - Disables response buffering (`flush_interval -1`) for `/api/events` and `/mcp` SSE streams.
@@ -29,14 +25,11 @@
 	handle @streaming {
 		reverse_proxy {$TESTLAB_UPSTREAM:127.0.0.1:7610} {
 			flush_interval -1
-			header_up -CF-Connecting-IP
 		}
 	}
 
 	# Embedded SPA, Starlight docs (`/docs/*`), REST API, and artifact endpoints.
 	handle {
-		reverse_proxy {$TESTLAB_UPSTREAM:127.0.0.1:7610} {
-			header_up -CF-Connecting-IP
-		}
+		reverse_proxy {$TESTLAB_UPSTREAM:127.0.0.1:7610}
 	}
 }

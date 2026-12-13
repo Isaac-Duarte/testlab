@@ -12,7 +12,7 @@
 # Run by testlab-docker-user.service after docker.service (and again whenever Docker restarts).
 # Idempotent: a rule is added only if `iptables -C` doesn't already find it.
 #   testlab-docker-user           add the rules
-#   testlab-docker-user --remove  delete them (uninstall.sh leaves them; see deploy/README.md)
+#   testlab-docker-user --remove  delete them (see deploy/README.md)
 set -euo pipefail
 
 mode="add"

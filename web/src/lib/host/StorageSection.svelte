@@ -27,9 +27,7 @@
 	<div>
 		<h3 class="sub">Storage</h3>
 		<p class="sm muted" style="margin-top:2px">
-			Machine disks, installer files and the archive. Move them with <span class="mono">
-				labctl migrate-storage
-			</span>.
+			Controller data, installer library, and archive volumes.
 		</p>
 	</div>
 	{#if rows.length === 0}

@@ -795,7 +795,7 @@ async fn global_and_user_packs_profiles_and_runbooks_scoping_end_to_end() {
         config: bearer_cfg,
         db: app.state.db.clone(),
         nodes: bearer_nodes,
-        auth: Arc::new(CompositeAuth::new(app.state.db.clone(), None)),
+        auth: Arc::new(CompositeAuth::new(app.state.db.clone())),
         probe: Arc::new(FixedProbe::new(roomy_host())),
         images: Arc::new(FakeImages),
         secrets: app.state.secrets.clone(),

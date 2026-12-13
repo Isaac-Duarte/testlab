@@ -9,7 +9,7 @@
 //! * the [`FakeProvider`] for machines and a fixture-backed image library (no libvirt,
 //!   no downloads);
 //! * identity from the [`TEST_USER_HEADER`] header or [`TEST_USER_COOKIE`] cookie instead
-//!   of Cloudflare Access / API tokens;
+//!   of local/OIDC sessions or API tokens;
 //! * `POST /__test/reset` `{"fixture": "default"}`: throws the whole state away and seeds a
 //!   fresh one from `<fixtures dir>/<name>.json` (see [`Fixture`]).
 

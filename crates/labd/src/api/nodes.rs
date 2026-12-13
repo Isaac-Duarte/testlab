@@ -4,7 +4,7 @@
 //! Security boundary (§8.1): `/api/node/join` and `/api/node/ws` are mounted outside
 //! `require_user` and use dedicated machine-to-machine credentials (`labjoin_...` / `labnode_...`,
 //! constant-time SHA-256 verification). They never resolve a human `User`, never accept
-//! Cloudflare Access JWTs or `lab_...` user API tokens, reject any request carrying an `Origin`
+//! browser session cookies or `lab_...` user API tokens, reject any request carrying an `Origin`
 //! header (`403`), and enforce dedicated IP rate limiting.
 
 use std::net::SocketAddr;
@@ -858,9 +858,8 @@ fn derive_ws_url(st: &AppState, peer: Option<SocketAddr>, headers: &HeaderMap) -
 
 /// Download the self-contained `install-node.sh` worker installer script.
 ///
-/// Mounted unauthenticated under `/api/node/*` so operators on fresh worker hosts (including
-/// behind a `/api/node/*` Cloudflare Access bypass) can download and run the installer without
-/// cloning the Testlab repository.
+/// Mounted unauthenticated under `/api/node/*` so operators on fresh worker hosts
+/// can download and run the installer without cloning the Testlab repository.
 #[utoipa::path(
     get,
     path = "/api/node/install-node.sh",
@@ -920,12 +919,7 @@ pub async fn node_join(
         );
     }
 
-    let ip_key = resolve_client_ip(
-        peer,
-        &headers,
-        &st.trusted_proxies,
-        st.config.auth.cloudflare_access.is_some(),
-    );
+    let ip_key = resolve_client_ip(peer, &headers, &st.trusted_proxies);
     if let Some(retry) = st.node_join_failures.is_limited(&ip_key) {
         return rate_limited_response(retry, "Too many failed authentication attempts");
     }
@@ -1122,12 +1116,7 @@ pub(crate) async fn require_release_download_auth(
         ));
     }
 
-    let ip_key = resolve_client_ip(
-        peer,
-        headers,
-        &st.trusted_proxies,
-        st.config.auth.cloudflare_access.is_some(),
-    );
+    let ip_key = resolve_client_ip(peer, headers, &st.trusted_proxies);
     let raw_bearer = extract_bearer(headers);
     let plausible_prefix = raw_bearer
         .and_then(|t| plausible_node_token_prefix(t).or_else(|| plausible_join_token_prefix(t)));
@@ -1232,12 +1221,7 @@ pub(crate) async fn require_node_request_auth(
         ));
     }
 
-    let ip_key = resolve_client_ip(
-        peer,
-        headers,
-        &st.trusted_proxies,
-        st.config.auth.cloudflare_access.is_some(),
-    );
+    let ip_key = resolve_client_ip(peer, headers, &st.trusted_proxies);
     let raw_bearer = extract_bearer(headers);
     let plausible_prefix = raw_bearer.and_then(plausible_node_token_prefix);
     let prefix_key = plausible_prefix

@@ -3,7 +3,7 @@ title: Testlab docs
 description: Create Windows, Linux, and macOS test machines, use them in the browser, snapshot and fork them, and manage Software Packs across a multi-node fleet.
 ---
 
-Testlab runs Windows, Linux, and macOS test machines across one or more compute nodes controlled by a single pure-controller server (`labd`). Sign in with an invited account (or OIDC / Cloudflare Access), create a machine from a base image, use its screen in the browser, install portable Software Packs, and reset or fork it when a test finishes. Everyone sees every machine; people use their own and shared ones.
+Testlab runs Windows, Linux, and macOS test machines across one or more compute nodes controlled by a single pure-controller server (`labd`). Sign in with an invited account or OIDC, create a machine from a base image, use its screen in the browser, install portable Software Packs, and reset or fork it when a test finishes. Everyone sees every machine; people use their own and shared ones.
 
 ![Testlab Distributed Topology](/docs/images/distributed-topology.svg)
 
@@ -23,10 +23,10 @@ New here? Start with the [quick start](/docs/quick-start/): five steps, one scre
 
 ## Operating Testlab (admins)
 
-- [Install and upgrade](/docs/admin/install/): Docker Compose (PostgreSQL 17, `guacd`, bundled Caddy auto-TLS) and bare-metal `labd init`.
+- [Install and upgrade](/docs/admin/install/): Docker Compose (PostgreSQL 17, `guacd`, bundled Caddy auto-TLS) and controller-first upgrades.
 - [Multi-node fleet](/docs/admin/nodes/) and [Apple Silicon macOS nodes](/docs/admin/mac-nodes/): zero-restart `lab-node join`, draining, and signed upgrades.
-- [Auth, tokens, and roles](/docs/admin/access/): invite-only local auth, TOTP 2FA, OIDC, optional Cloudflare Access, and scoped Bearer tokens.
-- [Storage and Cloudflare R2](/docs/admin/storage/): R2 presigned artifacts, `LocalFS` fallback, node caches, and `migrate-storage`.
+- [Auth, tokens, and roles](/docs/admin/access/): invite-only local auth, TOTP 2FA, OIDC, and scoped Bearer tokens.
+- [Storage and Cloudflare R2](/docs/admin/storage/): R2 presigned artifacts, `LocalFS` fallback, node caches, and hibernation save space.
 - [Base images](/docs/images/catalog/), [uploading ISOs](/docs/images/register-iso/), and [Software packs & profiles](/docs/packs/profiles/).
 - [Capacity and quotas](/docs/admin/capacity/), [automatic cleanup](/docs/admin/cleanup/), [backups](/docs/admin/backups/), and [troubleshooting](/docs/admin/troubleshooting/).
 - [MCP & CLI (`labctl`)](/docs/admin/labctl/) and reference docs: [labctl commands](/docs/reference/labctl/), [REST API](/docs/reference/api/).

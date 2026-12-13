@@ -7,8 +7,8 @@
 //! - Active revocation teardown for `/api/events` SSE streams and `/api/console/ws` tunnels
 //! - User offboarding (`disabled_at` blocking login, sessions & API tokens) & admin role demotion
 //! - Strict credential boundaries (`LocalSession` rejected on `POST /mcp`, Bearer-over-cookie precedence)
-//! - Direct-exposure perimeter hardening (`trusted_proxies` rightmost-untrusted XFF, `CF-Connecting-IP`
-//!   ignored outside Cloudflare mode, `Origin` validation when `public_origin` is unset)
+//! - Direct-exposure perimeter hardening (`trusted_proxies` rightmost-untrusted XFF, spoofed
+//!   `CF-Connecting-IP` always ignored, `Origin` validation when `public_origin` is unset)
 //! - Phase 5 Generic OIDC + PKCE S256 flow against a local mock OIDC server
 //! - `labd init --dry-run` & live init, `labd user reset-password` & `labd user reset-totp`
 
@@ -46,7 +46,6 @@ struct LocalAuthHarness {
 async fn local_auth_app(tweak: impl FnOnce(&mut Config)) -> LocalAuthHarness {
     let env = composite_test_app(Arc::new(FakeImages), |c| {
         c.auth.local = LocalAuthConfig::default();
-        c.auth.cloudflare_access = None;
         c.auth.oidc = None;
         tweak(c);
     })
@@ -857,8 +856,8 @@ async fn revocation_tears_down_sse_and_console_and_disable_blocks_tokens() {
 }
 
 #[tokio::test]
-async fn perimeter_trusted_proxies_xff_cf_gating_and_origin_fallback() {
-    // 1. Rightmost-untrusted XFF & CF-Connecting-IP gating.
+async fn perimeter_trusted_proxies_xff_and_origin_fallback() {
+    // 1. Rightmost-untrusted XFF (spoofed CF-Connecting-IP is always ignored).
     let proxies = parse_trusted_proxies(&[
         "127.0.0.0/8".into(),
         "::1/128".into(),
@@ -876,21 +875,16 @@ async fn perimeter_trusted_proxies_xff_cf_gating_and_origin_fallback() {
         HeaderValue::from_static("198.51.100.88"),
     );
 
-    // Trusted Docker bridge peer in LOCAL mode: ignores CF-Connecting-IP and picks rightmost untrusted XFF.
+    // Trusted Docker bridge peer: ignores CF-Connecting-IP and picks rightmost untrusted XFF.
     let docker_peer: SocketAddr = "172.18.0.5:44321".parse().unwrap();
     assert_eq!(
-        resolve_client_ip(Some(docker_peer), &headers, &proxies, false),
+        resolve_client_ip(Some(docker_peer), &headers, &proxies),
         "203.0.113.50"
     );
-    // In CLOUDFLARE mode from a trusted proxy: honors CF-Connecting-IP.
-    assert_eq!(
-        resolve_client_ip(Some(docker_peer), &headers, &proxies, true),
-        "198.51.100.88"
-    );
-    // From an UNTRUSTED peer: ignores both XFF and CF-Connecting-IP even in Cloudflare mode.
+    // From an UNTRUSTED peer: ignores both XFF and CF-Connecting-IP.
     let untrusted_peer: SocketAddr = "198.51.100.7:12345".parse().unwrap();
     assert_eq!(
-        resolve_client_ip(Some(untrusted_peer), &headers, &proxies, true),
+        resolve_client_ip(Some(untrusted_peer), &headers, &proxies),
         "198.51.100.7"
     );
 

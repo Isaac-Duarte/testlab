@@ -72,8 +72,6 @@ Options:
 Environment:
   LAB_JOIN_TOKEN              One-time `labjoin_...` token (used if --token-stdin/--token-file omitted).
   LAB_NODE_TOKEN              Enrolled `labnode_...` token (fallback if LAB_JOIN_TOKEN is unset).
-  CF_ACCESS_CLIENT_ID         Optional Cloudflare Access Service Token client ID.
-  CF_ACCESS_CLIENT_SECRET     Optional Cloudflare Access Service Token secret.
   INSTALL_DIR                 Default destination directory when --install-dir is omitted.
   RELEASE_PUBLIC_KEY          Override embedded Minisign public keys (testing/custom builds).
 EOF
@@ -226,10 +224,6 @@ build_curl_config() {
   : >"$cfg_path"
   chmod 0600 "$cfg_path"
   printf 'header = "Authorization: Bearer %s"\n' "$token" >>"$cfg_path"
-  if [[ -n "${CF_ACCESS_CLIENT_ID:-}" && -n "${CF_ACCESS_CLIENT_SECRET:-}" ]]; then
-    printf 'header = "CF-Access-Client-Id: %s"\n' "$CF_ACCESS_CLIENT_ID" >>"$cfg_path"
-    printf 'header = "CF-Access-Client-Secret: %s"\n' "$CF_ACCESS_CLIENT_SECRET" >>"$cfg_path"
-  fi
 }
 
 curl_controller() {

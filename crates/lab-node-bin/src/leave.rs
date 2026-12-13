@@ -53,15 +53,10 @@ pub async fn run_leave_with_overrides(
         )
     {
         let leave_url = format!("{base}/api/node/leave");
-        let mut req = client
+        let req = client
             .post(&leave_url)
             .timeout(LEAVE_REQUEST_TIMEOUT)
             .bearer_auth(token.as_str());
-        if let Ok(Some((cid, csec))) = cfg.load_cf_service_token() {
-            req = req
-                .header("CF-Access-Client-Id", cid)
-                .header("CF-Access-Client-Secret", csec.as_str());
-        }
         match req.send().await {
             Ok(resp) if resp.status().is_success() => {
                 writeln!(

@@ -1,28 +1,16 @@
 //! The production app (what `labd` serves) has none of E2E fake mode and rejects forged
-//! headers, bad JWTs, Cloudflare Service Token JWTs, and invalid/revoked/expired Bearer tokens.
+//! headers, bad/revoked/expired session cookies, and invalid/revoked/expired Bearer tokens.
 //! Fake mode lives in the separate `labd-e2e` crate (`crates/labd-e2e`); `./ci.sh` also checks the
 //! `labd` binary for its markers.
 
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use axum::http::header;
 use lab_core::TokenScope;
-use time::OffsetDateTime;
 
 use super::*;
-use labd::auth::CF_ACCESS_JWT_HEADER;
-use labd::config::CloudflareAccessConfig;
-use labd::test_support::{sign_rs256_jwt as sign_jwt, test_rsa_keypair};
 
-/// What `main` builds: `CompositeAuth` (Bearer API tokens + Cloudflare Access RS256 JWKS).
+/// What `main` builds: `CompositeAuth` (Bearer API tokens + DB-backed local/OIDC sessions).
 async fn production_app() -> CompositeTestApp {
-    composite_test_app(Arc::new(FakeImages), |c| {
-        c.auth.cloudflare_access = Some(CloudflareAccessConfig {
-            team_domain: "your-team.cloudflareaccess.com".into(),
-            aud: vec!["aud-prod-1".into()],
-            allowed_emails: vec!["owner@example.com".into()],
-        });
-    })
-    .await
+    composite_test_app(Arc::new(FakeImages), |_| {}).await
 }
 
 async fn send_from(
@@ -58,8 +46,9 @@ async fn production_app_ignores_e2e_and_forged_headers() {
         ("x-testlab-test-user", "owner@example.com"),
         ("cookie", "testlab_test_user=owner@example.com"),
         ("x-test-user", "owner@example.com"),
-        // Never trust unsigned Cloudflare email header!
+        // Never trust forged upstream identity headers!
         ("cf-access-authenticated-user-email", "owner@example.com"),
+        ("x-forwarded-user", "owner@example.com"),
         // Tailscale headers are completely ignored.
         ("tailscale-user-login", "owner@example.com"),
     ]
@@ -78,155 +67,54 @@ async fn production_app_ignores_e2e_and_forged_headers() {
 }
 
 #[tokio::test]
-async fn production_app_rejects_bad_jwts_and_service_tokens() {
+async fn production_app_rejects_bad_sessions_and_tokens() {
     let env = production_app().await;
     let router = env.app.router.clone();
     let state = &env.app.state;
-    let kp = env.rsa_keypair;
-    let now = OffsetDateTime::now_utc().unix_timestamp();
 
-    // 1. Cloudflare Service Token JWT (sub: "", no email, only common_name) must be rejected.
-    let svc_jwt = sign_jwt(
-        &kp,
-        &json!({ "alg": "RS256", "kid": "kid-1" }),
-        &json!({
-            "iss": "https://your-team.cloudflareaccess.com",
-            "aud": ["aud-prod-1"],
-            "exp": now + 300,
-            "iat": now - 10,
-            "type": "app",
-            "sub": "",
-            "common_name": "svc-client-id.access",
-        }),
+    let (owner, _) = db::upsert_user(&state.db, "owner@example.com", "Owner")
+        .await
+        .unwrap();
+    let (session, raw_cookie) = db::create_session(&state.db, owner.id, time::Duration::hours(24))
+        .await
+        .unwrap();
+    let valid_cookie = format!(
+        "{}={raw_cookie}",
+        labd::auth_local::SECURE_SESSION_COOKIE_NAME
     );
-    let (s, _, _) = send_from(
-        &router,
-        Request::get("/api/me")
-            .header(CF_ACCESS_JWT_HEADER, &svc_jwt)
-            .body(Body::empty())
-            .unwrap(),
-        10,
-    )
-    .await;
-    assert_eq!(s, StatusCode::UNAUTHORIZED);
 
-    // 2. Valid JWT signed by wrong key / wrong aud / expired / alg=none -> 401.
-    let (other_kp, _) = test_rsa_keypair();
-    let wrong_key_jwt = sign_jwt(
-        &other_kp,
-        &json!({ "alg": "RS256", "kid": "kid-1" }),
-        &json!({
-            "iss": "https://your-team.cloudflareaccess.com",
-            "aud": ["aud-prod-1"],
-            "exp": now + 300,
-            "iat": now - 10,
-            "type": "app",
-            "sub": "u1",
-            "email": "owner@example.com",
-        }),
+    // 1. Unknown/malformed cookie and insecure LAN cookie name (when disabled) are rejected.
+    let insecure_cookie = format!(
+        "{}={raw_cookie}",
+        labd::auth_local::INSECURE_LAN_SESSION_COOKIE_NAME
     );
-    let wrong_aud_jwt = sign_jwt(
-        &kp,
-        &json!({ "alg": "RS256", "kid": "kid-1" }),
-        &json!({
-            "iss": "https://your-team.cloudflareaccess.com",
-            "aud": ["wrong-aud"],
-            "exp": now + 300,
-            "iat": now - 10,
-            "type": "app",
-            "sub": "u1",
-            "email": "owner@example.com",
-        }),
-    );
-    let expired_jwt = sign_jwt(
-        &kp,
-        &json!({ "alg": "RS256", "kid": "kid-1" }),
-        &json!({
-            "iss": "https://your-team.cloudflareaccess.com",
-            "aud": ["aud-prod-1"],
-            "exp": now - 120,
-            "iat": now - 300,
-            "type": "app",
-            "sub": "u1",
-            "email": "owner@example.com",
-        }),
-    );
-    let none_jwt = format!(
-        "{}.{}.",
-        URL_SAFE_NO_PAD.encode(br#"{"alg":"none","kid":"kid-1"}"#),
-        URL_SAFE_NO_PAD.encode(
-            serde_json::to_vec(&json!({
-                "iss": "https://your-team.cloudflareaccess.com",
-                "aud": ["aud-prod-1"],
-                "exp": now + 300,
-                "iat": now - 10,
-                "type": "app",
-                "sub": "u1",
-                "email": "owner@example.com",
-            }))
-            .unwrap()
-        )
-    );
-    for (idx, bad) in [wrong_key_jwt, wrong_aud_jwt, expired_jwt, none_jwt]
-        .into_iter()
-        .enumerate()
+    for (idx, bad_cookie) in [
+        format!(
+            "{}=bogus-not-in-db",
+            labd::auth_local::SECURE_SESSION_COOKIE_NAME
+        ),
+        insecure_cookie,
+    ]
+    .into_iter()
+    .enumerate()
     {
         let (s, _, _) = send_from(
             &router,
             Request::get("/api/me")
-                .header(CF_ACCESS_JWT_HEADER, bad)
+                .header(header::COOKIE, bad_cookie)
                 .body(Body::empty())
                 .unwrap(),
-            (20 + idx) as u8,
+            (10 + idx) as u8,
         )
         .await;
         assert_eq!(s, StatusCode::UNAUTHORIZED);
     }
 
-    // 3. Valid JWT for an email NOT in allowed_emails -> 403 Forbidden (no open signup).
-    let unlisted_jwt = sign_jwt(
-        &kp,
-        &json!({ "alg": "RS256", "kid": "kid-1" }),
-        &json!({
-            "iss": "https://your-team.cloudflareaccess.com",
-            "aud": ["aud-prod-1"],
-            "exp": now + 300,
-            "iat": now - 10,
-            "type": "app",
-            "sub": "stranger-1",
-            "email": "stranger@example.com",
-        }),
-    );
-    let (s, _, _) = send_from(
-        &router,
-        Request::get("/api/me")
-            .header(CF_ACCESS_JWT_HEADER, unlisted_jwt)
-            .body(Body::empty())
-            .unwrap(),
-        30,
-    )
-    .await;
-    assert_eq!(s, StatusCode::FORBIDDEN);
-    assert!(db::list_users(&state.db).await.unwrap().is_empty());
-
-    // 4. Valid JWT for allowlisted owner succeeds and provisions Admin.
-    let valid_jwt = sign_jwt(
-        &kp,
-        &json!({ "alg": "RS256", "kid": "kid-1" }),
-        &json!({
-            "iss": "https://your-team.cloudflareaccess.com",
-            "aud": ["aud-prod-1"],
-            "exp": now + 300,
-            "iat": now - 10,
-            "type": "app",
-            "sub": "owner-sub",
-            "email": "owner@example.com",
-        }),
-    );
+    // 2. Valid DB-backed LocalSession cookie succeeds.
     let (s, _, body) = send_from(
         &router,
         Request::get("/api/me")
-            .header(CF_ACCESS_JWT_HEADER, &valid_jwt)
+            .header(header::COOKIE, &valid_cookie)
             .body(Body::empty())
             .unwrap(),
         31,
@@ -235,12 +123,12 @@ async fn production_app_rejects_bad_jwts_and_service_tokens() {
     assert_eq!(s, StatusCode::OK, "{body}");
     assert!(body.contains("owner@example.com"));
 
-    // 5. Invalid Bearer token MUST NOT fall back to a valid Cloudflare Access JWT on the same request.
+    // 3. Invalid Bearer token MUST NOT fall back to a valid session cookie on the same request.
     let (s, _, _) = send_from(
         &router,
         Request::get("/api/me")
-            .header("authorization", "Bearer lab_00000000_invalid")
-            .header(CF_ACCESS_JWT_HEADER, &valid_jwt)
+            .header(header::AUTHORIZATION, "Bearer lab_00000000_invalid")
+            .header(header::COOKIE, &valid_cookie)
             .body(Body::empty())
             .unwrap(),
         32,
@@ -248,11 +136,41 @@ async fn production_app_rejects_bad_jwts_and_service_tokens() {
     .await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
 
-    // 6. Revoked and expired Bearer tokens are rejected immediately.
-    let owner = db::get_user_by_login(&state.db, "owner@example.com")
-        .await
-        .unwrap()
-        .unwrap();
+    // 4. Revoked and expired session cookies are rejected immediately.
+    assert!(db::revoke_session(&state.db, session.id).await.unwrap());
+    let (s, _, _) = send_from(
+        &router,
+        Request::get("/api/me")
+            .header(header::COOKIE, &valid_cookie)
+            .body(Body::empty())
+            .unwrap(),
+        35,
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+    let (_exp_sess, exp_raw_cookie) =
+        db::create_session(&state.db, owner.id, time::Duration::seconds(-10))
+            .await
+            .unwrap();
+    let (s, _, _) = send_from(
+        &router,
+        Request::get("/api/me")
+            .header(
+                header::COOKIE,
+                format!(
+                    "{}={exp_raw_cookie}",
+                    labd::auth_local::SECURE_SESSION_COOKIE_NAME
+                ),
+            )
+            .body(Body::empty())
+            .unwrap(),
+        36,
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+    // 5. Revoked and expired Bearer tokens are rejected immediately.
     let (tok, secret) = db::create_token(
         &state.db,
         owner.id,
@@ -267,7 +185,7 @@ async fn production_app_rejects_bad_jwts_and_service_tokens() {
     let (s, _, _) = send_from(
         &router,
         Request::get("/api/me")
-            .header("authorization", format!("Bearer {secret}"))
+            .header(header::AUTHORIZATION, format!("Bearer {secret}"))
             .body(Body::empty())
             .unwrap(),
         33,
@@ -288,7 +206,7 @@ async fn production_app_rejects_bad_jwts_and_service_tokens() {
     let (s, _, _) = send_from(
         &router,
         Request::get("/api/me")
-            .header("authorization", format!("Bearer {exp_secret}"))
+            .header(header::AUTHORIZATION, format!("Bearer {exp_secret}"))
             .body(Body::empty())
             .unwrap(),
         34,
@@ -323,43 +241,21 @@ async fn production_app_has_no_test_reset_route() {
 
 #[tokio::test]
 async fn track_a_csp_headers_cswsh_origin_www_authenticate_concurrency_and_ssrf() {
-    use axum::http::header;
-
     let env = composite_test_app(Arc::new(FakeImages), |c| {
         c.allowed_hosts = vec!["testlab.example.com".into()];
         c.public_origin = Some("https://testlab.example.com".into());
-        c.auth.cloudflare_access = Some(CloudflareAccessConfig {
-            team_domain: "your-team.cloudflareaccess.com".into(),
-            aud: vec!["aud-prod-1".into()],
-            allowed_emails: vec!["owner@example.com".into()],
-        });
     })
     .await;
     let router = env.app.router.clone();
     let state = &env.app.state;
-    let kp = env.rsa_keypair;
-
-    let now = time::OffsetDateTime::now_utc().unix_timestamp();
-    let valid_jwt = sign_jwt(
-        &kp,
-        &json!({ "alg": "RS256", "kid": "kid-1" }),
-        &json!({
-            "iss": "https://your-team.cloudflareaccess.com",
-            "aud": ["aud-prod-1"],
-            "exp": now + 300,
-            "iat": now - 10,
-            "type": "app",
-            "sub": "user-uuid-1",
-            "email": "owner@example.com"
-        }),
-    );
+    let (_owner, valid_cookie) = env.session_cookie("owner@example.com").await;
 
     // Helper to send a request to production_app and return full response headers.
     let send = |mut req: Request<Body>| {
         let r = router.clone();
         async move {
             req.headers_mut().insert(
-                "cf-connecting-ip",
+                "x-forwarded-for",
                 axum::http::HeaderValue::from_static("198.51.100.77"),
             );
             req.headers_mut().insert(
@@ -373,7 +269,7 @@ async fn track_a_csp_headers_cswsh_origin_www_authenticate_concurrency_and_ssrf(
     // 1. Profile 1 (API/MCP): strict API CSP, Cache-Control: no-store, global security headers.
     let resp = send(
         Request::get("/api/me")
-            .header(CF_ACCESS_JWT_HEADER, &valid_jwt)
+            .header(header::COOKIE, &valid_cookie)
             .body(Body::empty())
             .unwrap(),
     )
@@ -433,7 +329,7 @@ async fn track_a_csp_headers_cswsh_origin_www_authenticate_concurrency_and_ssrf(
     // 4. WebSocket CSWSH defense: missing or mismatched Origin on `/api/console/ws` -> 403.
     let resp = send(
         Request::get("/api/console/ws?token=abc")
-            .header(CF_ACCESS_JWT_HEADER, &valid_jwt)
+            .header(header::COOKIE, &valid_cookie)
             .body(Body::empty())
             .unwrap(),
     )
@@ -446,7 +342,7 @@ async fn track_a_csp_headers_cswsh_origin_www_authenticate_concurrency_and_ssrf(
 
     let resp = send(
         Request::get("/api/console/ws?token=abc")
-            .header(CF_ACCESS_JWT_HEADER, &valid_jwt)
+            .header(header::COOKIE, &valid_cookie)
             .header(header::ORIGIN, "https://evil.example")
             .body(Body::empty())
             .unwrap(),
@@ -474,7 +370,7 @@ async fn track_a_csp_headers_cswsh_origin_www_authenticate_concurrency_and_ssrf(
             .unwrap();
         let resp = send(
             Request::get("/api/events")
-                .header(CF_ACCESS_JWT_HEADER, &valid_jwt)
+                .header(header::COOKIE, &valid_cookie)
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -490,7 +386,7 @@ async fn track_a_csp_headers_cswsh_origin_www_authenticate_concurrency_and_ssrf(
             .unwrap();
         let resp = send(
             Request::get("/api/console/ws?token=abc")
-                .header(CF_ACCESS_JWT_HEADER, &valid_jwt)
+                .header(header::COOKIE, &valid_cookie)
                 .header(header::ORIGIN, "https://testlab.example.com")
                 .body(Body::empty())
                 .unwrap(),
@@ -509,7 +405,7 @@ async fn track_a_csp_headers_cswsh_origin_www_authenticate_concurrency_and_ssrf(
     ] {
         let resp = send(
             Request::post("/api/packs")
-                .header(CF_ACCESS_JWT_HEADER, &valid_jwt)
+                .header(header::COOKIE, &valid_cookie)
                 .header(header::ORIGIN, "https://testlab.example.com")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(

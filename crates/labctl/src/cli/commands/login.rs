@@ -19,8 +19,6 @@ pub struct LoginArgs {
     pub url: String,
     pub token: Option<String>,
     pub token_stdin: bool,
-    pub cf_client_id: Option<String>,
-    pub cf_client_secret: Option<String>,
     pub ca_cert: Option<PathBuf>,
     pub config_path: Option<PathBuf>,
     pub json: bool,
@@ -31,10 +29,6 @@ pub struct LoginArgs {
 pub struct SavedConfig {
     url: String,
     token: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    cf_access_client_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    cf_access_client_secret: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     ca_cert: Option<PathBuf>,
 }
@@ -59,8 +53,6 @@ pub fn default_config_path() -> ClientResult<PathBuf> {
 #[serde(default)]
 struct ExistingConfig {
     url: Option<String>,
-    cf_access_client_id: Option<String>,
-    cf_access_client_secret: Option<String>,
     ca_cert: Option<PathBuf>,
 }
 
@@ -299,33 +291,27 @@ pub fn write_config_0600(path: &Path, cfg: &SavedConfig) -> ClientResult<()> {
     Ok(())
 }
 
-/// Load existing `cf_access_*` / `ca_cert` settings from `config_path` when re-logging into
-/// the same normalized origin, so token rotation never wipes previously saved access config.
+/// Load existing `ca_cert` setting from `config_path` when re-logging into the same normalized
+/// origin, so token rotation never wipes previously saved TLS configuration.
 fn preserve_existing_origin_settings(
     config_path: &Path,
     new_url: &str,
-    cf_client_id: Option<String>,
-    cf_client_secret: Option<String>,
     ca_cert: Option<PathBuf>,
-) -> (Option<String>, Option<String>, Option<PathBuf>) {
+) -> Option<PathBuf> {
     let existing = std::fs::read_to_string(config_path)
         .ok()
         .and_then(|text| toml::from_str::<ExistingConfig>(&text).ok());
     let Some(existing) = existing else {
-        return (cf_client_id, cf_client_secret, ca_cert);
+        return ca_cert;
     };
     let same_origin = existing
         .url
         .as_deref()
         .is_some_and(|saved_url| crate::cli::origins_match(new_url, saved_url));
     if !same_origin {
-        return (cf_client_id, cf_client_secret, ca_cert);
+        return ca_cert;
     }
-    (
-        cf_client_id.or(existing.cf_access_client_id),
-        cf_client_secret.or(existing.cf_access_client_secret),
-        ca_cert.or(existing.ca_cert),
-    )
+    ca_cert.or(existing.ca_cert)
 }
 
 /// Execute `labctl login <url>`: verify `/api/me` and persist `0600` config.
@@ -336,20 +322,12 @@ pub async fn run_login(args: LoginArgs, out: &mut dyn Write) -> ClientResult<i32
         Some(p) => p,
         None => default_config_path()?,
     };
-    let (cf_client_id, cf_client_secret, ca_cert) = preserve_existing_origin_settings(
-        &config_path,
-        &url,
-        args.cf_client_id,
-        args.cf_client_secret,
-        args.ca_cert,
-    );
+    let ca_cert = preserve_existing_origin_settings(&config_path, &url, args.ca_cert);
 
     let client = Client::with_auth(
         &url,
         ClientAuth {
             token: Some(token.clone()),
-            cf_client_id: cf_client_id.clone(),
-            cf_client_secret: cf_client_secret.clone(),
             ca_cert: ca_cert.clone(),
         },
     )?;
@@ -360,8 +338,6 @@ pub async fn run_login(args: LoginArgs, out: &mut dyn Write) -> ClientResult<i32
     let saved = SavedConfig {
         url: url.clone(),
         token,
-        cf_access_client_id: cf_client_id,
-        cf_access_client_secret: cf_client_secret,
         ca_cert,
     };
     write_config_0600(&config_path, &saved)?;
@@ -398,8 +374,6 @@ mod tests {
         SavedConfig {
             url: "https://testlab.example.com".into(),
             token: "lab_unit_secret".into(),
-            cf_access_client_id: None,
-            cf_access_client_secret: None,
             ca_cert: None,
         }
     }
@@ -496,31 +470,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn relogin_preserves_existing_cf_access_and_ca_cert_and_prints_lowercase_role() {
+    async fn relogin_preserves_existing_ca_cert_and_prints_lowercase_role() {
         use std::sync::{Arc, Mutex};
 
         use axum::http::{HeaderMap, StatusCode};
         use axum::{Router, routing::get};
 
-        let seen_cf = Arc::new(Mutex::new(Vec::<(Option<String>, Option<String>)>::new()));
-        let seen_cf_srv = Arc::clone(&seen_cf);
+        let seen_auth = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let seen_auth_srv = Arc::clone(&seen_auth);
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let app = Router::new().route(
             "/api/me",
             get(move |headers: HeaderMap| {
-                let seen_cf = Arc::clone(&seen_cf_srv);
+                let seen_auth = Arc::clone(&seen_auth_srv);
                 async move {
-                    let id = headers
-                        .get("cf-access-client-id")
+                    let auth = headers
+                        .get(reqwest::header::AUTHORIZATION)
                         .and_then(|v| v.to_str().ok())
                         .map(str::to_owned);
-                    let sec = headers
-                        .get("cf-access-client-secret")
-                        .and_then(|v| v.to_str().ok())
-                        .map(str::to_owned);
-                    seen_cf.lock().unwrap().push((id, sec));
+                    seen_auth.lock().unwrap().push(auth);
                     (
                         StatusCode::OK,
                         serde_json::json!({
@@ -553,15 +523,13 @@ mod tests {
 
         let base_url = format!("http://{addr}");
 
-        // 1. Initial login with CF Access headers + CA cert.
+        // 1. Initial login with CA cert.
         let mut out = Vec::new();
         let code = run_login(
             LoginArgs {
                 url: base_url.clone(),
                 token: Some("lab_token_v1".into()),
                 token_stdin: false,
-                cf_client_id: Some("cf-id-1".into()),
-                cf_client_secret: Some("cf-sec-1".into()),
                 ca_cert: Some(ca_path.clone()),
                 config_path: Some(cfg_path.clone()),
                 json: false,
@@ -588,8 +556,6 @@ mod tests {
                 url: format!("HTTP://{addr}/"),
                 token: Some("lab_token_v2".into()),
                 token_stdin: false,
-                cf_client_id: None,
-                cf_client_secret: None,
                 ca_cert: None,
                 config_path: Some(cfg_path.clone()),
                 json: false,
@@ -600,23 +566,15 @@ mod tests {
         .unwrap();
         assert_eq!(code2, 0);
 
-        // Second `/api/me` call must have sent the preserved CF Access headers.
-        let calls = seen_cf.lock().unwrap().clone();
+        let calls = seen_auth.lock().unwrap().clone();
         assert_eq!(calls.len(), 2);
-        assert_eq!(calls[1], (Some("cf-id-1".into()), Some("cf-sec-1".into())));
+        assert_eq!(calls[0].as_deref(), Some("Bearer lab_token_v1"));
+        assert_eq!(calls[1].as_deref(), Some("Bearer lab_token_v2"));
 
-        // Persisted config must preserve cf_access_* and ca_cert while updating token.
+        // Persisted config must preserve ca_cert while updating token.
         let saved_text = std::fs::read_to_string(&cfg_path).unwrap();
         assert!(
             saved_text.contains("token = \"lab_token_v2\""),
-            "{saved_text}"
-        );
-        assert!(
-            saved_text.contains("cf_access_client_id = \"cf-id-1\""),
-            "{saved_text}"
-        );
-        assert!(
-            saved_text.contains("cf_access_client_secret = \"cf-sec-1\""),
             "{saved_text}"
         );
         assert!(saved_text.contains("ca_cert ="), "{saved_text}");

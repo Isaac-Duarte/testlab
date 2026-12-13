@@ -939,7 +939,7 @@ script = "true"
             config: app.state.config.clone(),
             db: app.state.db.clone(),
             nodes: app.state.nodes.clone(),
-            auth: std::sync::Arc::new(CompositeAuth::new(app.state.db.clone(), None)),
+            auth: std::sync::Arc::new(CompositeAuth::new(app.state.db.clone())),
             probe: app.state.probe.clone(),
             images: app.state.images.clone(),
             secrets: app.state.secrets.clone(),

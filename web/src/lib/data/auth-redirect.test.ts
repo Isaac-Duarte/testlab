@@ -7,7 +7,6 @@ const baseCfg: AuthStatusResponse = {
 	bootstrap_required: false,
 	local_enabled: false,
 	oidc_enabled: false,
-	cloudflare_access_enabled: false,
 	allow_insecure_lan_cookie: false
 };
 
@@ -36,11 +35,9 @@ describe('auth-redirect', () => {
 		);
 	});
 
-	it('returns null when auth status is unloaded or CF Access only', () => {
+	it('returns null when auth status is unloaded or no browser sign-in method is enabled', () => {
 		const url = new URL('https://lab.example/machines/m1/console');
 		expect(signedOutRedirectTarget(undefined, url)).toBeNull();
-		expect(
-			signedOutRedirectTarget({ ...baseCfg, cloudflare_access_enabled: true }, url)
-		).toBeNull();
+		expect(signedOutRedirectTarget(baseCfg, url)).toBeNull();
 	});
 });

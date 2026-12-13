@@ -170,7 +170,7 @@ mod tests {
     use crate::test_support::{HeaderIdentity, roomy_host};
 
     #[tokio::test]
-    async fn sse_stream_closes_on_cf_access_disable_and_api_token_revoke() {
+    async fn sse_stream_closes_on_local_session_disable_and_api_token_revoke() {
         let tdb = TestDb::create().await.unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let st = AppState::try_new(Deps {
@@ -191,19 +191,24 @@ mod tests {
             .await
             .unwrap();
 
-        // 1. CF Access user SSE stream terminates promptly on `revoke_user`.
-        let cf_resp = events(
+        // 1. LocalSession user SSE stream terminates promptly on `revoke_user`.
+        let local_resp = events(
             State(st.clone()),
-            CurrentUser::new(user.clone(), AuthMethod::CloudflareAccess),
+            CurrentUser::new(
+                user.clone(),
+                AuthMethod::LocalSession {
+                    session_id: uuid::Uuid::new_v4(),
+                },
+            ),
         )
         .await;
-        let mut cf_body = cf_resp.into_body().into_data_stream();
+        let mut local_body = local_resp.into_body().into_data_stream();
         st.session_revocations.revoke_user(user.id);
         tokio::time::timeout(Duration::from_secs(2), async {
-            while cf_body.next().await.is_some() {}
+            while local_body.next().await.is_some() {}
         })
         .await
-        .expect("CF Access SSE stream must close when user is disabled");
+        .expect("LocalSession SSE stream must close when user is disabled");
 
         // 2. API token SSE stream terminates promptly on `db::revoke_token`.
         let (tok, _) =

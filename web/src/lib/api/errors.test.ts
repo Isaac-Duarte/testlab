@@ -20,7 +20,7 @@ describe('sentence', () => {
 		expect(sentence('win11 is busy')).toBe('win11 is busy.');
 		expect(sentence('the machine is busy')).toBe('The machine is busy.');
 		expect(sentence('msiexec shows its help dialog')).toBe('msiexec shows its help dialog.');
-		expect(sentence('labctl doctor says why')).toBe('labctl doctor says why.');
+		expect(sentence('labctl me says why')).toBe('labctl me says why.');
 	});
 	it('doesn’t add a stop after one inside quotes or brackets', () => {
 		expect(sentence('It said “done.”')).toBe('It said “done.”');

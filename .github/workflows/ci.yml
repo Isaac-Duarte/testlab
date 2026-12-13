@@ -19,7 +19,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Syntax check and ShellCheck
         run: |
-          SHELL_SCRIPTS=(ci.sh deploy/backup.sh deploy/install.sh deploy/install-node.sh deploy/release-node.sh deploy/uninstall.sh deploy/libexec/testlab-docker-user)
+          SHELL_SCRIPTS=(ci.sh deploy/backup.sh deploy/install-node.sh deploy/release-node.sh deploy/libexec/testlab-docker-user)
           for s in "${SHELL_SCRIPTS[@]}"; do
             bash -n "$s"
           done

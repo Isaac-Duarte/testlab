@@ -102,10 +102,6 @@ services:
       LABD_ARTIFACTS_BUCKET: ${LABD_ARTIFACTS_BUCKET:-${LABD_R2_BUCKET:-}}
       LABD_ARTIFACTS_ACCESS_KEY_ID: ${LABD_ARTIFACTS_ACCESS_KEY_ID:-${LABD_R2_ACCESS_KEY_ID:-}}
       LABD_R2_ACCOUNT_ID: ${LABD_R2_ACCOUNT_ID:-}
-      # Optional Cloudflare Access auth adapter (used with --profile cloudflared).
-      LABD_CF_TEAM_DOMAIN: ${LABD_CF_TEAM_DOMAIN:-}
-      LABD_CF_AUD: ${LABD_CF_AUD:-}
-      LABD_ALLOWED_EMAILS: ${LABD_ALLOWED_EMAILS:-}
     # Loopback-only bind so a co-located host `lab-node` can join `http://127.0.0.1:7610`
     # without exposing `labd` on the LAN. External traffic enters through `caddy` (or `cloudflared`).
     ports:

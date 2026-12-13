@@ -21,23 +21,32 @@ describe('uploadPackOrProfileArtifact', () => {
 		setFetch((...args) => fetch(...args));
 	});
 
-	it('uses direct PUT through client fetchImpl for small pack and profile artifacts', async () => {
-		const seen: { url: string; method: string; contentType: string | null }[] = [];
+	it('uploads both pack and profile artifacts via resumable /packs/uploads', async () => {
+		const calls: { url: string; method: string; body?: unknown }[] = [];
 		setFetch((input, init) => {
-			const headers = new Headers(init?.headers);
-			seen.push({
-				url: urlOf(input),
-				method: init?.method ?? 'GET',
-				contentType: headers.get('content-type')
-			});
-			return Promise.resolve(
-				jsonRes({
-					file_name: 'installer.msi',
-					size_bytes: 5,
-					sha256: 'abc',
-					source: 'upload'
-				})
-			);
+			const url = urlOf(input);
+			const method = init?.method ?? 'GET';
+			const body = typeof init?.body === 'string' ? (JSON.parse(init.body) as unknown) : undefined;
+			calls.push({ url, method, body });
+			if (url === '/api/packs/uploads' && method === 'POST') {
+				return Promise.resolve(
+					jsonRes({
+						upload_id: 'up-pack-1',
+						mode: 'chunked',
+						part_size_bytes: 16,
+						expires_at: '2026-12-12T00:00:00Z'
+					})
+				);
+			}
+			if (method === 'PATCH') {
+				return Promise.resolve(new Response(null, { status: 204 }));
+			}
+			if (url === '/api/packs/uploads/up-pack-1/complete' && method === 'POST') {
+				return Promise.resolve(
+					jsonRes({ file_name: 'installer.msi', size_bytes: 5, sha256: 'abc', source: 'upload' })
+				);
+			}
+			return Promise.reject(new Error(`Unexpected call: ${method} ${url}`));
 		});
 
 		const progress: UploadProgress[] = [];
@@ -49,65 +58,32 @@ describe('uploadPackOrProfileArtifact', () => {
 			onProgress: (p) => progress.push(p)
 		});
 		expect(packArt.file_name).toBe('installer.msi');
-		expect(seen[0]).toEqual({
-			url: '/api/packs/p1/artifacts/windows?file_name=installer.msi',
-			method: 'PUT',
-			contentType: 'application/octet-stream'
+		expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
+			'POST /api/packs/uploads',
+			'PATCH /api/packs/uploads/up-pack-1?offset=0',
+			'POST /api/packs/uploads/up-pack-1/complete'
+		]);
+		expect(calls[0]?.body).toMatchObject({
+			purpose: 'pack_artifact',
+			pack_id: 'p1',
+			os: 'windows',
+			file_name: 'installer.msi'
 		});
-		expect(progress.map((p) => p.phase)).toEqual(['uploading', 'completing']);
+		expect(progress.map((p) => p.phase)).toContain('completing');
 
+		calls.length = 0;
 		await uploadPackOrProfileArtifact({
 			packId: 'p1',
 			profileId: 'prof-1',
 			os: 'linux',
 			file
 		});
-		expect(seen[1]).toEqual({
-			url: '/api/pack-profiles/prof-1/artifacts/linux?file_name=installer.msi',
-			method: 'PUT',
-			contentType: 'application/octet-stream'
+		expect(calls[0]?.body).toMatchObject({
+			purpose: 'pack_artifact',
+			pack_id: 'p1',
+			profile_id: 'prof-1',
+			os: 'linux',
+			file_name: 'installer.msi'
 		});
-	});
-
-	it('switches to resumable /packs/uploads when forceResumable is set', async () => {
-		const calls: string[] = [];
-		setFetch((input, init) => {
-			const url = urlOf(input);
-			const method = init?.method ?? 'GET';
-			calls.push(`${method} ${url}`);
-			if (url === '/api/packs/uploads' && method === 'POST') {
-				return Promise.resolve(
-					jsonRes({
-						upload_id: 'up-pack-1',
-						mode: 'chunked',
-						part_size_bytes: 4,
-						expires_at: '2026-12-12T00:00:00Z'
-					})
-				);
-			}
-			if (method === 'PATCH') {
-				return Promise.resolve(new Response(null, { status: 204 }));
-			}
-			if (url === '/api/packs/uploads/up-pack-1/complete' && method === 'POST') {
-				return Promise.resolve(
-					jsonRes({ file_name: 'big.pkg', size_bytes: 4, sha256: 'def', source: 'upload' })
-				);
-			}
-			return Promise.reject(new Error(`Unexpected call: ${method} ${url}`));
-		});
-
-		const file = new File([new Uint8Array([9, 8, 7, 6])], 'big.pkg');
-		const res = await uploadPackOrProfileArtifact({
-			packId: 'p1',
-			os: 'mac_os',
-			file,
-			forceResumable: true
-		});
-		expect(res.file_name).toBe('big.pkg');
-		expect(calls).toEqual([
-			'POST /api/packs/uploads',
-			'PATCH /api/packs/uploads/up-pack-1?offset=0',
-			'POST /api/packs/uploads/up-pack-1/complete'
-		]);
 	});
 });

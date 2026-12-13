@@ -365,11 +365,6 @@ async fn bearer_token_enforces_scopes_prefix_and_hard_blocks() {
                 "size_bytes": 16
             })),
         ),
-        (
-            "PUT",
-            format!("/api/packs/{fake_uuid}/artifacts/linux?file_name=a.sh"),
-            Some(json!({})),
-        ),
         // Console, login credential reveal & HITL human takeover/resume
         ("GET", format!("/api/machines/{ai_id}/login"), None),
         (
@@ -464,11 +459,11 @@ async fn hardening_host_origin_csrf_headers_and_rate_limit() {
     let resp = router.clone().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 
-    // 5. Auth failure rate limit: 10 failures from same CF-Connecting-IP (via loopback) -> 11th gets 429.
+    // 5. Auth failure rate limit: 10 failures from same X-Forwarded-For client (via loopback) -> 11th gets 429.
     for i in 0..10 {
         let mut req = Request::get("/api/me")
             .header(header::HOST, "testlab.example.com")
-            .header("cf-connecting-ip", "203.0.113.42")
+            .header("x-forwarded-for", "203.0.113.42")
             .body(Body::empty())
             .unwrap();
         req.extensions_mut()
@@ -481,7 +476,7 @@ async fn hardening_host_origin_csrf_headers_and_rate_limit() {
     }
     let mut req = Request::get("/api/me")
         .header(header::HOST, "testlab.example.com")
-        .header("cf-connecting-ip", "203.0.113.42")
+        .header("x-forwarded-for", "203.0.113.42")
         .body(Body::empty())
         .unwrap();
     req.extensions_mut()

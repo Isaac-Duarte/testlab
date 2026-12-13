@@ -1,6 +1,6 @@
 ---
 title: Storage and Cloudflare R2
-description: Central Cloudflare R2 presigned storage, LocalFS fallback with removable-drive guards, worker node caches, hibernation save space, and migrate-storage.
+description: Central Cloudflare R2 presigned storage, LocalFS fallback with removable-drive guards, worker node caches, and hibernation save space.
 ---
 
 Testlab splits storage into **central canonical artifacts** (Cloudflare R2 primary or `LocalFS` fallback on `labd` behind `ArtifactStore`) and **ephemeral worker node storage** (content-addressed image cache and active VM overlays on each `lab-node`).
@@ -9,7 +9,7 @@ Testlab splits storage into **central canonical artifacts** (Cloudflare R2 prima
 
 ## Cloudflare R2 (recommended primary)
 
-Enable R2 (`LABD_ARTIFACTS_BACKEND=r2` or `[artifacts] backend = "r2"`) so `labd` acts as a lightweight metadata and presigning control plane (`object_store` runs on `labd` only — `lab-node` and `labctl` have zero S3 dependencies). Store the R2 secret access key in a mode `0600` file via `LABD_ARTIFACTS_SECRET_ACCESS_KEY_FILE` (or `secret_access_key_file` in `labd.toml` on bare metal; inline `LABD_ARTIFACTS_SECRET_ACCESS_KEY` remains available as a fallback outside Docker).
+Enable R2 (`LABD_ARTIFACTS_BACKEND=r2` or `[artifacts] backend = "r2"`) so `labd` acts as a lightweight metadata and presigning control plane (`object_store` runs on `labd` only — `lab-node` and `labctl` have zero S3 dependencies). Store the R2 secret access key in a mode `0600` file via `LABD_ARTIFACTS_SECRET_ACCESS_KEY_FILE` (or `secret_access_key_file` in `labd.toml`; inline `LABD_ARTIFACTS_SECRET_ACCESS_KEY` remains available as a fallback outside Docker).
 
 In Docker Compose, keep the R2 secret out of environment variables (`docker inspect`) by pairing `deploy/compose.yaml` with the optional `deploy/compose.r2.yaml` overlay, which mounts `deploy/secrets/labd_artifacts_secret_access_key` (mode `0600`, readable by container UID/GID `10001` — e.g. `sudo chown 10001:10001` on standard Linux Docker hosts) at `/run/secrets/labd_artifacts_secret_access_key` and sets `LABD_ARTIFACTS_SECRET_ACCESS_KEY_FILE`:
 
@@ -49,7 +49,7 @@ Configure two bucket rules on your R2 bucket:
 
 ## `LocalFS` fallback (air-gapped or single-host LAN)
 
-Leave `backend = "local_fs"` when running air-gapped or on a single LAN host without R2. `labd` stores canonical artifacts in three locations configured in `/etc/labd/labd.toml`:
+Leave `backend = "local_fs"` when running air-gapped or on a single LAN host without R2. `labd` stores canonical artifacts in three locations configured via `LABD_*_DIR` environment variables or `labd.toml`:
 
 | Location | Setting | Holds | Disk |
 | --- | --- | --- | --- |
@@ -59,7 +59,6 @@ Leave `backend = "local_fs"` when running air-gapped or on a single LAN host wit
 
 - **Sizing (`LocalFS` only):** plan **~100–160 GiB** for a minimal 2-Windows + 2-Linux lab, or **~250–500+ GiB** for a full 4-Windows catalog plus custom images, compressed archives, and up to 25 GiB of in-flight `.staging/` space.
 - **Transfers and reservations:** downloads stream via `tower-http` `ServeFile` (`200`/`206` HTTP `Range`). Uploads stream ≤ 64 MiB chunks into per-target `.staging/<upload_id>.part` directories on the same filesystem/mount (avoiding cross-mount `EXDEV`), subtracting upfront reserved bytes from `statvfs` free space so concurrent transfers cannot race to `ENOSPC`.
-- **Same-host fast path (`local_artifact_dir`):** when a Linux KVM `lab-node` runs on the same host as a `LocalFS`-backed `labd`, configuring read-only `local_artifact_dir` lets it verify SHA-256 and clone goldens via `rustix::fs::ioctl_ficlone` (zero-duplication reflink on btrfs/XFS across UIDs and bind mounts) or `copy_sparse` (ext4) without HTTP transfer. Symlinks are forbidden so QEMU backing chains never point outside the node’s cache.
 
 ## Removable drives (`LocalFS`)
 
@@ -81,10 +80,8 @@ sudo chattr +i /mnt/labstore
 # /etc/fstab (use UUID from `lsblk -f`):
 # UUID=<uuid>  /mnt/labstore  ext4  defaults,nofail,x-systemd.device-timeout=10s  0 2
 sudo mount /mnt/labstore
-sudo install -d -o labd -g labd /mnt/labstore/library /mnt/labstore/archive
+sudo install -d -o 10001 -g 10001 /mnt/labstore/library /mnt/labstore/archive
 ```
-
-On bare-metal systemd installs (`ProtectSystem=strict`), re-run `sudo deploy/install.sh --skip-build` after changing `data_dir`, `library_dir`, `archive_dir`, or `*_mount` so `ReadWritePaths=` updates.
 
 ## Worker node caches & free-space checks
 
@@ -131,17 +128,3 @@ sudo systemctl daemon-reload && sudo mount /var/lib/libvirt/qemu/save
 ## Base image backups
 
 Admins can back up, list backups, and restore golden images from the **Images** page in the Web UI on `LocalFS` archives (requires a human Admin session; Bearer API tokens receive `403`).
-
-## Moving a location: migrate-storage
-
-On bare-metal `LocalFS` controllers, move `data_dir`, `library_dir`, or `archive_dir` offline with `migrate-storage`:
-
-```sh
-sudo systemctl stop labd
-sudo labctl migrate-storage --library-dir /mnt/labstore/library --mount /mnt/labstore --dry-run
-sudo labctl migrate-storage --library-dir /mnt/labstore/library --mount /mnt/labstore
-sudo deploy/install.sh --skip-build
-labctl doctor
-```
-
-Move one location per run (`--data-dir`, `--library-dir`, or `--archive-dir`, plus `--mount <mountpoint>` for removable drives). `migrate-storage` preserves sparse holes, verifies size and SHA-256 on every file, updates PostgreSQL paths and `labd.toml` (keeping a timestamped backup), and rolls back automatically on failure.

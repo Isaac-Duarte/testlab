@@ -76,11 +76,11 @@ export function storageWarnings(
 	const w: string[] = [];
 	if (loc.rotational)
 		w.push(
-			'Machine disks are on a spinning disk; all machines will be slow. Move the data folder to an SSD or NVMe drive (labctl migrate-storage).'
+			'Controller data is on a spinning disk; local artifacts and staging will be slow. Move the data volume to an SSD or NVMe drive.'
 		);
 	if (loc.usb)
 		w.push(
-			'Machine disks are on a USB drive: slower, and machines break if it’s unplugged. Move the data folder to an internal disk (labctl migrate-storage).'
+			'Controller data is on a USB drive: slower, and operations break if it’s unplugged. Move the data volume to an internal disk.'
 		);
 	return w;
 }

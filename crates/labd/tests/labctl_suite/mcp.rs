@@ -416,15 +416,42 @@ async fn full_e2e_vm_guest_agent_snapshot_network_and_base_image_flow() {
         .await
         .unwrap();
     let pack_id = pack["id"].as_str().unwrap().to_owned();
+    let msi_bytes = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1MSI".to_vec();
+    let msi_sha = {
+        use sha2::{Digest as _, Sha256};
+        hex::encode(Sha256::digest(&msi_bytes))
+    };
+    let start = client
+        .request(
+            reqwest::Method::POST,
+            "/api/packs/uploads",
+            Some(json!({
+                "purpose": "pack_artifact",
+                "pack_id": pack_id,
+                "os": "windows",
+                "file_name": "pack.msi",
+                "size_bytes": msi_bytes.len(),
+                "sha256": msi_sha
+            })),
+        )
+        .await
+        .unwrap();
+    let upload_id = start["upload_id"].as_str().unwrap();
     reqwest::Client::new()
-        .put(format!(
-            "{url}/api/packs/{pack_id}/artifacts/windows?file_name=pack.msi"
-        ))
-        .body(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1MSI".to_vec())
+        .patch(format!("{url}/api/packs/uploads/{upload_id}?offset=0"))
+        .body(msi_bytes)
         .send()
         .await
         .unwrap()
         .error_for_status()
+        .unwrap();
+    client
+        .request(
+            reqwest::Method::POST,
+            &format!("/api/packs/uploads/{upload_id}/complete"),
+            Some(json!({ "sha256": msi_sha })),
+        )
+        .await
         .unwrap();
     let profile = client
         .request(

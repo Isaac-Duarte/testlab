@@ -33,24 +33,56 @@ use labd::packs::scrub::{Scrub, pack_secret_aad, runbook_secret_aad};
 use labd::secrets::SecretBox;
 use labd::test_support::{TestApp, test_app_custom};
 
-async fn put_bytes(app: &TestApp, uri: &str, user: &str, bytes: Vec<u8>) -> (StatusCode, Value) {
-    let req = Request::builder()
-        .method("PUT")
-        .uri(uri)
+async fn upload_pack_artifact_session(
+    app: &TestApp,
+    user: &str,
+    pack_id: &str,
+    os: &str,
+    file_name: &str,
+    bytes: Vec<u8>,
+) -> (StatusCode, Value) {
+    use sha2::{Digest as _, Sha256};
+    let sha = hex::encode(Sha256::digest(&bytes));
+    let (s, start) = post(
+        app,
+        "/api/packs/uploads",
+        user,
+        json!({
+            "purpose": "pack_artifact",
+            "pack_id": pack_id,
+            "os": os,
+            "file_name": file_name,
+            "size_bytes": bytes.len(),
+            "sha256": sha,
+        }),
+    )
+    .await;
+    if s != StatusCode::CREATED {
+        return (s, start);
+    }
+    let upload_id = start["upload_id"].as_str().expect("upload_id");
+    let patch_req = Request::builder()
+        .method("PATCH")
+        .uri(format!("/api/packs/uploads/{upload_id}?offset=0"))
         .header("x-test-user", user)
         .body(Body::from(bytes))
         .unwrap();
-    let resp = app.router.clone().oneshot(req).await.unwrap();
-    let status = resp.status();
-    let raw = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let v = if raw.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_slice(&raw).unwrap_or(Value::Null)
-    };
-    (status, v)
+    let patch_resp = app.router.clone().oneshot(patch_req).await.unwrap();
+    let patch_status = patch_resp.status();
+    if patch_status != StatusCode::NO_CONTENT {
+        let raw = axum::body::to_bytes(patch_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+        return (patch_status, v);
+    }
+    post(
+        app,
+        &format!("/api/packs/uploads/{upload_id}/complete"),
+        user,
+        json!({ "sha256": sha }),
+    )
+    .await
 }
 
 async fn get_bytes(app: &TestApp, uri: &str, user: &str) -> (StatusCode, Vec<u8>) {
@@ -519,7 +551,7 @@ async fn rbac_blocks_tokens_from_authoring_sanitizes_members_and_allows_lab_pack
         config: app.state.config.clone(),
         db: app.state.db.clone(),
         nodes: app.state.nodes.clone(),
-        auth: Arc::new(labd::auth::CompositeAuth::new(app.state.db.clone(), None)),
+        auth: Arc::new(labd::auth::CompositeAuth::new(app.state.db.clone())),
         probe: app.state.probe.clone(),
         images: app.state.images.clone(),
         secrets: app.state.secrets.clone(),
@@ -556,10 +588,7 @@ async fn rbac_blocks_tokens_from_authoring_sanitizes_members_and_allows_lab_pack
         ("POST", "/api/packs/import".to_owned()),
         ("GET", format!("/api/packs/{pack_id}/export")),
         ("POST", "/api/packs/sync".to_owned()),
-        (
-            "PUT",
-            format!("/api/packs/{pack_id}/artifacts/linux?file_name=a.sh"),
-        ),
+        ("POST", "/api/packs/uploads".to_owned()),
         (
             "POST",
             format!("/api/packs/{pack_id}/artifacts/linux/download"),
@@ -941,17 +970,13 @@ script = "echo gitops-diag"
     }))
     .await;
     let p_bad_id = p_bad["id"].as_str().expect("pack id");
-    for bad_name in [
-        "../evil.sh",
-        "%2Fetc%2Fpasswd",
-        "a%00b.sh",
-        "foo%5Cbar.msi",
-        "",
-    ] {
-        let (st, v) = put_bytes(
+    for bad_name in ["../evil.sh", "/etc/passwd", "a\0b.sh", "foo\\bar.msi", ""] {
+        let (st, v) = upload_pack_artifact_session(
             &app,
-            &format!("/api/packs/{p_bad_id}/artifacts/linux?file_name={bad_name}"),
             ALICE,
+            p_bad_id,
+            "linux",
+            bad_name,
             b"#!/bin/sh\necho hi\n".to_vec(),
         )
         .await;
@@ -987,22 +1012,11 @@ script = "echo gitops-diag"
     let p2_id = p2["id"].as_str().unwrap();
     let blob = b"#!/bin/sh\necho identical-blob\n".to_vec();
 
-    let (s, art1) = put_bytes(
-        &app,
-        &format!("/api/packs/{p1_id}/artifacts/linux?file_name=a.sh"),
-        ALICE,
-        blob.clone(),
-    )
-    .await;
+    let (s, art1) =
+        upload_pack_artifact_session(&app, ALICE, p1_id, "linux", "a.sh", blob.clone()).await;
     assert_eq!(s, StatusCode::OK, "{art1}");
     let sha = art1["sha256"].as_str().unwrap().to_owned();
-    let (s, art2) = put_bytes(
-        &app,
-        &format!("/api/packs/{p2_id}/artifacts/linux?file_name=a.sh"),
-        ALICE,
-        blob,
-    )
-    .await;
+    let (s, art2) = upload_pack_artifact_session(&app, ALICE, p2_id, "linux", "a.sh", blob).await;
     assert_eq!(s, StatusCode::OK, "{art2}");
     assert_eq!(art2["sha256"], sha);
 
@@ -1058,19 +1072,23 @@ async fn endpoint_agent_example_pack_toml_full_e2e_and_runbook_bundle_scrubbing(
     let exported = String::from_utf8(exported_bytes).unwrap();
     assert!(exported.contains("slug = \"endpoint-agent\""));
 
-    // Upload dummy Windows MSI and Linux installer script artifacts.
-    let (s, _) = put_bytes(
+    // Upload dummy Windows MSI and Linux installer script artifacts via resumable sessions.
+    let (s, _) = upload_pack_artifact_session(
         &app,
-        &format!("/api/packs/{pack_id}/artifacts/windows?file_name=acme-agent-setup.msi"),
         ALICE,
+        &pack_id,
+        "windows",
+        "acme-agent-setup.msi",
         b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1DUMMY_MSI".to_vec(),
     )
     .await;
     assert_eq!(s, StatusCode::OK);
-    let (s, _) = put_bytes(
+    let (s, _) = upload_pack_artifact_session(
         &app,
-        &format!("/api/packs/{pack_id}/artifacts/linux?file_name=install.sh"),
         ALICE,
+        &pack_id,
+        "linux",
+        "install.sh",
         b"#!/bin/sh\necho ok\n".to_vec(),
     )
     .await;

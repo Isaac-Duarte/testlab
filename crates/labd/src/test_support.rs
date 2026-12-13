@@ -1,7 +1,6 @@
-//! Helpers for testing labd (and things that talk to it) without libvirt or Cloudflare Access.
+//! Helpers for testing labd (and things that talk to it) without libvirt.
 //! Enabled in this crate's tests and, for other crates, via the `test-support` feature.
 
-use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -20,18 +19,22 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tower::ServiceExt as _;
 use uuid::Uuid;
 
-use crate::auth::{
-    AuthMethod, CloudflareAccessAuth, CompositeAuth, Identity, IdentityResolver, ResolvedAuth,
-    RsaPublicKeyJwk,
-};
+use crate::auth::{AuthMethod, CompositeAuth, Identity, IdentityResolver, ResolvedAuth};
 use crate::capacity::FixedProbe;
-use crate::config::{AuthConfig, CloudflareAccessConfig, Config};
+use crate::config::Config;
 use crate::images::{FakeImages, ImageCatalog};
 use crate::providers::{NodeHandle, NodeRegistry};
 use crate::state::{AppState, Deps};
 use crate::storage::fs::{Fs, MountEntry, RealFs};
 
 pub use crate::fake::{FakeBarrier, FakeProvider, MUTATING_METHODS};
+
+/// Decoded RSA public key components from a JWK (`kty: "RSA"`).
+#[derive(Debug, Clone)]
+pub struct RsaPublicKeyJwk {
+    pub n: Vec<u8>,
+    pub e: Vec<u8>,
+}
 
 /// Generate an ephemeral 2048-bit RSA keypair and its JWK `(n, e)` components for JWT tests.
 pub fn test_rsa_keypair() -> (aws_lc_rs::signature::RsaKeyPair, RsaPublicKeyJwk) {
@@ -244,19 +247,43 @@ pub async fn test_app_custom(
     }
 }
 
-/// A [`TestApp`] wired with production [`CompositeAuth`] (Bearer API tokens, optional static-key
-/// Cloudflare Access JWT verifier, and optional local/OIDC session authentication).
+/// A [`TestApp`] wired with production [`CompositeAuth`] (Bearer API tokens and DB-backed
+/// local/OIDC session authentication).
 pub struct CompositeTestApp {
     pub app: TestApp,
-    pub rsa_keypair: aws_lc_rs::signature::RsaKeyPair,
-    pub cf_cfg: Option<CloudflareAccessConfig>,
+}
+
+impl CompositeTestApp {
+    /// Upsert `email` in PostgreSQL and mint a valid DB-backed `LocalSession` `Cookie` header
+    /// value matching this app's cookie configuration.
+    pub async fn session_cookie(&self, email: &str) -> (lab_core::User, String) {
+        mint_session_cookie(
+            &self.app.state.db,
+            email,
+            self.app.state.config.auth.local.allow_insecure_lan_cookie,
+        )
+        .await
+    }
+}
+
+/// Upsert `email` in PostgreSQL and mint a valid DB-backed `LocalSession` `Cookie` header value.
+pub async fn mint_session_cookie(
+    db: &crate::db::Db,
+    email: &str,
+    allow_insecure_lan_cookie: bool,
+) -> (lab_core::User, String) {
+    let display = email.split('@').next().unwrap_or(email);
+    let (user, _) = crate::db::upsert_user(db, email, display)
+        .await
+        .expect("upsert user");
+    let (_session, raw) = crate::db::create_session(db, user.id, time::Duration::hours(24))
+        .await
+        .expect("create session");
+    let name = crate::auth_local::session_cookie_name(allow_insecure_lan_cookie);
+    (user, format!("{name}={raw}"))
 }
 
 /// Build a [`CompositeTestApp`] with `images` and a `Config` tweak closure.
-///
-/// Defaults to Cloudflare Access configured for `your-team.cloudflareaccess.com` (`aud-1`,
-/// `alice@example.com`). Set `config.auth.cloudflare_access = None` inside `tweak` for pure
-/// Bearer / local-auth / OIDC tests.
 pub async fn composite_test_app(
     images: Arc<dyn ImageCatalog>,
     tweak: impl FnOnce(&mut Config),
@@ -266,14 +293,6 @@ pub async fn composite_test_app(
     let mut config = Config {
         data_dir: dir.path().to_owned(),
         database_url: test_db.url.clone(),
-        auth: AuthConfig {
-            cloudflare_access: Some(CloudflareAccessConfig {
-                team_domain: "your-team.cloudflareaccess.com".into(),
-                aud: vec!["aud-1".into()],
-                allowed_emails: vec!["alice@example.com".into()],
-            }),
-            ..AuthConfig::default()
-        },
         ..Config::default()
     };
     tweak(&mut config);
@@ -289,19 +308,10 @@ pub async fn composite_test_app(
         provider.clone(),
         config.memory_reserve_mib,
     )));
-    let (rsa_keypair, jwk) = test_rsa_keypair();
-    let cf_cfg = config.auth.cloudflare_access.clone();
-    let cf = cf_cfg.clone().map(|cfg| {
-        let mut keys = HashMap::new();
-        keys.insert("k1".to_owned(), jwk.clone());
-        keys.insert("kid-1".to_owned(), jwk);
-        CloudflareAccessAuth::with_static_keys(cfg, keys)
-    });
     let local_enabled = config.auth.local.enabled || config.auth.oidc.is_some();
     let allow_insecure_cookie = config.auth.local.allow_insecure_lan_cookie;
     let auth = Arc::new(CompositeAuth::with_options(
         db.clone(),
-        cf,
         local_enabled,
         allow_insecure_cookie,
     ));
@@ -322,32 +332,7 @@ pub async fn composite_test_app(
     let router = crate::app(state.clone());
     CompositeTestApp {
         app: TestApp::from_parts_with_db(state, provider, probe, router, dir, test_db),
-        rsa_keypair,
-        cf_cfg,
     }
-}
-
-/// Sign an RS256 Cloudflare Access application JWT (`kid = "k1"`) for `email`.
-pub fn sign_cf_jwt(
-    kp: &aws_lc_rs::signature::RsaKeyPair,
-    team_domain: &str,
-    aud: &str,
-    email: &str,
-) -> String {
-    let now = time::OffsetDateTime::now_utc().unix_timestamp();
-    sign_rs256_jwt(
-        kp,
-        &json!({ "alg": "RS256", "kid": "k1" }),
-        &json!({
-            "iss": format!("https://{team_domain}"),
-            "aud": [aud],
-            "exp": now + 300,
-            "iat": now - 10,
-            "type": "app",
-            "sub": format!("sub-{email}"),
-            "email": email,
-        }),
-    )
 }
 
 /// Send an arbitrary [`Request`] through `router` and decode JSON (or fallback UTF-8 string).

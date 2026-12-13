@@ -216,7 +216,7 @@ pub fn passwd_by_name(etc_passwd: &str, name: &str) -> Option<PasswdEntry> {
 
 /// Does `iptables -S DOCKER-USER` output ACCEPT traffic in *and* out of `iface`?
 /// Rules may name it exactly (`virbr0`) or with iptables' `+` wildcard (`virbr+`, which
-/// `deploy/install.sh`'s `testlab-docker-user.service` adds).
+/// `lab-node service install --with-docker-user`'s `testlab-docker-user.service` adds).
 pub fn iptables_allows_iface(rules: &str, iface: &str) -> bool {
     let matches = |pat: &str| match pat.strip_suffix('+') {
         Some(prefix) => iface.starts_with(prefix),

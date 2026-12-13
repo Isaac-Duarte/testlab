@@ -1263,7 +1263,6 @@ mod exec_shell_tests {
             local_enabled: true,
             oidc_enabled: false,
             oidc_provider_name: None,
-            cloudflare_access_enabled: false,
             bootstrap_required: false,
             allow_insecure_lan_cookie: false,
         })

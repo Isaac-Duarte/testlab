@@ -8,7 +8,7 @@
 //!   loading via `rustls-pki-types`, decoupled capacity probing, 75s liveness watchdog, and
 //!   cooperative RPC cancellation/progress/log streaming.
 //! - [`cache`]: Single-flight per-`sha256` node artifact cache, dual-client SSRF downloader,
-//!   co-located `local_artifact_dir` reflink/hardlink/sparse-copy fast path, and safe LRU eviction.
+//!   post-build local cache installation, and safe LRU eviction.
 //! - [`upload`]: Resumable 64 MiB worker artifact uploader (`PresignedMultipart` R2/S3 & `Chunked`
 //!   `LocalFS`).
 //! - [`seed`]: Node-local [`SeedSpec`] ISO generator (`0700` staging, `0640` ISO, secret-safe).

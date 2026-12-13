@@ -111,6 +111,7 @@ describe('token-client-setup', () => {
 		for (const opt of CLIENT_SETUP_OPTIONS) {
 			const md = buildClientSetupMarkdown(opt.value, { baseUrl: 'https://lab.example.com' });
 			expect(md).toContain(opt.label);
+			expect(md).not.toMatch(/cloudflare|cf[_-]access/i);
 		}
 	});
 });

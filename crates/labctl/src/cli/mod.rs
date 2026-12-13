@@ -20,7 +20,6 @@ pub use commands::guest::{
     CpEndpoint, CpPlan, default_screenshot_filename, map_guest_exit_code, parse_cp_endpoint,
     plan_cp,
 };
-pub use commands::host::migrate_root_problem;
 pub use commands::machines::{
     ResizeSpec, check_confirmation, default_size_for, parse_days, parse_size_preset,
     resolve_resize_request,
@@ -30,7 +29,6 @@ pub use commands::packs::{parse_kv, resolve_pack, resolve_pack_profile, resolve_
 pub use commands::{BUILD_WAIT_TIMEOUT, WAIT_TIMEOUT};
 
 use crate::client::{Client, ClientAuth, DEFAULT_URL};
-use crate::doctor::probe;
 use commands::Context;
 
 /// Optional user config file at `~/.config/labctl/config.toml` (mode 0600).
@@ -39,8 +37,6 @@ use commands::Context;
 struct UserConfig {
     url: Option<String>,
     token: Option<String>,
-    cf_access_client_id: Option<String>,
-    cf_access_client_secret: Option<String>,
     ca_cert: Option<PathBuf>,
 }
 
@@ -69,16 +65,6 @@ fn load_user_config() -> Result<UserConfig, crate::client::ClientError> {
         return Ok(UserConfig::default());
     };
     load_user_config_from(&path)
-}
-
-/// Read `labd.toml` for `labctl doctor`, distinguishing missing files (`NotFound`) from
-/// permission/read failures (`EACCES`, etc.) so unreadable configs never produce false warnings.
-fn read_labd_config(path: &Path) -> (String, Option<String>) {
-    match std::fs::read_to_string(path) {
-        Ok(text) => (text, None),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (String::new(), None),
-        Err(e) => (String::new(), Some(format!("{}: {e}", path.display()))),
-    }
 }
 
 /// Normalized `(scheme, host, port)` origin tuple for comparing two HTTP(S) URLs.
@@ -124,16 +110,6 @@ fn resolve_connection(cli: &Cli, file_cfg: UserConfig) -> (String, ClientAuth) {
             .token
             .clone()
             .or_else(|| use_saved_creds.then_some(file_cfg.token).flatten()),
-        cf_client_id: cli.cf_client_id.clone().or_else(|| {
-            use_saved_creds
-                .then_some(file_cfg.cf_access_client_id)
-                .flatten()
-        }),
-        cf_client_secret: cli.cf_client_secret.clone().or_else(|| {
-            use_saved_creds
-                .then_some(file_cfg.cf_access_client_secret)
-                .flatten()
-        }),
         ca_cert: file_cfg.ca_cert,
     };
     (url, auth)
@@ -156,7 +132,7 @@ fn render_cli_error(e: &crate::client::ClientError) -> String {
     }
     if matches!(e, crate::client::ClientError::Api { status: 401, .. }) {
         out.push_str(
-            "  note: pass an API token with --token / LABCTL_TOKEN (plus CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET when behind Cloudflare Access), or run labd in dev mode. See `labctl --help`.\n",
+            "  note: pass an API token with --token / LABCTL_TOKEN, or run labd in dev mode. See `labctl --help`.\n",
         );
     }
     out
@@ -179,36 +155,6 @@ async fn run_inner(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
-    if let Command::Doctor { data_dir, config } = &cli.command {
-        let user_cfg = match load_user_config() {
-            Ok(cfg) => cfg,
-            Err(e) => {
-                let _ = err.write_all(render_cli_error(&e).as_bytes());
-                UserConfig::default()
-            }
-        };
-        let (labd_url, auth) = resolve_connection(&cli, user_cfg);
-        let (text, config_error) = read_labd_config(config);
-        let get = |k: &str| probe::toml_get(&text, k).map(PathBuf::from);
-        let opts = probe::Options {
-            data_dir: data_dir
-                .clone()
-                .or_else(|| get("data_dir"))
-                .unwrap_or_else(|| probe::DEFAULT_DATA_DIR.into()),
-            library_dir: get("library_dir"),
-            library_mount: get("library_mount"),
-            archive_dir: get("archive_dir"),
-            archive_mount: get("archive_mount"),
-            labd_url,
-            cf_team_domain: probe::cf_team_domain_from_toml(&text),
-            ca_cert: auth.ca_cert,
-            config_error,
-        };
-        return Box::pin(commands::host::run_doctor(&opts, cli.json, out)).await;
-    }
-    if let Command::MigrateStorage { args } = &cli.command {
-        return commands::host::exec_migrate(args, err);
-    }
     if let Command::Login {
         url,
         token_stdin,
@@ -220,8 +166,6 @@ async fn run_inner(
             url: url.clone(),
             token: cli.token.clone(),
             token_stdin: *token_stdin,
-            cf_client_id: cli.cf_client_id.clone(),
-            cf_client_secret: cli.cf_client_secret.clone(),
             ca_cert: ca_cert.clone(),
             config_path: config.clone(),
             json: cli.json,
@@ -297,8 +241,6 @@ mod tests {
         UserConfig {
             url: Some("https://testlab.example.com".into()),
             token: Some("lab_prod_secret".into()),
-            cf_access_client_id: Some("cf-id-prod".into()),
-            cf_access_client_secret: Some("cf-secret-prod".into()),
             ca_cert: None,
         }
     }
@@ -312,8 +254,6 @@ mod tests {
             auth.token.is_none(),
             "saved prod token must not attach to --url {DEFAULT_URL}"
         );
-        assert!(auth.cf_client_id.is_none());
-        assert!(auth.cf_client_secret.is_none());
     }
 
     #[test]
@@ -322,8 +262,6 @@ mod tests {
         let (url, auth) = resolve_connection(&cli, prod_config());
         assert_eq!(url, "https://testlab.example.com");
         assert_eq!(auth.token.as_deref(), Some("lab_prod_secret"));
-        assert_eq!(auth.cf_client_id.as_deref(), Some("cf-id-prod"));
-        assert_eq!(auth.cf_client_secret.as_deref(), Some("cf-secret-prod"));
     }
 
     #[test]
@@ -342,16 +280,12 @@ mod tests {
                 .unwrap();
         let (_, auth) = resolve_connection(&same, prod_config());
         assert_eq!(auth.token.as_deref(), Some("lab_prod_secret"));
-        assert_eq!(auth.cf_client_id.as_deref(), Some("cf-id-prod"));
-        assert_eq!(auth.cf_client_secret.as_deref(), Some("cf-secret-prod"));
 
         // Different scheme (http vs https) -> must NOT attach saved creds.
         let diff_scheme =
             Cli::try_parse_from(["labctl", "--url", "http://testlab.example.com", "me"]).unwrap();
         let (_, auth) = resolve_connection(&diff_scheme, prod_config());
         assert!(auth.token.is_none());
-        assert!(auth.cf_client_id.is_none());
-        assert!(auth.cf_client_secret.is_none());
 
         // Different host -> must NOT attach saved creds, but explicit CLI flags still apply.
         let diff_host = Cli::try_parse_from([
@@ -366,8 +300,6 @@ mod tests {
         let (url, auth) = resolve_connection(&diff_host, prod_config());
         assert_eq!(url, "https://staging.example.com");
         assert_eq!(auth.token.as_deref(), Some("lab_staging"));
-        assert!(auth.cf_client_id.is_none());
-        assert!(auth.cf_client_secret.is_none());
     }
 
     #[tokio::test]
@@ -388,10 +320,7 @@ mod tests {
             get(move |headers: HeaderMap| {
                 let leaked = Arc::clone(&leaked_srv);
                 async move {
-                    if headers.contains_key("authorization")
-                        || headers.contains_key("cf-access-client-id")
-                        || headers.contains_key("cf-access-client-secret")
-                    {
+                    if headers.contains_key("authorization") {
                         leaked.fetch_add(1, Ordering::SeqCst);
                     }
                     (StatusCode::OK, r#"{"os":[],"presets":[],"media":[]}"#)
@@ -427,19 +356,5 @@ mod tests {
         std::fs::write(&broken, "url = [unclosed").unwrap();
         let err = load_user_config_from(&broken).unwrap_err();
         assert!(err.message().contains("Invalid TOML"), "{err:?}");
-    }
-
-    #[test]
-    fn read_labd_config_distinguishes_missing_from_unreadable() {
-        let dir = tempfile::tempdir().unwrap();
-        let missing = dir.path().join("labd.toml");
-        let (text, err) = read_labd_config(&missing);
-        assert!(text.is_empty());
-        assert!(err.is_none());
-
-        // Reading a directory path fails with non-NotFound error (works even as root).
-        let (text, err) = read_labd_config(dir.path());
-        assert!(text.is_empty());
-        assert!(err.is_some(), "expected non-NotFound read error");
     }
 }

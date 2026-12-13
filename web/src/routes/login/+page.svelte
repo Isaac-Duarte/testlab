@@ -197,12 +197,10 @@
 				</a>
 			{/if}
 
-			{#if !cfg.local_enabled && !cfg.oidc_enabled && cfg.cloudflare_access_enabled}
-				<p class="sm muted">
-					Sign in required. Open Testlab through Cloudflare Access, or reload to sign in again.
-				</p>
+			{#if !cfg.local_enabled && !cfg.oidc_enabled}
+				<p class="sm muted">No browser sign-in method is enabled. Reload to try again.</p>
 				<button type="button" class="btn btn-pri" onclick={() => window.location.reload()}>
-					Reload to sign in
+					Reload
 				</button>
 			{/if}
 		{/if}

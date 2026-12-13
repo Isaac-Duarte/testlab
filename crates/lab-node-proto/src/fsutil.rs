@@ -184,7 +184,7 @@ pub async fn create_private_file(path: &Path) -> LabResult<tokio::fs::File> {
 /// Open an existing regular file for reading without following symlinks (`O_NOFOLLOW` on Unix)
 /// and verify `fstat().is_file()`.
 ///
-/// Mitigates symlink-swap / guest-to-host VirtioFS / `local_artifact_dir` TOCTOU attacks by
+/// Mitigates symlink-swap / guest-to-host VirtioFS TOCTOU attacks by
 /// refusing symlinks and non-regular files (directories, FIFOs, device nodes) with
 /// [`LabError::forbidden`].
 pub fn open_regular_nofollow(path: &Path) -> LabResult<(File, std::fs::Metadata)> {

@@ -9,9 +9,7 @@
 #      and `deploy/install-node.sh`.
 #   2. Build & sign for the current host (Linux x86_64/aarch64 or Apple Silicon macOS):
 #        deploy/release-node.sh
-#   3. Upload via Admin → Nodes → Updates, `labd node release import`, or copy into a local
-#      `labd` releases directory:
-#        deploy/release-node.sh --copy-to /var/lib/testlab/releases
+#   3. Upload via Admin → Nodes → Updates or `labd node release import`.
 set -Eeuo pipefail
 
 readonly README_EXAMPLE_KEY="RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3"
@@ -57,9 +55,6 @@ Signing & Key Options:
 
 Output & Delivery Options:
   --out-dir DIR               Output directory (default: ./dist/releases/v<ver>).
-  --copy-to DIR               Atomically copy signed artifacts into a local `labd`
-                              releases directory (appends /v<ver> if not already present)
-                              and update its SHA256SUMS.
   --dry-run                   Print resolved inputs, paths, and actions without modifying
                               anything.
   -h, --help                  Show this help.
@@ -113,7 +108,6 @@ NO_PASSWORD=0
 SIGN_IDENTITY="${APPLE_SIGNING_IDENTITY:--}"
 FORCE=0
 OUT_DIR=""
-COPY_TO=""
 DRY_RUN=0
 
 while (($#)); do
@@ -157,10 +151,6 @@ while (($#)); do
       ;;
     --out-dir)
       OUT_DIR="${2:?--out-dir requires a directory path}"
-      shift
-      ;;
-    --copy-to)
-      COPY_TO="${2:?--copy-to requires a directory path}"
       shift
       ;;
     --dry-run)
@@ -347,17 +337,6 @@ write_sha256sums() {
   done
   chmod 0644 "$tmp_sums"
   mv -f -- "$tmp_sums" "${dir%/}/SHA256SUMS"
-}
-
-atomic_copy_file() {
-  local src="$1" dest="$2" mode="$3"
-  local dest_dir tmp_dest
-  dest_dir="$(dirname -- "$dest")"
-  tmp_dest="$(mktemp "${dest_dir%/}/.release-copy.XXXXXX")"
-  CLEANUP_PATHS+=("$tmp_dest")
-  cp -- "$src" "$tmp_dest"
-  chmod "$mode" "$tmp_dest"
-  mv -f -- "$tmp_dest" "$dest"
 }
 
 verify_trusted_comment() {
@@ -565,14 +544,6 @@ ASSET_NAME="lab-node-v${VERSION}-${TARGET_TRIPLE}"
 OUT_BIN="${OUT_DIR%/}/${ASSET_NAME}"
 OUT_SIG="${OUT_BIN}.minisig"
 
-COPY_DEST=""
-if [[ -n "$COPY_TO" ]]; then
-  COPY_DEST="${COPY_TO%/}"
-  if [[ "$(basename -- "$COPY_DEST")" != "v${VERSION}" ]]; then
-    COPY_DEST="${COPY_DEST}/v${VERSION}"
-  fi
-fi
-
 printf '%sTestlab local worker release builder (lab-node)%s\n' "$B" "$N"
 info "Version:     v${VERSION}"
 info "Target:      ${TARGET_TRIPLE}"
@@ -590,9 +561,6 @@ info "Secret key:  ${KEY_FILE}"
 info "Output bin:  ${OUT_BIN}"
 info "Output sig:  ${OUT_SIG}"
 info "Checksums:   ${OUT_DIR%/}/SHA256SUMS"
-if [[ -n "$COPY_DEST" ]]; then
-  info "Copy to:     ${COPY_DEST}"
-fi
 
 if ((DRY_RUN)); then
   printf '\n%sDry run complete (no files built, signed, or modified).%s\n' "$D" "$N"
@@ -722,15 +690,6 @@ ok "Verified Minisign pre-hashed Ed25519 signature and trusted comment (${ASSET_
 # Step 6: Generate/update SHA256SUMS in OUT_DIR.
 write_sha256sums "$OUT_DIR" "$VERSION"
 ok "Wrote ${OUT_DIR%/}/SHA256SUMS"
-
-# Step 7 (optional): Atomic copy into a local labd releases directory.
-if [[ -n "$COPY_DEST" ]]; then
-  mkdir -p -- "$COPY_DEST"
-  atomic_copy_file "$OUT_BIN" "${COPY_DEST}/${ASSET_NAME}" 0755
-  atomic_copy_file "$OUT_SIG" "${COPY_DEST}/${ASSET_NAME}.minisig" 0644
-  write_sha256sums "$COPY_DEST" "$VERSION"
-  ok "Copied release artifacts atomically to ${COPY_DEST}"
-fi
 
 printf '\n%sRelease artifacts ready:%s\n' "$B" "$N"
 info "${OUT_BIN}"

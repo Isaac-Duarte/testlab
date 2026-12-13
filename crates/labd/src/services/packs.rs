@@ -3,7 +3,6 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use axum::body::Body;
 use lab_core::{
     CreatePackProfileRequest, CreatePackRequest, GuidedPackCompleteRequest, GuidedStepTickRequest,
     HealthState, InstallPackRequest, Job, JobKind, LabError, LabResult, MachinePackDetail,
@@ -18,7 +17,7 @@ use uuid::Uuid;
 use crate::auth::CurrentUser;
 use crate::db;
 use crate::error::internal;
-use crate::packs::artifacts::{download_artifact, upload_artifact};
+use crate::packs::artifacts::download_artifact;
 use crate::packs::jobs::{
     InstallPackJob, check_pack_health, install_pack, install_steps, resolve_env_for_existing,
     resolve_pack_params, run_pack_action, uninstall_pack, validate_pack_ready_for_create,
@@ -486,65 +485,6 @@ async fn replicate_pack_blob_to_r2(
     Ok(())
 }
 
-pub async fn upload_pack_artifact(
-    st: &AppState,
-    user: &CurrentUser,
-    pack_id: Uuid,
-    os_raw: &str,
-    file_name: &str,
-    body: Body,
-) -> LabResult<PackArtifactInfo> {
-    user.require_human_session()?;
-    require_not_viewer(user, "upload pack artifacts")?;
-    let os = parse_os(os_raw)?;
-    let pack = require_visible_pack(st, user, pack_id).await?;
-    if !can_manage_resource(pack.scope, pack.owner_id, user) {
-        return Err(LabError::forbidden(
-            format!(
-                "You do not have permission to upload artifacts for pack '{}'",
-                pack.slug
-            ),
-            None,
-        ));
-    }
-    let spec = pack
-        .manifest
-        .os
-        .get(os)
-        .and_then(|s| s.artifact.clone())
-        .unwrap_or_default();
-    let prev_sha = store::get_pack_artifact(&st.db, pack_id, os)
-        .await?
-        .map(|a| a.sha256);
-    let info = upload_artifact(
-        &st.db,
-        &st.config.data_dir,
-        pack_id,
-        None,
-        os,
-        file_name,
-        &spec,
-        body,
-    )
-    .await?;
-    replicate_pack_blob_to_r2(st, &info.sha256, prev_sha.as_deref()).await?;
-    audit_pack(
-        st,
-        user,
-        "pack.artifact_upload",
-        "software_pack",
-        pack_id,
-        serde_json::json!({
-            "os": os_raw,
-            "file_name": info.file_name,
-            "sha256": info.sha256,
-            "size_bytes": info.size_bytes,
-        }),
-    )
-    .await?;
-    Ok(info)
-}
-
 pub async fn download_pack_artifact(
     st: &AppState,
     user: &CurrentUser,
@@ -907,65 +847,6 @@ pub async fn reveal_profile_secret(
         param_key: param_key.to_owned(),
         value,
     })
-}
-
-pub async fn upload_profile_artifact(
-    st: &AppState,
-    user: &CurrentUser,
-    profile_id: Uuid,
-    os_raw: &str,
-    file_name: &str,
-    body: Body,
-) -> LabResult<PackArtifactInfo> {
-    user.require_human_session()?;
-    require_not_viewer(user, "upload profile artifacts")?;
-    let os = parse_os(os_raw)?;
-    let (profile, pack) = require_visible_profile_with_pack(st, user, profile_id).await?;
-    if !can_manage_resource(profile.scope, profile.owner_id, user) {
-        return Err(LabError::forbidden(
-            format!(
-                "You do not have permission to upload artifacts for profile '{}'",
-                profile.name
-            ),
-            None,
-        ));
-    }
-    let spec = pack
-        .manifest
-        .os
-        .get(os)
-        .and_then(|s| s.artifact.clone())
-        .unwrap_or_default();
-    let prev_sha = store::get_profile_artifact(&st.db, profile_id, os)
-        .await?
-        .map(|a| a.sha256);
-    let info = upload_artifact(
-        &st.db,
-        &st.config.data_dir,
-        pack.id,
-        Some(profile_id),
-        os,
-        file_name,
-        &spec,
-        body,
-    )
-    .await?;
-    replicate_pack_blob_to_r2(st, &info.sha256, prev_sha.as_deref()).await?;
-    audit_pack(
-        st,
-        user,
-        "pack_profile.artifact_upload",
-        "pack_profile",
-        profile_id,
-        serde_json::json!({
-            "os": os_raw,
-            "file_name": info.file_name,
-            "sha256": info.sha256,
-            "size_bytes": info.size_bytes,
-        }),
-    )
-    .await?;
-    Ok(info)
 }
 
 pub async fn download_profile_artifact(

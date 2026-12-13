@@ -272,7 +272,7 @@ async fn bearer_token_scope_and_human_only_isolation_for_observability_and_ops()
         config,
         db: pool.clone(),
         nodes,
-        auth: Arc::new(CompositeAuth::new(pool, None)),
+        auth: Arc::new(CompositeAuth::new(pool)),
         probe: Arc::new(FixedProbe::new(roomy_host())),
         images: Arc::new(FakeImages),
         secrets: Arc::new(labd::secrets::SecretBox::ephemeral()),

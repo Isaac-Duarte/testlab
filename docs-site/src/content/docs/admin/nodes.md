@@ -44,8 +44,6 @@ printf '%s\n' 'labjoin_...' | lab-node join https://testlab.example.com --token-
 
 `lab-node join` runs `lab-node doctor`, atomically exchanges `labjoin_...` for a persistent `labnode_...` credential (`0600`), installs and starts the hardened OS service (`lab-node.service` + `testlab-docker-user.service` on Linux; `~/Library/LaunchAgents/io.testlab.node.plist` on macOS), and confirms the live WSS `Hello` ↔ `Welcome` handshake.
 
-> **Behind optional Cloudflare Access (`--profile cloudflared`):** Add a Cloudflare Access **Bypass** policy scoped strictly to `/api/node/*` (every `/api/node/*` enrollment, WebSocket, and artifact route enforces 256-bit constant-time bearer tokens, rejects `Origin` headers with `403`, never resolves human users, and rate-limits by IP; `GET /api/node/install-node.sh` serves only the static installer script), or pass `--cf-client-id` + `--cf-client-secret-file` to `lab-node join`.
-
 ## Day-2 fleet operations
 
 Manage nodes from **Admin → Nodes** (node mutations require a human Admin or Operator session; `labctl nodes`, `labctl node inspect <id>`, `labctl node metrics <id>`, `labctl node updates`, and `labctl capacity` provide read-only fleet inspection):
@@ -122,7 +120,7 @@ On macOS, `deploy/release-node.sh` runs `codesign` (ad-hoc by default, or Develo
 
 ### 3. Publish to `labd`
 
-Choose any of three self-hosted delivery options—workers always enforce local `.minisig` verification regardless of how the artifact is stored:
+Choose either of two self-hosted delivery options—workers always enforce local `.minisig` verification regardless of how the artifact is stored:
 
 - **Web UI upload (recommended):** Open **Admin → Nodes → Updates** (`/admin/nodes?tab=updates`) and upload the `lab-node-v<ver>-<triple>` binary and its `.minisig` file. `labd` validates the filename, binary header, and Minisign structure and stores both in your configured artifact backend (`LocalFS` or R2).
 - **Controller host CLI import:** Import directly on the controller host without opening a browser:
@@ -130,10 +128,6 @@ Choose any of three self-hosted delivery options—workers always enforce local 
   labd node release import \
     ./dist/releases/v<ver>/lab-node-v<ver>-<triple> \
     ./dist/releases/v<ver>/lab-node-v<ver>-<triple>.minisig
-  ```
-- **Local directory (`LAB_NODE_RELEASES_DIR`):** Copy signed artifacts atomically into a directory mounted into `labd`:
-  ```sh
-  deploy/release-node.sh --copy-to /var/lib/testlab/releases
   ```
 
 Workers fetch release binaries and `.minisig` files exclusively from your controller (`update_source = "controller"`), with zero external release hosts.

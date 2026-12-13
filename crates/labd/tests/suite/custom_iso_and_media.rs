@@ -46,7 +46,7 @@ async fn create_bearer_router(
         config: app.state.config.clone(),
         db: app.state.db.clone(),
         nodes: app.state.nodes.clone(),
-        auth: Arc::new(CompositeAuth::new(app.state.db.clone(), None)),
+        auth: Arc::new(CompositeAuth::new(app.state.db.clone())),
         probe: app.probe.clone(),
         images: app.state.images.clone(),
         secrets: app.state.secrets.clone(),

@@ -59,7 +59,7 @@ async fn labctl_login_verifies_me_and_writes_0600_config() {
         config,
         db: pool,
         nodes,
-        auth: Arc::new(CompositeAuth::new(test_db.pool.clone(), None)),
+        auth: Arc::new(CompositeAuth::new(test_db.pool.clone())),
         probe: Arc::new(FixedProbe::new(roomy_host())),
         images: Arc::new(FakeImages),
         secrets: Arc::new(labd::secrets::SecretBox::ephemeral()),

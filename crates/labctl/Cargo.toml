@@ -1,6 +1,6 @@
 [package]
 name = "labctl"
-description = "Testlab CLI and host doctor"
+description = "Testlab command-line client and stdio MCP server"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -20,16 +20,14 @@ base64.workspace = true
 lab-core.workspace = true
 lab-mcp.workspace = true
 clap = { workspace = true, features = ["env"] }
-rustix = { workspace = true, features = ["process"] }
 reqwest.workspace = true
 rpassword = "7"
 serde.workspace = true
 serde_json.workspace = true
 time.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "process", "time", "io-std", "io-util"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "io-std", "io-util"] }
 toml.workspace = true
 uuid.workspace = true
-which.workspace = true
 
 [dev-dependencies]
 axum.workspace = true

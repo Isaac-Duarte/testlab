@@ -45,8 +45,6 @@ Each Mac connects **strictly outbound** over `wss://` to `labd`’s `/api/node/w
 
 `lab-node join` runs `lab-node doctor`, exchanges the one-time token at `POST /api/node/join` for a persistent 256-bit `labnode_...` credential (`0600`), writes `~/.config/lab-node/config.toml` (auto-detecting `/opt/homebrew/bin/tart`, `max_vms = 1`, `memory_reserve_mib`, `suspendable = true`, and `vnc_mode = "experimental"`), installs and starts `~/Library/LaunchAgents/io.testlab.node.plist` with your resolved `$HOME` and Homebrew `PATH`, and verifies the live WSS `Hello` ↔ `Welcome` handshake.
 
-> **Behind optional Cloudflare Access (`--profile cloudflared`):** Add a Cloudflare Access **Bypass** policy scoped strictly to `/api/node/*` (every `/api/node/*` enrollment, WebSocket, and artifact route enforces 256-bit constant-time bearer tokens, rejects `Origin`, and rate-limits by IP; `GET /api/node/install-node.sh` serves only the static installer script), or pass `--cf-client-id <id>.access --cf-client-secret-file ~/.config/lab-node/cf-secret` to `lab-node join`.
-
 ## Managing the LaunchAgent
 
 ```sh

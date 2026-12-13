@@ -99,8 +99,6 @@ impl TrajectoryManager {
 pub fn actor_label(user: &CurrentUser) -> String {
     match &user.1 {
         AuthMethod::ApiToken(claims) => claims.token_prefix.clone(),
-        AuthMethod::LocalSession { .. } | AuthMethod::CloudflareAccess | AuthMethod::Dev => {
-            user.0.login.clone()
-        }
+        AuthMethod::LocalSession { .. } | AuthMethod::Dev => user.0.login.clone(),
     }
 }

@@ -1,6 +1,6 @@
 //! Domain-grouped subcommand handlers and shared execution context for `labctl`.
 //!
-//! - [`host`]: local doctor/migration commands and host-wide API views (`me`, `capacity`, `nodes`, `catalog`, `images`, `jobs`).
+//! - [`host`]: host-wide API views (`me`, `capacity`, `nodes`, `groups`, `catalog`, `images`, `jobs`).
 //! - [`machines`]: machine creation, lifecycle, snapshots, resizing, cloning, and expiry.
 //! - [`network`]: live network condition management and preset listing.
 //! - [`nodes`]: read-only compute node listing and inspection.
@@ -124,10 +124,7 @@ pub(crate) async fn dispatch_api(
     command: Command,
 ) -> Result<i32, ClientError> {
     match command {
-        Command::Doctor { .. }
-        | Command::MigrateStorage { .. }
-        | Command::Login { .. }
-        | Command::Mcp { .. } => {
+        Command::Login { .. } | Command::Mcp { .. } => {
             unreachable!("handled in run()")
         }
         Command::Me => host::me(ctx).await?,

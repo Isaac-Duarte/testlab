@@ -13,7 +13,7 @@
 //!   restore `pre_update_draining`.
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -52,9 +52,6 @@ pub const SUPPORTED_TARGET_TRIPLES: &[&str] = &[
 pub const MAX_RELEASE_BINARY_BYTES: u64 = 256 * 1024 * 1024;
 /// Maximum uploaded `.minisig` signature file size (64 KiB).
 pub const MAX_RELEASE_MINISIG_BYTES: usize = 64 * 1024;
-/// Environment variable specifying an optional controller-local fallback directory for
-/// pre-staged signed releases (`<dir>/v<ver>/lab-node-v<ver>-<triple>[.minisig]`).
-pub const NODE_RELEASES_DIR_ENV: &str = "LAB_NODE_RELEASES_DIR";
 
 /// Six canonical progress steps for [`JobKind::UpdateNode`].
 pub const UPDATE_NODE_STEPS: &[&str] = &[
@@ -528,8 +525,7 @@ pub async fn store_node_release_from_paths(
 
 /// Resolve a release binary or `.minisig` download stream for `GET /api/node/releases/v{ver}/{asset}`.
 ///
-/// Checks `st.artifacts` first, then falls back to optional `LAB_NODE_RELEASES_DIR` (`<dir>/v<ver>/<asset>`)
-/// with strict path validation and zero traversal.
+/// Serves controller-hosted signed releases directly from `st.artifacts`.
 pub async fn resolve_release_download(
     st: &AppState,
     version: &str,
@@ -537,53 +533,7 @@ pub async fn resolve_release_download(
 ) -> LabResult<Option<(u64, ArtifactByteStream)>> {
     let (_triple, _is_minisig) = parse_release_asset_name(version, asset)?;
     let key = node_release_key(version, asset)?;
-
-    if let Some(found) = st.artifacts.get_stream(&key).await? {
-        return Ok(Some(found));
-    }
-
-    if let Some(dir_os) = std::env::var_os(NODE_RELEASES_DIR_ENV) {
-        let base_dir = PathBuf::from(dir_os);
-        if !base_dir.as_os_str().is_empty()
-            && let Some(stream) = open_fallback_release_file(&base_dir, version, asset).await?
-        {
-            return Ok(Some(stream));
-        }
-    }
-
-    Ok(None)
-}
-
-async fn open_fallback_release_file(
-    base_dir: &Path,
-    version: &str,
-    asset: &str,
-) -> LabResult<Option<(u64, ArtifactByteStream)>> {
-    let base = base_dir.to_path_buf();
-    let candidate = base.join(format!("v{version}")).join(asset);
-    let verified_path = tokio::task::spawn_blocking(move || -> Option<PathBuf> {
-        let canon_base = std::fs::canonicalize(&base).ok()?;
-        let canon_file = std::fs::canonicalize(&candidate).ok()?;
-        if !canon_file.starts_with(&canon_base) {
-            return None;
-        }
-        let meta = std::fs::metadata(&canon_file).ok()?;
-        meta.is_file().then_some(canon_file)
-    })
-    .await
-    .map_err(|e| LabError::Other(format!("release dir check failed: {e}").into()))?;
-
-    let Some(path) = verified_path else {
-        return Ok(None);
-    };
-    let meta = tokio::fs::metadata(&path)
-        .await
-        .map_err(|e| LabError::backend(format!("Couldn't stat {}: {e}", path.display()), None))?;
-    let file = tokio::fs::File::open(&path)
-        .await
-        .map_err(|e| LabError::backend(format!("Couldn't open {}: {e}", path.display()), None))?;
-    let stream = tokio_util::io::ReaderStream::new(file);
-    Ok(Some((meta.len(), Box::pin(stream))))
+    st.artifacts.get_stream(&key).await
 }
 
 // =========================================================================================

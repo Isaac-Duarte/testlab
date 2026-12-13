@@ -1,6 +1,5 @@
 //! Worker-side content-addressed artifact cache, single-flight pull deduplication, dual-client
-//! SSRF-hardened downloader, co-located `local_artifact_dir` fast path, and race-free LRU
-//! eviction (§6.2, §8.2).
+//! SSRF-hardened downloader, and race-free LRU eviction (§6.2, §8.2).
 
 mod download;
 mod evict;
@@ -31,7 +30,7 @@ pub use local::{
     sha256_file_blocking,
 };
 
-use local::{find_local_artifact, is_valid_cached_file, sanitize_extension, touch_file_mtime};
+use local::{is_valid_cached_file, sanitize_extension, touch_file_mtime};
 
 /// Progress and log callback handle for long-running artifact downloads and uploads.
 #[derive(Clone, Default)]
@@ -144,8 +143,6 @@ impl SingleFlightLocks {
 pub struct ArtifactCacheConfig {
     /// Worker node data directory (`<data_dir>/cache/sha256/` and `<data_dir>/cache/packs/sha256/`).
     pub data_dir: PathBuf,
-    /// Optional read-only co-located `LocalFS` artifact directory for fast-path cloning.
-    pub local_artifact_dir: Option<PathBuf>,
 }
 
 impl ArtifactCacheConfig {
@@ -153,17 +150,15 @@ impl ArtifactCacheConfig {
     pub fn new(data_dir: impl Into<PathBuf>) -> Self {
         Self {
             data_dir: data_dir.into(),
-            local_artifact_dir: None,
         }
     }
 }
 
 /// Worker-side content-addressed image & pack artifact cache with single-flight deduplication,
-/// dual-client SSRF-safe downloads, `local_artifact_dir` fast path, and safe LRU eviction.
+/// dual-client SSRF-safe downloads, and safe LRU eviction.
 pub struct NodeArtifactCache {
     pub(super) cache_dir: PathBuf,
     pub(super) pack_cache_dir: PathBuf,
-    local_artifact_dir: Option<PathBuf>,
     pub(super) locks: SingleFlightLocks,
 }
 
@@ -171,11 +166,13 @@ impl NodeArtifactCache {
     /// Create a [`NodeArtifactCache`] rooted at `cfg.data_dir`.
     pub fn new(cfg: ArtifactCacheConfig) -> Self {
         let cache_dir = cfg.data_dir.join("cache").join("sha256");
-        let pack_cache_dir = cfg.data_dir.join("cache").join("packs").join("sha256");
+        let mut pack_cache_dir = cfg.data_dir;
+        pack_cache_dir.push("cache");
+        pack_cache_dir.push("packs");
+        pack_cache_dir.push("sha256");
         Self {
             cache_dir,
             pack_cache_dir,
-            local_artifact_dir: cfg.local_artifact_dir,
             locks: SingleFlightLocks::new(),
         }
     }
@@ -211,7 +208,7 @@ impl NodeArtifactCache {
     }
 
     /// Ensure golden/ISO artifact `sha256` (`.<format>`) is present in the local cache, pulling
-    /// via `local_artifact_dir` fast path or dual-client resumable HTTP on cache miss.
+    /// via dual-client resumable HTTP on cache miss.
     ///
     /// Concurrent callers for the same `sha256` serialize behind the single-flight lock so the
     /// artifact is downloaded at most once.
@@ -264,27 +261,6 @@ impl NodeArtifactCache {
 
         if is_valid_cached_file(&dest) {
             touch_file_mtime(&dest);
-            observer.progress(1.0);
-            return Ok(dest);
-        }
-
-        // Fast path: co-located read-only `local_artifact_dir` (§6.2).
-        if let Some(local_dir) = &self.local_artifact_dir
-            && let Some(src) = find_local_artifact(local_dir, &hex, &ext)?
-        {
-            observer.log(format!(
-                "Importing artifact {} from local_artifact_dir",
-                &hex[..12]
-            ));
-            let method = self
-                .import_local_file_locked(&src, &hex, &dest, cancel)
-                .await?;
-            tracing::info!(
-                sha256 = %hex,
-                method = ?method,
-                dest = %dest.display(),
-                "populated node cache from local_artifact_dir"
-            );
             observer.progress(1.0);
             return Ok(dest);
         }

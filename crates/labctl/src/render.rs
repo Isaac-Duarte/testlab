@@ -1139,7 +1139,9 @@ pub fn storage(locs: &[lab_core::StorageLocation]) -> String {
             "  {}: {}\n    Fix: {}",
             label(&l.kind),
             l.reason.as_deref().unwrap_or("unavailable"),
-            l.hint.as_deref().unwrap_or("run `labctl doctor`")
+            l.hint
+                .as_deref()
+                .unwrap_or("check host storage configuration")
         );
     }
     out

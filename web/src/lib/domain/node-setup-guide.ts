@@ -253,13 +253,18 @@ function normalizeServerUrl(serverUrl?: string): string {
  * Copyable command to download `install-node.sh` directly from the controller and install the
  * signed `lab-node` binary on the target platform — no repository checkout required.
  */
-export function buildInstallBinaryCommand(distroId: NodeSetupDistroId, serverUrl?: string): string {
+export function buildInstallBinaryCommand(
+	distroId: NodeSetupDistroId,
+	serverUrl?: string,
+	joinToken?: string
+): string {
 	const recipe = getNodeSetupRecipe(distroId);
 	const url = normalizeServerUrl(serverUrl);
 	const scriptUrl = `${url}${INSTALL_NODE_SCRIPT_PATH}`;
+	const token = joinToken?.trim() || '<join-token>';
 	const runLine = recipe.usesSudo
-		? `  sudo ./install-node.sh --server-url ${url}`
-		: `  ./install-node.sh --install-dir /opt/homebrew/bin --server-url ${url}`;
+		? `  printf '%s\\n' '${token}' | sudo ./install-node.sh --server-url ${url} --token-stdin`
+		: `  printf '%s\\n' '${token}' | ./install-node.sh --install-dir /opt/homebrew/bin --server-url ${url} --token-stdin`;
 	return [
 		`curl -fsSL ${scriptUrl} -o install-node.sh && \\`,
 		'  chmod +x install-node.sh && \\',
@@ -270,10 +275,10 @@ export function buildInstallBinaryCommand(distroId: NodeSetupDistroId, serverUrl
 /** Ordered copyable command steps rendered in the Nodes setup guide UI. */
 export function buildNodeSetupSteps(
 	distroId: NodeSetupDistroId,
-	options?: { serverUrl?: string }
+	options?: { serverUrl?: string; joinToken?: string }
 ): NodeSetupStep[] {
 	const recipe = getNodeSetupRecipe(distroId);
-	const installCmd = buildInstallBinaryCommand(distroId, options?.serverUrl);
+	const installCmd = buildInstallBinaryCommand(distroId, options?.serverUrl, options?.joinToken);
 	return [
 		{
 			id: 'packages',
@@ -296,8 +301,8 @@ export function buildNodeSetupSteps(
 			title: '3. Install signed lab-node binary',
 			summary:
 				recipe.provider === 'tart'
-					? 'Downloads `install-node.sh` from this controller, verifies the release `.minisig` Ed25519 signature via `minisign`, and installs `/opt/homebrew/bin/lab-node`.'
-					: 'Downloads `install-node.sh` from this controller, verifies the release `.minisig` Ed25519 signature via `minisign`, and installs `/usr/local/bin/lab-node`.',
+					? 'Downloads `install-node.sh` and the signed `lab-node` binary from this controller (authenticated with your join token), verifies the `.minisig` Ed25519 signature via `minisign`, and installs `/opt/homebrew/bin/lab-node`.'
+					: 'Downloads `install-node.sh` and the signed `lab-node` binary from this controller (authenticated with your join token), verifies the `.minisig` Ed25519 signature via `minisign`, and installs `/usr/local/bin/lab-node`.',
 			command: installCmd,
 			copyLabel: `${recipe.label} binary install command`,
 			ariaLabel: `${recipe.label} binary install command`,
@@ -326,7 +331,8 @@ export function buildNodeSetupMarkdown(
 ): string {
 	const recipe = getNodeSetupRecipe(distroId);
 	const serverUrl = normalizeServerUrl(options?.serverUrl);
-	const steps = buildNodeSetupSteps(distroId, { serverUrl });
+	const extractedToken = options?.joinCommand?.match(/\blabjoin_[A-Za-z0-9_-]+\b/)?.[0];
+	const steps = buildNodeSetupSteps(distroId, { serverUrl, joinToken: extractedToken });
 	const joinCmd =
 		options?.joinCommand?.trim() ||
 		(recipe.usesSudo

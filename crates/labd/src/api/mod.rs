@@ -128,6 +128,7 @@ const PACK_ARTIFACT_DIRECT_BODY_LIMIT_BYTES: usize =
         node_updates::list_node_releases,
         node_updates::upload_node_release,
         node_updates::delete_node_release,
+        node_updates::node_latest_release,
         node_updates::node_download_release,
         telemetry::node_metrics,
         node_ops::node_doctor,
@@ -373,6 +374,7 @@ const PACK_ARTIFACT_DIRECT_BODY_LIMIT_BYTES: usize =
         lab_core::NodeRolloutStatus,
         lab_core::NodeUpdateRecord,
         lab_core::NodeReleaseAsset,
+        node_updates::LatestReleaseResponse,
         lab_core::NodeUpdateOverview,
         lab_core::TriggerNodeUpdateRequest,
         lab_core::StartNodeRolloutRequest,
@@ -1028,6 +1030,10 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/node/install-node.sh", get(nodes::node_install_script))
         .route("/node/join", post(nodes::node_join))
         .route("/node/ws", get(nodes::node_ws))
+        .route(
+            "/node/releases/latest",
+            get(node_updates::node_latest_release),
+        )
         .route(
             "/node/releases/{version}/{asset}",
             get(node_updates::node_download_release),

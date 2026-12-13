@@ -116,7 +116,7 @@ enum NodeCmd {
         #[command(subcommand)]
         command: JoinTokenCmd,
     },
-    /// Manage controller-hosted signed `lab-node` release binaries (zero GitHub CI required).
+    /// Manage controller-hosted signed `lab-node` release binaries (self-hosted).
     Release {
         #[command(subcommand)]
         command: NodeReleaseCmd,

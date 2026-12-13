@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 # Install a cryptographically verified `lab-node` worker binary on Linux (x86_64/aarch64)
-# or Apple Silicon macOS (arm64).
+# or Apple Silicon macOS (arm64) from your self-hosted Testlab controller (or a local
+# `deploy/release-node.sh` artifact directory).
 #
 # Security invariants (DISTRIBUTED-DESIGN.md §7.3 & §8.2):
-# - Downloads strictly over HTTPS (TLS 1.2+) from the pinned official release origin.
+# - Downloads strictly from your self-hosted controller (`--server-url`, TLS 1.2+ for non-loopback
+#   HTTPS unless `--insecure-http` is explicitly passed) authenticated with a one-time join token
+#   (`labjoin_...`) or enrolled node token (`labnode_...`), OR installs offline via `--from-dir`.
 # - Verifies the `.minisig` Ed25519 signature and signed trusted comment bindings
 #   (`version`, `target`, `file`) against the pinned Testlab release public key.
 # - Fails closed by default if `minisign` is absent or if signature verification fails.
@@ -12,16 +15,14 @@
 #   is present and verification fails, this script ALWAYS aborts.
 #
 # Usage:
-#   deploy/install-node.sh --version 0.1.0
-#   deploy/install-node.sh --version 0.1.0 --server-url https://testlab.example.com
-#   deploy/install-node.sh --dry-run --version 0.1.0
+#   printf '%s\n' 'labjoin_...' | sudo deploy/install-node.sh --server-url https://testlab.example.com --token-stdin
+#   deploy/install-node.sh --server-url https://testlab.example.com --version 0.1.1 --token-file /etc/lab-node/node.token
+#   sudo deploy/install-node.sh --from-dir ./dist/releases/v0.1.1 --version 0.1.1
+#   deploy/install-node.sh --dry-run --server-url https://testlab.example.com --version 0.1.1
 set -Eeuo pipefail
 
-# Pinned official HTTPS release origin and Minisign Ed25519 release signing public keys.
-# Must match `OFFICIAL_RELEASE_ORIGIN` and `EMBEDDED_RELEASE_PUBLIC_KEYS` in
-# `crates/lab-node-bin/src/upgrade.rs`.
-readonly RELEASE_ORIGIN="https://github.com/Isaac-Duarte/testlab/releases/download"
-readonly LATEST_API_URL="https://api.github.com/repos/Isaac-Duarte/testlab/releases/latest"
+# Pinned Minisign Ed25519 release signing public keys.
+# Must match `EMBEDDED_RELEASE_PUBLIC_KEYS` in `crates/lab-node-bin/src/upgrade.rs`.
 readonly -a RELEASE_PUBLIC_KEYS=(
   "RWQyWJYrtQ6XcKHMmCHryGyRFAUzoVxQxht1MoqSfOvRD0sg2Clg8Hew"
 )
@@ -39,19 +40,28 @@ usage() {
   cat <<'EOF'
 Usage: deploy/install-node.sh [options]
 
-Download, cryptographically verify, and install the Testlab `lab-node` worker binary
-for Linux (x86_64, aarch64) or Apple Silicon macOS (arm64).
+Download (from your self-hosted Testlab controller) or ingest (from --from-dir),
+cryptographically verify, and install the Testlab `lab-node` worker binary for Linux
+(x86_64, aarch64) or Apple Silicon macOS (arm64).
 
 Options:
-  --version VERSION           Release semver to install (e.g. 0.1.0 or v0.1.0).
-                              If omitted, resolves the latest release tag from GitHub.
+  --server-url URL            Self-hosted Testlab controller URL
+                              (default: https://testlab.example.com).
+  --version VERSION           Release semver to install (e.g. 0.1.1 or v0.1.1).
+                              If omitted, resolves the latest hosted release for this
+                              platform from the controller (`/api/node/releases/latest`).
+  --token-stdin               Read a `labjoin_...` or `labnode_...` bearer token from stdin
+                              (recommended so tokens never appear in shell history or `ps`).
+  --token-file PATH           Read a `labjoin_...` or `labnode_...` bearer token from a file.
+  --from-dir DIR              Install offline from a local directory containing
+                              `lab-node-v<ver>-<triple>` and `.minisig` (skips HTTP).
+  --ca-cert PATH              Custom PEM CA bundle trusted for controller HTTPS.
+  --insecure-http             Explicitly allow plaintext `http://` to non-loopback controllers.
   --install-dir DIR           Destination directory (or set INSTALL_DIR env var).
                               Defaults: /usr/local/bin on Linux,
                               ~/.local/share/lab-node/bin on macOS (with optional
                               ~/.local/bin/lab-node symlink when ~/.local/bin exists
                               and is writable).
-  --server-url URL            Controller URL printed in the `lab-node join` next step
-                              (default: https://testlab.example.com).
   --allow-sha256-fallback     Permit pinned SHA-256 verification ONLY when `minisign`
                               is not installed (requires --sha256 <64-hex-digest>).
                               Never overrides a failed `minisign` check.
@@ -60,6 +70,10 @@ Options:
   -h, --help                  Show this help.
 
 Environment:
+  LAB_JOIN_TOKEN              One-time `labjoin_...` token (used if --token-stdin/--token-file omitted).
+  LAB_NODE_TOKEN              Enrolled `labnode_...` token (fallback if LAB_JOIN_TOKEN is unset).
+  CF_ACCESS_CLIENT_ID         Optional Cloudflare Access Service Token client ID.
+  CF_ACCESS_CLIENT_SECRET     Optional Cloudflare Access Service Token secret.
   INSTALL_DIR                 Default destination directory when --install-dir is omitted.
   RELEASE_PUBLIC_KEY          Override embedded Minisign public keys (testing/custom builds).
 EOF
@@ -72,6 +86,11 @@ if [[ -n "$INSTALL_DIR" ]]; then
   INSTALL_DIR_EXPLICIT=1
 fi
 SERVER_URL="https://testlab.example.com"
+TOKEN_STDIN=0
+TOKEN_FILE=""
+FROM_DIR=""
+CA_CERT=""
+INSECURE_HTTP=0
 ALLOW_SHA256_FALLBACK=0
 EXPECTED_SHA256=""
 DRY_RUN=0
@@ -90,6 +109,24 @@ while (($#)); do
     --server-url)
       SERVER_URL="${2:?--server-url requires a URL}"
       shift
+      ;;
+    --token-stdin)
+      TOKEN_STDIN=1
+      ;;
+    --token-file)
+      TOKEN_FILE="${2:?--token-file requires a file path}"
+      shift
+      ;;
+    --from-dir)
+      FROM_DIR="${2:?--from-dir requires a directory path}"
+      shift
+      ;;
+    --ca-cert)
+      CA_CERT="${2:?--ca-cert requires a file path}"
+      shift
+      ;;
+    --insecure-http)
+      INSECURE_HTTP=1
       ;;
     --allow-sha256-fallback)
       ALLOW_SHA256_FALLBACK=1
@@ -172,22 +209,79 @@ validate_version() {
   local ver="$1"
   ver="${ver#v}"
   if [[ ! "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
-    die "Invalid release version '${1}' (expected semver like 0.1.0)." \
-      "Pass --version <semver>, e.g. --version 0.1.0."
+    die "Invalid release version '${1}' (expected semver like 0.1.1)." \
+      "Pass --version <semver>, e.g. --version 0.1.1."
   fi
   printf '%s' "$ver"
 }
 
-resolve_latest_version() {
-  local json tag
-  have curl || die "curl is required to query the latest Testlab release." "Install curl or pass --version <semver>."
-  json="$(curl --proto '=https' --tlsv1.2 -fsSL -H 'Accept: application/vnd.github+json' "$LATEST_API_URL")" ||
-    die "Failed to query latest release from $LATEST_API_URL." "Pass --version <semver> explicitly."
-  tag="$(printf '%s\n' "$json" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
-  if [[ -z "$tag" ]]; then
-    die "Could not parse tag_name from $LATEST_API_URL." "Pass --version <semver> explicitly."
+is_loopback_http() {
+  local url="$1"
+  [[ "$url" == http://127.0.0.1* || "$url" == http://localhost* || "$url" == "http://[::1]"* ]]
+}
+
+# Build curl arguments (using a private 0600 header config file so Bearer tokens never appear in `ps`).
+build_curl_config() {
+  local cfg_path="$1" token="$2"
+  : >"$cfg_path"
+  chmod 0600 "$cfg_path"
+  printf 'header = "Authorization: Bearer %s"\n' "$token" >>"$cfg_path"
+  if [[ -n "${CF_ACCESS_CLIENT_ID:-}" && -n "${CF_ACCESS_CLIENT_SECRET:-}" ]]; then
+    printf 'header = "CF-Access-Client-Id: %s"\n' "$CF_ACCESS_CLIENT_ID" >>"$cfg_path"
+    printf 'header = "CF-Access-Client-Secret: %s"\n' "$CF_ACCESS_CLIENT_SECRET" >>"$cfg_path"
   fi
-  validate_version "$tag"
+}
+
+curl_controller() {
+  local cfg_path="$1"
+  shift
+  local -a args=(--noproxy '*' -fsS -K "$cfg_path")
+  if [[ "$SERVER_URL" == https://* ]]; then
+    args+=(--proto '=https' --tlsv1.2)
+  elif is_loopback_http "$SERVER_URL" || ((INSECURE_HTTP)); then
+    args+=(--proto '=http,https')
+  else
+    die "Refusing plaintext http:// to non-loopback controller '${SERVER_URL}'." \
+      "Use https:// or pass --insecure-http explicitly."
+  fi
+  if [[ -n "$CA_CERT" ]]; then
+    args+=(--cacert "$CA_CERT")
+  fi
+  curl "${args[@]}" "$@"
+}
+
+resolve_auth_token() {
+  local tok=""
+  if ((TOKEN_STDIN)); then
+    IFS= read -r tok || true
+  elif [[ -n "$TOKEN_FILE" ]]; then
+    [[ -r "$TOKEN_FILE" ]] || die "Cannot read token file '${TOKEN_FILE}'." "Check file permissions."
+    tok="$(tr -d '\r\n' <"$TOKEN_FILE")"
+  elif [[ -n "${LAB_JOIN_TOKEN:-}" ]]; then
+    tok="$LAB_JOIN_TOKEN"
+  elif [[ -n "${LAB_NODE_TOKEN:-}" ]]; then
+    tok="$LAB_NODE_TOKEN"
+  fi
+  tok="$(printf '%s' "$tok" | tr -d '\r\n')"
+  if [[ -z "$tok" ]]; then
+    die "A controller token (labjoin_... or labnode_...) is required to download hosted releases." \
+      "Pipe a one-time join token via --token-stdin, pass --token-file <path>, set LAB_JOIN_TOKEN, or install offline with --from-dir <dir>."
+  fi
+  printf '%s' "$tok"
+}
+
+resolve_latest_version() {
+  local cfg_path="$1" triple="$2" json ver
+  have curl || die "curl is required to query the controller for the latest release." "Install curl or pass --version <semver>."
+  local latest_url="${SERVER_URL}/api/node/releases/latest?target=${triple}"
+  json="$(curl_controller "$cfg_path" "$latest_url")" ||
+    die "Failed to query latest hosted release from ${latest_url}." \
+      "Upload a signed release via Admin -> Nodes -> Updates or 'labd node release import', or pass --version <semver>."
+  ver="$(printf '%s\n' "$json" | sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+  if [[ -z "$ver" ]]; then
+    die "Could not parse version from ${latest_url}." "Pass --version <semver> explicitly."
+  fi
+  validate_version "$ver"
 }
 
 compute_sha256() {
@@ -209,7 +303,7 @@ verify_trusted_comment() {
   tc_line="$(sed -n '3p' "$sig_file" | tr -d '\r')"
   if [[ "$tc_line" != "trusted comment:"* ]]; then
     die "Signature file is missing a signed trusted comment line." \
-      "Ensure the official release .minisig file was not modified."
+      "Ensure the signed release .minisig file was not modified."
   fi
   tc_line="${tc_line#trusted comment:}"
   # Parse whitespace/tab-separated key:value tokens without globbing
@@ -295,14 +389,14 @@ verify_release() {
     Arch Linux:        sudo pacman -S minisign
     Fedora:            sudo dnf install minisign
 
-  Or, if upgrading an existing installation, use lab-node's built-in Ed25519 verifier:
-    lab-node upgrade --version ${expected_ver}
+  Or, if upgrading an existing enrolled worker, use lab-node's built-in Ed25519 verifier:
+    sudo lab-node upgrade --version ${expected_ver}
 
   Manual minisign verification command:
     minisign -V -P ${ACTIVE_RELEASE_PUBLIC_KEYS[0]} -m ${expected_file} -x ${expected_file}.minisig
 
   To verify against an out-of-band pinned SHA-256 digest without minisign (weaker):
-    $0 --version ${expected_ver} --allow-sha256-fallback --sha256 <64-hex-sha256>
+    $0 --server-url ${SERVER_URL} --version ${expected_ver} --allow-sha256-fallback --sha256 <64-hex-sha256>
 EOF
   exit 1
 }
@@ -357,32 +451,52 @@ if [[ -n "$EXPECTED_SHA256" ]] && ((!ALLOW_SHA256_FALLBACK)); then
     "Install minisign (recommended) or pass --allow-sha256-fallback alongside --sha256."
 fi
 
-if [[ -z "$VERSION" ]]; then
-  if ((DRY_RUN)); then
-    VERSION="0.1.0"
-    info "--dry-run without --version: previewing with placeholder version ${VERSION}"
-  else
-    VERSION="$(resolve_latest_version)"
-  fi
-else
-  VERSION="$(validate_version "$VERSION")"
-fi
-
-if [[ "$SERVER_URL" != https://* && "$SERVER_URL" != http://127.0.0.1* && "$SERVER_URL" != http://localhost* && "$SERVER_URL" != "http://[::1]"* ]]; then
+if [[ "$SERVER_URL" != https://* ]] && ! is_loopback_http "$SERVER_URL"; then
   warn "--server-url '${SERVER_URL}' does not use https://; lab-node requires https:// for non-loopback controllers unless --insecure-http is passed."
 fi
 SERVER_URL="${SERVER_URL%/}"
 
+TMP_DIR="$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/lab-node-install.XXXXXX")"
+CURL_CFG="${TMP_DIR}/curl.cfg"
+
+if [[ -n "$FROM_DIR" ]]; then
+  if [[ -z "$VERSION" ]]; then
+    die "--from-dir requires --version <semver>." "Pass --version <semver> matching the artifact in ${FROM_DIR}."
+  fi
+  VERSION="$(validate_version "$VERSION")"
+else
+  if [[ -z "$VERSION" ]]; then
+    if ((DRY_RUN)); then
+      VERSION="0.1.1"
+      info "--dry-run without --version: previewing with placeholder version ${VERSION}"
+    else
+      AUTH_TOKEN="$(resolve_auth_token)"
+      build_curl_config "$CURL_CFG" "$AUTH_TOKEN"
+      VERSION="$(resolve_latest_version "$CURL_CFG" "$TARGET_TRIPLE")"
+    fi
+  else
+    VERSION="$(validate_version "$VERSION")"
+    if ((!DRY_RUN)); then
+      AUTH_TOKEN="$(resolve_auth_token)"
+      build_curl_config "$CURL_CFG" "$AUTH_TOKEN"
+    fi
+  fi
+fi
+
 ASSET_NAME="lab-node-v${VERSION}-${TARGET_TRIPLE}"
-BIN_URL="${RELEASE_ORIGIN}/v${VERSION}/${ASSET_NAME}"
+BIN_URL="${SERVER_URL}/api/node/releases/v${VERSION}/${ASSET_NAME}"
 SIG_URL="${BIN_URL}.minisig"
 DEST_PATH="${INSTALL_DIR%/}/lab-node"
 
-printf '%sTestlab worker installer (lab-node)%s\n' "$B" "$N"
+printf '%sTestlab worker installer (lab-node — self-hosted)%s\n' "$B" "$N"
 info "Target:      ${TARGET_TRIPLE}"
 info "Version:     v${VERSION}"
-info "Binary URL:  ${BIN_URL}"
-info "Signature:   ${SIG_URL}"
+if [[ -n "$FROM_DIR" ]]; then
+  info "Source dir:  ${FROM_DIR}"
+else
+  info "Binary URL:  ${BIN_URL}"
+  info "Signature:   ${SIG_URL}"
+fi
 if ((${#ACTIVE_RELEASE_PUBLIC_KEYS[@]} == 1)); then
   info "Public key:  ${ACTIVE_RELEASE_PUBLIC_KEYS[0]}"
 else
@@ -402,19 +516,27 @@ if ((DRY_RUN)); then
   exit 0
 fi
 
-have curl || die "curl is required to download release artifacts." "Install curl and re-run."
-
-TMP_DIR="$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/lab-node-install.XXXXXX")"
 BIN_TMP="${TMP_DIR}/${ASSET_NAME}"
 SIG_TMP="${TMP_DIR}/${ASSET_NAME}.minisig"
 
-info "Downloading ${ASSET_NAME}..."
-curl --proto '=https' --tlsv1.2 -fsSL -o "$BIN_TMP" "$BIN_URL" ||
-  die "Failed to download ${BIN_URL}." "Verify that version v${VERSION} exists at ${RELEASE_ORIGIN}."
+if [[ -n "$FROM_DIR" ]]; then
+  SRC_BIN="${FROM_DIR%/}/${ASSET_NAME}"
+  SRC_SIG="${SRC_BIN}.minisig"
+  [[ -f "$SRC_BIN" ]] || die "Binary not found at ${SRC_BIN}." "Build it with deploy/release-node.sh."
+  [[ -f "$SRC_SIG" ]] || die "Signature not found at ${SRC_SIG}." "Every release artifact requires a .minisig file."
+  cp -- "$SRC_BIN" "$BIN_TMP"
+  cp -- "$SRC_SIG" "$SIG_TMP"
+else
+  have curl || die "curl is required to download release artifacts." "Install curl and re-run."
+  info "Downloading ${ASSET_NAME} from controller..."
+  curl_controller "$CURL_CFG" -o "$BIN_TMP" "$BIN_URL" ||
+    die "Failed to download ${BIN_URL}." \
+      "Verify that v${VERSION} (${TARGET_TRIPLE}) is uploaded via Admin -> Nodes -> Updates or 'labd node release import'."
 
-info "Downloading ${ASSET_NAME}.minisig..."
-curl --proto '=https' --tlsv1.2 -fsSL -o "$SIG_TMP" "$SIG_URL" ||
-  die "Failed to download ${SIG_URL}." "Every official release must publish a .minisig signature."
+  info "Downloading ${ASSET_NAME}.minisig from controller..."
+  curl_controller "$CURL_CFG" -o "$SIG_TMP" "$SIG_URL" ||
+    die "Failed to download ${SIG_URL}." "Every hosted release must include a .minisig signature."
+fi
 
 verify_release "$BIN_TMP" "$SIG_TMP" "$VERSION" "$TARGET_TRIPLE" "$ASSET_NAME"
 
@@ -433,7 +555,7 @@ fi
 
 if [[ ! -w "$INSTALL_DIR" ]]; then
   die "Cannot write to '${INSTALL_DIR}'." \
-    "Re-run with sudo (e.g. sudo $0 --version ${VERSION}), or pass --install-dir to a writable directory."
+    "Re-run with sudo, or pass --install-dir to a writable directory."
 fi
 
 STAGE_BIN="$(mktemp "${INSTALL_DIR%/}/.lab-node.XXXXXX")"

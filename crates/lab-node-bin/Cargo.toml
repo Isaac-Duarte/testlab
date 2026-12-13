@@ -19,7 +19,6 @@ path = "src/main.rs"
 lab-core.workspace = true
 lab-node-proto.workspace = true
 lab-node-worker.workspace = true
-lab-ssrf.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 base64.workspace = true

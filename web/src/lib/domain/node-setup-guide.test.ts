@@ -71,21 +71,21 @@ describe('node setup guide recipes', () => {
 			[
 				'curl -fsSL https://lab.example.com/api/node/install-node.sh -o install-node.sh && \\',
 				'  chmod +x install-node.sh && \\',
-				'  sudo ./install-node.sh --server-url https://lab.example.com'
+				"  printf '%s\\n' '<join-token>' | sudo ./install-node.sh --server-url https://lab.example.com --token-stdin"
 			].join('\n')
 		);
 		expect(buildInstallBinaryCommand('macos', 'https://lab.example.com/')).toBe(
 			[
 				'curl -fsSL https://lab.example.com/api/node/install-node.sh -o install-node.sh && \\',
 				'  chmod +x install-node.sh && \\',
-				'  ./install-node.sh --install-dir /opt/homebrew/bin --server-url https://lab.example.com'
+				"  printf '%s\\n' '<join-token>' | ./install-node.sh --install-dir /opt/homebrew/bin --server-url https://lab.example.com --token-stdin"
 			].join('\n')
 		);
 		expect(buildInstallBinaryCommand('arch')).toBe(
 			[
 				'curl -fsSL https://testlab.example.com/api/node/install-node.sh -o install-node.sh && \\',
 				'  chmod +x install-node.sh && \\',
-				'  sudo ./install-node.sh --server-url https://testlab.example.com'
+				"  printf '%s\\n' '<join-token>' | sudo ./install-node.sh --server-url https://testlab.example.com --token-stdin"
 			].join('\n')
 		);
 	});

@@ -1523,3 +1523,206 @@ async fn quiescing_blocks_console_tickets_and_tart_rejects_quiesce_drain() {
     .await;
     assert_eq!(st_blocked, StatusCode::CONFLICT, "{blk_err}");
 }
+
+// =========================================================================================
+// 8. Reconnect at >= target_version clears stale last_update_error + self-hosted latest API
+// =========================================================================================
+
+#[tokio::test]
+async fn manual_upgrade_reconnect_clears_stale_last_update_error_and_join_token_fetches_latest() {
+    let app = test_app().await;
+    let _ = get(&app, "/api/me", ALICE).await;
+    let (addr, _srv) = bind_test_server(&app).await;
+
+    // 1. Enroll an outdated worker and persist a stale `last_update_error` on it.
+    let (node_id, node_tok) =
+        enroll_remote_node(&app, "tumbleweed", ProviderKind::Libvirt, "x86_64", "0.1.0").await;
+    let stale_err = lab_core::ApiError {
+        code: "backend_error".into(),
+        message: "Failed to stage v0.1.1: controller does not host release (HTTP 404)".into(),
+        hint: None,
+        field: None,
+    };
+    let updated_rec = labd::db::record_node_update_outcome(
+        &app.state.db,
+        &node_id,
+        None,
+        Some(&stale_err),
+        false,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    app.state
+        .nodes
+        .get(&node_id)
+        .unwrap()
+        .apply_record(&updated_rec);
+
+    // 2. Reconnect while STILL on 0.1.0 (UpdateAvailable) -> stale error must remain.
+    let (s_old, r_old, _) = connect_mock_worker(
+        addr,
+        &node_tok,
+        &node_id,
+        ProviderKind::Libvirt,
+        "x86_64",
+        "x86_64-unknown-linux-gnu",
+        "0.1.0",
+        "boot-old",
+        true,
+        None,
+    )
+    .await;
+    // Give post-connect `on_node_connected` a moment to complete DB persistence.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let after_old = labd::db::get_node(&app.state.db, &node_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        after_old.last_update_error.is_some(),
+        "outdated reconnect must preserve last_update_error"
+    );
+    drop((s_old, r_old));
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // 3. Reconnect after manual upgrade to controller version -> stale error clears in DB & API!
+    let ctrl_ver = env!("CARGO_PKG_VERSION");
+    let (s_new, r_new, _) = connect_mock_worker(
+        addr,
+        &node_tok,
+        &node_id,
+        ProviderKind::Libvirt,
+        "x86_64",
+        "x86_64-unknown-linux-gnu",
+        ctrl_ver,
+        "boot-upgraded",
+        true,
+        None,
+    )
+    .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let rec = labd::db::get_node(&app.state.db, &node_id)
+            .await
+            .unwrap()
+            .unwrap();
+        if rec.last_update_error.is_none() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for stale last_update_error to clear on UpToDate reconnect"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    let (_, nodes_json) = get(&app, "/api/nodes", ALICE).await;
+    let node_entry = nodes_json
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"] == node_id)
+        .unwrap();
+    assert!(
+        node_entry.get("last_update_error").is_none() || node_entry["last_update_error"].is_null(),
+        "API NodeInfo must clear stale last_update_error: {node_entry}"
+    );
+    drop((s_new, r_new));
+
+    // 4. Verify `/api/node/releases/latest` and `/api/node/releases/v{ver}/{asset}` accept an
+    //    unused `labjoin_...` token WITHOUT consuming it (and reject Origin 403 / bad token 401).
+    let triple = "x86_64-unknown-linux-gnu";
+    let version = "0.2.0";
+    let filename = format!("lab-node-v{version}-{triple}");
+    let elf = make_elf_bytes();
+    let sig = make_valid_minisig(version, triple, &filename);
+    let boundary = "----TestlabLatestRelBoundary";
+    let body = make_multipart_release(boundary, &filename, &elf, &sig);
+    let upload_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/nodes/releases")
+        .header("x-test-user", ALICE)
+        .header(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(Body::from(body))
+        .unwrap();
+    let upload_resp = app.router.clone().oneshot(upload_req).await.unwrap();
+    assert_eq!(upload_resp.status(), StatusCode::CREATED);
+
+    let (st_jt, jt_json) = post(
+        &app,
+        "/api/nodes/join-tokens",
+        ALICE,
+        json!({ "suggested_name": "fresh-installer" }),
+    )
+    .await;
+    assert_eq!(st_jt, StatusCode::CREATED, "{jt_json}");
+    let join_secret = jt_json["secret"].as_str().unwrap().to_owned();
+
+    // Latest endpoint succeeds with unused join token.
+    let req_latest = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/api/node/releases/latest?target={triple}"))
+        .header(header::AUTHORIZATION, format!("Bearer {join_secret}"))
+        .body(Body::empty())
+        .unwrap();
+    let resp_latest = app.router.clone().oneshot(req_latest).await.unwrap();
+    assert_eq!(resp_latest.status(), StatusCode::OK);
+    let latest_bytes = axum::body::to_bytes(resp_latest.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let latest_json: serde_json::Value = serde_json::from_slice(&latest_bytes).unwrap();
+    assert_eq!(latest_json["version"], version);
+    assert_eq!(latest_json["filename"], filename);
+
+    // Asset download succeeds with the same unused join token (still not consumed!).
+    let req_bin = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/api/node/releases/v{version}/{filename}"))
+        .header(header::AUTHORIZATION, format!("Bearer {join_secret}"))
+        .body(Body::empty())
+        .unwrap();
+    let resp_bin = app.router.clone().oneshot(req_bin).await.unwrap();
+    assert_eq!(resp_bin.status(), StatusCode::OK);
+
+    // Join token is STILL unused and valid for a second download (.minisig) and later `lab-node join`.
+    assert!(
+        labd::db::verify_unused_join_token(&app.state.db, &join_secret)
+            .await
+            .unwrap()
+    );
+
+    // Browser Origin header is rejected 403; missing auth is rejected 401.
+    let req_origin = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/api/node/releases/latest?target={triple}"))
+        .header(header::AUTHORIZATION, format!("Bearer {join_secret}"))
+        .header(header::ORIGIN, "https://evil.example.com")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        app.router
+            .clone()
+            .oneshot(req_origin)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let req_unauth = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/api/node/releases/latest?target={triple}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        app.router
+            .clone()
+            .oneshot(req_unauth)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+}

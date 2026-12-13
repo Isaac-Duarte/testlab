@@ -33,12 +33,12 @@ use zeroize::Zeroizing;
 use crate::config::{WorkerConfig, write_atomic_file};
 use crate::service::probe_remote_update_capable;
 use crate::upgrade::{
-    ApplyAction, ApplyRequest, CURRENT_VERSION, EMBEDDED_RELEASE_PUBLIC_KEYS,
-    OFFICIAL_RELEASE_ORIGIN, StageProgressSink, StageReleaseParams, UpdateLastResult,
-    UpdateResultOutcome, apply_request_path, clear_failed_version, confirmed_verdict_path,
-    host_target_triple, load_last_result, load_pending_verify, load_update_state,
-    pending_verify_path, prev_binary_path, ready_verdict_path, release_asset_filename,
-    rollback_verdict_path, save_last_result, stage_release_update, staging_dir, updates_dir,
+    ApplyAction, ApplyRequest, CURRENT_VERSION, EMBEDDED_RELEASE_PUBLIC_KEYS, StageProgressSink,
+    StageReleaseParams, UpdateLastResult, UpdateResultOutcome, apply_request_path,
+    clear_failed_version, confirmed_verdict_path, host_target_triple, load_last_result,
+    load_pending_verify, load_update_state, pending_verify_path, prev_binary_path,
+    ready_verdict_path, release_asset_filename, rollback_verdict_path, save_last_result,
+    stage_release_update, staging_dir, updates_dir,
 };
 
 const DEFAULT_TRANSIENT_READY_GRACE: Duration = Duration::from_secs(30);
@@ -204,8 +204,6 @@ pub struct UpdateNodeHooks {
     current_version: String,
     target_triple: String,
     public_keys: Vec<String>,
-    github_origin: String,
-    allow_private_github: bool,
     transient_ready_grace: Duration,
     remote_update_capable_override: Option<bool>,
     first_transient_error_at: Mutex<Option<Instant>>,
@@ -235,8 +233,6 @@ impl UpdateNodeHooks {
                 .iter()
                 .map(|k| (*k).to_owned())
                 .collect(),
-            github_origin: OFFICIAL_RELEASE_ORIGIN.to_owned(),
-            allow_private_github: false,
             transient_ready_grace: DEFAULT_TRANSIENT_READY_GRACE,
             remote_update_capable_override: None,
             first_transient_error_at: Mutex::new(None),
@@ -569,8 +565,7 @@ impl NodeHooks for UpdateNodeHooks {
         let sink = StageProgressSink::from_rpc(ctx.clone());
         let staged = stage_release_update(
             &StageReleaseParams {
-                update_source: self.cfg.update_source,
-                controller_http_base: Some(&self.http_base),
+                controller_http_base: &self.http_base,
                 node_token: Some(&self.node_token),
                 cf_service_token: self.cf_service_token.as_ref(),
                 ca_cert: self.cfg.ca_cert.as_deref(),
@@ -579,8 +574,6 @@ impl NodeHooks for UpdateNodeHooks {
                 target_version: &target,
                 target_triple: &self.target_triple,
                 public_keys: &key_refs,
-                github_origin: &self.github_origin,
-                allow_private_github: self.allow_private_github,
                 allow_downgrade: false,
                 check_magic: true,
                 enforce_codesign: cfg!(target_os = "macos"),

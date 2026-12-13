@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build, codesign (macOS), Minisign-sign, and verify a local `lab-node` release artifact
-# without requiring GitHub Actions CI.
+# for self-hosted controller delivery.
 #
 # Typical workflow:
 #   1. One-time key generation (stored outside the git repository, mode 0600):
@@ -9,10 +9,9 @@
 #      and `deploy/install-node.sh`.
 #   2. Build & sign for the current host (Linux x86_64/aarch64 or Apple Silicon macOS):
 #        deploy/release-node.sh
-#   3. Optionally stage atomically into a local `labd` releases directory:
+#   3. Upload via Admin → Nodes → Updates, `labd node release import`, or copy into a local
+#      `labd` releases directory:
 #        deploy/release-node.sh --copy-to /var/lib/testlab/releases
-#   4. Or upload manually to GitHub Releases via `gh`:
-#        deploy/release-node.sh --gh-release
 set -Eeuo pipefail
 
 readonly README_EXAMPLE_KEY="RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3"
@@ -61,11 +60,6 @@ Output & Delivery Options:
   --copy-to DIR               Atomically copy signed artifacts into a local `labd`
                               releases directory (appends /v<ver> if not already present)
                               and update its SHA256SUMS.
-  --gh-release                Upload/create the GitHub Release v<ver> via `gh` CLI
-                              (requires embedded keys in upgrade.rs and install-node.sh
-                              to match the signing public key).
-  --draft                     With --gh-release: create the GitHub Release as a draft.
-  --prerelease                With --gh-release: mark the GitHub Release as a pre-release.
   --dry-run                   Print resolved inputs, paths, and actions without modifying
                               anything.
   -h, --help                  Show this help.
@@ -120,9 +114,6 @@ SIGN_IDENTITY="${APPLE_SIGNING_IDENTITY:--}"
 FORCE=0
 OUT_DIR=""
 COPY_TO=""
-GH_RELEASE=0
-GH_DRAFT=0
-GH_PRERELEASE=0
 DRY_RUN=0
 
 while (($#)); do
@@ -171,15 +162,6 @@ while (($#)); do
     --copy-to)
       COPY_TO="${2:?--copy-to requires a directory path}"
       shift
-      ;;
-    --gh-release)
-      GH_RELEASE=1
-      ;;
-    --draft)
-      GH_DRAFT=1
-      ;;
-    --prerelease)
-      GH_PRERELEASE=1
       ;;
     --dry-run)
       DRY_RUN=1
@@ -611,9 +593,6 @@ info "Checksums:   ${OUT_DIR%/}/SHA256SUMS"
 if [[ -n "$COPY_DEST" ]]; then
   info "Copy to:     ${COPY_DEST}"
 fi
-if ((GH_RELEASE)); then
-  info "GitHub rel:  v${VERSION} (via gh CLI)"
-fi
 
 if ((DRY_RUN)); then
   printf '\n%sDry run complete (no files built, signed, or modified).%s\n' "$D" "$N"
@@ -628,7 +607,7 @@ if [[ -z "$PUB_KEY" ]]; then
   PUB_KEY="$(extract_pubkey_from_file "$PUB_FILE")"
 fi
 
-check_embedded_key_parity "$PUB_KEY" "$GH_RELEASE"
+check_embedded_key_parity "$PUB_KEY" 0
 
 # Step 1: Build or ingest the binary.
 BUILT_BIN=""
@@ -751,33 +730,6 @@ if [[ -n "$COPY_DEST" ]]; then
   atomic_copy_file "$OUT_SIG" "${COPY_DEST}/${ASSET_NAME}.minisig" 0644
   write_sha256sums "$COPY_DEST" "$VERSION"
   ok "Copied release artifacts atomically to ${COPY_DEST}"
-fi
-
-# Step 8 (optional): Upload/create GitHub Release manually via gh CLI.
-if ((GH_RELEASE)); then
-  have gh || die "gh CLI is required for --gh-release." "Install GitHub CLI (https://cli.github.com/) and authenticate with 'gh auth login'."
-  TAG="v${VERSION}"
-  if gh release view "$TAG" >/dev/null 2>&1; then
-    info "Release ${TAG} exists; uploading assets with --clobber..."
-    gh release upload "$TAG" "$OUT_BIN" "$OUT_SIG" "${OUT_DIR%/}/SHA256SUMS" --clobber
-  else
-    declare -a GH_ARGS=(
-      "$TAG"
-      "$OUT_BIN"
-      "$OUT_SIG"
-      "${OUT_DIR%/}/SHA256SUMS"
-      --title "Testlab ${TAG}"
-      --generate-notes
-    )
-    if ((GH_DRAFT)); then
-      GH_ARGS+=(--draft)
-    fi
-    if ((GH_PRERELEASE)) || [[ "$VERSION" == *-* ]]; then
-      GH_ARGS+=(--prerelease)
-    fi
-    gh release create "${GH_ARGS[@]}"
-  fi
-  ok "Published release assets to GitHub Release ${TAG}"
 fi
 
 printf '\n%sRelease artifacts ready:%s\n' "$B" "$N"

@@ -174,7 +174,7 @@ export const SCREENS: Screen[] = [
 			const health = page.getByRole('region', { name: 'Control plane health' });
 			await expect(health).toBeVisible();
 			await expect(health.getByRole('listitem').first()).toBeVisible();
-			// Normalise wall-clock uptime and live probe latencies inside Control plane health.
+			// Normalise wall-clock uptime, live probe latencies, and host-specific disk chips.
 			await health.evaluate((section) => {
 				const it = document.createTreeWalker(section, NodeFilter.SHOW_TEXT);
 				for (let n = it.nextNode(); n; n = it.nextNode()) {
@@ -185,6 +185,9 @@ export const SCREENS: Screen[] = [
 						.replace(/^\s*\d+ ms\s*$/, '1 ms');
 					if (next !== t) n.nodeValue = next;
 				}
+			});
+			await page.getByRole('list', { name: 'Storage locations' }).evaluate((list) => {
+				for (const chip of list.querySelectorAll('.chip')) chip.remove();
 			});
 		},
 		// Real host disk usage under labd-e2e's temp directory shifts meter bar widths between runs.
@@ -410,7 +413,8 @@ export async function normaliseVaryingText(page: Page): Promise<void> {
 			// tl-<user>-<name>-<4 hex from the id>; keep the length so wrapping doesn't change.
 			[/(\btl-[a-z0-9-]+-)[0-9a-f]{4}\b/g, (_m: string, head: string) => `${head}0000`],
 			[/\S*labd-e2e-[^/\s]+\/state-\d+/g, '/tmp/labd-e2e-XXXXXX/state-1'],
-			[/\b\d+(?:\.\d+)? [KMGT]?B free of \d+(?:\.\d+)? [KMGT]?B\b/g, '20 GB free of 40 GB']
+			[/\b\d+(?:\.\d+)? [KMGT]?B free of \d+(?:\.\d+)? [KMGT]?B\b/g, '20 GB free of 40 GB'],
+			[/\bv\d+\.\d+\.\d+\b/g, 'v0.1.0']
 		];
 		const fix = (node: Node) => {
 			const t = node.nodeValue;

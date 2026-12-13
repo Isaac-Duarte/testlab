@@ -100,7 +100,7 @@ See [Multi-node compute fleet](/docs/admin/nodes/#controller-managed-worker-upda
 | `tart_bin` | `"/opt/homebrew/bin/tart"` | Explicit Homebrew `tart` path for `launchd` |
 | `pre_pull` | `[]` | Optional OCI base images to pre-pull at startup |
 | `auto_update` | `true` | Advertise `remote_update` when installed in a user-writable non-Homebrew path |
-| `update_source` | `"auto"` | Release fetch source: `"auto"` (controller first, GitHub fallback), `"controller"`, or `"github"` |
+| `update_source` | `"controller"` | Self-hosted controller release fetch source (`"controller"` only) |
 
 ## macOS node specifics
 

@@ -69,26 +69,22 @@ pub(crate) fn home_dir() -> Option<PathBuf> {
 }
 
 /// Release asset download source policy for remote worker updates.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Testlab uses strictly self-hosted controller-hosted releases (`GET {controller}/api/node/releases/...`).
+/// Legacy `update_source = "auto"` configs are accepted and normalized to `Controller`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UpdateSource {
-    /// Try controller-hosted releases (`GET {controller}/api/node/releases/...`) first, falling
-    /// back to pinned GitHub Releases on `404 Not Found`.
-    #[default]
-    Auto,
     /// Fetch release binaries and `.minisig` signatures exclusively from the controller.
+    #[default]
     Controller,
-    /// Fetch release binaries and `.minisig` signatures exclusively from pinned GitHub Releases.
-    Github,
 }
 
 impl UpdateSource {
     /// Canonical lowercase string representation.
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Auto => "auto",
             Self::Controller => "controller",
-            Self::Github => "github",
         }
     }
 }
@@ -104,11 +100,22 @@ impl std::str::FromStr for UpdateSource {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "auto" => Ok(Self::Auto),
-            "controller" => Ok(Self::Controller),
-            "github" => Ok(Self::Github),
-            other => bail!("invalid update_source {other:?}; expected auto, controller, or github"),
+            "controller" | "auto" => Ok(Self::Controller),
+            "github" => bail!(
+                "invalid update_source \"github\"; Testlab uses self-hosted controller releases only (expected \"controller\")"
+            ),
+            other => bail!("invalid update_source {other:?}; expected \"controller\""),
         }
+    }
+}
+
+impl<'de> Deserialize<'de> for UpdateSource {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        raw.parse().map_err(serde::de::Error::custom)
     }
 }
 
@@ -173,7 +180,7 @@ pub struct WorkerConfig {
     /// Allow controller-orchestrated remote updates when the OS updater is ready (default `true`).
     #[serde(default = "default_auto_update")]
     pub auto_update: bool,
-    /// Release asset download source (`auto` (default), `controller`, or `github`).
+    /// Release asset download source (self-hosted `"controller"` only; legacy `"auto"` accepted).
     #[serde(default)]
     pub update_source: UpdateSource,
 }
@@ -241,7 +248,7 @@ impl Default for WorkerConfig {
             cf_client_id: None,
             cf_client_secret_file: None,
             auto_update: true,
-            update_source: UpdateSource::Auto,
+            update_source: UpdateSource::Controller,
         }
     }
 }
@@ -698,7 +705,19 @@ node_name = "KVM 1"
         )
         .unwrap();
         assert!(cfg.auto_update);
-        assert_eq!(cfg.update_source, UpdateSource::Auto);
+        assert_eq!(cfg.update_source, UpdateSource::Controller);
+
+        // Legacy `update_source = "auto"` in existing config files normalizes to `Controller`.
+        let legacy = WorkerConfig::from_toml(
+            r#"
+server_url = "https://lab.example.com"
+node_id = "kvm-1"
+node_name = "KVM 1"
+update_source = "auto"
+"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.update_source, UpdateSource::Controller);
 
         cfg.apply_env(|k| match k {
             "LAB_NODE_AUTO_UPDATE" => Some("false".into()),
@@ -709,13 +728,10 @@ node_name = "KVM 1"
         assert!(!cfg.auto_update);
         assert_eq!(cfg.update_source, UpdateSource::Controller);
 
-        cfg.apply_env(|k| match k {
-            "LAB_NODE_UPDATE_SOURCE" => Some("github".into()),
-            _ => None,
-        })
-        .unwrap();
-        assert_eq!(cfg.update_source, UpdateSource::Github);
-
+        assert!(
+            cfg.apply_env(|k| (k == "LAB_NODE_UPDATE_SOURCE").then(|| "github".into()))
+                .is_err()
+        );
         assert!(
             cfg.apply_env(|k| (k == "LAB_NODE_UPDATE_SOURCE").then(|| "s3".into()))
                 .is_err()

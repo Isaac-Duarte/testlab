@@ -1087,6 +1087,110 @@ fn plausible_node_token_prefix(raw_token: &str) -> Option<String> {
     }
 }
 
+fn plausible_join_token_prefix(raw_token: &str) -> Option<String> {
+    let trimmed = raw_token.trim();
+    let prefix = db::extract_token_prefix(trimmed, db::JOIN_TOKEN_PREFIX)?;
+    let (_, body) = trimmed
+        .strip_prefix(db::JOIN_TOKEN_PREFIX)?
+        .split_once('_')?;
+    if body.len() == 43
+        && body
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        Some(prefix)
+    } else {
+        None
+    }
+}
+
+/// Authenticate a machine-to-machine worker release download request (`/api/node/releases/*`):
+/// accepts either an enrolled `labnode_...` bearer token OR a valid, unused, unexpired
+/// `labjoin_...` join token (without consuming it) so `deploy/install-node.sh` can fetch signed
+/// binaries directly from the controller before running `lab-node join`.
+pub(crate) async fn require_release_download_auth(
+    st: &AppState,
+    peer: Option<SocketAddr>,
+    headers: &HeaderMap,
+) -> Result<(), Response> {
+    if headers.contains_key(header::ORIGIN) {
+        return Err(json_error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Browser Origin headers are not allowed on /api/node/releases/*",
+            Some("Connect using lab-node or install-node.sh without an Origin header."),
+        ));
+    }
+
+    let ip_key = resolve_client_ip(
+        peer,
+        headers,
+        &st.trusted_proxies,
+        st.config.auth.cloudflare_access.is_some(),
+    );
+    let raw_bearer = extract_bearer(headers);
+    let plausible_prefix = raw_bearer
+        .and_then(|t| plausible_node_token_prefix(t).or_else(|| plausible_join_token_prefix(t)));
+    let prefix_key = plausible_prefix
+        .as_deref()
+        .map(|prefix| format!("node-prefix:{ip_key}:{prefix}"));
+    let rate_limit_msg = "Too many failed node authentication attempts";
+
+    if let Some(ref pk) = prefix_key
+        && let Some(retry) = st.ratelimit.node_auth_failures.is_limited(pk)
+    {
+        return Err(rate_limited_response(retry, rate_limit_msg));
+    }
+
+    let limited_retry = st.ratelimit.node_auth_failures.is_limited(&ip_key);
+    let lockout_probe_key = limited_retry.map(|_| format!("node-lockout:{ip_key}"));
+    if let Some(retry) = limited_retry {
+        let probe_limited = lockout_probe_key
+            .as_deref()
+            .and_then(|k| st.ratelimit.node_auth_failures.is_limited(k))
+            .is_some();
+        if plausible_prefix.is_none() || probe_limited {
+            return Err(rate_limited_response(retry, rate_limit_msg));
+        }
+    }
+
+    let authed = match raw_bearer {
+        Some(tok) if tok.trim().starts_with(db::JOIN_TOKEN_PREFIX) => {
+            match db::verify_unused_join_token(&st.db, tok).await {
+                Ok(valid) => valid,
+                Err(e) => return Err(crate::error::AppError::from(e).into_response()),
+            }
+        }
+        Some(tok) => match authenticate_node(st, tok).await {
+            Ok(handle) => handle.is_some(),
+            Err(e) => return Err(crate::error::AppError::from(e).into_response()),
+        },
+        None => false,
+    };
+
+    if !authed {
+        if let Some(ref pk) = prefix_key {
+            let _ = st.ratelimit.node_auth_failures.check(pk);
+        }
+        if let Some(retry) = limited_retry {
+            if let Some(ref probe_key) = lockout_probe_key {
+                let _ = st.ratelimit.node_auth_failures.check(probe_key);
+                let _ = st.ratelimit.node_auth_failures.check(probe_key);
+            }
+            return Err(rate_limited_response(retry, rate_limit_msg));
+        }
+        let _ = st.ratelimit.node_auth_failures.check(&ip_key);
+        return Err(json_error(
+            StatusCode::UNAUTHORIZED,
+            "unauthenticated",
+            "Invalid or missing node bearer token",
+            Some("Authenticate with a valid labnode_... or unused labjoin_... token."),
+        ));
+    }
+
+    Ok(())
+}
+
 /// Machine-to-machine node route family selecting route-specific `Origin`, `401`, and `429` messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NodeAuthSurface {
@@ -1094,8 +1198,6 @@ pub(crate) enum NodeAuthSurface {
     Ws,
     /// Scoped worker artifact transfer & upload routes (`/api/node/artifacts/*`).
     Artifacts,
-    /// Controller-hosted worker release binary & signature downloads (`/api/node/releases/*`).
-    Releases,
 }
 
 /// Authenticate a machine-to-machine worker node request on `/api/node/ws` or `/api/node/artifacts/*`:
@@ -1121,9 +1223,6 @@ pub(crate) async fn require_node_request_auth(
             NodeAuthSurface::Artifacts => {
                 "Browser Origin headers are not allowed on /api/node/artifacts/*"
             }
-            NodeAuthSurface::Releases => {
-                "Browser Origin headers are not allowed on /api/node/releases/*"
-            }
         };
         return Err(json_error(
             StatusCode::FORBIDDEN,
@@ -1147,9 +1246,7 @@ pub(crate) async fn require_node_request_auth(
 
     let rate_limit_msg = match surface {
         NodeAuthSurface::Ws => "Too many failed authentication attempts",
-        NodeAuthSurface::Artifacts | NodeAuthSurface::Releases => {
-            "Too many failed node authentication attempts"
-        }
+        NodeAuthSurface::Artifacts => "Too many failed node authentication attempts",
     };
 
     // Per-(ip, token_prefix) lockout blocks a looping revoked/misconfigured worker at zero DB cost
@@ -1202,7 +1299,7 @@ pub(crate) async fn require_node_request_auth(
                 "Invalid or missing remote node token",
                 "Pass Authorization: Bearer labnode_... matching an enrolled compute node.",
             ),
-            NodeAuthSurface::Artifacts | NodeAuthSurface::Releases => (
+            NodeAuthSurface::Artifacts => (
                 "Invalid or missing node bearer token",
                 "Authenticate with a valid labnode_... token.",
             ),
@@ -1315,6 +1412,37 @@ async fn serve_node_ws(socket: WebSocket, st: AppState, handle: Arc<NodeHandle>)
     let _ = db::touch_node_last_seen(&st.db, &node_id, db::now()).await;
 }
 
+/// Decide whether a reconnecting node's reported version supersedes a stale `last_update_error`.
+///
+/// Clears the stale error only when the node explicitly reported a valid semver, is now
+/// [`lab_core::NodeVersionStatus::UpToDate`] relative to the controller, AND meets any explicit
+/// `target_version` recorded on the node handle (`node_v >= target_v`).
+fn should_clear_stale_update_error(
+    reported_version: Option<&str>,
+    version_status: lab_core::NodeVersionStatus,
+    target_version: Option<&str>,
+) -> bool {
+    if version_status != lab_core::NodeVersionStatus::UpToDate {
+        return false;
+    }
+    let Some(node_v) = reported_version
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| semver::Version::parse(s).ok())
+    else {
+        return false;
+    };
+    if let Some(target_v) = target_version
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| semver::Version::parse(s).ok())
+        && node_v < target_v
+    {
+        return false;
+    }
+    true
+}
+
 /// Immediate post-handshake controller actions on node connect/reconnect (§3.1, §3.2):
 /// 1. Persist runtime metadata & `last_seen_at` to `nodes`.
 /// 2. Reap any orphaned `tl-golden-*` build VMs belonging to dead/non-running build jobs.
@@ -1334,8 +1462,28 @@ pub async fn on_node_connected(st: &AppState, handle: &Arc<NodeHandle>) {
             now,
         )
         .await;
-        if let Ok(Some(rec)) = db::get_node(&st.db, &handle.id).await {
+        if let Ok(Some(mut rec)) = db::get_node(&st.db, &handle.id).await {
             handle.apply_record(&rec);
+
+            // If a node had a stale `last_update_error` (e.g. from a failed controller-driven
+            // update before the operator manually upgraded it) and reconnects already running at
+            // `>= target_version` (`UpToDate`), clear the stale error so healthy nodes don't stay
+            // stuck showing an obsolete failure.
+            if rec.last_update_error.is_some()
+                && !st.node_updates.is_node_restarting(&handle.id)
+                && should_clear_stale_update_error(
+                    snap.version.as_deref(),
+                    handle.version_status(),
+                    handle.node_info().target_version.as_deref(),
+                )
+                && let Ok(Some(cleared)) =
+                    db::record_node_update_outcome(&st.db, &handle.id, None, None, true).await
+            {
+                rec = cleared;
+                handle.apply_record(&rec);
+                st.events
+                    .send(crate::events::Event::Node(handle.node_info()));
+            }
         }
     }
 
@@ -1591,5 +1739,49 @@ mod tests {
         let text = std::str::from_utf8(&body).expect("utf-8 script");
         assert!(text.starts_with("#!/usr/bin/env bash\n"));
         assert_eq!(text, INSTALL_NODE_SCRIPT);
+    }
+
+    #[test]
+    fn stale_update_error_clears_only_when_up_to_date_and_meets_target() {
+        use lab_core::NodeVersionStatus;
+
+        assert!(should_clear_stale_update_error(
+            Some("0.1.1"),
+            NodeVersionStatus::UpToDate,
+            None,
+        ));
+        assert!(should_clear_stale_update_error(
+            Some("0.1.2"),
+            NodeVersionStatus::UpToDate,
+            Some("0.1.1"),
+        ));
+        // Still below explicit target_version -> keep error.
+        assert!(!should_clear_stale_update_error(
+            Some("0.1.1"),
+            NodeVersionStatus::UpToDate,
+            Some("0.1.2"),
+        ));
+        // Still outdated or incompatible -> keep error.
+        assert!(!should_clear_stale_update_error(
+            Some("0.1.0"),
+            NodeVersionStatus::UpdateAvailable,
+            None,
+        ));
+        assert!(!should_clear_stale_update_error(
+            Some("0.0.9"),
+            NodeVersionStatus::Incompatible,
+            None,
+        ));
+        // Missing or unparseable version -> never erroneously clear.
+        assert!(!should_clear_stale_update_error(
+            None,
+            NodeVersionStatus::UpToDate,
+            None,
+        ));
+        assert!(!should_clear_stale_update_error(
+            Some("not-semver"),
+            NodeVersionStatus::UpToDate,
+            None,
+        ));
     }
 }

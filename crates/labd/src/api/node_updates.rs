@@ -11,9 +11,10 @@
 //! - `POST /api/nodes/releases` (human admin only, multipart binary + `.minisig`)
 //! - `DELETE /api/nodes/releases/{version}/{target_triple}` (human admin only)
 //!
-//! Worker-authenticated machine-to-machine download endpoint (outside `require_user`):
-//! - `GET /api/node/releases/{version}/{asset}` (`Authorization: Bearer labnode_...`, streams
-//!   bytes directly with `200 OK` and zero redirects)
+//! Worker-authenticated machine-to-machine download endpoints (outside `require_user`):
+//! - `GET /api/node/releases/latest` (`Authorization: Bearer labnode_...` or unused `labjoin_...`)
+//! - `GET /api/node/releases/{version}/{asset}` (`Authorization: Bearer labnode_...` or unused
+//!   `labjoin_...`, streams bytes directly with `200 OK` and zero redirects)
 
 use axum::body::Body;
 use axum::extract::{Request, State};
@@ -25,13 +26,15 @@ use lab_core::{
     NodeUpdateOverview, NodeUpdatePolicy, NodeUpdateTrigger, StartNodeRolloutRequest,
     TriggerNodeUpdateRequest, UpdateNodeUpdatePolicyRequest,
 };
+use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt as _;
+use utoipa::{IntoParams, ToSchema};
 
-use crate::api::nodes::{NodeAuthSurface, OptionalPeer, require_node_request_auth};
+use crate::api::nodes::{OptionalPeer, require_release_download_auth};
 use crate::artifacts::node_release_key;
 use crate::auth::CurrentUser;
 use crate::db;
-use crate::error::{ApiJson, ApiPath, AppError, AppResult, json_error};
+use crate::error::{ApiJson, ApiPath, ApiQuery, AppError, AppResult, json_error};
 use crate::services::node_updates::{
     self, MAX_RELEASE_BINARY_BYTES, MAX_RELEASE_MINISIG_BYTES, resolve_release_download,
     store_node_release_from_paths, validate_policy, validate_release_version,
@@ -386,12 +389,101 @@ pub async fn delete_node_release(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Query parameters for `GET /api/node/releases/latest`.
+#[derive(Debug, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct LatestReleaseQuery {
+    /// Target triple to resolve the latest hosted release for (e.g. `x86_64-unknown-linux-gnu`).
+    pub target: String,
+}
+
+/// Response payload for `GET /api/node/releases/latest`.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct LatestReleaseResponse {
+    /// Highest hosted semver available on this controller for the requested target triple.
+    pub version: String,
+    /// Target triple matched.
+    pub target_triple: String,
+    /// Release asset filename (`lab-node-v<version>-<target_triple>`).
+    pub filename: String,
+    /// Lowercase SHA-256 hex digest of the hosted binary.
+    pub sha256: String,
+}
+
+/// Resolve the latest controller-hosted signed `lab-node` release version for a target triple
+/// (`GET /api/node/releases/latest?target=<triple>`).
+///
+/// Mounted outside `require_user`; authenticates with `Authorization: Bearer labnode_...` or an
+/// unused `labjoin_...` join token, rejects any `Origin` header (`403`), and enforces
+/// `node_auth_failures` IP rate limiting.
+#[utoipa::path(
+    get,
+    path = "/api/node/releases/latest",
+    tag = "host",
+    params(LatestReleaseQuery),
+    responses(
+        (status = 200, body = LatestReleaseResponse),
+        (status = 400, body = ApiError),
+        (status = 401, body = ApiError),
+        (status = 403, body = ApiError),
+        (status = 404, body = ApiError),
+    )
+)]
+pub async fn node_latest_release(
+    State(st): State<AppState>,
+    OptionalPeer(peer): OptionalPeer,
+    ApiQuery(q): ApiQuery<LatestReleaseQuery>,
+    req: Request,
+) -> Response {
+    if let Err(resp) = require_release_download_auth(&st, peer, req.headers()).await {
+        return resp;
+    }
+
+    let triple = match validate_target_triple(&q.target) {
+        Ok(t) => t,
+        Err(e) => return AppError::from(e).into_response(),
+    };
+
+    let releases = match db::list_node_releases(&st.db).await {
+        Ok(r) => r,
+        Err(e) => return AppError::from(e).into_response(),
+    };
+
+    let best = releases
+        .into_iter()
+        .filter(|r| r.target_triple == triple)
+        .filter_map(|r| {
+            let parsed = semver::Version::parse(&r.version).ok()?;
+            Some((parsed, r))
+        })
+        .max_by(|(a, _), (b, _)| a.cmp(b));
+
+    let Some((_, rec)) = best else {
+        return json_error(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            &format!("No hosted lab-node release uploaded for {triple}"),
+            Some(
+                "Build and upload a signed release with deploy/release-node.sh via Admin → Nodes → Updates or `labd node release import`.",
+            ),
+        );
+    };
+
+    ApiJson(LatestReleaseResponse {
+        version: rec.version,
+        target_triple: rec.target_triple,
+        filename: rec.filename,
+        sha256: rec.sha256,
+    })
+    .into_response()
+}
+
 /// Worker node machine-to-machine download for controller-hosted signed `lab-node` release
 /// binaries and `.minisig` files (`GET /api/node/releases/{version}/{asset}`).
 ///
-/// Mounted outside `require_user`; authenticates strictly with `Authorization: Bearer labnode_...`,
-/// rejects any `Origin` header (`403`), enforces `node_auth_failures` IP rate limiting, and streams
-/// bytes directly (`200 OK`, zero redirects).
+/// Mounted outside `require_user`; authenticates strictly with `Authorization: Bearer labnode_...`
+/// or an unused `labjoin_...` join token, rejects any `Origin` header (`403`), enforces
+/// `node_auth_failures` IP rate limiting, and streams bytes directly (`200 OK`, zero redirects).
 #[utoipa::path(
     get,
     path = "/api/node/releases/{version}/{asset}",
@@ -414,12 +506,9 @@ pub async fn node_download_release(
     ApiPath((version_seg, asset)): ApiPath<(String, String)>,
     req: Request,
 ) -> Response {
-    let _node = match require_node_request_auth(&st, peer, req.headers(), NodeAuthSurface::Releases)
-        .await
-    {
-        Ok(n) => n,
-        Err(resp) => return resp,
-    };
+    if let Err(resp) = require_release_download_auth(&st, peer, req.headers()).await {
+        return resp;
+    }
 
     let Some(version) = version_seg.strip_prefix('v') else {
         return AppError::from(LabError::invalid(

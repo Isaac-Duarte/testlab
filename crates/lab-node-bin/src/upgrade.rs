@@ -1,12 +1,11 @@
 //! Cryptographically verified self-upgrade and remote update staging for `lab-node` (§7.4 & §8.2).
 //!
 //! Security invariants:
-//! - Fetches release binaries and `.minisig` files either from the authenticated controller mirror
-//!   (`GET {controller}/api/node/releases/v{ver}/{filename}`, zero redirects, `.no_proxy()`) or
-//!   from the **pinned official HTTPS release origin** (`SafeDnsResolver`, `.no_proxy()`, TLS 1.2+,
-//!   `<= 3` allowlisted-host redirects, zero controller auth headers).
-//! - Regardless of source, ALWAYS verifies `.minisig` Ed25519 signatures via [`minisign_verify`]
-//!   streaming verification (`allow_legacy = false`) against [`EMBEDDED_RELEASE_PUBLIC_KEYS`].
+//! - Fetches release binaries and `.minisig` files strictly from the authenticated self-hosted
+//!   controller mirror (`GET {controller}/api/node/releases/v{ver}/{filename}`, zero redirects,
+//!   `.no_proxy()`).
+//! - ALWAYS verifies `.minisig` Ed25519 signatures via [`minisign_verify`] streaming verification
+//!   (`allow_legacy = false`) against [`EMBEDDED_RELEASE_PUBLIC_KEYS`].
 //! - Verifies signed **trusted comment** metadata binding `version`, target `triple`, and asset
 //!   `file` name to defeat replay/substitution attacks.
 //! - Enforces [`semver::Version`] anti-downgrade monotonicity (strict `target > current` for remote
@@ -17,9 +16,7 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
@@ -30,7 +27,6 @@ use lab_node_proto::fsutil::{
 };
 #[cfg(target_os = "macos")]
 use lab_node_proto::process::{BoundedCommandError, run_bounded_command};
-use lab_ssrf::{SafeDnsResolver, is_forbidden_hostname, is_forbidden_ip};
 use minisign_verify::{PublicKey, Signature};
 use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -42,22 +38,9 @@ use zeroize::Zeroizing;
 
 use crate::config::{UpdateSource, write_atomic_file};
 
-/// Pinned official HTTPS release download origin for `lab-node upgrade`.
-pub const OFFICIAL_RELEASE_ORIGIN: &str =
-    "https://github.com/Isaac-Duarte/testlab/releases/download";
-
-/// Allowlisted HTTPS hosts that `lab-node` may follow via `302` redirects when fetching release
-/// binaries and `.minisig` files from GitHub Releases.
-pub const RELEASE_ALLOWED_HOSTS: &[&str] = &[
-    "github.com",
-    "objects.githubusercontent.com",
-    "release-assets.githubusercontent.com",
-];
-
 const RELEASE_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const RELEASE_READ_TIMEOUT: Duration = Duration::from_secs(60);
 const RELEASE_TOTAL_TIMEOUT: Duration = Duration::from_secs(300);
-const MAX_RELEASE_REDIRECTS: usize = 3;
 /// Hard byte cap for downloaded `.minisig` signature files (64 KiB).
 pub const MAX_RELEASE_SIG_BYTES: usize = 64 * 1024;
 /// Hard byte cap for downloaded release binaries (256 MiB).
@@ -356,20 +339,6 @@ pub fn release_asset_filename(version: &Version, target_triple: &str) -> String 
     format!("lab-node-v{version}-{target_triple}")
 }
 
-/// Construct pinned GitHub release binary and `.minisig` URLs for `(origin, version, target_triple)`.
-pub fn release_asset_urls(
-    origin: &str,
-    version: &Version,
-    target_triple: &str,
-) -> anyhow::Result<(String, String, String)> {
-    validate_release_origin(origin)?;
-    let base = origin.trim_end_matches('/');
-    let filename = release_asset_filename(version, target_triple);
-    let bin_url = format!("{base}/v{version}/{filename}");
-    let sig_url = format!("{bin_url}.minisig");
-    Ok((filename, bin_url, sig_url))
-}
-
 /// Construct controller-hosted release binary and `.minisig` URLs
 /// (`GET {controller_base}/api/node/releases/v{version}/{filename}`).
 pub fn controller_release_asset_urls(
@@ -382,29 +351,6 @@ pub fn controller_release_asset_urls(
     let bin_url = format!("{base}/api/node/releases/v{version}/{filename}");
     let sig_url = format!("{bin_url}.minisig");
     (filename, bin_url, sig_url)
-}
-
-/// Verify that `origin` is a valid HTTPS release origin (no credentials, query, or fragment).
-pub fn validate_release_origin(origin: &str) -> anyhow::Result<()> {
-    let parsed = reqwest::Url::parse(origin.trim())
-        .with_context(|| format!("invalid release origin {origin:?}"))?;
-    if parsed.scheme() != "https" {
-        bail!(
-            "release origin must use https://, got {:?}",
-            parsed.scheme()
-        );
-    }
-    if !parsed.username().is_empty()
-        || parsed.password().is_some()
-        || parsed.query().is_some()
-        || parsed.fragment().is_some()
-    {
-        bail!("release origin must not contain credentials, query parameters, or fragments");
-    }
-    if parsed.host_str().is_none() {
-        bail!("release origin is missing a host");
-    }
-    Ok(())
 }
 
 /// Check semver anti-downgrade monotonicity (`target >= current` unless `allow_downgrade`).
@@ -773,50 +719,6 @@ pub fn atomic_replace_binary(dest_binary: &Path, new_binary: &[u8]) -> anyhow::R
     write_atomic_file(dest_binary, new_binary, 0o755)
 }
 
-/// Validate a release download / redirect target URL against `allowed_hosts`, HTTPS-only scheme
-/// (unless `allow_private` is enabled in unit tests), absence of embedded credentials, and SSRF
-/// host/IP guards.
-pub fn validate_release_redirect_url(
-    url: &reqwest::Url,
-    allowed_hosts: &[String],
-    allow_private: bool,
-) -> anyhow::Result<()> {
-    let scheme_ok = if allow_private {
-        matches!(url.scheme(), "https" | "http")
-    } else {
-        url.scheme() == "https"
-    };
-    if !scheme_ok {
-        bail!("release redirect must use https://, got {:?}", url.scheme());
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        bail!("release redirect URL must not contain embedded credentials");
-    }
-    let host = url
-        .host_str()
-        .filter(|h| !h.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("release redirect URL is missing a host"))?;
-    let norm_host = host.trim_end_matches('.');
-    if !allowed_hosts
-        .iter()
-        .any(|allowed| norm_host.eq_ignore_ascii_case(allowed.trim_end_matches('.')))
-    {
-        bail!("release redirect target host {host:?} is not in allowlist");
-    }
-    if !allow_private {
-        if is_forbidden_hostname(norm_host) {
-            bail!("release redirect target host {host:?} is forbidden");
-        }
-        let bare = norm_host.trim_start_matches('[').trim_end_matches(']');
-        if let Ok(ip) = bare.parse::<IpAddr>()
-            && is_forbidden_ip(ip)
-        {
-            bail!("release redirect target IP {ip} is not allowed");
-        }
-    }
-    Ok(())
-}
-
 /// Load optional custom PEM CA certificates into a `reqwest::ClientBuilder`.
 fn apply_ca_cert(
     mut builder: reqwest::ClientBuilder,
@@ -837,19 +739,6 @@ fn apply_ca_cert(
     Ok(builder)
 }
 
-/// Build the dedicated unauthenticated HTTP client for fetching GitHub Releases.
-///
-/// Enforces `.no_proxy()`, [`SafeDnsResolver`], TLS 1.2+, HTTPS-only, explicit connect/read/total
-/// timeouts, zero controller auth headers, and a strict allowlisted-host redirect policy
-/// (`<= 3` hops across [`RELEASE_ALLOWED_HOSTS`]).
-pub fn build_release_client(ca_cert: Option<&Path>) -> anyhow::Result<reqwest::Client> {
-    let allowed: Vec<String> = RELEASE_ALLOWED_HOSTS
-        .iter()
-        .map(|h| (*h).to_owned())
-        .collect();
-    build_release_client_with_policy(ca_cert, allowed, false)
-}
-
 /// Build the authenticated controller HTTP client for controller-hosted releases
 /// (`GET {controller}/api/node/releases/v{ver}/{filename}`).
 ///
@@ -867,45 +756,6 @@ pub fn build_controller_release_client(ca_cert: Option<&Path>) -> anyhow::Result
     builder
         .build()
         .context("failed to build controller release HTTP client")
-}
-
-fn build_release_client_with_policy(
-    ca_cert: Option<&Path>,
-    allowed_hosts: Vec<String>,
-    allow_private: bool,
-) -> anyhow::Result<reqwest::Client> {
-    let policy = reqwest::redirect::Policy::custom(move |attempt| {
-        if attempt.previous().len() >= MAX_RELEASE_REDIRECTS {
-            return attempt.error("too many release redirects");
-        }
-        if let Err(err) =
-            validate_release_redirect_url(attempt.url(), &allowed_hosts, allow_private)
-        {
-            return attempt.error(err.to_string());
-        }
-        attempt.follow()
-    });
-
-    let mut builder = reqwest::Client::builder()
-        .redirect(policy)
-        .no_proxy()
-        .min_tls_version(reqwest::tls::Version::TLS_1_2)
-        .connect_timeout(RELEASE_CONNECT_TIMEOUT)
-        .read_timeout(RELEASE_READ_TIMEOUT)
-        .timeout(RELEASE_TOTAL_TIMEOUT)
-        .user_agent(RELEASE_USER_AGENT);
-
-    if !allow_private {
-        builder = builder
-            .https_only(true)
-            .dns_resolver(Arc::new(SafeDnsResolver));
-    }
-
-    let builder = apply_ca_cert(builder, ca_cert)?;
-
-    builder
-        .build()
-        .context("failed to build release download HTTP client")
 }
 
 async fn read_capped_body(
@@ -965,8 +815,7 @@ impl StageProgressSink {
 
 /// Parameters controlling [`stage_release_update`].
 pub struct StageReleaseParams<'a> {
-    pub update_source: UpdateSource,
-    pub controller_http_base: Option<&'a str>,
+    pub controller_http_base: &'a str,
     pub node_token: Option<&'a Zeroizing<String>>,
     pub cf_service_token: Option<&'a (String, Zeroizing<String>)>,
     pub ca_cert: Option<&'a Path>,
@@ -975,8 +824,6 @@ pub struct StageReleaseParams<'a> {
     pub target_version: &'a Version,
     pub target_triple: &'a str,
     pub public_keys: &'a [&'a str],
-    pub github_origin: &'a str,
-    pub allow_private_github: bool,
     pub allow_downgrade: bool,
     pub check_magic: bool,
     pub enforce_codesign: bool,
@@ -1093,11 +940,7 @@ pub async fn stage_release_update(
         .map_err(|e| anyhow::anyhow!("failed to create staging temp file: {e}"))?;
 
     sink.log(format!(
-        "Downloading {filename} from {}...",
-        match fetched_from {
-            UpdateSource::Controller => "controller release mirror",
-            UpdateSource::Github | UpdateSource::Auto => "pinned GitHub Releases",
-        }
+        "Downloading {filename} from controller release mirror..."
     ))
     .await;
 
@@ -1218,120 +1061,72 @@ async fn fetch_release_responses(
     sink: &StageProgressSink,
     cancel: &CancellationToken,
 ) -> anyhow::Result<(UpdateSource, String, reqwest::Response)> {
-    // 1. Controller-first for `Controller` and `Auto`.
-    if matches!(
-        params.update_source,
-        UpdateSource::Controller | UpdateSource::Auto
-    ) {
-        let base = params.controller_http_base.ok_or_else(|| {
-            anyhow::anyhow!("controller base URL is required for controller release fetching")
-        })?;
-        let (_, bin_url, sig_url) =
-            controller_release_asset_urls(base, params.target_version, params.target_triple);
-        let ctrl_client = build_controller_release_client(params.ca_cert)?;
-        sink.log(format!("Checking controller release mirror for {filename}"))
-            .await;
+    let (_, bin_url, sig_url) = controller_release_asset_urls(
+        params.controller_http_base,
+        params.target_version,
+        params.target_triple,
+    );
+    let ctrl_client = build_controller_release_client(params.ca_cert)?;
+    sink.log(format!("Checking controller release mirror for {filename}"))
+        .await;
 
-        let sig_req = attach_controller_auth(
-            ctrl_client.get(&sig_url),
-            params.node_token,
-            params.cf_service_token,
-        );
-        let sig_resp = send_cancellable(sig_req, cancel, &sig_url).await?;
-        if sig_resp.status() == reqwest::StatusCode::NOT_FOUND {
-            if params.update_source == UpdateSource::Controller {
-                bail!(
-                    "controller does not host release signature for v{} ({}) (HTTP 404)",
-                    params.target_version,
-                    params.target_triple
-                );
-            }
-            sink.log(format!(
-                "Controller has no hosted release for {filename} (HTTP 404); falling back to pinned GitHub Releases"
-            ))
-            .await;
-        } else if !sig_resp.status().is_success() {
-            bail!(
-                "controller release signature download failed: HTTP {}",
-                sig_resp.status()
-            );
-        } else {
-            let sig_bytes =
-                read_capped_body(sig_resp, MAX_RELEASE_SIG_BYTES, ".minisig", cancel).await?;
-            let minisig_text = String::from_utf8(sig_bytes)
-                .context("controller release .minisig body is not valid UTF-8")?;
-
-            let bin_req = attach_controller_auth(
-                ctrl_client.get(&bin_url),
-                params.node_token,
-                params.cf_service_token,
-            );
-            let bin_resp = send_cancellable(bin_req, cancel, &bin_url).await?;
-            if bin_resp.status() == reqwest::StatusCode::NOT_FOUND
-                && params.update_source == UpdateSource::Auto
-            {
-                sink.log(format!(
-                    "Controller has no hosted binary for {filename} (HTTP 404); falling back to pinned GitHub Releases"
-                ))
-                .await;
-            } else if !bin_resp.status().is_success() {
-                bail!(
-                    "controller release binary download failed: HTTP {}",
-                    bin_resp.status()
-                );
-            } else {
-                return Ok((UpdateSource::Controller, minisig_text, bin_resp));
-            }
-        }
-    }
-
-    // 2. Pinned GitHub Releases (or fallback in `Auto` mode).
-    let (_, bin_url, sig_url) = if params.allow_private_github {
-        let base = params.github_origin.trim_end_matches('/');
-        let b = format!("{base}/v{}/{filename}", params.target_version);
-        let s = format!("{b}.minisig");
-        (filename.to_owned(), b, s)
-    } else {
-        release_asset_urls(
-            params.github_origin,
+    let sig_req = attach_controller_auth(
+        ctrl_client.get(&sig_url),
+        params.node_token,
+        params.cf_service_token,
+    );
+    let sig_resp = send_cancellable(sig_req, cancel, &sig_url).await?;
+    if sig_resp.status() == reqwest::StatusCode::NOT_FOUND {
+        bail!(
+            "controller does not host release v{} ({}) (HTTP 404); upload the signed binary via Admin → Nodes → Updates or `labd node release import`",
             params.target_version,
-            params.target_triple,
-        )?
-    };
-    let gh_client = if params.allow_private_github {
-        let parsed = reqwest::Url::parse(params.github_origin)
-            .with_context(|| format!("invalid test github origin {:?}", params.github_origin))?;
-        let host = parsed
-            .host_str()
-            .ok_or_else(|| anyhow::anyhow!("missing host in test github origin"))?
-            .to_owned();
-        build_release_client_with_policy(params.ca_cert, vec![host], true)?
-    } else {
-        build_release_client(params.ca_cert)?
-    };
-
-    let sig_resp = send_cancellable(gh_client.get(&sig_url), cancel, &sig_url).await?;
+            params.target_triple
+        );
+    }
     if !sig_resp.status().is_success() {
         bail!(
-            "release signature download failed: HTTP {}",
+            "controller release signature download failed: HTTP {}",
             sig_resp.status()
         );
     }
     let sig_bytes = read_capped_body(sig_resp, MAX_RELEASE_SIG_BYTES, ".minisig", cancel).await?;
-    let minisig_text =
-        String::from_utf8(sig_bytes).context("release .minisig body is not valid UTF-8")?;
+    let minisig_text = String::from_utf8(sig_bytes)
+        .context("controller release .minisig body is not valid UTF-8")?;
 
-    let bin_resp = send_cancellable(gh_client.get(&bin_url), cancel, &bin_url).await?;
-    if !bin_resp.status().is_success() {
-        bail!("release binary download failed: HTTP {}", bin_resp.status());
+    let bin_req = attach_controller_auth(
+        ctrl_client.get(&bin_url),
+        params.node_token,
+        params.cf_service_token,
+    );
+    let bin_resp = send_cancellable(bin_req, cancel, &bin_url).await?;
+    if bin_resp.status() == reqwest::StatusCode::NOT_FOUND {
+        bail!(
+            "controller does not host release binary v{} ({}) (HTTP 404); upload the signed binary via Admin → Nodes → Updates or `labd node release import`",
+            params.target_version,
+            params.target_triple
+        );
     }
-    Ok((UpdateSource::Github, minisig_text, bin_resp))
+    if !bin_resp.status().is_success() {
+        bail!(
+            "controller release binary download failed: HTTP {}",
+            bin_resp.status()
+        );
+    }
+    Ok((UpdateSource::Controller, minisig_text, bin_resp))
 }
 
-/// Execute `lab-node upgrade`: stream binary + `.minisig` from the pinned official release origin
-/// to a sibling temp file, verify signature + trusted comment + semver monotonicity + binary magic
-/// (+ macOS `codesign -v`), and atomically swap.
+/// Execute `lab-node upgrade`: stream binary + `.minisig` from the self-hosted controller
+/// (`GET {controller}/api/node/releases/v{ver}/{filename}`) to a sibling temp file, verify
+/// signature + trusted comment + semver monotonicity + binary magic (+ macOS `codesign -v`),
+/// and atomically swap.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "CLI upgrade entry point passes explicit controller auth, target version, and output sink"
+)]
 pub async fn run_upgrade(
+    controller_http_base: &str,
+    node_token: Option<&Zeroizing<String>>,
+    cf_service_token: Option<&(String, Zeroizing<String>)>,
     target_version_str: &str,
     allow_downgrade: bool,
     dry_run: bool,
@@ -1346,7 +1141,7 @@ pub async fn run_upgrade(
 
     let triple = host_target_triple();
     let (filename, bin_url, sig_url) =
-        release_asset_urls(OFFICIAL_RELEASE_ORIGIN, &target, triple)?;
+        controller_release_asset_urls(controller_http_base, &target, triple);
 
     if dry_run {
         writeln!(out, "Current version: v{current}")?;
@@ -1364,11 +1159,17 @@ pub async fn run_upgrade(
         .unwrap_or_else(|| Path::new("."));
 
     let cancel = CancellationToken::new();
-    let client = build_release_client(ca_cert)?;
-    let sig_resp = send_cancellable(client.get(&sig_url), &cancel, &sig_url).await?;
+    let client = build_controller_release_client(ca_cert)?;
+    let sig_req = attach_controller_auth(client.get(&sig_url), node_token, cf_service_token);
+    let sig_resp = send_cancellable(sig_req, &cancel, &sig_url).await?;
+    if sig_resp.status() == reqwest::StatusCode::NOT_FOUND {
+        bail!(
+            "controller does not host release v{target} ({triple}) (HTTP 404); upload the signed binary via Admin → Nodes → Updates or `labd node release import`"
+        );
+    }
     if !sig_resp.status().is_success() {
         bail!(
-            "release signature download failed: HTTP {}",
+            "controller release signature download failed: HTTP {}",
             sig_resp.status()
         );
     }
@@ -1396,9 +1197,13 @@ pub async fn run_upgrade(
         );
     }
 
-    let bin_resp = send_cancellable(client.get(&bin_url), &cancel, &bin_url).await?;
+    let bin_req = attach_controller_auth(client.get(&bin_url), node_token, cf_service_token);
+    let bin_resp = send_cancellable(bin_req, &cancel, &bin_url).await?;
     if !bin_resp.status().is_success() {
-        bail!("release binary download failed: HTTP {}", bin_resp.status());
+        bail!(
+            "controller release binary download failed: HTTP {}",
+            bin_resp.status()
+        );
     }
     let content_length = bin_resp.content_length();
     if let Some(cl) = content_length
@@ -1844,29 +1649,19 @@ mod tests {
     }
 
     #[test]
-    fn validates_pinned_release_origin_and_atomic_binary_swap() {
+    fn validates_controller_release_urls_and_atomic_binary_swap() {
         let target = Version::parse("1.2.3").unwrap();
-        let (file, bin_url, sig_url) =
-            release_asset_urls(OFFICIAL_RELEASE_ORIGIN, &target, "x86_64-unknown-linux-gnu")
-                .unwrap();
-        assert_eq!(file, "lab-node-v1.2.3-x86_64-unknown-linux-gnu");
-        assert!(bin_url.starts_with("https://"));
-        assert_eq!(sig_url, format!("{bin_url}.minisig"));
-
         let (cfile, cbin, csig) = controller_release_asset_urls(
             "https://testlab.example.com/",
             &target,
             "x86_64-unknown-linux-gnu",
         );
-        assert_eq!(cfile, file);
+        assert_eq!(cfile, "lab-node-v1.2.3-x86_64-unknown-linux-gnu");
         assert_eq!(
             cbin,
             "https://testlab.example.com/api/node/releases/v1.2.3/lab-node-v1.2.3-x86_64-unknown-linux-gnu"
         );
         assert_eq!(csig, format!("{cbin}.minisig"));
-
-        assert!(validate_release_origin("http://evil.example.com/releases").is_err());
-        assert!(validate_release_origin("https://example.com/releases?foo=bar").is_err());
 
         let tmp = tempfile::tempdir().unwrap();
         let dest = tmp.path().join("lab-node");
@@ -1882,82 +1677,16 @@ mod tests {
         }
     }
 
-    #[test]
-    fn release_redirect_policy_allows_github_cdn_and_blocks_evil_or_private_targets() {
-        let allowed: Vec<String> = RELEASE_ALLOWED_HOSTS
-            .iter()
-            .map(|h| (*h).to_owned())
-            .collect();
-
-        for ok in [
-            "https://github.com/Isaac-Duarte/testlab/releases/download/v1.0.0/bin",
-            "https://objects.githubusercontent.com/github-production-release-asset/123",
-            "https://release-assets.githubusercontent.com/github-production-release-asset/456",
-        ] {
-            let url = reqwest::Url::parse(ok).unwrap();
-            assert!(
-                validate_release_redirect_url(&url, &allowed, false).is_ok(),
-                "{ok} must be allowed"
-            );
-        }
-
-        for bad in [
-            "http://objects.githubusercontent.com/downgraded-to-http",
-            "https://evil.example.com/trojan",
-            "https://127.0.0.1/ssrf",
-            "https://169.254.169.254/latest/meta-data/",
-            "https://[::ffff:127.0.0.1]/ssrf",
-            "https://user:pass@objects.githubusercontent.com/creds",
-        ] {
-            let url = reqwest::Url::parse(bad).unwrap();
-            assert!(
-                validate_release_redirect_url(&url, &allowed, false).is_err(),
-                "{bad} must be rejected"
-            );
-        }
-
-        let bad_ip_url = reqwest::Url::parse("https://127.0.0.1/asset").unwrap();
-        assert!(validate_release_redirect_url(&bad_ip_url, &["127.0.0.1".into()], false).is_err());
-    }
-
     #[tokio::test]
-    async fn release_client_follows_allowlisted_redirects_and_rejects_disallowed_or_oversized() {
+    async fn controller_release_client_blocks_redirects_and_enforces_size_caps() {
         use axum::Router;
         use axum::http::{StatusCode, header::LOCATION};
         use axum::response::IntoResponse;
         use axum::routing::get;
 
-        let cdn_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let cdn_addr = cdn_listener.local_addr().unwrap();
-        let cdn_app = Router::new()
-            .route(
-                "/asset",
-                get(|| async { (StatusCode::OK, b"signed-bin".to_vec()) }),
-            )
-            .route(
-                "/huge",
-                get(|| async { (StatusCode::OK, vec![b'z'; 4096]) }),
-            );
-        let cdn_handle = tokio::spawn(async move {
-            let _ = axum::serve(cdn_listener, cdn_app).await;
-        });
-
-        let origin_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let origin_addr = origin_listener.local_addr().unwrap();
-        let origin_app = Router::new()
-            .route(
-                "/ok-redirect",
-                get(move || async move {
-                    (
-                        StatusCode::FOUND,
-                        [(
-                            LOCATION,
-                            format!("http://127.0.0.1:{}/asset", cdn_addr.port()),
-                        )],
-                    )
-                        .into_response()
-                }),
-            )
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new()
             .route(
                 "/evil-redirect",
                 get(|| async {
@@ -1969,78 +1698,32 @@ mod tests {
                 }),
             )
             .route(
-                "/loop",
-                get(move || async move {
-                    (
-                        StatusCode::FOUND,
-                        [(
-                            LOCATION,
-                            format!("http://127.0.0.1:{}/loop", origin_addr.port()),
-                        )],
-                    )
-                        .into_response()
-                }),
+                "/huge",
+                get(|| async { (StatusCode::OK, vec![b'z'; 4096]) }),
             );
-        let origin_handle = tokio::spawn(async move {
-            let _ = axum::serve(origin_listener, origin_app).await;
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
         });
 
         let cancel = CancellationToken::new();
-        let test_client =
-            build_release_client_with_policy(None, vec!["127.0.0.1".into()], true).unwrap();
-        let resp = test_client
-            .get(format!("http://{origin_addr}/ok-redirect"))
+        let ctrl_client = build_controller_release_client(None).unwrap();
+
+        // Controller release client enforces redirect::Policy::none() (returns 302 without following).
+        let redir = ctrl_client
+            .get(format!("http://{addr}/evil-redirect"))
             .send()
             .await
             .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(
-            read_capped_body(resp, 1024, "asset", &cancel)
-                .await
-                .unwrap(),
-            b"signed-bin"
-        );
+        assert_eq!(redir.status(), StatusCode::FOUND);
 
-        assert!(
-            test_client
-                .get(format!("http://{origin_addr}/evil-redirect"))
-                .send()
-                .await
-                .is_err()
-        );
-        assert!(
-            test_client
-                .get(format!("http://{origin_addr}/loop"))
-                .send()
-                .await
-                .is_err()
-        );
-
-        let huge_resp = test_client
-            .get(format!("http://{cdn_addr}/huge"))
+        // read_capped_body rejects payloads larger than the hard cap.
+        let huge_resp = ctrl_client
+            .get(format!("http://{addr}/huge"))
             .send()
             .await
             .unwrap();
         assert!(
             read_capped_body(huge_resp, 1024, "huge", &cancel)
-                .await
-                .is_err()
-        );
-
-        // Production release client enforces https_only + SafeDnsResolver + .no_proxy() and blocks
-        // both plaintext loopback IP and localhost hostnames.
-        let prod_client = build_release_client(None).unwrap();
-        assert!(
-            prod_client
-                .get(format!("http://{cdn_addr}/asset"))
-                .send()
-                .await
-                .is_err()
-        );
-        assert!(
-            prod_client
-                .get(format!("https://localhost:{}/asset", cdn_addr.port()))
-                .send()
                 .await
                 .is_err()
         );
@@ -2067,26 +1750,16 @@ mod tests {
         .unwrap_err();
         assert!(cap_err.to_string().contains("exceeds maximum"), "{cap_err}");
 
-        // Controller release client enforces redirect::Policy::none() (returns 302 without following).
-        let ctrl_client = build_controller_release_client(None).unwrap();
-        let redir = ctrl_client
-            .get(format!("http://{origin_addr}/evil-redirect"))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(redir.status(), StatusCode::FOUND);
-
-        cdn_handle.abort();
-        origin_handle.abort();
+        handle.abort();
     }
 
     #[tokio::test]
-    async fn stage_release_supports_controller_first_and_github_404_fallback() {
+    async fn stage_release_fetches_exclusively_from_controller_and_fails_on_404() {
         use axum::Router;
         use axum::http::{HeaderMap, StatusCode};
         use axum::routing::get;
 
-        let payload = fake_elf_binary(b"controller-and-github-test-v0.4.0");
+        let payload = fake_elf_binary(b"controller-only-test-v0.4.0");
         let expected_sha = hex::encode(Sha256::digest(&payload));
         let current = Version::parse("0.3.0").unwrap();
         let target = Version::parse("0.4.0").unwrap();
@@ -2145,44 +1818,11 @@ mod tests {
             let _ = axum::serve(ctrl_listener, ctrl_app).await;
         });
 
-        // Mock empty controller server (always 404) + mock GitHub server hosting v0.4.0.
+        // Mock empty controller server (always 404).
         let empty_ctrl_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let empty_ctrl_addr = empty_ctrl_listener.local_addr().unwrap();
         let empty_ctrl_handle = tokio::spawn(async move {
             let _ = axum::serve(empty_ctrl_listener, Router::new()).await;
-        });
-
-        let gh_bin = payload.clone();
-        let gh_sig = minisig.clone();
-        let gh_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let gh_addr = gh_listener.local_addr().unwrap();
-        let gh_path = format!("/v{target}/{filename}");
-        let gh_sig_path = format!("{gh_path}.minisig");
-        let gh_app = Router::new()
-            .route(
-                &gh_path,
-                get(move |headers: HeaderMap| {
-                    let b = gh_bin.clone();
-                    async move {
-                        // GitHub client must NEVER send controller auth headers.
-                        assert!(headers.get("authorization").is_none());
-                        assert!(headers.get("cf-access-client-secret").is_none());
-                        (StatusCode::OK, b)
-                    }
-                }),
-            )
-            .route(
-                &gh_sig_path,
-                get(move |headers: HeaderMap| {
-                    let s = gh_sig.clone();
-                    async move {
-                        assert!(headers.get("authorization").is_none());
-                        (StatusCode::OK, s)
-                    }
-                }),
-            );
-        let gh_handle = tokio::spawn(async move {
-            let _ = axum::serve(gh_listener, gh_app).await;
         });
 
         let tmp = tempfile::tempdir().unwrap();
@@ -2191,14 +1831,12 @@ mod tests {
         let sink = StageProgressSink::default();
         let cancel = CancellationToken::new();
 
-        // 1. Auto mode fetches from controller first when hosted.
+        // 1. Hosted controller release succeeds and verifies Minisign + SHA-256.
         let ctrl_base = format!("http://{ctrl_addr}");
-        let gh_base = format!("http://{gh_addr}");
         let keys = [pubkey_b64.as_str()];
         let staged = stage_release_update(
             &StageReleaseParams {
-                update_source: UpdateSource::Auto,
-                controller_http_base: Some(&ctrl_base),
+                controller_http_base: &ctrl_base,
                 node_token: Some(&tok),
                 cf_service_token: Some(&cf),
                 ca_cert: None,
@@ -2207,8 +1845,6 @@ mod tests {
                 target_version: &target,
                 target_triple: triple,
                 public_keys: &keys,
-                github_origin: &gh_base,
-                allow_private_github: true,
                 allow_downgrade: false,
                 check_magic: true,
                 enforce_codesign: false,
@@ -2238,39 +1874,11 @@ mod tests {
             assert_eq!(file_mode, 0o600);
         }
 
-        // 2. Auto mode falls back to GitHub when controller returns 404.
+        // 2. Missing controller release fails directly with 404 (zero external/GitHub fallback).
         let empty_base = format!("http://{empty_ctrl_addr}");
-        let fallback = stage_release_update(
-            &StageReleaseParams {
-                update_source: UpdateSource::Auto,
-                controller_http_base: Some(&empty_base),
-                node_token: Some(&tok),
-                cf_service_token: None,
-                ca_cert: None,
-                data_dir: tmp.path(),
-                current_version: &current,
-                target_version: &target,
-                target_triple: triple,
-                public_keys: &keys,
-                github_origin: &gh_base,
-                allow_private_github: true,
-                allow_downgrade: false,
-                check_magic: true,
-                enforce_codesign: false,
-            },
-            &sink,
-            &cancel,
-        )
-        .await
-        .unwrap();
-        assert_eq!(fallback.fetched_from, UpdateSource::Github);
-        assert_eq!(fallback.sha256, expected_sha);
-
-        // 3. Controller-only mode fails on 404 (no fallback).
         let err = stage_release_update(
             &StageReleaseParams {
-                update_source: UpdateSource::Controller,
-                controller_http_base: Some(&empty_base),
+                controller_http_base: &empty_base,
                 node_token: Some(&tok),
                 cf_service_token: None,
                 ca_cert: None,
@@ -2279,8 +1887,6 @@ mod tests {
                 target_version: &target,
                 target_triple: triple,
                 public_keys: &keys,
-                github_origin: &gh_base,
-                allow_private_github: true,
                 allow_downgrade: false,
                 check_magic: true,
                 enforce_codesign: false,
@@ -2294,6 +1900,5 @@ mod tests {
 
         ctrl_handle.abort();
         empty_ctrl_handle.abort();
-        gh_handle.abort();
     }
 }

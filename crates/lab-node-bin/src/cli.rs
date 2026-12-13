@@ -169,11 +169,15 @@ pub struct UpgradeArgs {
     #[arg(long = "version", alias = "to")]
     pub target_version: String,
 
+    /// Controller base URL override (defaults to `server_url` from `config.toml`).
+    #[arg(long, env = "LAB_NODE_SERVER_URL")]
+    pub server_url: Option<String>,
+
     /// Explicitly allow installing a version older than the current binary.
     #[arg(long)]
     pub allow_downgrade: bool,
 
-    /// Validate version policy and print pinned release URLs without downloading or swapping.
+    /// Validate version policy and print controller release URLs without downloading or swapping.
     #[arg(long)]
     pub dry_run: bool,
 }
@@ -328,15 +332,52 @@ pub async fn dispatch(
         )
         .await
         .map(|()| 0),
-        Command::Upgrade(args) => upgrade::run_upgrade(
-            &args.target_version,
-            args.allow_downgrade,
-            args.dry_run,
-            cli.ca_cert.as_deref(),
-            out,
-        )
-        .await
-        .map(|()| 0),
+        Command::Upgrade(args) => {
+            async {
+                let mut cfg = WorkerConfig::load_optional_unvalidated(&config_path)?
+                    .unwrap_or_default();
+                cli.apply_overrides(&mut cfg);
+                if let Some(url) = args.server_url.as_deref() {
+                    cfg.server_url = url.trim().to_owned();
+                }
+                if cfg.server_url.trim().is_empty() {
+                    anyhow::bail!(
+                        "controller server_url is required (pass --server-url https://... or configure config.toml)"
+                    );
+                }
+                let (node_token, cf_service_token) = if args.dry_run {
+                    (None, None)
+                } else {
+                    let tok = crate::config::read_secret_file(&cfg.token_file).map_err(|e| {
+                        anyhow::anyhow!(
+                            "failed to read node token {}: {e:#}",
+                            cfg.token_file.display()
+                        )
+                    })?;
+                    let cf = match (&cfg.cf_client_id, &cfg.cf_client_secret_file) {
+                        (Some(id), Some(path)) => {
+                            let sec = crate::config::read_secret_file(path)?;
+                            Some((id.clone(), sec))
+                        }
+                        _ => None,
+                    };
+                    (Some(tok), cf)
+                };
+                upgrade::run_upgrade(
+                    &cfg.server_url,
+                    node_token.as_ref(),
+                    cf_service_token.as_ref(),
+                    &args.target_version,
+                    args.allow_downgrade,
+                    args.dry_run,
+                    cfg.ca_cert.as_deref(),
+                    out,
+                )
+                .await?;
+                Ok(0)
+            }
+            .await
+        }
         Command::ApplyStagedUpdate(args) => applier::run_apply_staged_update(
             &config_path,
             args.launchd,
@@ -390,9 +431,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn upgrade_dry_run_checks_semver_and_prints_pinned_urls() {
-        let cli = Cli::try_parse_from(["lab-node", "upgrade", "--version", "9.9.9", "--dry-run"])
-            .unwrap();
+    async fn upgrade_dry_run_checks_semver_and_prints_controller_urls() {
+        let cli = Cli::try_parse_from([
+            "lab-node",
+            "upgrade",
+            "--server-url",
+            "https://testlab.example.com",
+            "--version",
+            "9.9.9",
+            "--dry-run",
+        ])
+        .unwrap();
         let mut stdin = Cursor::new(b"" as &[u8]);
         let mut out = Vec::new();
         let mut err = Vec::new();
@@ -407,7 +456,7 @@ mod tests {
         assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
         let rendered = String::from_utf8(out).unwrap();
         assert!(
-            rendered.contains(upgrade::OFFICIAL_RELEASE_ORIGIN),
+            rendered.contains("https://testlab.example.com/api/node/releases/v9.9.9/"),
             "{rendered}"
         );
         assert!(rendered.contains(".minisig"), "{rendered}");

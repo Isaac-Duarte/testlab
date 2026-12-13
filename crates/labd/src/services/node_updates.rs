@@ -188,7 +188,7 @@ impl NodeUpdateCoordinator {
 }
 
 // =========================================================================================
-// Controller-hosted signed release validation & storage (zero GitHub CI required)
+// Controller-hosted signed release validation & storage (self-hosted)
 // =========================================================================================
 
 /// Validate a strict canonical semver version string (no leading `v`, no path separators).

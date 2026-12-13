@@ -61,7 +61,7 @@ Manage nodes from **Admin → Nodes** (node mutations require a human Admin or O
 
 `labd` can update enrolled Linux KVM and Apple Silicon macOS workers directly from **Admin → Nodes** (one-click per-node update or fleet rollout) or on an opt-in automatic schedule—without breaking worker sandboxing or zero-trust boundaries:
 
-- **Zero trust inversion:** `labd` sends only a target semver (`target_version`), never a download URL. Each worker fetches from its configured release source (`update_source = "auto"` tries the controller’s authenticated `/api/node/releases/v{ver}/{asset}` store first and falls back to pinned GitHub Releases on `404`), verifies the Ed25519 `.minisig` signature and signed trusted comments (`version`, `target`, `file`) against embedded release public keys, and enforces strict `target > current` anti-downgrade.
+- **Zero trust inversion:** `labd` sends only a target semver (`target_version`), never a download URL. Each worker fetches strictly from the controller’s authenticated `/api/node/releases/v{ver}/{asset}` store (`update_source = "controller"`), verifies the Ed25519 `.minisig` signature and signed trusted comments (`version`, `target`, `file`) against embedded release public keys, and enforces strict `target > current` anti-downgrade.
 - **Stage before draining:** Workers stream and cryptographically verify the new binary into a `0700` staging directory before `labd` cordons the node, so download or signature failures cause zero disruption.
 - **Provider-aware draining & quiescing:** `drain_mode = "auto"` resolves to `quiesce` on Linux KVM (waits for active jobs and console streams to finish; QEMU/libvirt VMs keep running uninterrupted across the restart) and `wait_idle` on macOS Tart (see [Apple Silicon macOS nodes](/docs/admin/mac-nodes/#controller-managed-updates-and-tart-draining)). Prior `nodes.draining` state is preserved and restored after verification.
 - **Two-level verification & automatic rollback:**
@@ -94,9 +94,9 @@ sudo lab-node service install
 sudo systemctl restart lab-node
 ```
 
-## Self-hosted releases (zero CI)
+## Self-hosted releases
 
-You do not need GitHub Actions or public GitHub Releases to build, sign, and roll out `lab-node` updates. Use `deploy/release-node.sh` locally on your build machine(s) and host the signed binaries directly on `labd`:
+Build, sign, and host `lab-node` releases directly on your own `labd` controller using `deploy/release-node.sh`:
 
 ### 1. Generate a signing keypair once (outside the git repo)
 
@@ -120,9 +120,9 @@ deploy/release-node.sh
 
 On macOS, `deploy/release-node.sh` runs `codesign` (ad-hoc by default, or Developer ID via `--sign-identity` / `APPLE_SIGNING_IDENTITY`) **before** Minisign pre-hashed signing (`minisign -S -H`), then immediately verifies the signature and trusted comment bindings.
 
-### 3. Publish to `labd` (or optional GitHub Releases)
+### 3. Publish to `labd`
 
-Choose any of three delivery options—workers always enforce local `.minisig` verification regardless of where the bytes are fetched:
+Choose any of three self-hosted delivery options—workers always enforce local `.minisig` verification regardless of how the artifact is stored:
 
 - **Web UI upload (recommended):** Open **Admin → Nodes → Updates** (`/admin/nodes?tab=updates`) and upload the `lab-node-v<ver>-<triple>` binary and its `.minisig` file. `labd` validates the filename, binary header, and Minisign structure and stores both in your configured artifact backend (`LocalFS` or R2).
 - **Controller host CLI import:** Import directly on the controller host without opening a browser:
@@ -131,13 +131,12 @@ Choose any of three delivery options—workers always enforce local `.minisig` v
     ./dist/releases/v<ver>/lab-node-v<ver>-<triple> \
     ./dist/releases/v<ver>/lab-node-v<ver>-<triple>.minisig
   ```
-- **Local directory fallback (`LAB_NODE_RELEASES_DIR`):** Copy signed artifacts atomically into a directory mounted into `labd`:
+- **Local directory (`LAB_NODE_RELEASES_DIR`):** Copy signed artifacts atomically into a directory mounted into `labd`:
   ```sh
   deploy/release-node.sh --copy-to /var/lib/testlab/releases
   ```
-- **Optional GitHub Releases:** If you also publish on GitHub, pass `--gh-release` (with optional `--draft` / `--prerelease`) to `deploy/release-node.sh`, or trigger `.github/workflows/release.yml` on `v*` tags.
 
-Workers default to `update_source = "auto"` (try `labd` first, fall back to GitHub Releases on `404`). For air-gapped deployments, set `update_source = "controller"` in `config.toml` so workers never contact GitHub.
+Workers fetch release binaries and `.minisig` files exclusively from your controller (`update_source = "controller"`), with zero external release hosts.
 
 ## Offline nodes & ownership isolation
 

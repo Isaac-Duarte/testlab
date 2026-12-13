@@ -645,6 +645,38 @@ pub async fn delete_join_token(db: &Db, id: Uuid) -> LabResult<bool> {
     Ok(res.rows_affected() > 0)
 }
 
+/// Verify that `raw_join_token` matches an active, unused, unexpired join token WITHOUT consuming
+/// it (used by `/api/node/releases/*` so fresh workers can download signed binaries from the
+/// controller before running `lab-node join`).
+pub async fn verify_unused_join_token(db: &Db, raw_join_token: &str) -> LabResult<bool> {
+    let trimmed = raw_join_token.trim();
+    let Some(prefix) = extract_token_prefix(trimmed, JOIN_TOKEN_PREFIX) else {
+        return Ok(false);
+    };
+    let candidate_hash = hash_token(trimmed);
+    let now_ts = now();
+
+    let row: Option<JoinTokenRow> = sqlx::query_as(
+        "SELECT * FROM node_join_tokens
+         WHERE token_prefix = $1
+           AND used_at IS NULL
+           AND expires_at > $2",
+    )
+    .bind(&prefix)
+    .bind(now_ts)
+    .fetch_optional(db)
+    .await
+    .db()?;
+
+    let Some(row) = row else {
+        return Ok(false);
+    };
+    let token = NodeJoinTokenRecord::try_from(row)?;
+    let matches = token.token_hash.len() == candidate_hash.len()
+        && bool::from(token.token_hash.as_bytes().ct_eq(candidate_hash.as_bytes()));
+    Ok(matches)
+}
+
 /// Parameters supplied by a worker during `POST /api/node/join`.
 pub struct JoinEnrollParams<'a> {
     pub raw_join_token: &'a str,

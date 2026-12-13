@@ -103,7 +103,7 @@ Always upgrade in **controller-first order**: upgrade `labd` first, then update 
    ```sh
    git pull && sudo deploy/install.sh
    ```
-2. **Publish signed worker binaries (self-hosted, zero CI):** Build and Minisign-sign `lab-node` locally with `deploy/release-node.sh` and upload via **Admin → Nodes → Updates** (`/admin/nodes?tab=updates`) or `labd node release import <binary> <minisig>` (or host on GitHub Releases). See [Self-hosted releases (zero CI)](/docs/admin/nodes/#self-hosted-releases-zero-ci).
+2. **Publish signed worker binaries (self-hosted):** Build and Minisign-sign `lab-node` locally with `deploy/release-node.sh` and upload via **Admin → Nodes → Updates** (`/admin/nodes?tab=updates`) or `labd node release import <binary> <minisig>`. See [Self-hosted releases](/docs/admin/nodes/#self-hosted-releases).
 3. **Update `lab-node` workers:** Trigger one-click per-node or rolling fleet updates from **Admin → Nodes**, enable opt-in automatic updates under **Admin → Nodes → Updates**, or run `sudo lab-node upgrade --version <semver>` manually on hosts where remote updates are disabled. See [Controller-managed worker updates](/docs/admin/nodes/#controller-managed-worker-updates).
 
 PostgreSQL schema migrations apply automatically on `labd` startup. Upgrading restarts `labd`, interrupting in-flight jobs while leaving running VMs untouched on worker nodes.

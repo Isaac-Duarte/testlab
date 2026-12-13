@@ -518,6 +518,11 @@ async fn lazy_tcp_bridge_console_binds_only_on_ws_connect_and_relays_bytes() {
         supported_os: vec![OsFamily::Linux],
         capabilities: NodeCapabilities::default(),
         capacity: node_cap("kvm-console", 32_768, 24_576, 500, vec![]),
+        target_triple: None,
+        boot_id: None,
+        min_protocol_version: None,
+        max_protocol_version: None,
+        update_report: None,
     };
     sink.send(TungMsg::Text(serde_json::to_string(&hello).unwrap().into()))
         .await
@@ -937,6 +942,11 @@ async fn node_join_crud_revoke_warm_cache_and_bearer_isolation() {
         supported_os: vec![OsFamily::Linux, OsFamily::Windows],
         capabilities: NodeCapabilities::default(),
         capacity: node_cap("kvm-worker-1", 32_768, 24_576, 500, vec![]),
+        target_triple: None,
+        boot_id: None,
+        min_protocol_version: None,
+        max_protocol_version: None,
+        update_report: None,
     };
     sink.send(TungMsg::Text(serde_json::to_string(&hello).unwrap().into()))
         .await

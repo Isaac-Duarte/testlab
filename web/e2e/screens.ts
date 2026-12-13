@@ -119,6 +119,19 @@ export const SCREENS: Screen[] = [
 		open: async (page) => {
 			await page.goto('/admin/nodes');
 			await h1(page, 'Compute nodes');
+			await expect(page.getByRole('tablist', { name: 'Compute node sections' })).toBeVisible();
+		}
+	},
+	{
+		name: 'admin-nodes-updates',
+		fixture: 'default',
+		who: 'admin',
+		open: async (page) => {
+			await page.goto('/admin/nodes?tab=updates');
+			await h1(page, 'Compute nodes');
+			await expect(page.getByRole('tablist', { name: 'Compute node sections' })).toBeVisible();
+			await expect(page.getByRole('heading', { name: 'Update policy' })).toBeVisible();
+			await expect(page.getByRole('heading', { name: 'Hosted releases' })).toBeVisible();
 		}
 	},
 	{
@@ -160,8 +173,24 @@ export const SCREENS: Screen[] = [
 			await page.goto('/admin/system');
 			await h1(page, 'System');
 			await expect(page.getByRole('tablist', { name: 'System sections' })).toBeVisible();
-			await expect(page.getByRole('region', { name: 'Control plane health' })).toBeVisible();
-		}
+			const health = page.getByRole('region', { name: 'Control plane health' });
+			await expect(health).toBeVisible();
+			await expect(health.getByRole('listitem').first()).toBeVisible();
+			// Normalise wall-clock uptime and live probe latencies inside Control plane health.
+			await health.evaluate((section) => {
+				const it = document.createTreeWalker(section, NodeFilter.SHOW_TEXT);
+				for (let n = it.nextNode(); n; n = it.nextNode()) {
+					const t = n.nodeValue;
+					if (!t) continue;
+					const next = t
+						.replace(/· up \d+[smhd](?: \d+[smh])?/g, '· up 1m')
+						.replace(/^\s*\d+ ms\s*$/, '1 ms');
+					if (next !== t) n.nodeValue = next;
+				}
+			});
+		},
+		// Real host disk usage under labd-e2e's temp directory shifts meter bar widths between runs.
+		mask: (page) => [page.getByRole('list', { name: 'Storage locations' }).getByRole('meter')]
 	},
 	{
 		name: 'help',

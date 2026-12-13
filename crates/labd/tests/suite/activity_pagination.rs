@@ -23,7 +23,7 @@ fn synthetic_job(
         machine_id: Some(machine_id),
         machine_name: None,
         machine_imported: None,
-        user_id,
+        user_id: Some(user_id),
         message: label.into(),
         progress: Some(1.0),
         eta_seconds: None,

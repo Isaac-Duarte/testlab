@@ -3,10 +3,11 @@
 use std::fmt::Write as _;
 
 use lab_core::{
-    AttachedMedia, BaseImageBootMode, CatalogResponse, ConsoleRecording, HostCapacity, Image,
-    ImageState, Job, Machine, MachineMetricsHistory, MachinePackDetail, NodeInfo,
-    NodeMetricsHistory, PackProfile, RunbookScript, Snapshot, SoftwarePack, SoftwarePackSummary,
-    User,
+    ApiError, AttachedMedia, BaseImageBootMode, CatalogResponse, ConsoleRecording, HostCapacity,
+    Image, ImageState, Job, Machine, MachineMetricsHistory, MachinePackDetail, NodeInfo,
+    NodeMetricsHistory, NodeUpdateMaintenanceWindow, NodeUpdateOverride, NodeUpdateOverview,
+    NodeUpdateState, NodeVersionStatus, PackProfile, RunbookScript, Snapshot, SoftwarePack,
+    SoftwarePackSummary, User,
 };
 use serde::Serialize;
 use time::OffsetDateTime;
@@ -442,13 +443,17 @@ fn progress(j: &Job) -> String {
     }
 }
 
+fn format_api_error(e: &ApiError) -> String {
+    match &e.hint {
+        Some(h) if !h.is_empty() => format!("{} ({h})", e.message),
+        _ => e.message.clone(),
+    }
+}
+
 /// What a job is doing, or why it failed.
 pub fn job_message(j: &Job) -> String {
     match &j.error {
-        Some(e) => match &e.hint {
-            Some(h) => format!("{} ({h})", e.message),
-            None => e.message.clone(),
-        },
+        Some(e) => format_api_error(e),
         None => j.message.clone(),
     }
 }
@@ -526,6 +531,40 @@ pub fn capacity(c: &HostCapacity) -> String {
     out
 }
 
+/// Format the `VERSION` column for `labctl nodes` / `labctl node list`.
+fn node_version_cell(n: &NodeInfo) -> String {
+    let current = n.version.as_deref().filter(|s| !s.is_empty());
+    let target = n.target_version.as_deref().filter(|s| !s.is_empty());
+
+    if n.update_state.is_some_and(NodeUpdateState::is_active) {
+        return match (current, target) {
+            (Some(cur), Some(tgt)) if cur != tgt => format!("{cur} -> {tgt} (updating)"),
+            (_, Some(tgt)) => format!("{tgt} (updating)"),
+            (Some(cur), None) => format!("{cur} (updating)"),
+            (None, None) => "updating".into(),
+        };
+    }
+
+    let mut showed_target = false;
+    let mut out = match (current, target) {
+        (Some(cur), Some(tgt)) if cur != tgt && n.version_status != NodeVersionStatus::UpToDate => {
+            showed_target = true;
+            format!("{cur} -> {tgt}")
+        }
+        (Some(cur), _) => cur.to_owned(),
+        (None, _) => "-".into(),
+    };
+
+    if n.update_policy == NodeUpdateOverride::Pinned {
+        out.push_str(" (pinned)");
+    } else if n.version_status == NodeVersionStatus::Incompatible {
+        out.push_str(" (incompatible)");
+    } else if n.version_status == NodeVersionStatus::UpdateAvailable && !showed_target {
+        out.push_str(" (update available)");
+    }
+    out
+}
+
 /// Compute nodes (`labctl nodes`, `labctl node list`, and the `Nodes:` section of `labctl capacity`).
 pub fn nodes(ns: &[NodeInfo]) -> String {
     if ns.is_empty() {
@@ -566,6 +605,7 @@ pub fn nodes(ns: &[NodeInfo]) -> String {
                 n.id.clone(),
                 label(&n.provider),
                 status,
+                node_version_cell(n),
                 vms,
                 ram,
                 disk,
@@ -579,6 +619,7 @@ pub fn nodes(ns: &[NodeInfo]) -> String {
             "ID",
             "PROVIDER",
             "STATUS",
+            "VERSION",
             "VMS",
             "RAM",
             "DISK",
@@ -622,6 +663,7 @@ pub fn node_detail(n: &NodeInfo) -> String {
         (c.archive_export, "archive_export"),
         (c.domain_stats, "domain_stats"),
         (c.cdrom_media, "cdrom_media"),
+        (c.remote_update, "remote_update"),
     ] {
         if flag {
             caps.push(name);
@@ -632,6 +674,7 @@ pub fn node_detail(n: &NodeInfo) -> String {
         ("ID", n.id.clone()),
         ("Provider", label(&n.provider)),
         ("Arch", or_dash(non_empty(&n.arch))),
+        ("Target triple", or_dash(n.target_triple.as_deref())),
         ("Supported OS", oses),
         ("Status", label(&n.status)),
         ("Draining", if n.draining { "yes" } else { "no" }.into()),
@@ -648,18 +691,46 @@ pub fn node_detail(n: &NodeInfo) -> String {
         ("Labels", labels),
         ("Version", version),
         (
-            "Capabilities",
-            if caps.is_empty() {
-                "none".into()
+            "Remote update",
+            if n.capabilities.remote_update {
+                "yes"
             } else {
-                caps.join(", ")
-            },
+                "no"
+            }
+            .into(),
         ),
-        (
-            "Last seen",
-            n.last_seen_at.as_ref().map_or_else(|| "-".into(), when),
-        ),
+        ("Update policy", label(&n.update_policy)),
     ];
+    if let Some(reason) = n.update_hold_reason.as_deref().filter(|s| !s.is_empty()) {
+        pairs.push(("Update hold reason", reason.to_owned()));
+    }
+    if let Some(state) = n.update_state {
+        pairs.push(("Update state", label(&state)));
+    }
+    if let Some(tgt) = n.target_version.as_deref().filter(|s| !s.is_empty()) {
+        pairs.push(("Target version", tgt.to_owned()));
+    }
+    if let Some(job_id) = n.active_update_job_id {
+        pairs.push(("Active update job", job_id.to_string()));
+    }
+    if let Some(at) = &n.last_update_at {
+        pairs.push(("Last update", when(at)));
+    }
+    if let Some(err) = &n.last_update_error {
+        pairs.push(("Last update error", format_api_error(err)));
+    }
+    pairs.push((
+        "Capabilities",
+        if caps.is_empty() {
+            "none".into()
+        } else {
+            caps.join(", ")
+        },
+    ));
+    pairs.push((
+        "Last seen",
+        n.last_seen_at.as_ref().map_or_else(|| "-".into(), when),
+    ));
     if let Some(cap) = &n.capacity {
         let usable = cap
             .memory_available_mib
@@ -700,6 +771,174 @@ pub fn node_detail(n: &NodeInfo) -> String {
         pairs.push(("Active streams", t.active_streams.to_string()));
     }
     kv(&pairs)
+}
+
+fn format_maintenance_window(w: Option<&NodeUpdateMaintenanceWindow>) -> String {
+    const DAY_NAMES: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    let Some(w) = w.filter(|w| w.enabled) else {
+        return "disabled (any time)".into();
+    };
+    let days = if w.days.is_empty() {
+        "daily".to_owned()
+    } else {
+        let mut names = Vec::new();
+        for &d in &w.days {
+            if let Some(&name) = DAY_NAMES.get(usize::from(d))
+                && !names.contains(&name)
+            {
+                names.push(name);
+            }
+        }
+        if names.is_empty() {
+            "daily".to_owned()
+        } else {
+            names.join(", ")
+        }
+    };
+    format!(
+        "{days} {:02}:00 UTC ({}h)",
+        w.start_hour_utc, w.duration_hours
+    )
+}
+
+fn short_sha256(hex: &str) -> String {
+    if hex.chars().count() > 12 {
+        hex.chars().take(12).collect()
+    } else if hex.is_empty() {
+        "-".into()
+    } else {
+        hex.to_owned()
+    }
+}
+
+/// Fleet worker node update policy, rollout status, hosted releases, and recent updates
+/// (`labctl node updates`).
+pub fn node_updates(o: &NodeUpdateOverview) -> String {
+    let mut out = kv(&[
+        ("Controller version", o.controller_version.clone()),
+        ("Policy mode", label(&o.policy.mode)),
+        ("Drain mode", label(&o.policy.drain_mode)),
+        ("Max concurrent", o.policy.max_concurrent.to_string()),
+        (
+            "Pause on failure",
+            if o.policy.pause_on_failure {
+                "yes"
+            } else {
+                "no"
+            }
+            .into(),
+        ),
+        (
+            "Auto cordon",
+            if o.policy.auto_cordon { "yes" } else { "no" }.into(),
+        ),
+        ("Drain timeout", format!("{}s", o.policy.drain_timeout_secs)),
+        (
+            "Maintenance window",
+            format_maintenance_window(o.policy.maintenance_window.as_ref()),
+        ),
+    ]);
+
+    if let Some(r) = &o.rollout {
+        out.push_str("\nRollout:\n");
+        let mut rpairs = vec![
+            ("ID", r.id.to_string()),
+            ("State", label(&r.state)),
+            ("Trigger", label(&r.trigger)),
+            ("Target version", r.target_version.clone()),
+            ("Drain mode", label(&r.drain_mode)),
+            (
+                "Progress",
+                format!(
+                    "{}/{} completed ({} skipped)",
+                    r.completed_node_ids.len(),
+                    r.node_ids.len(),
+                    r.skipped_node_ids.len()
+                ),
+            ),
+            (
+                "Nodes",
+                if r.node_ids.is_empty() {
+                    "-".into()
+                } else {
+                    r.node_ids.join(", ")
+                },
+            ),
+        ];
+        if let Some(failed) = &r.failed_node_id {
+            rpairs.push(("Failed node", failed.clone()));
+        }
+        if let Some(reason) = r.pause_reason.as_deref().filter(|s| !s.is_empty()) {
+            rpairs.push(("Pause reason", reason.to_owned()));
+        }
+        if let Some(err) = &r.last_error {
+            rpairs.push(("Last error", format_api_error(err)));
+        }
+        rpairs.push(("Started", when(&r.created_at)));
+        if let Some(fin) = &r.finished_at {
+            rpairs.push(("Finished", when(fin)));
+        }
+        out.push_str(&kv(&rpairs));
+    }
+
+    out.push_str("\nHosted releases:\n");
+    if o.hosted_releases.is_empty() {
+        out.push_str("No controller-hosted releases.\n");
+    } else {
+        let rows: Vec<Vec<String>> = o
+            .hosted_releases
+            .iter()
+            .map(|a| {
+                vec![
+                    a.version.clone(),
+                    a.target_triple.clone(),
+                    bytes_human(a.size_bytes),
+                    short_sha256(&a.sha256),
+                    when(&a.uploaded_at),
+                ]
+            })
+            .collect();
+        out.push_str(&table(
+            &["VERSION", "TARGET", "SIZE", "SHA256", "UPLOADED"],
+            &rows,
+        ));
+    }
+
+    out.push_str("\nRecent updates:\n");
+    if o.recent_updates.is_empty() {
+        out.push_str("No recent node updates.\n");
+    } else {
+        let rows: Vec<Vec<String>> = o
+            .recent_updates
+            .iter()
+            .map(|u| {
+                let version = match u.from_version.as_deref().filter(|s| !s.is_empty()) {
+                    Some(from) => format!("{from} -> {}", u.to_version),
+                    None => u.to_version.clone(),
+                };
+                vec![
+                    u.node_id.clone(),
+                    version,
+                    label(&u.state),
+                    label(&u.trigger),
+                    label(&u.drain_mode),
+                    when(&u.started_at),
+                    u.job_id.as_ref().map_or_else(|| "-".into(), short_id),
+                    u.error
+                        .as_ref()
+                        .map_or_else(|| "-".into(), format_api_error),
+                ]
+            })
+            .collect();
+        out.push_str(&table(
+            &[
+                "NODE", "VERSION", "STATE", "TRIGGER", "DRAIN", "STARTED", "JOB", "ERROR",
+            ],
+            &rows,
+        ));
+    }
+
+    out
 }
 
 /// Recent host performance telemetry samples (`labctl node metrics <id>`).
@@ -1235,7 +1474,7 @@ win11  stopped  win11-24h2            2     8 GiB  80 GiB  -               offli
             machine_id: None,
             machine_name: None,
             machine_imported: None,
-            user_id: Uuid::nil(),
+            user_id: Some(Uuid::nil()),
             message: "Copying disk".into(),
             progress: Some(0.456),
             eta_seconds: None,
@@ -1351,6 +1590,14 @@ Member since: 1970-01-01 00:00Z
                 ..NodeCapacity::default()
             }),
             transport: None,
+            update_policy: NodeUpdateOverride::Inherit,
+            target_triple: Some("aarch64-apple-darwin".into()),
+            update_hold_reason: None,
+            update_state: None,
+            target_version: None,
+            active_update_job_id: None,
+            last_update_at: None,
+            last_update_error: None,
         };
         let offline = NodeInfo {
             id: "mac-mini".into(),
@@ -1370,19 +1617,27 @@ Member since: 1970-01-01 00:00Z
             last_seen_at: None,
             capacity: None,
             transport: None,
+            update_policy: NodeUpdateOverride::Inherit,
+            target_triple: None,
+            update_hold_reason: None,
+            update_state: None,
+            target_version: None,
+            active_update_job_id: None,
+            last_update_at: None,
+            last_update_error: None,
         };
 
         let table_out = nodes(&[online.clone(), offline]);
         assert!(
-            table_out.starts_with("NAME         ID        PROVIDER  STATUS   VMS  RAM"),
+            table_out.starts_with("NAME         ID        PROVIDER  STATUS   VERSION  VMS  RAM"),
             "{table_out}"
         );
         assert!(
-            table_out.contains("MacBook Pro  mac-node  tart      online   1/2  20 GiB free of 48 GiB  420 GiB free of 1000 GiB  1970-01-01 00:00Z\n"),
+            table_out.contains("MacBook Pro  mac-node  tart      online   0.1.0    1/2  20 GiB free of 48 GiB  420 GiB free of 1000 GiB  1970-01-01 00:00Z\n"),
             "{table_out}"
         );
         assert!(
-            table_out.contains("Mac mini     mac-mini  tart      offline  -    -                      -                         -\n"),
+            table_out.contains("Mac mini     mac-mini  tart      offline  -        -    -                      -                         -\n"),
             "{table_out}"
         );
 
@@ -1613,5 +1868,241 @@ Member since: 1970-01-01 00:00Z
         assert!(vm_rendered.contains("7.4%"), "{vm_rendered}");
         assert!(vm_rendered.contains("2 GiB/4 GiB"), "{vm_rendered}");
         assert!(vm_rendered.contains("3.0 GiB"), "{vm_rendered}");
+    }
+
+    #[test]
+    fn node_version_states_and_inspect_render_update_fields() {
+        use lab_core::{NodeCapabilities, NodeStatus, OsFamily, ProviderKind};
+
+        let base = |id: &str| NodeInfo {
+            id: id.into(),
+            name: id.into(),
+            provider: ProviderKind::Libvirt,
+            arch: "x86_64".into(),
+            supported_os: vec![OsFamily::Linux],
+            status: NodeStatus::Online,
+            draining: false,
+            schedulable: true,
+            memory_reserve_mib: 4096,
+            max_vms: None,
+            labels: vec![],
+            capabilities: NodeCapabilities {
+                remote_update: true,
+                ..NodeCapabilities::default()
+            },
+            version: Some("0.4.0".into()),
+            version_status: NodeVersionStatus::UpToDate,
+            last_seen_at: Some(OffsetDateTime::UNIX_EPOCH),
+            capacity: None,
+            transport: None,
+            update_policy: NodeUpdateOverride::Inherit,
+            target_triple: Some("x86_64-unknown-linux-gnu".into()),
+            update_hold_reason: None,
+            update_state: None,
+            target_version: None,
+            active_update_job_id: None,
+            last_update_at: None,
+            last_update_error: None,
+        };
+
+        let mut outdated = base("kvm-outdated");
+        outdated.version = Some("0.3.2".into());
+        outdated.target_version = Some("0.4.0".into());
+        outdated.version_status = NodeVersionStatus::UpdateAvailable;
+
+        let mut updating = base("kvm-updating");
+        updating.version = Some("0.4.0".into());
+        updating.target_version = Some("0.4.0".into());
+        updating.update_state = Some(NodeUpdateState::Verifying);
+
+        let mut pinned = base("kvm-pinned");
+        pinned.version = Some("0.3.2".into());
+        pinned.update_policy = NodeUpdateOverride::Pinned;
+        pinned.update_hold_reason = Some("soak test".into());
+
+        let up_to_date = base("kvm-current");
+
+        let rendered_list = nodes(&[outdated, updating, pinned.clone(), up_to_date]);
+        assert!(rendered_list.contains("0.3.2 -> 0.4.0"), "{rendered_list}");
+        assert!(
+            rendered_list.contains("0.4.0 (updating)"),
+            "{rendered_list}"
+        );
+        assert!(rendered_list.contains("0.3.2 (pinned)"), "{rendered_list}");
+        assert!(rendered_list.contains("0.4.0  "), "{rendered_list}");
+
+        let job_id: Uuid = "aaaaaaaa-0000-4000-8000-000000000001".parse().unwrap();
+        let mut detailed = pinned;
+        detailed.update_state = Some(NodeUpdateState::RolledBack);
+        detailed.target_version = Some("0.4.0".into());
+        detailed.active_update_job_id = Some(job_id);
+        detailed.last_update_at = Some(OffsetDateTime::UNIX_EPOCH);
+        detailed.last_update_error = Some(ApiError {
+            code: "update_rolled_back".into(),
+            message: "worker failed health check".into(),
+            hint: Some("Inspect lab-node doctor".into()),
+            field: None,
+        });
+
+        let detail = node_detail(&detailed);
+        assert!(
+            detail.contains("Target triple:      x86_64-unknown-linux-gnu\n"),
+            "{detail}"
+        );
+        assert!(detail.contains("Remote update:      yes\n"), "{detail}");
+        assert!(detail.contains("Update policy:      pinned\n"), "{detail}");
+        assert!(
+            detail.contains("Update hold reason: soak test\n"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("Update state:       rolled back\n"),
+            "{detail}"
+        );
+        assert!(detail.contains("Target version:     0.4.0\n"), "{detail}");
+        assert!(
+            detail.contains("Active update job:  aaaaaaaa-0000-4000-8000-000000000001\n"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("Last update:        1970-01-01 00:00Z\n"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains(
+                "Last update error:  worker failed health check (Inspect lab-node doctor)\n"
+            ),
+            "{detail}"
+        );
+        assert!(detail.contains("remote_update"), "{detail}");
+    }
+
+    #[test]
+    fn node_updates_renders_empty_and_populated_overviews() {
+        use lab_core::{
+            NodeReleaseAsset, NodeRolloutState, NodeRolloutStatus, NodeRolloutTrigger,
+            NodeUpdateDrainMode, NodeUpdatePolicy, NodeUpdatePolicyMode, NodeUpdateRecord,
+            NodeUpdateTrigger,
+        };
+
+        let empty = NodeUpdateOverview {
+            controller_version: "0.4.0".into(),
+            policy: NodeUpdatePolicy::default(),
+            rollout: None,
+            recent_updates: vec![],
+            hosted_releases: vec![],
+        };
+        let empty_out = node_updates(&empty);
+        assert!(
+            empty_out.contains("Controller version: 0.4.0\n"),
+            "{empty_out}"
+        );
+        assert!(
+            empty_out.contains("Policy mode:        manual\n"),
+            "{empty_out}"
+        );
+        assert!(
+            empty_out.contains("Maintenance window: disabled (any time)\n"),
+            "{empty_out}"
+        );
+        assert!(!empty_out.contains("Rollout:\n"), "{empty_out}");
+        assert!(
+            empty_out.contains("No controller-hosted releases.\n"),
+            "{empty_out}"
+        );
+        assert!(
+            empty_out.contains("No recent node updates.\n"),
+            "{empty_out}"
+        );
+
+        let rollout_id: Uuid = "bbbbbbbb-0000-4000-8000-000000000002".parse().unwrap();
+        let job_id: Uuid = "cccccccc-0000-4000-8000-000000000003".parse().unwrap();
+        let populated = NodeUpdateOverview {
+            controller_version: "0.4.0".into(),
+            policy: NodeUpdatePolicy {
+                mode: NodeUpdatePolicyMode::Auto,
+                drain_mode: NodeUpdateDrainMode::HibernateVms,
+                maintenance_window: Some(NodeUpdateMaintenanceWindow {
+                    enabled: true,
+                    days: vec![0, 6],
+                    start_hour_utc: 3,
+                    duration_hours: 4,
+                }),
+                max_concurrent: 2,
+                pause_on_failure: true,
+                auto_cordon: true,
+                drain_timeout_secs: 600,
+            },
+            rollout: Some(NodeRolloutStatus {
+                id: rollout_id,
+                state: NodeRolloutState::Paused,
+                trigger: NodeRolloutTrigger::Auto,
+                target_version: "0.4.0".into(),
+                drain_mode: NodeUpdateDrainMode::HibernateVms,
+                max_concurrent: 2,
+                pause_on_failure: true,
+                node_ids: vec!["kvm-1".into(), "mac-1".into(), "kvm-2".into()],
+                completed_node_ids: vec!["kvm-1".into()],
+                skipped_node_ids: vec!["kvm-2".into()],
+                failed_node_id: Some("mac-1".into()),
+                pause_reason: Some("node_update_failed".into()),
+                last_error: Some(ApiError {
+                    code: "update_rolled_back".into(),
+                    message: "tart check failed".into(),
+                    hint: None,
+                    field: None,
+                }),
+                created_by: None,
+                created_at: OffsetDateTime::UNIX_EPOCH,
+                updated_at: OffsetDateTime::UNIX_EPOCH,
+                finished_at: None,
+            }),
+            hosted_releases: vec![NodeReleaseAsset {
+                version: "0.4.0".into(),
+                target_triple: "aarch64-apple-darwin".into(),
+                filename: "lab-node-v0.4.0-aarch64-apple-darwin".into(),
+                sha256: "deadbeef00112233445566778899".into(),
+                size_bytes: 16 * 1024 * 1024,
+                uploaded_at: OffsetDateTime::UNIX_EPOCH,
+            }],
+            recent_updates: vec![NodeUpdateRecord {
+                id: Uuid::nil(),
+                node_id: "mac-1".into(),
+                rollout_id: Some(rollout_id),
+                job_id: Some(job_id),
+                trigger: NodeUpdateTrigger::Rollout,
+                state: NodeUpdateState::RolledBack,
+                from_version: Some("0.3.2".into()),
+                to_version: "0.4.0".into(),
+                drain_mode: NodeUpdateDrainMode::HibernateVms,
+                error: Some(ApiError {
+                    code: "update_rolled_back".into(),
+                    message: "tart check failed".into(),
+                    hint: None,
+                    field: None,
+                }),
+                started_at: OffsetDateTime::UNIX_EPOCH,
+                updated_at: OffsetDateTime::UNIX_EPOCH,
+                finished_at: Some(OffsetDateTime::UNIX_EPOCH),
+            }],
+        };
+        let pop_out = node_updates(&populated);
+        assert!(
+            pop_out.contains("Maintenance window: Sun, Sat 03:00 UTC (4h)\n"),
+            "{pop_out}"
+        );
+        assert!(pop_out.contains("Rollout:\n"), "{pop_out}");
+        assert!(pop_out.contains("1/3 completed (1 skipped)\n"), "{pop_out}");
+        assert!(pop_out.contains("Failed node:    mac-1\n"), "{pop_out}");
+        assert!(
+            pop_out.contains("Pause reason:   node_update_failed\n"),
+            "{pop_out}"
+        );
+        assert!(pop_out.contains("aarch64-apple-darwin"), "{pop_out}");
+        assert!(pop_out.contains("deadbeef0011"), "{pop_out}");
+        assert!(pop_out.contains("0.3.2 -> 0.4.0"), "{pop_out}");
+        assert!(pop_out.contains("rolled back"), "{pop_out}");
+        assert!(pop_out.contains("cccccccc"), "{pop_out}");
+        assert!(pop_out.contains("tart check failed"), "{pop_out}");
     }
 }

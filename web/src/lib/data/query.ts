@@ -13,6 +13,7 @@ export const keys = {
 	capacity: ['capacity'] as const,
 	systemHealth: ['system-health'] as const,
 	nodes: ['nodes'] as const,
+	nodeUpdatePolicy: ['node-update-policy'] as const,
 	nodeMetrics: (id: string, limit?: number) =>
 		limit !== undefined ? (['node-metrics', id, limit] as const) : (['node-metrics', id] as const),
 	joinTokens: ['node-join-tokens'] as const,

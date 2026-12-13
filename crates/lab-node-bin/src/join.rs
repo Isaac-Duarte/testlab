@@ -70,6 +70,7 @@ pub fn local_capabilities() -> NodeCapabilities {
             archive_export: true,
             domain_stats: true,
             cdrom_media: true,
+            remote_update: false,
         }
     }
     #[cfg(target_os = "macos")]
@@ -405,6 +406,11 @@ pub async fn verify_live_ws_handshake(
         arch: std::env::consts::ARCH.to_owned(),
         supported_os: local_supported_os(),
         capabilities: local_capabilities(),
+        target_triple: lab_node_worker::current_target_triple().map(str::to_owned),
+        boot_id: Some(uuid::Uuid::new_v4().to_string()),
+        min_protocol_version: Some(lab_node_proto::protocol::MIN_UPDATE_PROTOCOL_VERSION),
+        max_protocol_version: Some(PROTOCOL_VERSION),
+        update_report: None,
         capacity: NodeCapacity {
             hostname: hostname.to_owned(),
             memory_total_mib: 0,
@@ -585,6 +591,8 @@ mod tests {
                 memory_reserve_mib: 8192,
                 artifact_chunk_bytes: 64 * 1024 * 1024,
                 artifact_storage_origin: None,
+                controller_version: None,
+                update_only: false,
             };
             ws.send(TungMessage::Text(
                 serde_json::to_string(&welcome).unwrap().into(),

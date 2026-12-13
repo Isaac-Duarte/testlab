@@ -12,7 +12,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use lab_core::{CompletedPart, LabError, LabResult, StorageKind};
 
-use super::{ArtifactDownload, ArtifactMeta, ArtifactStore};
+use super::{ArtifactByteStream, ArtifactDownload, ArtifactMeta, ArtifactStore};
 use crate::config::ArtifactBackend;
 use crate::db::UploadTargetKind;
 use crate::storage::Storage;
@@ -47,6 +47,7 @@ impl LocalFsArtifactStore {
                 StorageKind::Data,
                 self.data_dir.join("packs").join("artifacts"),
             )),
+            "node-releases" => Some((StorageKind::Data, self.data_dir.join("node-releases"))),
             _ => None,
         }
     }
@@ -219,6 +220,29 @@ impl ArtifactStore for LocalFsArtifactStore {
         let (kind, src) = self.resolve_key(key)?;
         self.storage.require(kind)?;
         copy_sparse_atomic(&src, dest).await
+    }
+
+    async fn get_stream(&self, key: &str) -> LabResult<Option<(u64, ArtifactByteStream)>> {
+        let (kind, path) = self.resolve_key(key)?;
+        if self.storage.status(kind).usable.is_err() {
+            return Ok(None);
+        }
+        let meta = match tokio::fs::metadata(&path).await {
+            Ok(m) if m.is_file() => m,
+            Ok(_) => return Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(LabError::backend(
+                    format!("Couldn't stat {}: {e}", path.display()),
+                    None,
+                ));
+            }
+        };
+        let file = tokio::fs::File::open(&path).await.map_err(|e| {
+            LabError::backend(format!("Couldn't open {}: {e}", path.display()), None)
+        })?;
+        let stream = tokio_util::io::ReaderStream::new(file);
+        Ok(Some((meta.len(), Box::pin(stream))))
     }
 
     async fn create_multipart(&self, _key: &str) -> LabResult<String> {

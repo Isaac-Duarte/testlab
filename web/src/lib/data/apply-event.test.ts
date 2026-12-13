@@ -4,6 +4,8 @@ import type { HostCapacity } from '#lib/api/types/HostCapacity.js';
 import type { JobsPage } from '#lib/api/types/JobsPage.js';
 import type { Machine } from '#lib/api/types/Machine.js';
 import type { NodeInfo } from '#lib/api/types/NodeInfo.js';
+import type { NodeRolloutStatus } from '#lib/api/types/NodeRolloutStatus.js';
+import type { NodeUpdateOverview } from '#lib/api/types/NodeUpdateOverview.js';
 import { capacity, job, machine, node } from '#lib/test-fixtures.js';
 import { applyEvent, isNewerJob, parseEvent, removeById, upsertById } from './apply-event.js';
 import { keys } from './query.js';
@@ -224,6 +226,75 @@ describe('applyEvent', () => {
 		expect(inv).toHaveBeenCalledWith({ queryKey: keys.capacity });
 	});
 
+	it('node_rollout: patches keys.nodeUpdatePolicy and invalidates on terminal state', () => {
+		const qc = client();
+		const baseRollout: NodeRolloutStatus = {
+			id: 'r-1',
+			state: 'running',
+			trigger: 'manual',
+			target_version: '0.4.0',
+			drain_mode: 'auto',
+			max_concurrent: 1,
+			pause_on_failure: true,
+			node_ids: ['kvm-1'],
+			completed_node_ids: [],
+			skipped_node_ids: [],
+			created_at: '2026-12-10T10:00:00Z',
+			updated_at: '2026-12-10T10:00:00Z'
+		};
+		qc.setQueryData<NodeUpdateOverview>(keys.nodeUpdatePolicy, {
+			controller_version: '0.4.0',
+			policy: {
+				mode: 'manual',
+				drain_mode: 'auto',
+				max_concurrent: 1,
+				pause_on_failure: true,
+				auto_cordon: true,
+				drain_timeout_secs: 900
+			},
+			recent_updates: [],
+			hosted_releases: []
+		});
+		const inv = vi.spyOn(qc, 'invalidateQueries');
+
+		applyEvent(qc, { type: 'node_rollout', data: baseRollout });
+		expect(qc.getQueryData<NodeUpdateOverview>(keys.nodeUpdatePolicy)?.rollout?.state).toBe(
+			'running'
+		);
+		expect(inv).not.toHaveBeenCalled();
+
+		applyEvent(qc, {
+			type: 'node_rollout',
+			data: { ...baseRollout, state: 'completed', completed_node_ids: ['kvm-1'] }
+		});
+		expect(qc.getQueryData<NodeUpdateOverview>(keys.nodeUpdatePolicy)?.rollout?.state).toBe(
+			'completed'
+		);
+		expect(inv).toHaveBeenCalledWith({ queryKey: keys.nodeUpdatePolicy });
+		expect(inv).toHaveBeenCalledWith({ queryKey: keys.nodes });
+		expect(inv).toHaveBeenCalledWith({ queryKey: ['audit'] });
+	});
+
+	it('update_node job: refreshes nodes, update policy, and audit on state transitions', () => {
+		const qc = client();
+		const inv = vi.spyOn(qc, 'invalidateQueries');
+		const base = { id: 'upd-job-1', kind: 'update_node' as const, machine_id: null };
+
+		applyEvent(qc, { type: 'job', data: job({ ...base, state: 'running', progress: 0.2 }) });
+		expect(inv).toHaveBeenCalledWith({ queryKey: keys.nodes });
+		expect(inv).toHaveBeenCalledWith({ queryKey: keys.nodeUpdatePolicy });
+		expect(inv).toHaveBeenCalledWith({ queryKey: ['audit'] });
+
+		inv.mockClear();
+		applyEvent(qc, { type: 'job', data: job({ ...base, state: 'running', progress: 0.5 }) });
+		expect(inv).not.toHaveBeenCalled();
+
+		applyEvent(qc, { type: 'job', data: job({ ...base, state: 'succeeded', progress: 1 }) });
+		expect(inv).toHaveBeenCalledWith({ queryKey: keys.nodes });
+		expect(inv).toHaveBeenCalledWith({ queryKey: keys.nodeUpdatePolicy });
+		expect(inv).toHaveBeenCalledWith({ queryKey: ['audit'] });
+	});
+
 	it('resync: refetches everything and tells the sink', () => {
 		const qc = client();
 		const inv = vi.spyOn(qc, 'invalidateQueries');
@@ -237,6 +308,10 @@ describe('applyEvent', () => {
 describe('parseEvent', () => {
 	it('accepts known events and rejects junk', () => {
 		expect(parseEvent('{"type":"resync"}')).toEqual({ type: 'resync' });
+		expect(parseEvent('{"type":"node_rollout","data":{"id":"r1"}}')).toEqual({
+			type: 'node_rollout',
+			data: { id: 'r1' }
+		});
 		expect(parseEvent('not json')).toBeNull();
 		expect(parseEvent('{"type":"weird"}')).toBeNull();
 	});

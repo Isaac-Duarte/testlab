@@ -5,6 +5,7 @@
 	import type { Machine } from '#lib/api/types/Machine.js';
 	import type { NodeInfo } from '#lib/api/types/NodeInfo.js';
 	import type { ProviderKind } from '#lib/api/types/ProviderKind.js';
+	import { isNodeUpdating } from '#lib/domain/nodes.js';
 	import StatusShape from '#lib/ui/StatusShape.svelte';
 
 	let {
@@ -15,7 +16,7 @@
 		machines: Machine[];
 	} = $props();
 
-	type NodeVisualState = 'online' | 'draining' | 'offline';
+	type NodeVisualState = 'online' | 'draining' | 'updating' | 'offline';
 
 	interface TopologyNode {
 		node: NodeInfo;
@@ -65,9 +66,23 @@
 	const MOBILE_START_Y = 82;
 
 	function visualState(node: NodeInfo): NodeVisualState {
+		if (isNodeUpdating(node.update_state)) return 'updating';
 		if (node.status === 'offline') return 'offline';
 		if (node.draining) return 'draining';
 		return 'online';
+	}
+
+	function stateLabel(st: NodeVisualState): string {
+		switch (st) {
+			case 'online':
+				return 'Online';
+			case 'draining':
+				return 'Draining';
+			case 'updating':
+				return 'Updating';
+			case 'offline':
+				return 'Offline';
+		}
 	}
 
 	function providerLabel(provider: ProviderKind): string {
@@ -125,22 +140,29 @@
 	const summary = $derived.by(() => {
 		let online = 0;
 		let draining = 0;
+		let updating = 0;
 		let offline = 0;
+		let connected = 0;
 		let activeVms = 0;
 		for (const item of topoNodes) {
-			if (item.state === 'offline') {
+			if (item.node.status === 'online') {
+				connected += 1;
+				activeVms += item.node.capacity?.running_vms ?? 0;
+			}
+			if (item.state === 'updating') {
+				updating += 1;
+			} else if (item.state === 'offline') {
 				offline += 1;
 			} else if (item.state === 'draining') {
 				draining += 1;
-				activeVms += item.node.capacity?.running_vms ?? 0;
 			} else {
 				online += 1;
-				activeVms += item.node.capacity?.running_vms ?? 0;
 			}
 		}
 		const parts = [
-			`${online + draining} of ${nodes.length} ${nodes.length === 1 ? 'node' : 'nodes'} connected`
+			`${connected} of ${nodes.length} ${nodes.length === 1 ? 'node' : 'nodes'} connected`
 		];
+		if (updating > 0) parts.push(`${updating} updating`);
 		if (draining > 0) parts.push(`${draining} draining`);
 		if (offline > 0) parts.push(`${offline} offline`);
 		parts.push(`${activeVms} running`);
@@ -148,8 +170,9 @@
 		return {
 			online,
 			draining,
+			updating,
 			offline,
-			connected: online + draining,
+			connected,
 			activeVms,
 			summaryText: parts.join(' · ')
 		};
@@ -276,6 +299,9 @@
 		</div>
 		<div class="topo-legend row g-12 xs muted" aria-hidden="true">
 			<span class="topo-key ok"><StatusShape shape="circle" size={8} />Online</span>
+			{#if summary.updating > 0}
+				<span class="topo-key warn"><StatusShape shape="ring" size={8} />Updating</span>
+			{/if}
 			<span class="topo-key warn"><StatusShape shape="bars" size={8} />Draining</span>
 			<span class="topo-key err"><StatusShape shape="square" size={8} />Offline</span>
 		</div>
@@ -293,7 +319,7 @@
 			{#each desktop.placements as p (p.item.node.id)}
 				<g class="link-group state-{p.item.state}" style:--delay="-{p.item.delaySec}s">
 					<path class="link-track" d={p.path} />
-					{#if p.item.state === 'online' || p.item.state === 'draining'}
+					{#if p.item.state === 'online' || p.item.state === 'draining' || p.item.state === 'updating'}
 						<path class="link-flow" d={p.path} />
 						<path class="link-pulse" d={p.path} pathLength="100" />
 						<path class="link-pulse-core" d={p.path} pathLength="100" />
@@ -365,6 +391,9 @@
 					<g transform="translate(18, 22)">
 						{#if st === 'online'}
 							<circle class="status-dot ok" cx="0" cy="0" r="3.8" />
+						{:else if st === 'updating'}
+							<circle class="status-ring-track" cx="0" cy="0" r="3.6" />
+							<circle class="status-ring-arc topo-ring-spin" cx="0" cy="0" r="3.6" />
 						{:else if st === 'draining'}
 							<rect class="status-dot warn" x="-3.5" y="-3.5" width="2.5" height="7" rx="0.8" />
 							<rect class="status-dot warn" x="1" y="-3.5" width="2.5" height="7" rx="0.8" />
@@ -380,7 +409,7 @@
 						y="25"
 						text-anchor="end"
 					>
-						{st === 'online' ? 'Online' : st === 'draining' ? 'Draining' : 'Offline'}
+						{stateLabel(st)}
 					</text>
 
 					<!-- Hypervisor + arch pill & VM count -->
@@ -423,7 +452,7 @@
 			{#each mobile.placements as p (p.item.node.id)}
 				<g class="link-group state-{p.item.state}" style:--delay="-{p.item.delaySec}s">
 					<path class="link-track" d={p.path} />
-					{#if p.item.state === 'online' || p.item.state === 'draining'}
+					{#if p.item.state === 'online' || p.item.state === 'draining' || p.item.state === 'updating'}
 						<path class="link-flow" d={p.path} />
 						<path class="link-pulse" d={p.path} pathLength="100" />
 						<path class="link-pulse-core" d={p.path} pathLength="100" />
@@ -486,6 +515,9 @@
 					<g transform="translate(18, 21)">
 						{#if st === 'online'}
 							<circle class="status-dot ok" cx="0" cy="0" r="3.6" />
+						{:else if st === 'updating'}
+							<circle class="status-ring-track" cx="0" cy="0" r="3.4" />
+							<circle class="status-ring-arc topo-ring-spin" cx="0" cy="0" r="3.4" />
 						{:else if st === 'draining'}
 							<rect class="status-dot warn" x="-3.4" y="-3.4" width="2.4" height="6.8" rx="0.8" />
 							<rect class="status-dot warn" x="1" y="-3.4" width="2.4" height="6.8" rx="0.8" />
@@ -501,7 +533,7 @@
 						y="24"
 						text-anchor="end"
 					>
-						{st === 'online' ? 'Online' : st === 'draining' ? 'Draining' : 'Offline'}
+						{stateLabel(st)}
 					</text>
 
 					<rect class="meta-pill" x="12" y="36" width={pillW} height="18" rx="4.5" />
@@ -633,6 +665,12 @@
 		animation: topo-dash 3.4s linear infinite;
 		animation-delay: var(--delay, 0s);
 	}
+	.state-updating .link-flow {
+		stroke: var(--status-busy);
+		stroke-opacity: 0.65;
+		animation: topo-dash 1.2s linear infinite;
+		animation-delay: var(--delay, 0s);
+	}
 
 	.link-pulse {
 		fill: none;
@@ -651,6 +689,12 @@
 		stroke: var(--status-busy);
 		stroke-opacity: 0.8;
 		animation: topo-packet 4.4s linear infinite;
+		animation-delay: var(--delay, 0s);
+	}
+	.state-updating .link-pulse {
+		stroke: var(--status-busy);
+		stroke-opacity: 0.92;
+		animation: topo-packet 1.6s linear infinite;
 		animation-delay: var(--delay, 0s);
 	}
 
@@ -672,6 +716,11 @@
 		animation: topo-packet 4.4s linear infinite;
 		animation-delay: var(--delay, 0s);
 	}
+	.state-updating .link-pulse-core {
+		stroke-opacity: 0.85;
+		animation: topo-packet 1.6s linear infinite;
+		animation-delay: var(--delay, 0s);
+	}
 
 	.port-dot {
 		fill: var(--card);
@@ -682,7 +731,8 @@
 	.port-dot.hub-port-ok {
 		stroke: var(--status-running);
 	}
-	.state-draining .port-dot {
+	.state-draining .port-dot,
+	.state-updating .port-dot {
 		stroke: var(--status-busy);
 	}
 	.state-offline .port-dot {
@@ -728,7 +778,8 @@
 		stroke: var(--border);
 		stroke-width: 1.1;
 	}
-	.node-group.state-draining .node-card {
+	.node-group.state-draining .node-card,
+	.node-group.state-updating .node-card {
 		stroke: color-mix(in srgb, var(--status-busy) 46%, var(--border));
 	}
 	.node-group.state-offline {
@@ -753,7 +804,8 @@
 	.state-lbl-online {
 		fill: var(--status-running-text);
 	}
-	.state-lbl-draining {
+	.state-lbl-draining,
+	.state-lbl-updating {
 		fill: var(--status-busy-text);
 	}
 	.state-lbl-offline {
@@ -801,6 +853,30 @@
 	.status-dot.off {
 		fill: var(--status-stopped);
 	}
+	.status-ring-track {
+		fill: none;
+		stroke: var(--status-busy);
+		stroke-opacity: 0.24;
+		stroke-width: 1.6;
+	}
+	.status-ring-arc {
+		fill: none;
+		stroke: var(--status-busy);
+		stroke-width: 1.6;
+		stroke-dasharray: 14 8;
+		stroke-linecap: round;
+	}
+	.topo-ring-spin {
+		animation: topo-ring-spin 0.9s linear infinite;
+		transform-origin: center;
+		transform-box: fill-box;
+	}
+
+	@keyframes topo-ring-spin {
+		to {
+			transform: rotate(360deg);
+		}
+	}
 
 	@keyframes topo-dash {
 		from {
@@ -823,23 +899,30 @@
 	@media (prefers-reduced-motion: reduce) {
 		.state-online .link-flow,
 		.state-draining .link-flow,
+		.state-updating .link-flow,
 		.state-online .link-pulse,
 		.state-draining .link-pulse,
+		.state-updating .link-pulse,
 		.state-online .link-pulse-core,
-		.state-draining .link-pulse-core {
+		.state-draining .link-pulse-core,
+		.state-updating .link-pulse-core,
+		.topo-ring-spin {
 			animation: none;
 		}
 		.state-online .link-pulse,
 		.state-draining .link-pulse,
+		.state-updating .link-pulse,
 		.state-online .link-pulse-core,
-		.state-draining .link-pulse-core {
+		.state-draining .link-pulse-core,
+		.state-updating .link-pulse-core {
 			opacity: 0;
 		}
 		.state-online .link-flow {
 			stroke-dasharray: none;
 			stroke-opacity: 0.5;
 		}
-		.state-draining .link-flow {
+		.state-draining .link-flow,
+		.state-updating .link-flow {
 			stroke-dasharray: 5 4;
 			stroke-opacity: 0.55;
 		}

@@ -952,7 +952,7 @@ async fn insert_build_job(
             machine_id: None,
             machine_name: None,
             machine_imported: None,
-            user_id,
+            user_id: Some(user_id),
             message: "Building image".into(),
             progress: Some(0.4),
             eta_seconds: None,

@@ -1,0 +1,681 @@
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build and publish (e.g. v0.2.0; defaults to v<workspace version>)'
+        required: false
+        type: string
+      prerelease:
+        description: 'Mark GitHub Release as a pre-release'
+        required: false
+        type: boolean
+        default: false
+      draft:
+        description: 'Create GitHub Release as a draft'
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_WARNINGS: deny
+
+jobs:
+  preflight:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      draft: ${{ steps.meta.outputs.draft }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve and validate release version
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          INPUT_DRAFT: ${{ inputs.draft }}
+        run: |
+          set -euo pipefail
+          WORKSPACE_VER="$(python3 - <<'PY'
+          import tomllib
+          with open("Cargo.toml", "rb") as f:
+              data = tomllib.load(f)
+          print(data["workspace"]["package"]["version"])
+          PY
+          )"
+
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            TAG="$REF_NAME"
+          elif [[ -n "$INPUT_TAG" ]]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="v${WORKSPACE_VER}"
+          fi
+
+          if [[ ! "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$ ]]; then
+            echo "Invalid release tag '${TAG}': expected semver tag matching vX.Y.Z or vX.Y.Z-prerelease" >&2
+            exit 1
+          fi
+          VERSION="${BASH_REMATCH[1]}"
+
+          if [[ "$VERSION" != "$WORKSPACE_VER" ]]; then
+            echo "Release tag version '${VERSION}' does not match Cargo.toml [workspace.package].version '${WORKSPACE_VER}'" >&2
+            exit 1
+          fi
+
+          IS_PRERELEASE="false"
+          if [[ "$INPUT_PRERELEASE" == "true" || "$VERSION" == *-* ]]; then
+            IS_PRERELEASE="true"
+          fi
+          DRAFT="false"
+          if [[ "$INPUT_DRAFT" == "true" ]]; then
+            DRAFT="true"
+          fi
+
+          {
+            echo "tag=${TAG}"
+            echo "version=${VERSION}"
+            echo "is_prerelease=${IS_PRERELEASE}"
+            echo "draft=${DRAFT}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Resolved release tag=${TAG} version=${VERSION} prerelease=${IS_PRERELEASE} draft=${DRAFT}"
+
+      - name: Guardrail — verify embedded Minisign public keys and signing secret
+        shell: bash
+        env:
+          HAS_MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY != '' }}
+        run: |
+          set -euo pipefail
+          if [[ "$HAS_MINISIGN_SECRET_KEY" != "true" ]]; then
+            echo "MINISIGN_SECRET_KEY secret is not configured; refusing to publish unsigned release." >&2
+            exit 1
+          fi
+
+          python3 - <<'PY'
+          import base64
+          import re
+          import sys
+          from pathlib import Path
+
+          README_EXAMPLE_KEY = "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3"
+
+          def extract_rust_keys(path: Path) -> list[str]:
+              text = path.read_text(encoding="utf-8")
+              keys: list[str] = []
+              m_slice = re.search(
+                  r"pub\s+const\s+EMBEDDED_RELEASE_PUBLIC_KEYS\s*:\s*&\[&str\]\s*=\s*&\[(.*?)\]\s*;",
+                  text,
+                  re.S,
+              )
+              if m_slice:
+                  body = re.sub(r"//[^\n]*", "", m_slice.group(1))
+                  keys = re.findall(r'"([^"]+)"', body)
+              m_single = re.search(
+                  r'pub\s+const\s+EMBEDDED_RELEASE_PUBLIC_KEY\s*:\s*&str\s*=\s*"([^"]+)"\s*;',
+                  text,
+              )
+              if m_single:
+                  single_key = m_single.group(1)
+                  if not keys:
+                      keys = [single_key]
+                  elif single_key not in keys:
+                      sys.exit(
+                          f"ERROR: EMBEDDED_RELEASE_PUBLIC_KEY ({single_key}) in {path} is not in EMBEDDED_RELEASE_PUBLIC_KEYS"
+                      )
+              return keys
+
+          def extract_shell_keys(path: Path) -> list[str]:
+              text = path.read_text(encoding="utf-8")
+              m_arr = re.search(
+                  r"RELEASE_PUBLIC_KEYS\s*=\s*\((.*?)\)",
+                  text,
+                  re.S,
+              )
+              if m_arr:
+                  body = re.sub(r"#[^\n]*", "", m_arr.group(1))
+                  return [a or b for a, b in re.findall(r'"([^"]+)"|\'([^\']+)\'', body)]
+              m_single = re.search(
+                  r'^\s*(?:readonly\s+)?RELEASE_PUBLIC_KEY\s*=\s*"([^"]+)"',
+                  text,
+                  re.M,
+              )
+              if m_single:
+                  return [m_single.group(1)]
+              return []
+
+          def validate_minisign_pubkey(key: str, source: str) -> None:
+              if key == README_EXAMPLE_KEY:
+                  sys.exit(
+                      f"ERROR: {source} still contains the jedisct1/minisign README example key ({README_EXAMPLE_KEY}). "
+                      "Replace it with a real Testlab release signing public key before releasing."
+                  )
+              try:
+                  raw = base64.b64decode(key, validate=True)
+              except Exception as exc:
+                  sys.exit(f"ERROR: invalid base64 public key in {source}: {exc}")
+              if len(raw) != 42 or raw[:2] != b"Ed":
+                  sys.exit(
+                      f"ERROR: public key in {source} is not a 42-byte Minisign Ed25519 key (got {len(raw)} bytes, prefix {raw[:2]!r})"
+                  )
+
+          rust_path = Path("crates/lab-node-bin/src/upgrade.rs")
+          sh_path = Path("deploy/install-node.sh")
+          rust_keys = extract_rust_keys(rust_path)
+          sh_keys = extract_shell_keys(sh_path)
+
+          if not rust_keys:
+              sys.exit(f"ERROR: failed to extract embedded Minisign public keys from {rust_path}")
+          if not sh_keys:
+              sys.exit(f"ERROR: failed to extract embedded Minisign public keys from {sh_path}")
+
+          for k in rust_keys:
+              validate_minisign_pubkey(k, str(rust_path))
+          for k in sh_keys:
+              validate_minisign_pubkey(k, str(sh_path))
+
+          if rust_keys != sh_keys:
+              sys.exit(
+                  f"ERROR: embedded Minisign public keys disagree between {rust_path} ({rust_keys}) and {sh_path} ({sh_keys})"
+              )
+
+          print(f"Verified {len(rust_keys)} embedded Minisign release public key(s) in {rust_path} and {sh_path}.")
+          PY
+
+  build-web-docs:
+    needs: [preflight]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Build SvelteKit SPA (web/build)
+        working-directory: web
+        run: |
+          npm ci --silent
+          npm run build
+
+      - name: Build Astro Starlight docs (docs-site/dist)
+        working-directory: docs-site
+        run: |
+          npm ci --silent
+          ASTRO_TELEMETRY_DISABLED=1 npm run build
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-build
+          path: web/build
+          retention-days: 1
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: docs-dist
+          path: docs-site/dist
+          retention-days: 1
+          if-no-files-found: error
+
+  build:
+    needs: [preflight, build-web-docs]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+            build_labd: true
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            build_labd: true
+          - target: aarch64-apple-darwin
+            os: macos-15
+            build_labd: false
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libvirt-dev pkg-config cmake
+
+      - name: Ensure macOS build dependencies
+        if: runner.os == 'macOS'
+        run: command -v cmake >/dev/null 2>&1 || brew install cmake
+
+      - name: Download embedded web UI assets
+        if: matrix.build_labd
+        uses: actions/download-artifact@v4
+        with:
+          name: web-build
+          path: web/build
+
+      - name: Download embedded docs site assets
+        if: matrix.build_labd
+        uses: actions/download-artifact@v4
+        with:
+          name: docs-dist
+          path: docs-site/dist
+
+      - uses: dtolnay/rust-toolchain@master
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build release binaries
+        shell: bash
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          BUILD_LABD: ${{ matrix.build_labd }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+
+          cargo build --release --locked -p lab-node-bin --bin lab-node
+          cp target/release/lab-node "out/lab-node-v${VERSION}-${TARGET}"
+
+          cargo build --release --locked -p labctl --bin labctl
+          cp target/release/labctl "out/labctl-v${VERSION}-${TARGET}"
+
+          if [[ "$BUILD_LABD" == "true" ]]; then
+            cargo build --release --locked -p labd --bin labd
+            for m in TESTLAB-E2E-FAKE-MODE x-testlab-test-user testlab_test_user /__test/reset; do
+              if grep -aqF -- "$m" target/release/labd; then
+                echo "target/release/labd contains \"${m}\": E2E fake mode leaked into release build" >&2
+                exit 1
+              fi
+            done
+            cp target/release/labd "out/labd-v${VERSION}-${TARGET}"
+          fi
+
+          chmod 0755 out/*
+
+          for bin in out/*; do
+            ver_out="$("$bin" --version)"
+            echo "${bin}: ${ver_out}"
+            if [[ "$ver_out" != *"$VERSION"* ]]; then
+              echo "Expected '${bin} --version' to contain '${VERSION}', got '${ver_out}'" >&2
+              exit 1
+            fi
+          done
+
+      - name: Sign macOS binaries with codesign (before Minisign)
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$APPLE_SIGNING_IDENTITY" ]]; then
+            if [[ -n "$APPLE_CERTIFICATE_P12" ]]; then
+              KEYCHAIN_PATH="${RUNNER_TEMP}/testlab-signing.keychain-db"
+              KEYCHAIN_PASS="$(openssl rand -hex 24)"
+              CERT_PATH="${RUNNER_TEMP}/testlab-signing.p12"
+              umask 077
+              printf '%s' "$APPLE_CERTIFICATE_P12" | base64 --decode > "$CERT_PATH"
+              security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+              security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+              security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+              security import "$CERT_PATH" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+              security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+              security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
+              rm -f "$CERT_PATH"
+            fi
+            for bin in out/*; do
+              codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$bin"
+              codesign --verify --strict --verbose=2 "$bin"
+            done
+          else
+            for bin in out/*; do
+              codesign --force --sign - "$bin"
+              codesign --verify --strict --verbose=2 "$bin"
+            done
+          fi
+
+      - name: Clean up temporary macOS signing keychain
+        if: always() && runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -f "${RUNNER_TEMP}/testlab-signing.p12"
+          if [[ -f "${RUNNER_TEMP}/testlab-signing.keychain-db" ]]; then
+            security delete-keychain "${RUNNER_TEMP}/testlab-signing.keychain-db" || true
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: out/*
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    needs: [preflight, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download release binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+
+      - name: Verify expected release binaries and executable formats
+        shell: bash
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          set -euo pipefail
+          chmod 0755 dist/*
+          python3 - <<'PY'
+          import os
+          import sys
+          from pathlib import Path
+
+          version = os.environ["VERSION"]
+          dist = Path("dist")
+
+          expected_linux = [
+              f"lab-node-v{version}-x86_64-unknown-linux-gnu",
+              f"lab-node-v{version}-aarch64-unknown-linux-gnu",
+              f"labctl-v{version}-x86_64-unknown-linux-gnu",
+              f"labctl-v{version}-aarch64-unknown-linux-gnu",
+              f"labd-v{version}-x86_64-unknown-linux-gnu",
+              f"labd-v{version}-aarch64-unknown-linux-gnu",
+          ]
+          expected_macos = [
+              f"lab-node-v{version}-aarch64-apple-darwin",
+              f"labctl-v{version}-aarch64-apple-darwin",
+          ]
+
+          for name in expected_linux:
+              p = dist / name
+              if not p.is_file() or p.stat().st_size == 0:
+                  sys.exit(f"ERROR: missing or empty Linux release binary: {p}")
+              magic = p.read_bytes()[:4]
+              if magic != b"\x7fELF":
+                  sys.exit(f"ERROR: {p} is not an ELF binary (magic={magic!r})")
+
+          for name in expected_macos:
+              p = dist / name
+              if not p.is_file() or p.stat().st_size == 0:
+                  sys.exit(f"ERROR: missing or empty macOS release binary: {p}")
+              magic = p.read_bytes()[:4]
+              if magic not in (b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xca\xfe\xba\xbe"):
+                  sys.exit(f"ERROR: {p} is not a Mach-O binary (magic={magic!r})")
+
+          print(f"Verified {len(expected_linux) + len(expected_macos)} release binaries in {dist}/.")
+          PY
+
+      - name: Install minisign
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends minisign
+
+      - name: Guardrail — extract and verify embedded release public keys
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' > "${RUNNER_TEMP}/embedded-keys.txt"
+          import base64
+          import re
+          import sys
+          from pathlib import Path
+
+          README_EXAMPLE_KEY = "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3"
+
+          def extract_rust_keys(path: Path) -> list[str]:
+              text = path.read_text(encoding="utf-8")
+              keys: list[str] = []
+              m_slice = re.search(
+                  r"pub\s+const\s+EMBEDDED_RELEASE_PUBLIC_KEYS\s*:\s*&\[&str\]\s*=\s*&\[(.*?)\]\s*;",
+                  text,
+                  re.S,
+              )
+              if m_slice:
+                  body = re.sub(r"//[^\n]*", "", m_slice.group(1))
+                  keys = re.findall(r'"([^"]+)"', body)
+              m_single = re.search(
+                  r'pub\s+const\s+EMBEDDED_RELEASE_PUBLIC_KEY\s*:\s*&str\s*=\s*"([^"]+)"\s*;',
+                  text,
+              )
+              if m_single:
+                  single_key = m_single.group(1)
+                  if not keys:
+                      keys = [single_key]
+                  elif single_key not in keys:
+                      sys.exit(
+                          f"ERROR: EMBEDDED_RELEASE_PUBLIC_KEY ({single_key}) in {path} is not in EMBEDDED_RELEASE_PUBLIC_KEYS"
+                      )
+              return keys
+
+          def extract_shell_keys(path: Path) -> list[str]:
+              text = path.read_text(encoding="utf-8")
+              m_arr = re.search(
+                  r"RELEASE_PUBLIC_KEYS\s*=\s*\((.*?)\)",
+                  text,
+                  re.S,
+              )
+              if m_arr:
+                  body = re.sub(r"#[^\n]*", "", m_arr.group(1))
+                  return [a or b for a, b in re.findall(r'"([^"]+)"|\'([^\']+)\'', body)]
+              m_single = re.search(
+                  r'^\s*(?:readonly\s+)?RELEASE_PUBLIC_KEY\s*=\s*"([^"]+)"',
+                  text,
+                  re.M,
+              )
+              if m_single:
+                  return [m_single.group(1)]
+              return []
+
+          rust_path = Path("crates/lab-node-bin/src/upgrade.rs")
+          sh_path = Path("deploy/install-node.sh")
+          rust_keys = extract_rust_keys(rust_path)
+          sh_keys = extract_shell_keys(sh_path)
+
+          if not rust_keys or not sh_keys:
+              sys.exit("ERROR: embedded Minisign public keys missing in upgrade.rs or install-node.sh")
+          if rust_keys != sh_keys:
+              sys.exit(f"ERROR: embedded Minisign public keys disagree: {rust_keys} != {sh_keys}")
+          for k in rust_keys:
+              if k == README_EXAMPLE_KEY:
+                  sys.exit(f"ERROR: refusing release with jedisct1/minisign README example key ({k})")
+              raw = base64.b64decode(k, validate=True)
+              if len(raw) != 42 or raw[:2] != b"Ed":
+                  sys.exit(f"ERROR: invalid Minisign Ed25519 public key: {k}")
+              print(k)
+          PY
+
+      - name: Sign binaries with Minisign pre-hashed Ed25519
+        shell: bash
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KEY_FILE="${RUNNER_TEMP}/minisign.key"
+          umask 077
+          printf '%s\n' "$MINISIGN_SECRET_KEY" > "$KEY_FILE"
+
+          SIGN_TS="$(date -u +%s)"
+          mapfile -t BINARIES < <(find dist -maxdepth 1 -type f ! -name '*.minisig' ! -name 'SHA256SUMS' | LC_ALL=C sort)
+          if ((${#BINARIES[@]} == 0)); then
+            echo "No release binaries found in dist/" >&2
+            exit 1
+          fi
+
+          for bin in "${BINARIES[@]}"; do
+            filename="$(basename -- "$bin")"
+            if [[ "$filename" != *"-v${VERSION}-"* ]]; then
+              echo "Unexpected release asset filename '${filename}' (missing '-v${VERSION}-')" >&2
+              exit 1
+            fi
+            triple="${filename#*-v${VERSION}-}"
+            trusted_comment="$(printf 'timestamp:%s\tversion:%s\ttarget:%s\tfile:%s' "$SIGN_TS" "$VERSION" "$triple" "$filename")"
+            untrusted_comment="signature from Testlab release signing key"
+
+            if [[ -n "$MINISIGN_PASSWORD" ]]; then
+              printf '%s\n' "$MINISIGN_PASSWORD" | minisign -S -H \
+                -s "$KEY_FILE" \
+                -m "$bin" \
+                -x "${bin}.minisig" \
+                -t "$trusted_comment" \
+                -c "$untrusted_comment"
+            else
+              minisign -S -H \
+                -s "$KEY_FILE" \
+                -m "$bin" \
+                -x "${bin}.minisig" \
+                -t "$trusted_comment" \
+                -c "$untrusted_comment" </dev/null
+            fi
+          done
+
+          rm -f "$KEY_FILE"
+
+      - name: Verify every .minisig against embedded public keys
+        shell: bash
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          set -euo pipefail
+          mapfile -t EMBEDDED_KEYS < "${RUNNER_TEMP}/embedded-keys.txt"
+          mapfile -t BINARIES < <(find dist -maxdepth 1 -type f ! -name '*.minisig' ! -name 'SHA256SUMS' | LC_ALL=C sort)
+
+          for bin in "${BINARIES[@]}"; do
+            sig="${bin}.minisig"
+            if [[ ! -f "$sig" ]]; then
+              echo "Missing signature file: ${sig}" >&2
+              exit 1
+            fi
+
+            verified=0
+            for pk in "${EMBEDDED_KEYS[@]}"; do
+              if minisign -V -P "$pk" -m "$bin" -x "$sig"; then
+                verified=1
+                break
+              fi
+            done
+            if ((!verified)); then
+              echo "Signature verification FAILED for ${bin} against embedded release public keys" >&2
+              exit 1
+            fi
+
+            filename="$(basename -- "$bin")"
+            triple="${filename#*-v${VERSION}-}"
+            python3 - "$sig" "$VERSION" "$triple" "$filename" <<'PY'
+          import base64
+          import sys
+          from pathlib import Path
+
+          sig_path, expected_ver, expected_triple, expected_file = sys.argv[1:5]
+          lines = [line.rstrip("\r\n") for line in Path(sig_path).read_text(encoding="utf-8").splitlines()]
+          if len(lines) < 4:
+              sys.exit(f"ERROR: {sig_path} has fewer than 4 lines")
+
+          sig_raw = base64.b64decode(lines[1], validate=True)
+          if sig_raw[:2] != b"ED":
+              sys.exit(
+                  f"ERROR: {sig_path} is not a pre-hashed Ed25519 signature (algorithm={sig_raw[:2]!r}; lab-node requires allow_legacy=false)"
+              )
+
+          tc_line = lines[2]
+          prefix = "trusted comment: "
+          if not tc_line.startswith(prefix):
+              sys.exit(f"ERROR: {sig_path} line 3 missing '{prefix}' prefix: {tc_line!r}")
+
+          fields = {}
+          for tok in tc_line[len(prefix):].split("\t"):
+              if ":" not in tok:
+                  sys.exit(f"ERROR: malformed trusted comment token {tok!r} in {sig_path}")
+              k, v = tok.split(":", 1)
+              fields[k] = v
+
+          if not fields.get("timestamp", "").isdigit():
+              sys.exit(f"ERROR: missing/invalid timestamp in {sig_path}: {fields!r}")
+          if fields.get("version") != expected_ver:
+              sys.exit(f"ERROR: version mismatch in {sig_path}: expected {expected_ver!r}, got {fields.get('version')!r}")
+          if fields.get("target") != expected_triple:
+              sys.exit(f"ERROR: target mismatch in {sig_path}: expected {expected_triple!r}, got {fields.get('target')!r}")
+          if fields.get("file") != expected_file:
+              sys.exit(f"ERROR: file mismatch in {sig_path}: expected {expected_file!r}, got {fields.get('file')!r}")
+          PY
+          done
+          echo "All ${#BINARIES[@]} .minisig signatures verified against embedded public keys and trusted-comment schema."
+
+      - name: Generate SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          (
+            cd dist
+            mapfile -t BINARIES < <(find . -maxdepth 1 -type f ! -name '*.minisig' ! -name 'SHA256SUMS' -printf '%f\n' | LC_ALL=C sort)
+            sha256sum -- "${BINARIES[@]}" > SHA256SUMS
+            cat SHA256SUMS
+          )
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          TARGET_SHA: ${{ github.sha }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+          IS_PRERELEASE: ${{ needs.preflight.outputs.is_prerelease }}
+          DRAFT: ${{ needs.preflight.outputs.draft }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists; uploading assets with --clobber..."
+            gh release upload "$TAG" dist/* --clobber
+          else
+            ARGS=(
+              "$TAG"
+              dist/*
+              --title "Testlab ${TAG}"
+              --generate-notes
+            )
+            if [[ "$EVENT_NAME" == "push" ]]; then
+              ARGS+=(--verify-tag)
+            else
+              ARGS+=(--target "$TARGET_SHA")
+            fi
+            if [[ "$IS_PRERELEASE" == "true" ]]; then
+              ARGS+=(--prerelease)
+            fi
+            if [[ "$DRAFT" == "true" ]]; then
+              ARGS+=(--draft)
+            fi
+            gh release create "${ARGS[@]}"
+          fi
+
+      - name: Clean up temporary signing files
+        if: always()
+        shell: bash
+        run: rm -f "${RUNNER_TEMP}/minisign.key" "${RUNNER_TEMP}/embedded-keys.txt"

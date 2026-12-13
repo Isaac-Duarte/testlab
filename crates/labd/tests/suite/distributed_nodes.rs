@@ -682,6 +682,7 @@ async fn protocol_v2_node_session_ws_handshake_and_rpc_round_trip() {
             archive_export: true,
             domain_stats: true,
             cdrom_media: true,
+            remote_update: false,
         },
         capacity: NodeCapacity {
             hostname: "kvm-worker-1.local".into(),
@@ -696,6 +697,11 @@ async fn protocol_v2_node_session_ws_handshake_and_rpc_round_trip() {
             cached_images: vec!["sha256-test".into()],
             ..NodeCapacity::default()
         },
+        target_triple: None,
+        boot_id: None,
+        min_protocol_version: None,
+        max_protocol_version: None,
+        update_report: None,
     };
     ws.send(TungMsg::Text(serde_json::to_string(&hello).unwrap().into()))
         .await

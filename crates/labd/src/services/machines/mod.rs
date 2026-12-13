@@ -266,6 +266,29 @@ where
     F: FnOnce(JobCtx) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = LabResult<()>> + Send + 'static,
 {
+    Box::pin(audited_job_with_extra_nodes(
+        st,
+        user,
+        spec,
+        Vec::new(),
+        work,
+    ))
+    .await
+}
+
+/// Like [`audited_job`], also associating `extra_node_ids` (e.g. a cross-node move destination)
+/// with the active job so worker update quiesce/drain waits for it cleanly.
+pub(crate) async fn audited_job_with_extra_nodes<F, Fut>(
+    st: &AppState,
+    user: &CurrentUser,
+    spec: AuditedJobSpec<'_>,
+    extra_node_ids: Vec<String>,
+    work: F,
+) -> LabResult<Job>
+where
+    F: FnOnce(JobCtx) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = LabResult<()>> + Send + 'static,
+{
     let AuditedJobSpec {
         kind,
         machine: m,
@@ -274,16 +297,42 @@ where
         action,
         detail,
     } = spec;
+    let mut node_ids = Vec::with_capacity(1 + extra_node_ids.len());
+    if !m.node_id.is_empty() {
+        node_ids.push(m.node_id.clone());
+    }
+    for nid in extra_node_ids {
+        if !nid.is_empty() && !node_ids.contains(&nid) {
+            node_ids.push(nid);
+        }
+    }
+    for nid in &node_ids {
+        if let Some(handle) = st.nodes.get(nid)
+            && handle.is_quiescing()
+        {
+            return Err(LabError::conflict(
+                "Node is restarting for an update",
+                Some("Wait for the worker node update to finish and try again."),
+            ));
+        }
+    }
     let (audited_tx, audited_rx) = tokio::sync::oneshot::channel::<()>();
     let job = st
         .jobs
-        .submit_with_steps(kind, Some(m.id), user.0.id, message, steps, move |ctx| {
-            async move {
+        .submit_for_nodes_with_steps(
+            kind,
+            Some(m.id),
+            node_ids,
+            Some(user.0.id),
+            message,
+            steps,
+            None,
+            move |ctx| async move {
                 // Dropped sender (the request went away): go ahead anyway.
                 let _ = audited_rx.await;
                 work(ctx).await
-            }
-        })
+            },
+        )
         .await?;
     audit_submitted(st, user, action, m, detail, job.id).await;
     let _ = audited_tx.send(());
@@ -335,7 +384,21 @@ where
     F: FnOnce(JobCtx) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = LabResult<()>> + Send + 'static,
 {
+    let node_ids = if m.node_id.is_empty() {
+        Vec::new()
+    } else {
+        vec![m.node_id.clone()]
+    };
     st.jobs
-        .submit(kind, Some(m.id), user.0.id, message, work)
+        .submit_for_nodes_with_steps(
+            kind,
+            Some(m.id),
+            node_ids,
+            Some(user.0.id),
+            message,
+            Vec::new(),
+            None,
+            work,
+        )
         .await
 }

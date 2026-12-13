@@ -355,6 +355,38 @@ pub(super) async fn dispatch_rpc(
                 .map_err(RpcError::from),
             None => Ok(NodeRpcResult::Unit),
         },
+
+        NodeRpcOp::StageUpdate {
+            update_id,
+            target_version,
+            retry_failed,
+        } => hooks
+            .stage_update(update_id, &target_version, retry_failed, ctx)
+            .await
+            .map(NodeRpcResult::UpdateStaged),
+        NodeRpcOp::ApplyUpdate {
+            update_id,
+            target_version,
+            expected_sha256,
+            restart_delay_ms,
+        } => hooks
+            .apply_update(
+                update_id,
+                &target_version,
+                &expected_sha256,
+                restart_delay_ms,
+                ctx,
+            )
+            .await
+            .map(NodeRpcResult::UpdateApplying),
+        NodeRpcOp::ConfirmUpdate { update_id } => {
+            hooks.confirm_update(update_id, ctx).await?;
+            Ok(NodeRpcResult::Unit)
+        }
+        NodeRpcOp::RollbackUpdate { update_id, reason } => {
+            hooks.rollback_update(update_id, &reason, ctx).await?;
+            Ok(NodeRpcResult::Unit)
+        }
     }
 }
 

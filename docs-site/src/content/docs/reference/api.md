@@ -189,11 +189,21 @@ Host capacity, the RAM reserve, expiry and idle stop.
 | `GET` | `/api/node/artifacts/{sha256}` | Worker node download for content-addressed golden images, ISOs, or an active archive restore explicitly assigned to the authenticated `node_id` (§6.2, §8.2). Returns `302 Found` to a 15-minute presigned R2 `GET` URL in R2 mode, or streams `200`/`206` RFC 9110 `Range`/`If-Range`/`HEAD` responses via `tower-http/fs` `ServeFile` in `LocalFS` mode. |
 | `GET` | `/api/node/install-node.sh` | Download the self-contained `install-node.sh` worker installer script. Mounted unauthenticated under `/api/node/*` so operators on fresh worker hosts (including behind a `/api/node/*` Cloudflare Access bypass) can download and run the installer without cloning the Testlab repository. |
 | `POST` | `/api/node/join` | One-time worker enrollment endpoint (`POST /api/node/join`, §7.3, §8.1). Mounted outside `require_user`: - Rejects any request carrying an `Origin` header (`403`). - IP rate-limited (`5 fails / 5 min`, `429` + `Retry-After`). - Atomically claims `Authorization: Bearer labjoin_...` inside a single PostgreSQL transaction using RFC 3339 `$now` and FK-safe insert order, minting a persistent `labnode_...` secret and hydrating the node immediately in `NodeRegistry` with zero restart. |
+| `GET` | `/api/node/releases/{version}/{asset}` | Worker node machine-to-machine download for controller-hosted signed `lab-node` release binaries and `.minisig` files (`GET /api/node/releases/{version}/{asset}`). Mounted outside `require_user`; authenticates strictly with `Authorization: Bearer labnode_...`, rejects any `Origin` header (`403`), enforces `node_auth_failures` IP rate limiting, and streams bytes directly (`200 OK`, zero redirects). |
 | `GET` | `/api/node/ws` | Outbound WebSocket endpoint for Protocol v2 worker nodes (`GET /api/node/ws`, §3.1, §8.1–8.2). Mounted outside `require_user`; authenticates strictly with `Authorization: Bearer labnode_...` against PostgreSQL `nodes`, rejects any `Origin` header (`403`), enforces dedicated `node_auth_failures` IP rate limiting (`429`), and uses a dedicated `node_ws_concurrency` semaphore outside `hardening.rs`'s 256-permit cap. |
 | `GET` | `/api/nodes` | List all enrolled compute nodes with live online/offline status, capabilities, version skew, draining state, and reported hardware capacity (`lab:read` allowed). |
 | `GET` | `/api/nodes/join-tokens` | Admin human-only: list minted one-time node join tokens (metadata and prefixes only). |
 | `POST` | `/api/nodes/join-tokens` | Admin human-only: mint a short-lived one-time enrollment token (`labjoin_...`) for onboarding a new worker node with zero `labd` restart (§7.3). |
 | `DELETE` | `/api/nodes/join-tokens/{id}` | Admin human-only: revoke/delete an unused node join token by id. |
+| `GET` | `/api/nodes/releases` | List all signed `lab-node` release binaries hosted directly by the controller (`lab:read` allowed). |
+| `POST` | `/api/nodes/releases` | Admin human-only: upload a signed `lab-node` release binary and its `.minisig` signature as `multipart/form-data` (`binary` + `minisig` fields) for zero-CI self-hosted updates. |
+| `DELETE` | `/api/nodes/releases/{version}/{target_triple}` | Admin human-only: delete a controller-hosted signed `lab-node` release binary and its `.minisig`. |
+| `GET` | `/api/nodes/update-policy` | Inspect controller version, global node update policy, active/paused rollout, recent per-node update history, and controller-hosted signed releases (`lab:read` allowed). |
+| `PATCH` | `/api/nodes/update-policy` | Admin human-only: update the global fleet worker node update policy. |
+| `POST` | `/api/nodes/updates/rollout` | Admin human-only: start a rolling fleet worker update across eligible outdated nodes (`202 Accepted`). |
+| `POST` | `/api/nodes/updates/rollout/cancel` | Admin human-only: cancel the active or paused fleet node update rollout. |
+| `POST` | `/api/nodes/updates/rollout/pause` | Admin human-only: pause the active fleet node update rollout. |
+| `POST` | `/api/nodes/updates/rollout/resume` | Admin human-only: resume a paused fleet node update rollout. |
 | `GET` | `/api/nodes/{id}` | Inspect one compute node by id (`lab:read` allowed). |
 | `PATCH` | `/api/nodes/{id}` | Admin human-only: update a compute node's display name, draining/schedulable flags, RAM reserve, concurrent VM limit, or placement labels. |
 | `DELETE` | `/api/nodes/{id}` | Admin human-only: remove a compute node from the cluster (refuses while VMs are still assigned to it unless `?force=true` is passed). |
@@ -203,6 +213,7 @@ Host capacity, the RAM reserve, expiry and idle stop.
 | `POST` | `/api/nodes/{id}/drain-vms` | Admin human-only convenience action (§5.2): stop or hibernate all running VMs on a node (typically after setting `draining = true` before host maintenance). |
 | `GET` | `/api/nodes/{id}/metrics` | Return recent in-memory performance telemetry points for one compute node. |
 | `POST` | `/api/nodes/{id}/revoke` | Admin human-only: immediately disconnect a node's active WebSocket session and invalidate its persistent `labnode_...` credential (zero restart). |
+| `POST` | `/api/nodes/{id}/update` | Admin human-only: trigger an update on a single remote worker node (`202 Accepted` + [`Job`]). |
 | `GET` | `/api/openapi.json` | Return the machine-readable OpenAPI 3.1 document for all `/api/*` endpoints. |
 | `GET` | `/api/system/health` | Detailed control-plane and subsystem health report for administrators (human session only). |
 | `GET` | `/metrics` | Export fleet, node, machine, job, and console metrics in Prometheus text exposition format. |

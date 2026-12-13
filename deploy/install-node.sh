@@ -17,12 +17,23 @@
 #   deploy/install-node.sh --dry-run --version 0.1.0
 set -Eeuo pipefail
 
-# Pinned official HTTPS release origin and Minisign Ed25519 release signing public key.
-# Must match `OFFICIAL_RELEASE_ORIGIN` and `EMBEDDED_RELEASE_PUBLIC_KEY` in
+# Pinned official HTTPS release origin and Minisign Ed25519 release signing public keys.
+# Must match `OFFICIAL_RELEASE_ORIGIN` and `EMBEDDED_RELEASE_PUBLIC_KEYS` in
 # `crates/lab-node-bin/src/upgrade.rs`.
 readonly RELEASE_ORIGIN="https://github.com/Isaac-Duarte/testlab/releases/download"
 readonly LATEST_API_URL="https://api.github.com/repos/Isaac-Duarte/testlab/releases/latest"
-readonly RELEASE_PUBLIC_KEY="RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3"
+readonly -a RELEASE_PUBLIC_KEYS=(
+  "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3"
+)
+
+# Active key set: defaults to pinned RELEASE_PUBLIC_KEYS; honors an explicit
+# RELEASE_PUBLIC_KEY environment override for testing or custom builds.
+ACTIVE_RELEASE_PUBLIC_KEYS=("${RELEASE_PUBLIC_KEYS[@]}")
+RELEASE_PUBLIC_KEY_OVERRIDE=0
+if [[ -n "${RELEASE_PUBLIC_KEY:-}" ]]; then
+  ACTIVE_RELEASE_PUBLIC_KEYS=("$RELEASE_PUBLIC_KEY")
+  RELEASE_PUBLIC_KEY_OVERRIDE=1
+fi
 
 usage() {
   cat <<'EOF'
@@ -34,7 +45,11 @@ for Linux (x86_64, aarch64) or Apple Silicon macOS (arm64).
 Options:
   --version VERSION           Release semver to install (e.g. 0.1.0 or v0.1.0).
                               If omitted, resolves the latest release tag from GitHub.
-  --install-dir DIR           Destination directory (default: /usr/local/bin).
+  --install-dir DIR           Destination directory (or set INSTALL_DIR env var).
+                              Defaults: /usr/local/bin on Linux,
+                              ~/.local/share/lab-node/bin on macOS (with optional
+                              ~/.local/bin/lab-node symlink when ~/.local/bin exists
+                              and is writable).
   --server-url URL            Controller URL printed in the `lab-node join` next step
                               (default: https://testlab.example.com).
   --allow-sha256-fallback     Permit pinned SHA-256 verification ONLY when `minisign`
@@ -43,11 +58,19 @@ Options:
   --sha256 DIGEST             Expected 64-hex SHA-256 digest for --allow-sha256-fallback.
   --dry-run                   Print resolved URLs and steps without downloading or installing.
   -h, --help                  Show this help.
+
+Environment:
+  INSTALL_DIR                 Default destination directory when --install-dir is omitted.
+  RELEASE_PUBLIC_KEY          Override embedded Minisign public keys (testing/custom builds).
 EOF
 }
 
 VERSION=""
-INSTALL_DIR="/usr/local/bin"
+INSTALL_DIR="${INSTALL_DIR:-}"
+INSTALL_DIR_EXPLICIT=0
+if [[ -n "$INSTALL_DIR" ]]; then
+  INSTALL_DIR_EXPLICIT=1
+fi
 SERVER_URL="https://testlab.example.com"
 ALLOW_SHA256_FALLBACK=0
 EXPECTED_SHA256=""
@@ -61,6 +84,7 @@ while (($#)); do
       ;;
     --install-dir)
       INSTALL_DIR="${2:?--install-dir requires a directory path}"
+      INSTALL_DIR_EXPLICIT=1
       shift
       ;;
     --server-url)
@@ -221,8 +245,16 @@ verify_release() {
   local bin_file="$1" sig_file="$2" expected_ver="$3" expected_triple="$4" expected_file="$5"
 
   if have minisign; then
+    local pk verified=0
     info "Verifying Ed25519 .minisig signature with minisign..."
-    if ! minisign -V -P "$RELEASE_PUBLIC_KEY" -m "$bin_file" -x "$sig_file" >/dev/null 2>&1; then
+    for pk in "${ACTIVE_RELEASE_PUBLIC_KEYS[@]}"; do
+      [[ -n "$pk" ]] || continue
+      if minisign -V -P "$pk" -m "$bin_file" -x "$sig_file" >/dev/null 2>&1; then
+        verified=1
+        break
+      fi
+    done
+    if ((!verified)); then
       die "minisign signature verification FAILED for ${expected_file}." \
         "Refusing to install an untrusted binary (fail-closed). Check the release tag and signature."
     fi
@@ -267,7 +299,7 @@ verify_release() {
     lab-node upgrade --version ${expected_ver}
 
   Manual minisign verification command:
-    minisign -V -P ${RELEASE_PUBLIC_KEY} -m ${expected_file} -x ${expected_file}.minisig
+    minisign -V -P ${ACTIVE_RELEASE_PUBLIC_KEYS[0]} -m ${expected_file} -x ${expected_file}.minisig
 
   To verify against an out-of-band pinned SHA-256 digest without minisign (weaker):
     $0 --version ${expected_ver} --allow-sha256-fallback --sha256 <64-hex-sha256>
@@ -275,9 +307,50 @@ EOF
   exit 1
 }
 
+maybe_link_macos_bin() {
+  local dest_path="$1" symlink_path="$2"
+  local symlink_dir
+  symlink_dir="$(dirname -- "$symlink_path")"
+
+  if [[ ! -d "$symlink_dir" || ! -w "$symlink_dir" ]]; then
+    return 0
+  fi
+  if [[ -e "$symlink_path" && ! -L "$symlink_path" ]]; then
+    warn "Skipping symlink ${symlink_path}: a non-symlink file already exists."
+    return 0
+  fi
+  if ln -sfn -- "$dest_path" "$symlink_path"; then
+    ok "Symlinked ${symlink_path} -> ${dest_path}"
+  else
+    warn "Could not create symlink ${symlink_path} -> ${dest_path}; continuing."
+  fi
+}
+
 # --- Main ---
 TARGET_TRIPLE="$(detect_target)"
 HOST_OS="$(uname -s)"
+
+MACOS_SYMLINK_PATH=""
+SYMLINK_DIR=""
+if [[ -z "$INSTALL_DIR" ]]; then
+  if [[ "$HOST_OS" == "Darwin" ]]; then
+    if [[ -z "${HOME:-}" ]]; then
+      die "HOME is not set; cannot determine default macOS install directory." \
+        "Set HOME or pass --install-dir <dir>."
+    fi
+    INSTALL_DIR="${HOME%/}/.local/share/lab-node/bin"
+  else
+    INSTALL_DIR="/usr/local/bin"
+  fi
+fi
+if [[ "$HOST_OS" == "Darwin" ]] && ((!INSTALL_DIR_EXPLICIT)) && [[ -n "${HOME:-}" ]]; then
+  SYMLINK_DIR="${HOME%/}/.local/bin"
+  MACOS_SYMLINK_PATH="${SYMLINK_DIR}/lab-node"
+fi
+
+if ((RELEASE_PUBLIC_KEY_OVERRIDE)); then
+  warn "Using RELEASE_PUBLIC_KEY environment override instead of embedded release public keys."
+fi
 
 if [[ -n "$EXPECTED_SHA256" ]] && ((!ALLOW_SHA256_FALLBACK)); then
   die "--sha256 was provided without --allow-sha256-fallback." \
@@ -310,8 +383,19 @@ info "Target:      ${TARGET_TRIPLE}"
 info "Version:     v${VERSION}"
 info "Binary URL:  ${BIN_URL}"
 info "Signature:   ${SIG_URL}"
-info "Public key:  ${RELEASE_PUBLIC_KEY}"
+if ((${#ACTIVE_RELEASE_PUBLIC_KEYS[@]} == 1)); then
+  info "Public key:  ${ACTIVE_RELEASE_PUBLIC_KEYS[0]}"
+else
+  info "Public keys: ${ACTIVE_RELEASE_PUBLIC_KEYS[*]}"
+fi
 info "Destination: ${DEST_PATH}"
+if [[ -n "$MACOS_SYMLINK_PATH" ]]; then
+  if [[ -d "$SYMLINK_DIR" && -w "$SYMLINK_DIR" ]]; then
+    info "Symlink:     ${MACOS_SYMLINK_PATH} -> ${DEST_PATH}"
+  else
+    info "Symlink:     skipped (${SYMLINK_DIR} not present or not writable)"
+  fi
+fi
 
 if ((DRY_RUN)); then
   printf '\n%sDry run complete (no files downloaded or modified).%s\n' "$D" "$N"
@@ -336,24 +420,32 @@ verify_release "$BIN_TMP" "$SIG_TMP" "$VERSION" "$TARGET_TRIPLE" "$ASSET_NAME"
 
 # Atomic same-directory install into INSTALL_DIR.
 if [[ ! -d "$INSTALL_DIR" ]]; then
-  if [[ $EUID -eq 0 ]]; then
-    install -d -m 0755 "$INSTALL_DIR"
-  else
-    die "Destination directory '${INSTALL_DIR}' does not exist and cannot be created without root." \
-      "Run with sudo, or pass --install-dir to a writable directory."
+  if ! mkdir -p -- "$INSTALL_DIR" 2>/dev/null; then
+    if [[ $EUID -ne 0 ]]; then
+      die "Destination directory '${INSTALL_DIR}' does not exist and cannot be created without root." \
+        "Run with sudo, or pass --install-dir to a writable directory."
+    else
+      die "Failed to create destination directory '${INSTALL_DIR}'." \
+        "Verify the path and parent permissions."
+    fi
   fi
 fi
 
 if [[ ! -w "$INSTALL_DIR" ]]; then
   die "Cannot write to '${INSTALL_DIR}'." \
-    "Re-run with sudo (e.g. sudo $0 --version ${VERSION}), or pass --install-dir ~/.local/bin."
+    "Re-run with sudo (e.g. sudo $0 --version ${VERSION}), or pass --install-dir to a writable directory."
 fi
 
 STAGE_BIN="$(mktemp "${INSTALL_DIR%/}/.lab-node.XXXXXX")"
 cp -- "$BIN_TMP" "$STAGE_BIN"
 chmod 0755 "$STAGE_BIN"
 mv -f -- "$STAGE_BIN" "$DEST_PATH"
+STAGE_BIN=""
 ok "Installed ${DEST_PATH}"
+
+if [[ -n "$MACOS_SYMLINK_PATH" ]]; then
+  maybe_link_macos_bin "$DEST_PATH" "$MACOS_SYMLINK_PATH"
+fi
 
 if "$DEST_PATH" --version >/dev/null 2>&1; then
   ok "Verified binary: $("$DEST_PATH" --version)"
@@ -366,5 +458,13 @@ if [[ "$HOST_OS" == "Linux" ]]; then
   info "     printf '%s\\n' 'labjoin_...' | sudo ${DEST_PATH} join ${SERVER_URL} --token-stdin"
 else
   info "     printf '%s\\n' 'labjoin_...' | ${DEST_PATH} join ${SERVER_URL} --token-stdin"
+  case ":${PATH:-}:" in
+    *":${INSTALL_DIR%/}:"*) ;;
+    *)
+      if [[ -z "$MACOS_SYMLINK_PATH" || ! -L "$MACOS_SYMLINK_PATH" || ":${PATH:-}:" != *":${SYMLINK_DIR}:"* ]]; then
+        info "   (Optional: add ${INSTALL_DIR%/} to your PATH so 'lab-node' can be run directly.)"
+      fi
+      ;;
+  esac
 fi
 info "   (Pass --name <node-name> to set a custom display name, or --ca-cert <path> for private CAs.)"

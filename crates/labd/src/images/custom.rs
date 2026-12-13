@@ -1807,7 +1807,10 @@ mod tests {
         }
 
         let cancelled_at = Instant::now();
-        assert!(app.state.jobs.cancel(job.id));
+        assert_eq!(
+            app.state.jobs.cancel(job.id),
+            crate::jobs::CancelOutcome::Cancelled
+        );
 
         let cancel_deadline = Instant::now() + Duration::from_secs(5);
         loop {

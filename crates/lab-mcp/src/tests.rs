@@ -2965,3 +2965,80 @@ async fn metrics_and_move_machine_enforce_scopes_prefix_and_job_polling() {
     assert_eq!(parsed["machine"]["node_id"], "kvm-2");
     assert_eq!(parsed["logs"][0]["message"], "Restored on kvm-2");
 }
+
+#[tokio::test]
+async fn list_nodes_and_get_job_expose_read_only_node_update_fields() {
+    let job_id = Uuid::new_v4();
+    let transport = MockTransport::new(
+        Box::new(move |method, path, _| {
+            if method == HttpMethod::Get && path == "/api/nodes" {
+                return Ok(json!([{
+                    "id": "kvm-1",
+                    "name": "KVM 1",
+                    "provider": "libvirt",
+                    "arch": "x86_64",
+                    "supported_os": ["linux", "windows"],
+                    "status": "online",
+                    "draining": true,
+                    "schedulable": true,
+                    "memory_reserve_mib": 4096,
+                    "labels": [],
+                    "capabilities": { "remote_update": true },
+                    "version": "0.3.2",
+                    "version_status": "update_available",
+                    "last_seen_at": "2026-01-01T00:00:00Z",
+                    "update_policy": "auto",
+                    "target_triple": "x86_64-unknown-linux-gnu",
+                    "update_state": "staging",
+                    "target_version": "0.4.0",
+                    "active_update_job_id": job_id
+                }]));
+            }
+            if method == HttpMethod::Get && path == format!("/api/jobs/{job_id}") {
+                return Ok(json!({
+                    "id": job_id,
+                    "kind": "update_node",
+                    "state": "running",
+                    "machine_id": null,
+                    "message": "Downloading lab-node v0.4.0",
+                    "progress": 0.4,
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "updated_at": "2026-01-01T00:00:01Z"
+                }));
+            }
+            panic!("unexpected request: {method:?} {path}");
+        }),
+        Box::new(|_| unreachable!()),
+    );
+
+    let ro_cfg = McpConfig::default().with_allowed_scopes(vec![TokenScope::Read]);
+
+    let nodes_res = call_tool(&transport, &ro_cfg, "list_nodes", json!({})).await;
+    assert!(!nodes_res.is_error, "{nodes_res:?}");
+    let ContentBlock::Text { text } = &nodes_res.content[0] else {
+        panic!("expected text block");
+    };
+    let parsed_nodes: Value = serde_json::from_str(text).unwrap();
+    let node = &parsed_nodes["nodes"][0];
+    assert_eq!(node["capabilities"]["remote_update"], true);
+    assert_eq!(node["update_policy"], "auto");
+    assert_eq!(node["target_triple"], "x86_64-unknown-linux-gnu");
+    assert_eq!(node["update_state"], "staging");
+    assert_eq!(node["target_version"], "0.4.0");
+    assert_eq!(node["active_update_job_id"], job_id.to_string());
+
+    let job_res = call_tool(
+        &transport,
+        &ro_cfg,
+        "get_job",
+        json!({ "job_id": job_id.to_string() }),
+    )
+    .await;
+    assert!(!job_res.is_error, "{job_res:?}");
+    let ContentBlock::Text { text } = &job_res.content[0] else {
+        panic!("expected text block");
+    };
+    let parsed_job: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(parsed_job["kind"], "update_node");
+    assert!(parsed_job.get("user_id").is_none());
+}

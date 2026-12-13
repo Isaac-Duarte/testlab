@@ -9,7 +9,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use lab_core::{
     ApiError, AttachMediaRequest, AttachedMedia, EjectMediaRequest, Job, Machine,
-    MachineMetricsHistory, MoveMachineRequest, NodeInfo, NodeMetricsHistory, PackProfile,
+    MachineMetricsHistory, MoveMachineRequest, NodeInfo, NodeMetricsHistory, NodeUpdateOverview,
+    PackProfile,
 };
 pub use lab_mcp::error::{ClientError, ClientResult};
 pub use lab_mcp::helpers::{
@@ -311,6 +312,12 @@ impl Client {
     pub async fn node(&self, id: &str) -> ClientResult<(NodeInfo, Value)> {
         self.get(&format!("/api/nodes/{}", encode_segment(id)))
             .await
+    }
+
+    /// Fetch global node update policy, rollout progress, hosted releases, and recent updates
+    /// (`GET /api/nodes/update-policy`).
+    pub async fn node_update_overview(&self) -> ClientResult<(NodeUpdateOverview, Value)> {
+        self.get("/api/nodes/update-policy").await
     }
 
     /// Fetch recent host telemetry history for one compute node (`GET /api/nodes/{id}/metrics`).
@@ -700,7 +707,7 @@ pub(crate) mod tests {
                             machine_id: Some(id),
                             machine_name: None,
                             machine_imported: None,
-                            user_id: Uuid::nil(),
+                            user_id: Some(Uuid::nil()),
                             message: "Resizing machine".into(),
                             progress: None,
                             eta_seconds: None,
@@ -1088,7 +1095,7 @@ seHYILQzmBGncHf8j/o=
                                 machine_id: Some(id),
                                 machine_name: None,
                                 machine_imported: None,
-                                user_id: Uuid::nil(),
+                                user_id: Some(Uuid::nil()),
                                 message: "Attaching ISO".into(),
                                 progress: None,
                                 eta_seconds: None,
@@ -1163,6 +1170,52 @@ seHYILQzmBGncHf8j/o=
         assert_eq!(updated.id, mid);
         let seen_eject = captured_eject.lock().unwrap().take().unwrap();
         assert_eq!(seen_eject.target_dev.as_deref(), Some("sda"));
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn node_update_overview_gets_update_policy_endpoint() {
+        use axum::{Json, Router, routing::get};
+        use lab_core::{NodeReleaseAsset, NodeUpdatePolicy, NodeUpdatePolicyMode};
+
+        let expected = NodeUpdateOverview {
+            controller_version: "0.4.0".into(),
+            policy: NodeUpdatePolicy {
+                mode: NodeUpdatePolicyMode::Auto,
+                ..NodeUpdatePolicy::default()
+            },
+            rollout: None,
+            recent_updates: vec![],
+            hosted_releases: vec![NodeReleaseAsset {
+                version: "0.4.0".into(),
+                target_triple: "x86_64-unknown-linux-gnu".into(),
+                filename: "lab-node-v0.4.0-x86_64-unknown-linux-gnu".into(),
+                sha256: "abcdef0123456789".into(),
+                size_bytes: 12_345_678,
+                uploaded_at: time::OffsetDateTime::UNIX_EPOCH,
+            }],
+        };
+        let body = expected.clone();
+        let app = Router::new().route(
+            "/api/nodes/update-policy",
+            get(move || {
+                let body = body.clone();
+                async move { Json(body) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = Client::new(&format!("http://{addr}")).unwrap();
+        let (overview, raw) = client.node_update_overview().await.unwrap();
+        assert_eq!(overview.controller_version, "0.4.0");
+        assert_eq!(overview.policy.mode, NodeUpdatePolicyMode::Auto);
+        assert_eq!(overview.hosted_releases.len(), 1);
+        assert_eq!(raw["controller_version"], "0.4.0");
 
         srv.abort();
     }

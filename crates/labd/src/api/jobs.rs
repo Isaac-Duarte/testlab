@@ -2,7 +2,9 @@
 
 use axum::extract::State;
 use axum::http::StatusCode;
-use lab_core::{ApiError, Job, JobLogLine, JobLogQuery, JobsPage, JobsQuery, LabError, PageQuery};
+use lab_core::{
+    ApiError, Job, JobKind, JobLogLine, JobLogQuery, JobsPage, JobsQuery, LabError, PageQuery,
+};
 use sqlx::FromRow;
 use sqlx::types::Json;
 use time::OffsetDateTime;
@@ -18,7 +20,7 @@ use crate::state::AppState;
 /// machine (everyone sees every machine and its activity, ADR-0002 #2), even one that has
 /// since been deleted.
 pub fn can_view_job(user: &CurrentUser, job: &Job) -> bool {
-    user.is_admin() || job.user_id == user.0.id || job.machine_id.is_some()
+    user.is_admin() || job.user_id == Some(user.0.id) || job.machine_id.is_some()
 }
 
 /// Enforce API token prefix & imported-machine isolation for a job.
@@ -57,7 +59,7 @@ pub(crate) async fn check_job_token_access(
                     ));
                 }
                 if let Some(prefix) = &claims.machine_prefix {
-                    let owned_and_matched = job.user_id == user.0.id
+                    let owned_and_matched = job.user_id == Some(user.0.id)
                         && machine_name
                             .as_deref()
                             .is_some_and(|n| n.starts_with(prefix));
@@ -110,7 +112,7 @@ struct TokenJobRow {
     machine_id: Option<Uuid>,
     machine_name: Option<String>,
     machine_imported: bool,
-    user_id: Uuid,
+    user_id: Option<Uuid>,
     message: String,
     progress: Option<f64>,
     eta_seconds: Option<i64>,
@@ -339,6 +341,11 @@ pub async fn cancel_job(
         Some(j) if can_view_job(&user, &j) => j,
         _ => return Err(LabError::not_found("That job").into()),
     };
+    // Node update jobs are strictly human-admin only (ADR-0006/0007 token isolation).
+    if job.kind == JobKind::UpdateNode {
+        user.require_human_session()?;
+        user.require_admin()?;
+    }
     // For API tokens, enforce machine prefix / non-imported isolation before cancelling
     // (even if the token owner is an admin).
     if matches!(user.auth_method(), AuthMethod::ApiToken(_)) {
@@ -352,7 +359,7 @@ pub async fn cancel_job(
         }
     }
     let allowed = user.is_admin()
-        || job.user_id == user.0.id
+        || job.user_id == Some(user.0.id)
         || match job.machine_id {
             Some(mid) => match db::get_machine(&st.db, mid).await? {
                 Some(m) => can_manage(&user, &m),
@@ -367,8 +374,18 @@ pub async fn cancel_job(
         )
         .into());
     }
-    if !st.jobs.cancel(id) {
-        return Err(LabError::conflict("This job has already finished", None).into());
+    match st.jobs.cancel(id) {
+        crate::jobs::CancelOutcome::Cancelled => {}
+        crate::jobs::CancelOutcome::AlreadyFinished => {
+            return Err(LabError::conflict("This job has already finished", None).into());
+        }
+        crate::jobs::CancelOutcome::NonCancellable => {
+            return Err(LabError::conflict(
+                "Update is already being applied and cannot be cancelled",
+                Some("Wait for the worker restart and verification to complete."),
+            )
+            .into());
+        }
     }
     db::audit(
         &st.db,

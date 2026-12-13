@@ -11,10 +11,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use lab_core::{
-    EvictCacheResponse, LabError, LabResult, NodeCapabilities, NodeCapacity, NodeDoctorResponse,
-    NodeInfo, NodeStatus, NodeTransportStats, NodeVersionStatus, OsFamily, Provider, ProviderKind,
+    ApiError, EvictCacheResponse, LabError, LabResult, NodeCapabilities, NodeCapacity,
+    NodeDoctorResponse, NodeInfo, NodeStatus, NodeTransportStats, NodeUpdateOverride,
+    NodeUpdateState, NodeVersionStatus, OsFamily, Provider, ProviderKind,
 };
 use time::OffsetDateTime;
+use uuid::Uuid;
 
 use crate::config::Config;
 use crate::db::{self, Db, LOCAL_NODE_ID, NodeRecord};
@@ -64,11 +66,42 @@ pub fn compute_version_status(
     }
 }
 
+/// Default Protocol v2 handshake policy admitting incompatible or deprecated-protocol nodes that
+/// advertise `capabilities.remote_update = true` in restricted `update_only` mode so the
+/// controller can upgrade them in-band without admitting hypervisor RPCs or streams.
+#[must_use]
+pub fn default_handshake_policy() -> lab_node::HandshakePolicy {
+    Arc::new(|ctx: &lab_node::HandshakeContext<'_>| {
+        let status = compute_version_status(
+            Some(ctx.node_version),
+            env!("CARGO_PKG_VERSION"),
+            Some(ctx.negotiated_protocol_version),
+        );
+        if status == NodeVersionStatus::Incompatible {
+            if ctx.capabilities.remote_update {
+                return lab_node::HandshakeDecision::UpdateOnly;
+            }
+            if ctx.negotiated_protocol_version != lab_node_proto::PROTOCOL_VERSION {
+                return lab_node::HandshakeDecision::Reject(format!(
+                    "Worker protocol version {} is incompatible with controller protocol {} and remote_update is disabled",
+                    ctx.negotiated_protocol_version,
+                    lab_node_proto::PROTOCOL_VERSION
+                ));
+            }
+            // Semver-incompatible without remote_update: admit update_only so hypervisor RPCs are
+            // blocked while admins can still see the node's incompatible status & manual upgrade hint.
+            return lab_node::HandshakeDecision::UpdateOnly;
+        }
+        lab_node::HandshakeDecision::Normal
+    })
+}
+
 /// Mutable administrative and persisted runtime metadata for a [`NodeHandle`].
 #[derive(Debug, Clone)]
 struct NodeMeta {
     name: String,
     arch: String,
+    target_triple: String,
     draining: bool,
     schedulable: bool,
     memory_reserve_mib: u64,
@@ -77,6 +110,13 @@ struct NodeMeta {
     persisted_capabilities: NodeCapabilities,
     persisted_version: Option<String>,
     persisted_last_seen_at: Option<OffsetDateTime>,
+    update_policy: NodeUpdateOverride,
+    update_hold_reason: Option<String>,
+    update_state: Option<NodeUpdateState>,
+    target_version: Option<String>,
+    active_update_job_id: Option<Uuid>,
+    last_update_at: Option<OffsetDateTime>,
+    last_update_error: Option<ApiError>,
 }
 
 /// Transport backing a registered compute node.
@@ -101,6 +141,7 @@ pub struct NodeHandle {
     pub kind: ProviderKind,
     pub supported_os: Vec<OsFamily>,
     meta: RwLock<NodeMeta>,
+    quiescing: AtomicBool,
     pub transport: NodeTransport,
 }
 
@@ -125,6 +166,7 @@ impl NodeHandle {
             archive_export: true,
             domain_stats: true,
             cdrom_media: kind == ProviderKind::Libvirt,
+            remote_update: false,
         };
         Self {
             id: id.into(),
@@ -133,6 +175,7 @@ impl NodeHandle {
             meta: RwLock::new(NodeMeta {
                 name: name.into(),
                 arch: std::env::consts::ARCH.to_owned(),
+                target_triple: String::new(),
                 draining: false,
                 schedulable: true,
                 memory_reserve_mib,
@@ -141,7 +184,15 @@ impl NodeHandle {
                 persisted_capabilities: default_caps.clone(),
                 persisted_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
                 persisted_last_seen_at: Some(OffsetDateTime::now_utc()),
+                update_policy: NodeUpdateOverride::Inherit,
+                update_hold_reason: None,
+                update_state: None,
+                target_version: None,
+                active_update_job_id: None,
+                last_update_at: None,
+                last_update_error: None,
             }),
+            quiescing: AtomicBool::new(false),
             transport: NodeTransport::Local {
                 provider,
                 capabilities: RwLock::new(default_caps),
@@ -169,6 +220,7 @@ impl NodeHandle {
             meta: RwLock::new(NodeMeta {
                 name: record.name.clone(),
                 arch: record.arch.clone(),
+                target_triple: record.target_triple.clone(),
                 draining: record.draining,
                 schedulable: record.schedulable,
                 memory_reserve_mib: record.memory_reserve_mib,
@@ -177,7 +229,15 @@ impl NodeHandle {
                 persisted_capabilities: record.capabilities.clone(),
                 persisted_version: record.version.clone(),
                 persisted_last_seen_at: record.last_seen_at,
+                update_policy: record.update_policy,
+                update_hold_reason: record.update_hold_reason.clone(),
+                update_state: None,
+                target_version: None,
+                active_update_job_id: None,
+                last_update_at: record.last_update_at,
+                last_update_error: record.last_update_error.clone(),
             }),
+            quiescing: AtomicBool::new(false),
             transport: NodeTransport::RemoteV2 { session, provider },
         }
     }
@@ -188,6 +248,9 @@ impl NodeHandle {
         meta.name.clone_from(&rec.name);
         if !rec.arch.is_empty() {
             meta.arch.clone_from(&rec.arch);
+        }
+        if !rec.target_triple.is_empty() {
+            meta.target_triple.clone_from(&rec.target_triple);
         }
         meta.draining = rec.draining;
         meta.schedulable = rec.schedulable;
@@ -201,6 +264,10 @@ impl NodeHandle {
         if rec.last_seen_at.is_some() {
             meta.persisted_last_seen_at = rec.last_seen_at;
         }
+        meta.update_policy = rec.update_policy;
+        meta.update_hold_reason.clone_from(&rec.update_hold_reason);
+        meta.last_update_at = rec.last_update_at;
+        meta.last_update_error.clone_from(&rec.last_update_error);
     }
 
     /// Human-readable display name.
@@ -241,10 +308,137 @@ impl NodeHandle {
         crate::read_unpoison(&self.meta).schedulable
     }
 
-    /// Whether this node is online, schedulable, and not draining.
+    /// Whether this node is online, schedulable, not draining, not quiescing, and version-compatible.
     #[must_use]
     pub fn is_schedulable_online(&self) -> bool {
-        self.is_online() && self.is_schedulable() && !self.is_draining()
+        self.is_online()
+            && self.is_schedulable()
+            && !self.is_draining()
+            && !self.is_quiescing()
+            && !self.is_update_only()
+            && self.version_status() != NodeVersionStatus::Incompatible
+    }
+
+    /// Enable or disable the transient in-memory quiesce gate used right before restarting this
+    /// node for an update.
+    pub fn set_quiescing(&self, quiescing: bool) {
+        self.quiescing.store(quiescing, Ordering::Release);
+        if let NodeTransport::RemoteV2 { session, .. } = &self.transport {
+            session.set_quiescing(quiescing);
+        }
+    }
+
+    /// Returns `true` while the transient update quiesce gate is active on this node.
+    #[must_use]
+    pub fn is_quiescing(&self) -> bool {
+        if self.quiescing.load(Ordering::Acquire) {
+            return true;
+        }
+        match &self.transport {
+            NodeTransport::RemoteV2 { session, .. } => session.is_quiescing(),
+            NodeTransport::Local { .. } => false,
+        }
+    }
+
+    /// Returns `true` when this worker is connected in restricted `update_only` version-skew mode.
+    #[must_use]
+    pub fn is_update_only(&self) -> bool {
+        match &self.transport {
+            NodeTransport::RemoteV2 { session, .. } => session.is_update_only(),
+            NodeTransport::Local { .. } => false,
+        }
+    }
+
+    /// Current semver & wire-protocol compatibility status relative to `labd`.
+    #[must_use]
+    pub fn version_status(&self) -> NodeVersionStatus {
+        let meta = crate::read_unpoison(&self.meta);
+        let (version, protocol_version) = match &self.transport {
+            NodeTransport::Local { .. } => (meta.persisted_version.clone(), None),
+            NodeTransport::RemoteV2 { session, .. } => {
+                let snap = session.snapshot();
+                (
+                    snap.version.or_else(|| meta.persisted_version.clone()),
+                    snap.protocol_version,
+                )
+            }
+        };
+        compute_version_status(
+            version.as_deref(),
+            env!("CARGO_PKG_VERSION"),
+            protocol_version,
+        )
+    }
+
+    /// Latest worker version string (live session preferred over persisted DB value).
+    #[must_use]
+    pub fn version(&self) -> Option<String> {
+        let persisted = crate::read_unpoison(&self.meta).persisted_version.clone();
+        match &self.transport {
+            NodeTransport::Local { .. } => persisted,
+            NodeTransport::RemoteV2 { session, .. } => session.snapshot().version.or(persisted),
+        }
+    }
+
+    /// Ephemeral process boot identifier reported by the active worker session, if any.
+    #[must_use]
+    pub fn boot_id(&self) -> Option<String> {
+        match &self.transport {
+            NodeTransport::RemoteV2 { session, .. } => session.snapshot().boot_id,
+            NodeTransport::Local { .. } => None,
+        }
+    }
+
+    /// Configured per-node update policy override.
+    #[must_use]
+    pub fn update_policy(&self) -> NodeUpdateOverride {
+        crate::read_unpoison(&self.meta).update_policy
+    }
+
+    /// Optional hold reason when pinned.
+    #[must_use]
+    pub fn update_hold_reason(&self) -> Option<String> {
+        crate::read_unpoison(&self.meta).update_hold_reason.clone()
+    }
+
+    /// Update the live active update state projected onto [`NodeInfo`].
+    pub fn set_active_update(
+        &self,
+        state: Option<NodeUpdateState>,
+        target_version: Option<String>,
+        job_id: Option<Uuid>,
+    ) {
+        let mut meta = crate::write_unpoison(&self.meta);
+        meta.update_state = state;
+        meta.target_version = target_version;
+        meta.active_update_job_id = job_id;
+    }
+
+    /// Update the persisted last-update outcome projected onto [`NodeInfo`].
+    pub fn set_last_update(&self, at: Option<OffsetDateTime>, error: Option<ApiError>) {
+        let mut meta = crate::write_unpoison(&self.meta);
+        if at.is_some() {
+            meta.last_update_at = at;
+        }
+        meta.last_update_error = error;
+    }
+
+    /// Current active in-flight RPC count on a remote session (`0` for local nodes).
+    #[must_use]
+    pub fn active_rpc_count(&self) -> usize {
+        match &self.transport {
+            NodeTransport::RemoteV2 { session, .. } => session.active_rpc_count(),
+            NodeTransport::Local { .. } => 0,
+        }
+    }
+
+    /// Current active multiplexed stream count on a remote session (`0` for local nodes).
+    #[must_use]
+    pub fn active_stream_count(&self) -> usize {
+        match &self.transport {
+            NodeTransport::RemoteV2 { session, .. } => session.active_stream_count(),
+            NodeTransport::Local { .. } => 0,
+        }
     }
 
     /// Configured server-side minimum RAM reserve in MiB.
@@ -430,6 +624,8 @@ impl NodeHandle {
         let (
             status,
             version,
+            protocol_version,
+            target_triple,
             last_seen_at,
             capacity,
             capabilities,
@@ -445,6 +641,8 @@ impl NodeHandle {
                     NodeStatus::Offline
                 },
                 meta.persisted_version.clone(),
+                None,
+                (!meta.target_triple.trim().is_empty()).then(|| meta.target_triple.clone()),
                 meta.persisted_last_seen_at
                     .or_else(|| Some(OffsetDateTime::now_utc())),
                 self.capacity(),
@@ -457,6 +655,13 @@ impl NodeHandle {
             NodeTransport::RemoteV2 { session, .. } => {
                 let snap = session.snapshot();
                 let version = snap.version.or_else(|| meta.persisted_version.clone());
+                let target_triple =
+                    snap.target_triple
+                        .filter(|t| !t.trim().is_empty())
+                        .or_else(|| {
+                            (!meta.target_triple.trim().is_empty())
+                                .then(|| meta.target_triple.clone())
+                        });
                 let last_seen_at = snap.last_seen_at.or(meta.persisted_last_seen_at);
                 let arch = snap
                     .arch
@@ -473,6 +678,8 @@ impl NodeHandle {
                 (
                     snap.status,
                     version,
+                    snap.protocol_version,
+                    target_triple,
                     last_seen_at,
                     capacity,
                     capabilities,
@@ -483,8 +690,11 @@ impl NodeHandle {
                 )
             }
         };
-        let version_status =
-            compute_version_status(version.as_deref(), env!("CARGO_PKG_VERSION"), None);
+        let version_status = compute_version_status(
+            version.as_deref(),
+            env!("CARGO_PKG_VERSION"),
+            protocol_version,
+        );
         NodeInfo {
             id: self.id.clone(),
             name: self.display_name(),
@@ -503,6 +713,14 @@ impl NodeHandle {
             last_seen_at,
             capacity,
             transport,
+            update_policy: meta.update_policy,
+            target_triple,
+            update_hold_reason: meta.update_hold_reason,
+            update_state: meta.update_state,
+            target_version: meta.target_version,
+            active_update_job_id: meta.active_update_job_id,
+            last_update_at: meta.last_update_at,
+            last_update_error: meta.last_update_error,
         }
     }
 
@@ -743,7 +961,8 @@ pub async fn build_nodes(
             .with_expected_provider(rec.provider)
             .with_max_vms(rec.max_vms)
             .with_memory_reserve_mib(rec.memory_reserve_mib)
-            .with_artifact_storage_origin(config.artifacts.storage_origin());
+            .with_artifact_storage_origin(config.artifacts.storage_origin())
+            .with_handshake_policy(default_handshake_policy());
         session_cfg.artifact_chunk_bytes = config.artifacts.part_size_bytes();
         let session = Arc::new(lab_node::NodeSession::new(session_cfg));
         registry.register(Arc::new(NodeHandle::remote_v2(

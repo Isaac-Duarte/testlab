@@ -18,8 +18,8 @@ use super::rpc::dispatch_rpc;
 use super::streams::{NodeOutbound, NodeStreamInbound, NodeStreamSlot, handle_stream};
 use super::{ConsoleDialer, NodeClientConfig, NodeHooks, NodeMetricsProbe, WelcomeInfo};
 use lab_node_proto::protocol::{
-    HANDSHAKE_TIMEOUT, MAX_STREAM_CHUNK_BYTES, NodeMessage, PROTOCOL_VERSION, RpcError, WsFrame,
-    decode_stream_frame,
+    HANDSHAKE_TIMEOUT, MAX_STREAM_CHUNK_BYTES, MIN_UPDATE_PROTOCOL_VERSION, NodeMessage,
+    NodeRpcResult, PROTOCOL_VERSION, RpcError, WsFrame, decode_stream_frame,
 };
 use lab_node_proto::util::{add_bounded_credits, lock_unpoison, send_json, try_send_json};
 
@@ -48,6 +48,10 @@ where
     // 1. Sample initial capacity + capabilities and send Protocol v2 Hello.
     let initial_cap = metrics.sample_capacity(config.max_vms).await;
     let initial_caps = metrics.probe_capabilities().await;
+    let update_report = match hooks.boot_update_report().await {
+        Some(report) => Some(report),
+        None => config.update_report.clone(),
+    };
     let hello = NodeMessage::Hello {
         protocol_version: PROTOCOL_VERSION,
         node_id: config.node_id.clone(),
@@ -58,6 +62,11 @@ where
         supported_os: config.supported_os.clone(),
         capabilities: initial_caps,
         capacity: initial_cap,
+        target_triple: config.target_triple.clone(),
+        boot_id: Some(config.boot_id.clone()),
+        min_protocol_version: Some(config.min_protocol_version),
+        max_protocol_version: Some(config.max_protocol_version),
+        update_report,
     };
     let hello_json = serde_json::to_string(&hello).map_err(|e| format!("encode Hello: {e}"))?;
     tokio::time::timeout(HANDSHAKE_TIMEOUT, ws_sink.send(WsFrame::Text(hello_json)))
@@ -103,14 +112,22 @@ where
         memory_reserve_mib,
         artifact_chunk_bytes,
         artifact_storage_origin,
+        controller_version,
+        update_only,
     } = welcome
     else {
-        return Err("first server message was not Welcome".into());
+        let err = "first server message was not Welcome".to_owned();
+        hooks.on_connect_error(false, &err).await;
+        return Err(err);
     };
-    if protocol_version != PROTOCOL_VERSION {
-        return Err(format!(
-            "protocol version mismatch: server={protocol_version}, node={PROTOCOL_VERSION}"
-        ));
+    let min_supported = config.min_protocol_version.max(MIN_UPDATE_PROTOCOL_VERSION);
+    let max_supported = config.max_protocol_version.min(PROTOCOL_VERSION);
+    if protocol_version < min_supported || protocol_version > max_supported {
+        let err = format!(
+            "protocol version mismatch: server={protocol_version}, supported={min_supported}..={max_supported}"
+        );
+        hooks.on_connect_error(false, &err).await;
+        return Err(err);
     }
 
     let welcome_info = WelcomeInfo {
@@ -121,16 +138,33 @@ where
         artifact_storage_origin,
     };
 
-    // ADR-0003 startup invariant: bind ownership/storage context before admitting any RPCs.
-    hooks
-        .on_welcome(&welcome_info)
-        .await
-        .map_err(|e| format!("on_welcome initialization failed: {}", e.message))?;
+    if update_only {
+        // Version-skew recovery mode: keep hypervisor provider ADR-0003 gated by skipping
+        // `on_welcome` and notifying `on_welcome_update_only` instead.
+        if let Err(e) = hooks
+            .on_welcome_update_only(protocol_version, controller_version.as_deref())
+            .await
+        {
+            let err = format!("on_welcome_update_only failed: {}", e.message);
+            hooks.on_connect_error(false, &err).await;
+            return Err(err);
+        }
+    } else {
+        // ADR-0003 startup invariant: bind ownership/storage context before admitting any RPCs.
+        if let Err(e) = hooks.on_welcome(&welcome_info).await {
+            let err = format!("on_welcome initialization failed: {}", e.message);
+            hooks.on_connect_error(false, &err).await;
+            return Err(err);
+        }
+    }
 
     tracing::info!(
         node_id = %config.node_id,
         labd_instance_id = %welcome_info.labd_instance_id,
         effective_max_vms = ?welcome_info.effective_max_vms,
+        protocol_version,
+        controller_version = ?controller_version,
+        update_only,
         "Protocol v2 handshake complete"
     );
 
@@ -234,8 +268,13 @@ where
                     None => return Err("outbound data channel closed".into()),
                 },
             };
+            let is_close = matches!(&frame, WsFrame::Close(_));
             if let Err(e) = ws_sink.send(frame).await {
                 return Err(format!("outbound send error: {e}"));
+            }
+            if is_close {
+                let _ = ws_sink.flush().await;
+                return Ok(true);
             }
         }
     };
@@ -249,7 +288,7 @@ where
         loop {
             tokio::select! {
                 () = shutdown.cancelled() => {
-                    break Ok(());
+                    break Ok(false);
                 }
                 _ = liveness_timer.tick() => {
                     if last_activity.elapsed() >= liveness_timeout {
@@ -267,6 +306,7 @@ where
                                 WsFrame::Text(text) => {
                                     handle_server_text(
                                         &text,
+                                        update_only,
                                         &outbound,
                                         provider,
                                         console_dialer,
@@ -321,7 +361,7 @@ where
         res = reader_fut => res,
     };
 
-    if result.is_ok() {
+    if matches!(result, Ok(false)) {
         let _ = tokio::time::timeout(
             CLOSE_SEND_TIMEOUT,
             ws_sink.send(WsFrame::Close(Some("node shutting down".into()))),
@@ -337,7 +377,7 @@ where
         slot.send_credits.close();
         let _ = slot.in_tx.send(NodeStreamInbound::Close);
     }
-    result
+    result.map(|_| ())
 }
 
 /// Synchronous, non-blocking zero-copy binary frame router on the worker side.
@@ -402,6 +442,7 @@ fn handle_server_binary(
 )]
 fn handle_server_text(
     text: &str,
+    update_only: bool,
     outbound: &NodeOutbound,
     provider: &Arc<dyn Provider>,
     console_dialer: &Arc<dyn ConsoleDialer>,
@@ -422,6 +463,22 @@ fn handle_server_text(
 
     match msg {
         NodeMessage::RpcRequest { id, timeout_ms, op } => {
+            if update_only && !op.allowed_in_update_only() {
+                try_send_json(
+                    &outbound.control,
+                    &NodeMessage::RpcResponse {
+                        id,
+                        result: Err(RpcError::unsupported(
+                            format!(
+                                "Operation '{}' is disabled while worker is in update-only recovery mode",
+                                op.op_name()
+                            ),
+                            Some("Complete the pending worker update first."),
+                        )),
+                    },
+                );
+                return;
+            }
             let rpc_cancel = session_cancel.child_token();
             lock_unpoison(active_rpcs).insert(id, rpc_cancel.clone());
             let tx = outbound.control.clone();
@@ -465,14 +522,26 @@ fn handle_server_text(
                     }
                 };
                 lock_unpoison(&active_rpcs).remove(&id);
+                let will_restart = matches!(
+                    &result,
+                    Ok(NodeRpcResult::UpdateApplying(ack)) if ack.will_restart
+                );
                 tracing::debug!(
                     rpc_id = id,
                     op = op_name,
                     ok = result.is_ok(),
+                    will_restart,
                     elapsed_ms = started.elapsed().as_millis(),
                     "completed worker RPC"
                 );
                 let _ = send_json(&tx, &NodeMessage::RpcResponse { id, result }).await;
+                if will_restart {
+                    // Enqueue Close behind RpcResponse on the FIFO control lane so writer_fut
+                    // flushes UpdateApplying to the controller before cleanly closing the socket.
+                    let _ = tx
+                        .send(WsFrame::Close(Some("applying update".into())))
+                        .await;
+                }
             });
         }
         NodeMessage::RpcCancel { id } => {
@@ -481,6 +550,20 @@ fn handle_server_text(
             }
         }
         NodeMessage::StreamOpen { stream_id, target } => {
+            if update_only {
+                try_send_json(
+                    &outbound.control,
+                    &NodeMessage::StreamClose {
+                        stream_id,
+                        bytes_transferred: None,
+                        error: Some(RpcError::unsupported(
+                            "Streams are disabled while worker is in update-only recovery mode",
+                            Some("Complete the pending worker update first."),
+                        )),
+                    },
+                );
+                return;
+            }
             let (in_tx, in_rx) = mpsc::unbounded_channel();
             let send_credits = Arc::new(Semaphore::new(credit_window as usize));
             let inbound_queued = Arc::new(AtomicU64::new(0));

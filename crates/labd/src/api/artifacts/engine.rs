@@ -795,6 +795,12 @@ mod tests {
         async fn get_to_local_file(&self, _key: &str, _dest: &Path) -> LabResult<u64> {
             Err(LabError::unsupported("get_to_local_file"))
         }
+        async fn get_stream(
+            &self,
+            _key: &str,
+        ) -> LabResult<Option<(u64, crate::artifacts::ArtifactByteStream)>> {
+            Ok(None)
+        }
         async fn create_multipart(&self, _key: &str) -> LabResult<String> {
             Err(LabError::unsupported("create_multipart"))
         }

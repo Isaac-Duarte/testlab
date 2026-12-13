@@ -44,8 +44,11 @@ token = "lab_..."
 ## Common CLI workflows
 
 ```sh
-# Fleet, capacity, and machines
+# Fleet, node updates (read-only), capacity, and machines
 labctl nodes
+labctl node inspect kvm-1
+labctl node updates
+labctl --json node updates
 labctl capacity
 labctl machines
 labctl create win11-test --os win11-24h2 --node kvm-1 --pack endpoint-agent:prod --wait
@@ -61,7 +64,7 @@ labctl software action win11-test endpoint-agent restart --wait
 labctl runbook run win11-test collect-net-trace -o trace.zip
 ```
 
-> **Human-only admin actions:** `labctl` authenticates with Bearer API tokens (`lab_...`), which receive `403` on human-only admin routes (node enrollment/mutations, Software Pack/Profile authoring & TOML import, ISO/pack uploads, base-image builds/deletion, and machine archive/restore). Perform those actions in the Web UI.
+> **Human-only admin actions (ADR-0006/0007 token isolation):** `labctl` authenticates with Bearer API tokens (`lab_...`). Node inspection commands (`labctl nodes`, `labctl node inspect`, `labctl node updates`, `labctl node metrics`) are strictly read-only (`lab:read`); all mutating node update operations (triggering node updates or fleet rollouts, pausing/resuming/cancelling rollouts or `update_node` jobs, editing global/per-node update policies, and uploading or deleting hosted releases), along with node enrollment/mutations, Software Pack/Profile authoring & TOML import, ISO/pack uploads, base-image builds/deletion, and machine archive/restore, return `403` for Bearer tokens and must be performed by a human admin in the Web UI (or locally via `labd node release import` on the controller host).
 
 ## Guest automation (`lab:guest`)
 

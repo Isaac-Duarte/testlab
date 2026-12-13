@@ -7,7 +7,7 @@ use clap::{Args, Parser, Subcommand};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{WorkerConfig, default_config_path, default_data_dir, default_token_path};
-use crate::{doctor, join, leave, run, service, status, upgrade};
+use crate::{applier, doctor, join, leave, run, service, status, upgrade};
 
 /// Unified Testlab compute worker node daemon and management CLI.
 #[derive(Debug, Parser)]
@@ -65,6 +65,9 @@ pub enum Command {
     Leave(LeaveArgs),
     /// Cryptographically verify (minisign + semver) and atomically upgrade `lab-node`.
     Upgrade(UpgradeArgs),
+    /// Internal: verify and apply, commit, or roll back a staged worker update.
+    #[command(name = "apply-staged-update", hide = true)]
+    ApplyStagedUpdate(ApplyStagedUpdateArgs),
 }
 
 #[derive(Debug, Args)]
@@ -141,6 +144,13 @@ pub enum ServiceAction {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Atomically refresh embedded platform helper scripts (e.g. `testlab-docker-user`).
+    #[command(name = "refresh-helpers")]
+    RefreshHelpers {
+        /// Print actions without modifying helper scripts on disk.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -166,6 +176,17 @@ pub struct UpgradeArgs {
     /// Validate version policy and print pinned release URLs without downloading or swapping.
     #[arg(long)]
     pub dry_run: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ApplyStagedUpdateArgs {
+    /// Detached macOS LaunchAgent watchdog mode (`setsid` + `launchctl kickstart -k`).
+    #[arg(long)]
+    pub launchd: bool,
+
+    /// Explicit action (`apply`, `commit`, or `rollback`).
+    #[arg(long, value_parser = ["apply", "commit", "rollback"])]
+    pub action: Option<String>,
 }
 
 impl Cli {
@@ -211,7 +232,9 @@ pub async fn dispatch(
                 cfg.validate()?;
                 Ok(cfg)
             }) {
-                Ok(cfg) => run::run_worker(cfg, shutdown).await.map(|()| 0),
+                Ok(cfg) => run::run_worker(cfg, &config_path, shutdown)
+                    .await
+                    .map(|()| 0),
                 Err(e) => Err(e),
             }
         }
@@ -291,6 +314,9 @@ pub async fn dispatch(
             ServiceAction::Restart { dry_run } => {
                 service::restart_service(dry_run, out).await.map(|()| 0)
             }
+            ServiceAction::RefreshHelpers { dry_run } => {
+                service::run_refresh_helpers(dry_run, out).map(|()| 0)
+            }
         },
         Command::Leave(args) => leave::run_leave_with_overrides(
             &config_path,
@@ -307,6 +333,14 @@ pub async fn dispatch(
             args.allow_downgrade,
             args.dry_run,
             cli.ca_cert.as_deref(),
+            out,
+        )
+        .await
+        .map(|()| 0),
+        Command::ApplyStagedUpdate(args) => applier::run_apply_staged_update(
+            &config_path,
+            args.launchd,
+            args.action.as_deref(),
             out,
         )
         .await
@@ -440,5 +474,54 @@ mod tests {
         assert_eq!(code, 1, "malformed config must fail service install");
         let stderr = String::from_utf8_lossy(&err);
         assert!(stderr.contains("invalid TOML"), "{stderr}");
+    }
+
+    #[test]
+    fn parses_apply_staged_update_and_refresh_helpers_cli_forms() {
+        let linux_cli = Cli::try_parse_from([
+            "lab-node",
+            "apply-staged-update",
+            "--config",
+            "/etc/lab-node/config.toml",
+        ])
+        .unwrap();
+        assert_eq!(
+            linux_cli.config.as_deref(),
+            Some(std::path::Path::new("/etc/lab-node/config.toml"))
+        );
+        assert!(matches!(
+            linux_cli.command,
+            Command::ApplyStagedUpdate(ApplyStagedUpdateArgs {
+                launchd: false,
+                action: None
+            })
+        ));
+
+        let mac_cli = Cli::try_parse_from([
+            "lab-node",
+            "apply-staged-update",
+            "--launchd",
+            "--action",
+            "rollback",
+            "--config",
+            "/Users/alice/.config/lab-node/config.toml",
+        ])
+        .unwrap();
+        assert!(matches!(
+            mac_cli.command,
+            Command::ApplyStagedUpdate(ApplyStagedUpdateArgs {
+                launchd: true,
+                action: Some(ref a)
+            }) if a == "rollback"
+        ));
+
+        let refresh_cli =
+            Cli::try_parse_from(["lab-node", "service", "refresh-helpers", "--dry-run"]).unwrap();
+        assert!(matches!(
+            refresh_cli.command,
+            Command::Service(ServiceArgs {
+                action: ServiceAction::RefreshHelpers { dry_run: true }
+            })
+        ));
     }
 }

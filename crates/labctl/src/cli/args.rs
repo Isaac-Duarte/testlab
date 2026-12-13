@@ -416,7 +416,7 @@ pub enum Command {
     Capacity,
     /// Compute nodes: status, RAM, disk, and VM slots (alias for `labctl node list`).
     Nodes,
-    /// Inspect distributed compute nodes (`list`, `inspect`, `metrics`).
+    /// Inspect distributed compute nodes (`list`, `inspect`, `metrics`, `updates`).
     Node {
         #[command(subcommand)]
         command: NodeCommand,
@@ -872,6 +872,8 @@ pub enum NodeCommand {
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..=360))]
         limit: Option<u32>,
     },
+    /// Show fleet node update policy, active rollout progress, hosted releases, and recent updates.
+    Updates,
 }
 
 #[cfg(test)]
@@ -1083,6 +1085,27 @@ mod tests {
                     dev: Some(dev)
                 }
             } if machine == "vm1" && dev == "sda"
+        ));
+    }
+
+    #[test]
+    fn node_updates_arg_parsing() {
+        let cli = Cli::try_parse_from(["labctl", "node", "updates"]).unwrap();
+        assert!(!cli.json);
+        assert!(matches!(
+            cli.command,
+            Command::Node {
+                command: NodeCommand::Updates
+            }
+        ));
+
+        let cli = Cli::try_parse_from(["labctl", "node", "updates", "--json"]).unwrap();
+        assert!(cli.json);
+        assert!(matches!(
+            cli.command,
+            Command::Node {
+                command: NodeCommand::Updates
+            }
         ));
     }
 }

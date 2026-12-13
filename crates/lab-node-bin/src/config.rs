@@ -68,6 +68,54 @@ pub(crate) fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
 }
 
+/// Release asset download source policy for remote worker updates.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateSource {
+    /// Try controller-hosted releases (`GET {controller}/api/node/releases/...`) first, falling
+    /// back to pinned GitHub Releases on `404 Not Found`.
+    #[default]
+    Auto,
+    /// Fetch release binaries and `.minisig` signatures exclusively from the controller.
+    Controller,
+    /// Fetch release binaries and `.minisig` signatures exclusively from pinned GitHub Releases.
+    Github,
+}
+
+impl UpdateSource {
+    /// Canonical lowercase string representation.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Controller => "controller",
+            Self::Github => "github",
+        }
+    }
+}
+
+impl fmt::Display for UpdateSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for UpdateSource {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "controller" => Ok(Self::Controller),
+            "github" => Ok(Self::Github),
+            other => bail!("invalid update_source {other:?}; expected auto, controller, or github"),
+        }
+    }
+}
+
+const fn default_auto_update() -> bool {
+    true
+}
+
 /// Persistent worker configuration stored in TOML (secrets live in `0600` files, never inline).
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
@@ -122,6 +170,12 @@ pub struct WorkerConfig {
     /// Optional path to a `0600` file containing the Cloudflare Access Service Token secret.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cf_client_secret_file: Option<PathBuf>,
+    /// Allow controller-orchestrated remote updates when the OS updater is ready (default `true`).
+    #[serde(default = "default_auto_update")]
+    pub auto_update: bool,
+    /// Release asset download source (`auto` (default), `controller`, or `github`).
+    #[serde(default)]
+    pub update_source: UpdateSource,
 }
 
 impl fmt::Debug for WorkerConfig {
@@ -151,6 +205,8 @@ impl fmt::Debug for WorkerConfig {
                 "cf_client_secret_file",
                 &self.cf_client_secret_file.as_ref().map(|_| "<configured>"),
             )
+            .field("auto_update", &self.auto_update)
+            .field("update_source", &self.update_source)
             .finish()
     }
 }
@@ -184,6 +240,8 @@ impl Default for WorkerConfig {
             suspendable: true,
             cf_client_id: None,
             cf_client_secret_file: None,
+            auto_update: true,
+            update_source: UpdateSource::Auto,
         }
     }
 }
@@ -295,6 +353,12 @@ impl WorkerConfig {
         }
         if let Some(v) = get("CF_ACCESS_CLIENT_SECRET_FILE").and_then(non_empty) {
             self.cf_client_secret_file = Some(PathBuf::from(v));
+        }
+        if let Some(v) = get("LAB_NODE_AUTO_UPDATE").and_then(non_empty) {
+            self.auto_update = parse_env_bool(&v, "LAB_NODE_AUTO_UPDATE")?;
+        }
+        if let Some(v) = get("LAB_NODE_UPDATE_SOURCE").and_then(non_empty) {
+            self.update_source = v.parse()?;
         }
         Ok(())
     }
@@ -621,5 +685,40 @@ mod tests {
         cfg.save(&cfg_path).unwrap();
         let loaded = WorkerConfig::load(&cfg_path).unwrap();
         assert_eq!(loaded, cfg);
+    }
+
+    #[test]
+    fn auto_update_and_update_source_defaults_and_env_overrides() {
+        let mut cfg = WorkerConfig::from_toml(
+            r#"
+server_url = "https://lab.example.com"
+node_id = "kvm-1"
+node_name = "KVM 1"
+"#,
+        )
+        .unwrap();
+        assert!(cfg.auto_update);
+        assert_eq!(cfg.update_source, UpdateSource::Auto);
+
+        cfg.apply_env(|k| match k {
+            "LAB_NODE_AUTO_UPDATE" => Some("false".into()),
+            "LAB_NODE_UPDATE_SOURCE" => Some("controller".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(!cfg.auto_update);
+        assert_eq!(cfg.update_source, UpdateSource::Controller);
+
+        cfg.apply_env(|k| match k {
+            "LAB_NODE_UPDATE_SOURCE" => Some("github".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(cfg.update_source, UpdateSource::Github);
+
+        assert!(
+            cfg.apply_env(|k| (k == "LAB_NODE_UPDATE_SOURCE").then(|| "s3".into()))
+                .is_err()
+        );
     }
 }

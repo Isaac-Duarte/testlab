@@ -19,7 +19,7 @@ struct JobRow {
     machine_id: Option<Uuid>,
     machine_name: Option<String>,
     machine_imported: bool,
-    user_id: Uuid,
+    user_id: Option<Uuid>,
     message: String,
     progress: Option<f64>,
     eta_seconds: Option<i64>,

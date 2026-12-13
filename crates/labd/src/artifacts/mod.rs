@@ -19,6 +19,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use axum::body::Bytes;
+use futures_util::stream::BoxStream;
 use lab_core::{CompletedPart, LabError, LabResult};
 use time::OffsetDateTime;
 
@@ -108,6 +110,17 @@ pub fn pack_key(sha256: &str) -> LabResult<String> {
     let hex = normalize_sha256(sha256)?;
     Ok(format!("packs/sha256/{hex}"))
 }
+
+/// Canonical object key for a controller-hosted signed `lab-node` release binary or `.minisig`
+/// signature: `node-releases/v<version>/<asset>`.
+pub fn node_release_key(version: &str, asset: &str) -> LabResult<String> {
+    let key = format!("node-releases/v{version}/{asset}");
+    let _ = validate_object_key(&key, false)?;
+    Ok(key)
+}
+
+/// Streamed object bytes returned by [`ArtifactStore::get_stream`].
+pub type ArtifactByteStream = BoxStream<'static, Result<Bytes, std::io::Error>>;
 
 /// Validate an artifact object key (or list prefix when `allow_namespace_root` is `true`),
 /// returning the normalized key slice without any trailing slash.
@@ -228,6 +241,11 @@ pub trait ArtifactStore: Send + Sync {
 
     /// Fetch `key` to a controller-local file at `dest` (atomic `.part` rename), returning byte size.
     async fn get_to_local_file(&self, key: &str, dest: &Path) -> LabResult<u64>;
+
+    /// Stream raw bytes of `key` directly from the backing store (`(size_bytes, stream)`),
+    /// returning `Ok(None)` when the object does not exist. Used for controller-proxied worker
+    /// release downloads where workers do not follow redirects (`redirect::Policy::none()`).
+    async fn get_stream(&self, key: &str) -> LabResult<Option<(u64, ArtifactByteStream)>>;
 
     /// Start an R2/S3 multipart upload and return the opaque `r2_upload_id`.
     async fn create_multipart(&self, key: &str) -> LabResult<String>;

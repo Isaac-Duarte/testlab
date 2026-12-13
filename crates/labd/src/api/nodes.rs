@@ -122,7 +122,8 @@ async fn hydrate_remote_node(
         .with_expected_provider(rec.provider)
         .with_max_vms(rec.max_vms)
         .with_memory_reserve_mib(rec.memory_reserve_mib)
-        .with_artifact_storage_origin(st.artifacts.storage_origin());
+        .with_artifact_storage_origin(st.artifacts.storage_origin())
+        .with_handshake_policy(crate::providers::default_handshake_policy());
     session_cfg.artifact_chunk_bytes = st.config.artifacts.part_size_bytes();
     let session = Arc::new(lab_node::NodeSession::new(session_cfg));
     let handle = Arc::new(NodeHandle::remote_v2(
@@ -265,6 +266,25 @@ pub async fn update_node(
         None => None,
     };
 
+    let update_hold_reason: Option<Option<&str>> = match req.update_hold_reason.as_deref() {
+        None => None,
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Some(None)
+            } else if trimmed.chars().count() > 140 {
+                return Err(LabError::invalid(
+                    "Update hold reason must be 140 characters or fewer",
+                    Some("Provide a short note explaining why this node is pinned."),
+                )
+                .on_field("update_hold_reason")
+                .into());
+            } else {
+                Some(Some(trimmed))
+            }
+        }
+    };
+
     let updated = db::update_node_settings(
         &st.db,
         &id,
@@ -274,6 +294,8 @@ pub async fn update_node(
         req.memory_reserve_mib,
         max_vms_update,
         labels.as_deref(),
+        req.update_policy,
+        update_hold_reason,
     )
     .await?
     .ok_or_else(|| LabError::not_found(format!("Compute node '{id}'")))?;
@@ -285,13 +307,18 @@ pub async fn update_node(
         hydrate_remote_node(&st, &updated).await?.node_info()
     };
 
+    st.events.send(crate::events::Event::Node(info.clone()));
+    if req.update_policy.is_some() {
+        st.node_updates.notify_policy_changed();
+    }
+
     db::audit(
         &st.db,
         Some(&user.0),
         "node.update",
         "node",
         Some(id),
-        serde_json::to_value(&req).unwrap_or_default(),
+        user.audit_detail(serde_json::to_value(&req).unwrap_or_default()),
     )
     .await?;
 
@@ -1067,6 +1094,8 @@ pub(crate) enum NodeAuthSurface {
     Ws,
     /// Scoped worker artifact transfer & upload routes (`/api/node/artifacts/*`).
     Artifacts,
+    /// Controller-hosted worker release binary & signature downloads (`/api/node/releases/*`).
+    Releases,
 }
 
 /// Authenticate a machine-to-machine worker node request on `/api/node/ws` or `/api/node/artifacts/*`:
@@ -1092,6 +1121,9 @@ pub(crate) async fn require_node_request_auth(
             NodeAuthSurface::Artifacts => {
                 "Browser Origin headers are not allowed on /api/node/artifacts/*"
             }
+            NodeAuthSurface::Releases => {
+                "Browser Origin headers are not allowed on /api/node/releases/*"
+            }
         };
         return Err(json_error(
             StatusCode::FORBIDDEN,
@@ -1115,7 +1147,9 @@ pub(crate) async fn require_node_request_auth(
 
     let rate_limit_msg = match surface {
         NodeAuthSurface::Ws => "Too many failed authentication attempts",
-        NodeAuthSurface::Artifacts => "Too many failed node authentication attempts",
+        NodeAuthSurface::Artifacts | NodeAuthSurface::Releases => {
+            "Too many failed node authentication attempts"
+        }
     };
 
     // Per-(ip, token_prefix) lockout blocks a looping revoked/misconfigured worker at zero DB cost
@@ -1168,7 +1202,7 @@ pub(crate) async fn require_node_request_auth(
                 "Invalid or missing remote node token",
                 "Pass Authorization: Bearer labnode_... matching an enrolled compute node.",
             ),
-            NodeAuthSurface::Artifacts => (
+            NodeAuthSurface::Artifacts | NodeAuthSurface::Releases => (
                 "Invalid or missing node bearer token",
                 "Authenticate with a valid labnode_... token.",
             ),
@@ -1294,6 +1328,7 @@ pub async fn on_node_connected(st: &AppState, handle: &Arc<NodeHandle>) {
             &handle.id,
             None,
             snap.arch.as_deref().unwrap_or(""),
+            snap.target_triple.as_deref(),
             snap.version.as_deref(),
             &snap.capabilities,
             now,

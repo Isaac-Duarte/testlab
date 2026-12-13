@@ -389,7 +389,19 @@ describe('describeAudit', () => {
 		'agent.collect_logs',
 		'agent.guided_complete',
 		'token.create',
-		'token.revoke'
+		'token.revoke',
+		'node.update_policy',
+		'node.update.start',
+		'node.update.succeeded',
+		'node.update.failed',
+		'node.update.cancelled',
+		'node.rollout.start',
+		'node.rollout.pause',
+		'node.rollout.resume',
+		'node.rollout.cancel',
+		'node.rollout.complete',
+		'node.release.upload',
+		'node.release.delete'
 	];
 	it.each(ACTIONS)('never shows %s raw', (action) => {
 		const l = describeAudit(entry(action, { name: 'x', key: 'team_contact' }));
@@ -694,6 +706,146 @@ describe('describeAudit', () => {
 			on: 'mac-mini-01',
 			details: 'labn_1234, tart',
 			group: 'admin'
+		});
+	});
+
+	it('describes all 12 node auto-update, rollout, and hosted release audit actions', () => {
+		expect(
+			describeAudit(
+				entry(
+					'node.update_policy',
+					{ after: { mode: 'auto', drain_mode: 'wait_idle', max_concurrent: 2 } },
+					null
+				)
+			)
+		).toMatchObject({
+			what: 'Changed node update policy',
+			on: 'Fleet updates',
+			details: 'mode auto, drain wait idle, max 2 concurrent',
+			group: 'admin',
+			tone: 'admin'
+		});
+		expect(
+			describeAudit(
+				entry(
+					'node.update.start',
+					{ name: 'kvm-01', from_version: '0.3.2', to_version: '0.4.0', drain_mode: 'quiesce' },
+					'kvm-01'
+				)
+			)
+		).toMatchObject({
+			what: 'Started node update',
+			on: 'kvm-01',
+			details: 'v0.3.2 → v0.4.0, quiesce',
+			group: 'admin'
+		});
+		expect(
+			describeAudit(
+				entry(
+					'node.update.succeeded',
+					{ name: 'kvm-01', from_version: '0.3.2', to_version: '0.4.0' },
+					'kvm-01'
+				)
+			)
+		).toMatchObject({
+			what: 'Updated node binary',
+			on: 'kvm-01',
+			details: 'v0.3.2 → v0.4.0',
+			tone: 'ok'
+		});
+		expect(
+			describeAudit(
+				entry(
+					'node.update.failed',
+					{ name: 'kvm-01', to_version: '0.4.0', rolled_back: true, reason: 'doctor failed' },
+					'kvm-01'
+				)
+			)
+		).toMatchObject({
+			what: 'Rolled back node update',
+			on: 'kvm-01',
+			details: 'v0.4.0 — rolled back — doctor failed',
+			tone: 'err'
+		});
+		expect(
+			describeAudit(
+				entry('node.update.cancelled', { name: 'kvm-01', to_version: '0.4.0' }, 'kvm-01')
+			)
+		).toMatchObject({
+			what: 'Cancelled node update',
+			on: 'kvm-01',
+			details: 'v0.4.0'
+		});
+		expect(
+			describeAudit(entry('node.rollout.start', { target_version: '0.4.0', node_count: 3 }, 'r-1'))
+		).toMatchObject({
+			what: 'Started fleet update rollout',
+			on: 'Fleet updates',
+			details: 'v0.4.0, 3 nodes'
+		});
+		expect(
+			describeAudit(entry('node.rollout.pause', { reason: 'kvm-01 rolled back' }, 'r-1'))
+		).toMatchObject({
+			what: 'Paused fleet update rollout',
+			details: 'kvm-01 rolled back'
+		});
+		expect(
+			describeAudit(entry('node.rollout.resume', { target_version: '0.4.0' }, 'r-1'))
+		).toMatchObject({
+			what: 'Resumed fleet update rollout',
+			details: 'v0.4.0'
+		});
+		expect(
+			describeAudit(entry('node.rollout.cancel', { target_version: '0.4.0' }, 'r-1'))
+		).toMatchObject({
+			what: 'Cancelled fleet update rollout',
+			details: 'v0.4.0'
+		});
+		expect(
+			describeAudit(
+				entry('node.rollout.complete', { target_version: '0.4.0', completed: 3 }, 'r-1')
+			)
+		).toMatchObject({
+			what: 'Completed fleet update rollout',
+			details: 'v0.4.0, 3 nodes updated',
+			tone: 'ok'
+		});
+		expect(
+			describeAudit(
+				entry(
+					'node.release.upload',
+					{
+						filename: 'lab-node-v0.4.0-x86_64-unknown-linux-gnu',
+						version: '0.4.0',
+						target_triple: 'x86_64-unknown-linux-gnu',
+						size_bytes: 12 * 1024 * 1024
+					},
+					'0.4.0/x86_64-unknown-linux-gnu'
+				)
+			)
+		).toMatchObject({
+			what: 'Uploaded node release binary',
+			on: 'lab-node-v0.4.0-x86_64-unknown-linux-gnu',
+			details: 'v0.4.0, x86_64-unknown-linux-gnu, 12 MB',
+			tone: 'ok'
+		});
+		expect(
+			describeAudit(
+				entry(
+					'node.release.delete',
+					{
+						filename: 'lab-node-v0.4.0-x86_64-unknown-linux-gnu',
+						version: '0.4.0',
+						target_triple: 'x86_64-unknown-linux-gnu'
+					},
+					'0.4.0/x86_64-unknown-linux-gnu'
+				)
+			)
+		).toMatchObject({
+			what: 'Deleted node release binary',
+			on: 'lab-node-v0.4.0-x86_64-unknown-linux-gnu',
+			details: 'v0.4.0, x86_64-unknown-linux-gnu',
+			tone: 'admin'
 		});
 	});
 

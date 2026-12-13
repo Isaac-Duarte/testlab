@@ -1147,6 +1147,7 @@ pub fn check_api_token_route(
             ]
             | ["me", "tour"]
             | ["host", "capacity" | "lifecycle"]
+            | ["nodes", "update-policy" | "releases"]
             | ["nodes" | "machines" | "jobs", _]
             | ["nodes", _, "metrics"]
             | [
@@ -1899,6 +1900,40 @@ mod tests {
         assert!(
             check_api_token_route(&Method::POST, "/machines/1/verify-runbook", &read_only).is_err()
         );
+
+        // Node updates & hosted releases: GET update-policy/releases allow lab:read;
+        // all mutating update/rollout/release endpoints are hard-blocked (403) for all tokens.
+        assert!(check_api_token_route(&Method::GET, "/nodes/update-policy", &read_only).is_ok());
+        assert!(check_api_token_route(&Method::GET, "/nodes/releases", &read_only).is_ok());
+        assert!(check_api_token_route(&Method::GET, "/nodes/update-policy", &guest_only).is_err());
+        assert!(check_api_token_route(&Method::GET, "/nodes/releases", &guest_only).is_err());
+        let all_again = TokenClaims {
+            scopes: vec![
+                TokenScope::Read,
+                TokenScope::Vm,
+                TokenScope::Packs,
+                TokenScope::Guest,
+            ],
+            ..packs_only
+        };
+        for (m, p) in [
+            (Method::PATCH, "/nodes/update-policy"),
+            (Method::POST, "/nodes/kvm-1/update"),
+            (Method::POST, "/nodes/updates/rollout"),
+            (Method::POST, "/nodes/updates/rollout/pause"),
+            (Method::POST, "/nodes/updates/rollout/resume"),
+            (Method::POST, "/nodes/updates/rollout/cancel"),
+            (Method::POST, "/nodes/releases"),
+            (
+                Method::DELETE,
+                "/nodes/releases/0.4.0/x86_64-unknown-linux-gnu",
+            ),
+        ] {
+            assert!(
+                check_api_token_route(&m, p, &all_again).is_err(),
+                "{m} {p} must be blocked for all API tokens"
+            );
+        }
     }
 
     #[test]

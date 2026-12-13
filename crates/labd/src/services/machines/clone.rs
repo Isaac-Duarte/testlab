@@ -350,7 +350,8 @@ async fn submit_clone(
                 // independent child disk exists, before Step 1 boot/wait_up). Concurrent clones
                 // against the same source share this lock and serialize Step 0 via `clone_source_gate`.
                 extra_machines: vec![source.id],
-                user_id: user.0.id,
+                node_ids: vec![source_node_id.to_owned()],
+                user_id: Some(user.0.id),
                 message: format!("Waiting to clone {source_name} into {name}"),
                 steps,
                 gate: None,

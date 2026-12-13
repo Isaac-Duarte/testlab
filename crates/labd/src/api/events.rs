@@ -109,6 +109,7 @@ pub async fn events(State(st): State<AppState>, user: CurrentUser) -> Response {
                             Some(Event::Job(j))
                         }
                         Event::Node(n) => Some(Event::Node(n)),
+                        Event::NodeRollout(r) => Some(Event::NodeRollout(r)),
                         Event::Resync => Some(Event::Resync),
                     },
                     Err(BroadcastStreamRecvError::Lagged(_)) => Some(Event::Resync),

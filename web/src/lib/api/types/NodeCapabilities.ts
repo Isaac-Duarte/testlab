@@ -47,4 +47,8 @@ domain_stats: boolean,
 /**
  * Node supports attaching and ejecting virtual optical media (CD-ROM ISO images).
  */
-cdrom_media: boolean, };
+cdrom_media: boolean, 
+/**
+ * Node supports controller-orchestrated remote binary updates (`StageUpdate`/`ApplyUpdate`).
+ */
+remote_update: boolean, };

@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use lab_core::{
     LabError, LabResult, MAX_MACOS_CONCURRENT_VMS, MachineState, NetworkCondition, NetworkMode,
-    OsFamily, Provider, ProviderKind, Resources,
+    NodeVersionStatus, OsFamily, Provider, ProviderKind, Resources,
 };
 use uuid::Uuid;
 
@@ -395,6 +395,24 @@ fn validate_explicit_node(
             Some("Wait for the node to reconnect, or pick another compute node."),
         ));
     }
+    if handle.is_quiescing() {
+        return Err(LabError::conflict(
+            match pin_reason {
+                Some(reason) => format!("{reason}, but node '{name}' is restarting for an update"),
+                None => format!("Node '{name}' is restarting for an update"),
+            },
+            Some("Wait for the worker node update to finish and try again."),
+        ));
+    }
+    if handle.version_status() == NodeVersionStatus::Incompatible || handle.is_update_only() {
+        return Err(LabError::conflict(
+            match pin_reason {
+                Some(reason) => format!("{reason}, but node '{name}' has an incompatible version"),
+                None => format!("Compute node '{name}' has an incompatible version"),
+            },
+            Some("Update the worker node to match the controller version first."),
+        ));
+    }
     if handle.is_draining() {
         return Err(LabError::conflict(
             match pin_reason {
@@ -502,13 +520,21 @@ pub async fn select_nodes(st: &AppState, req: &PlacementRequest<'_>) -> LabResul
         }
         let schedulable_os: Vec<_> = online_os
             .iter()
-            .filter(|n| n.is_schedulable() && !n.is_draining())
+            .filter(|n| {
+                n.is_schedulable()
+                    && !n.is_draining()
+                    && !n.is_quiescing()
+                    && !n.is_update_only()
+                    && n.version_status() != NodeVersionStatus::Incompatible
+            })
             .cloned()
             .collect();
         if schedulable_os.is_empty() {
             return Err(LabError::conflict(
-                "All online compatible compute nodes are currently draining or unschedulable",
-                Some("Undrain a compute node or enable scheduling before creating new machines."),
+                "All online compatible compute nodes are currently draining, updating, incompatible, or unschedulable",
+                Some(
+                    "Wait for updates to finish, update incompatible nodes, or undrain a compute node.",
+                ),
             ));
         }
         let mut net_ok = Vec::new();
@@ -645,6 +671,21 @@ pub async fn admit_node(
         return Err(LabError::backend(
             format!("Node '{}' is offline", handle.display_name()),
             Some("Wait for the worker node to reconnect and try again."),
+        ));
+    }
+    if handle.is_quiescing() {
+        return Err(LabError::conflict(
+            "Node is restarting for an update",
+            Some("Wait for the worker node update to finish and try again."),
+        ));
+    }
+    if handle.version_status() == NodeVersionStatus::Incompatible || handle.is_update_only() {
+        return Err(LabError::conflict(
+            format!(
+                "Node '{}' has an incompatible version and cannot run workloads",
+                handle.display_name()
+            ),
+            Some("Update the worker node to match the controller version first."),
         ));
     }
     if handle.is_remote() && handle.capacity().is_none() {

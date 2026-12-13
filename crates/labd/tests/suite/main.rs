@@ -40,6 +40,7 @@ mod lifecycle;
 mod mcp_http;
 mod network_conditions_and_batch;
 mod no_backdoor;
+mod node_updates;
 mod observability_and_webhooks;
 mod packs;
 mod phase2_multinode;
@@ -688,7 +689,7 @@ async fn interrupted_jobs_fail_at_startup() {
         machine_id: None,
         machine_name: None,
         machine_imported: None,
-        user_id: me["id"].as_str().unwrap().parse().unwrap(),
+        user_id: Some(me["id"].as_str().unwrap().parse().unwrap()),
         message: "Creating".into(),
         progress: Some(0.4),
         eta_seconds: None,
@@ -1143,7 +1144,7 @@ async fn member_job_list_filters_before_limit() {
             machine_id: None,
             machine_name: None,
             machine_imported: None,
-            user_id: user["id"].as_str().unwrap().parse().unwrap(),
+            user_id: Some(user["id"].as_str().unwrap().parse().unwrap()),
             message: String::new(),
             progress: None,
             eta_seconds: None,

@@ -18,7 +18,7 @@ done
 [[ "${CI_SKIP_E2E:-}" == 1 ]] && e2e=0
 
 # Shell scripts checked by `bash -n` and `shellcheck`.
-SHELL_SCRIPTS=(ci.sh deploy/backup.sh deploy/install.sh deploy/install-node.sh deploy/uninstall.sh deploy/libexec/testlab-docker-user)
+SHELL_SCRIPTS=(ci.sh deploy/backup.sh deploy/install.sh deploy/install-node.sh deploy/release-node.sh deploy/uninstall.sh deploy/libexec/testlab-docker-user)
 
 for s in "${SHELL_SCRIPTS[@]}"; do
   bash -n "$s"

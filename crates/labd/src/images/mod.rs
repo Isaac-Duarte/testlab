@@ -1855,6 +1855,12 @@ mod tests {
         async fn get_to_local_file(&self, _key: &str, _dest: &Path) -> LabResult<u64> {
             Ok(0)
         }
+        async fn get_stream(
+            &self,
+            _key: &str,
+        ) -> LabResult<Option<(u64, crate::artifacts::ArtifactByteStream)>> {
+            Ok(None)
+        }
         async fn create_multipart(&self, _key: &str) -> LabResult<String> {
             Err(LabError::unsupported("mock"))
         }
@@ -2129,6 +2135,11 @@ mod tests {
                     cached_images: cached,
                     ..NodeCapacity::default()
                 },
+                target_triple: None,
+                boot_id: None,
+                min_protocol_version: None,
+                max_protocol_version: None,
+                update_report: None,
             };
             cli_tx
                 .send(WsFrame::Text(serde_json::to_string(&hello).unwrap()))
@@ -2167,6 +2178,7 @@ mod tests {
                 name: id.into(),
                 provider: ProviderKind::Libvirt,
                 arch: "x86_64".into(),
+                target_triple: String::new(),
                 token_prefix: "p".into(),
                 token_hash: "h".into(),
                 draining: false,
@@ -2176,6 +2188,10 @@ mod tests {
                 labels: vec![],
                 capabilities: NodeCapabilities::default(),
                 version: Some("0.1.0-test".into()),
+                update_policy: lab_core::NodeUpdateOverride::Inherit,
+                update_hold_reason: None,
+                last_update_at: None,
+                last_update_error: None,
                 last_seen_at: None,
                 created_at: time::OffsetDateTime::now_utc(),
             };

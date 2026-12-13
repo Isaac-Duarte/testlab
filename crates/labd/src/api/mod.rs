@@ -26,6 +26,7 @@ pub mod machines;
 pub mod mcp;
 pub mod network;
 pub mod node_ops;
+pub mod node_updates;
 pub mod nodes;
 pub mod packs;
 pub mod recordings;
@@ -106,6 +107,17 @@ const PACK_ARTIFACT_DIRECT_BODY_LIMIT_BYTES: usize =
         nodes::revoke_node,
         nodes::drain_node_vms,
         nodes::warm_node_cache,
+        node_updates::get_node_update_policy,
+        node_updates::update_node_update_policy,
+        node_updates::trigger_node_update,
+        node_updates::start_node_rollout,
+        node_updates::pause_node_rollout,
+        node_updates::resume_node_rollout,
+        node_updates::cancel_node_rollout,
+        node_updates::list_node_releases,
+        node_updates::upload_node_release,
+        node_updates::delete_node_release,
+        node_updates::node_download_release,
         telemetry::node_metrics,
         node_ops::node_doctor,
         node_ops::evict_node_cache,
@@ -321,6 +333,22 @@ const PACK_ARTIFACT_DIRECT_BODY_LIMIT_BYTES: usize =
         lab_core::EvictCacheResponse,
         lab_core::NodeInfo,
         lab_core::NodeVersionStatus,
+        lab_core::NodeUpdateState,
+        lab_core::NodeUpdateDrainMode,
+        lab_core::NodeUpdatePolicyMode,
+        lab_core::NodeUpdateOverride,
+        lab_core::NodeUpdateMaintenanceWindow,
+        lab_core::NodeUpdatePolicy,
+        lab_core::UpdateNodeUpdatePolicyRequest,
+        lab_core::NodeRolloutState,
+        lab_core::NodeRolloutTrigger,
+        lab_core::NodeUpdateTrigger,
+        lab_core::NodeRolloutStatus,
+        lab_core::NodeUpdateRecord,
+        lab_core::NodeReleaseAsset,
+        lab_core::NodeUpdateOverview,
+        lab_core::TriggerNodeUpdateRequest,
+        lab_core::StartNodeRolloutRequest,
         lab_core::NodeJoinRequest,
         lab_core::NodeJoinResponse,
         lab_core::CreateJoinTokenRequest,
@@ -625,6 +653,39 @@ pub(crate) fn protected_routes(state: AppState) -> Router<AppState> {
         )
         .route("/nodes", get(nodes::list_nodes))
         .route(
+            "/nodes/update-policy",
+            get(node_updates::get_node_update_policy)
+                .patch(node_updates::update_node_update_policy),
+        )
+        .route(
+            "/nodes/releases",
+            get(node_updates::list_node_releases)
+                .post(node_updates::upload_node_release)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    node_updates::MAX_RELEASE_MULTIPART_BODY_BYTES,
+                )),
+        )
+        .route(
+            "/nodes/releases/{version}/{target_triple}",
+            axum::routing::delete(node_updates::delete_node_release),
+        )
+        .route(
+            "/nodes/updates/rollout",
+            post(node_updates::start_node_rollout),
+        )
+        .route(
+            "/nodes/updates/rollout/pause",
+            post(node_updates::pause_node_rollout),
+        )
+        .route(
+            "/nodes/updates/rollout/resume",
+            post(node_updates::resume_node_rollout),
+        )
+        .route(
+            "/nodes/updates/rollout/cancel",
+            post(node_updates::cancel_node_rollout),
+        )
+        .route(
             "/nodes/join-tokens",
             get(nodes::list_join_tokens).post(nodes::create_join_token),
         )
@@ -637,6 +698,10 @@ pub(crate) fn protected_routes(state: AppState) -> Router<AppState> {
             get(nodes::get_node)
                 .patch(nodes::update_node)
                 .delete(nodes::delete_node),
+        )
+        .route(
+            "/nodes/{id}/update",
+            post(node_updates::trigger_node_update),
         )
         .route("/nodes/{id}/revoke", post(nodes::revoke_node))
         .route("/nodes/{id}/drain-vms", post(nodes::drain_node_vms))
@@ -911,6 +976,10 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/node/install-node.sh", get(nodes::node_install_script))
         .route("/node/join", post(nodes::node_join))
         .route("/node/ws", get(nodes::node_ws))
+        .route(
+            "/node/releases/{version}/{asset}",
+            get(node_updates::node_download_release),
+        )
         .route(
             "/node/artifacts/pack/{sha256}",
             get(artifacts::node_download_pack_artifact),

@@ -10,7 +10,22 @@ use time::OffsetDateTime;
 use utoipa::IntoParams;
 use uuid::Uuid;
 
-use crate::{Job, OsFamily, ProviderKind};
+use crate::{ApiError, Job, OsFamily, ProviderKind};
+
+/// Default maximum concurrent worker node updates during a fleet rollout.
+const fn default_max_concurrent() -> u32 {
+    1
+}
+
+/// Default worker drain timeout in seconds (15 minutes).
+const fn default_drain_timeout_secs() -> u32 {
+    900
+}
+
+/// Default UTC maintenance window duration in hours.
+const fn default_maintenance_duration_hours() -> u8 {
+    4
+}
 
 /// Apple Silicon Virtualization.framework hard cap on concurrent running macOS VMs.
 pub const MAX_MACOS_CONCURRENT_VMS: u32 = 2;
@@ -62,6 +77,9 @@ api_type! {
         /// Node supports attaching and ejecting virtual optical media (CD-ROM ISO images).
         #[serde(default)]
         pub cdrom_media: bool,
+        /// Node supports controller-orchestrated remote binary updates (`StageUpdate`/`ApplyUpdate`).
+        #[serde(default)]
+        pub remote_update: bool,
     }
 
     /// Live hardware capacity, performance telemetry, and VM slot usage reported by a remote compute node.
@@ -220,6 +238,41 @@ api_type! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         pub transport: Option<NodeTransportStats>,
+        /// Per-node update policy override (`inherit`, `auto`, `manual`, or `pinned`).
+        #[serde(default)]
+        pub update_policy: NodeUpdateOverride,
+        /// Rust release target triple reported by the worker (e.g. `"x86_64-unknown-linux-gnu"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub target_triple: Option<String>,
+        /// Optional human-readable reason explaining why this node is pinned to its current version.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub update_hold_reason: Option<String>,
+        /// Current state of an active or most recent update operation on this node.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub update_state: Option<NodeUpdateState>,
+        /// Target semver version of an active update operation on this node.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub target_version: Option<String>,
+        /// Active `update_node` job identifier targeting this node, if an update is in progress.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub active_update_job_id: Option<Uuid>,
+        /// UTC timestamp when the last update on this node completed.
+        #[ts(type = "string", optional)]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "time::serde::rfc3339::option"
+        )]
+        pub last_update_at: Option<OffsetDateTime>,
+        /// Last failed or rolled-back update error recorded for this node, if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub last_update_error: Option<ApiError>,
     }
 
     /// One timestamped telemetry sample for a compute node (`GET /api/nodes/{id}/metrics`).
@@ -510,6 +563,345 @@ api_type! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         pub labels: Option<Vec<String>>,
+        /// Per-node update policy override (`inherit`, `auto`, `manual`, or `pinned`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub update_policy: Option<NodeUpdateOverride>,
+        /// Optional hold reason shown when `update_policy` is `pinned` (empty string clears it).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub update_hold_reason: Option<String>,
+    }
+
+    /// Canonical lifecycle state of a single worker node update operation.
+    #[derive(Copy, Eq, Hash)]
+    #[serde(rename_all = "snake_case")]
+    pub enum NodeUpdateState {
+        /// Update has been queued and is waiting for a rollout slot or execution.
+        Queued,
+        /// Worker is downloading and cryptographically verifying the target binary.
+        Staging,
+        /// Controller is draining workloads and active streams from the node.
+        Draining,
+        /// Controller enabled the transient quiesce gate to confirm zero in-flight RPCs/streams.
+        Quiescing,
+        /// Worker acknowledged `ApplyUpdate` and is swapping the binary and restarting.
+        Applying,
+        /// Waiting for the restarted worker process to reconnect with the new version.
+        Restarting,
+        /// Running Level 2 controller health checks (`Doctor`, VM list reconciliation, stability hold).
+        Verifying,
+        /// Update succeeded, was confirmed, and scheduling was restored.
+        Succeeded,
+        /// Update failed verification or crashed on boot and was rolled back to the previous binary.
+        RolledBack,
+        /// Update failed before or during verification.
+        Failed,
+        /// Update was cancelled before reaching the `applying` point of no return.
+        Cancelled,
+    }
+
+    /// Provider-aware workload draining strategy used before restarting a worker node for update.
+    #[derive(Copy, Eq, Hash, Default)]
+    #[serde(rename_all = "snake_case")]
+    pub enum NodeUpdateDrainMode {
+        /// Automatically select `quiesce` on Linux KVM and `wait_idle` on macOS Tart.
+        #[default]
+        Auto,
+        /// Wait for zero active jobs and zero active streams (KVM only; VMs stay running).
+        Quiesce,
+        /// Wait for zero running VMs, zero active jobs, and zero active streams.
+        WaitIdle,
+        /// Hibernate running managed VMs before restarting and automatically resume them afterward.
+        HibernateVms,
+        /// Gracefully stop running managed VMs before restarting.
+        StopVms,
+    }
+
+    /// Global fleet automatic update mode (`GET`/`PATCH /api/nodes/update-policy`).
+    #[derive(Copy, Eq, Hash, Default)]
+    #[serde(rename_all = "snake_case")]
+    pub enum NodeUpdatePolicyMode {
+        /// Only update nodes when explicitly triggered by an admin (safe default).
+        #[default]
+        Manual,
+        /// Automatically roll out compatible updates to eligible nodes.
+        Auto,
+    }
+
+    /// Per-node override of the global fleet update policy (`nodes.update_policy`).
+    #[derive(Copy, Eq, Hash, Default)]
+    #[serde(rename_all = "snake_case")]
+    pub enum NodeUpdateOverride {
+        /// Follow the global fleet update policy.
+        #[default]
+        Inherit,
+        /// Automatically update this node when a newer compatible release is available.
+        Auto,
+        /// Require an explicit manual trigger for this node even when global policy is `auto`.
+        Manual,
+        /// Pin this node to its current version; skipped by auto updates and fleet rollouts.
+        Pinned,
+    }
+
+    /// Optional recurring UTC maintenance window gating automatic worker node rollouts.
+    #[derive(Eq)]
+    pub struct NodeUpdateMaintenanceWindow {
+        /// When `true`, automatic rollouts only start inside this UTC schedule.
+        #[serde(default)]
+        pub enabled: bool,
+        /// Allowed UTC weekdays (`0` = Sunday .. `6` = Saturday; empty = every day).
+        #[serde(default)]
+        pub days: Vec<u8>,
+        /// Window start hour in UTC (`0..=23`).
+        #[serde(default)]
+        pub start_hour_utc: u8,
+        /// Window duration in hours (`1..=24`).
+        #[serde(default = "default_maintenance_duration_hours")]
+        pub duration_hours: u8,
+    }
+
+    /// Global fleet worker node update policy stored in controller settings.
+    #[derive(Eq)]
+    pub struct NodeUpdatePolicy {
+        /// Global update mode (`manual` default or `auto`).
+        #[serde(default)]
+        pub mode: NodeUpdatePolicyMode,
+        /// Default provider-aware drain mode (`auto` default).
+        #[serde(default)]
+        pub drain_mode: NodeUpdateDrainMode,
+        /// Optional UTC maintenance window gating automatic rollouts.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub maintenance_window: Option<NodeUpdateMaintenanceWindow>,
+        /// Maximum number of nodes updated concurrently during a rollout (`1..=10`, default `1`).
+        #[serde(default = "default_max_concurrent")]
+        pub max_concurrent: u32,
+        /// When `true`, pause any active fleet rollout immediately if a node fails or rolls back.
+        #[serde(default = "crate::default_true")]
+        pub pause_on_failure: bool,
+        /// When `true`, cordon nodes during update and restore their prior `draining` state afterward.
+        #[serde(default = "crate::default_true")]
+        pub auto_cordon: bool,
+        /// Maximum seconds to wait for workloads/streams to drain before aborting (`default 900`).
+        #[serde(default = "default_drain_timeout_secs")]
+        pub drain_timeout_secs: u32,
+    }
+
+    /// `PATCH /api/nodes/update-policy` (admin human session only); omitted fields are unchanged.
+    #[derive(Default, Eq)]
+    #[serde(deny_unknown_fields)]
+    pub struct UpdateNodeUpdatePolicyRequest {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub mode: Option<NodeUpdatePolicyMode>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub drain_mode: Option<NodeUpdateDrainMode>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub maintenance_window: Option<NodeUpdateMaintenanceWindow>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub max_concurrent: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub pause_on_failure: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub auto_cordon: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub drain_timeout_secs: Option<u32>,
+    }
+
+    /// Lifecycle state of a multi-node fleet update rollout.
+    #[derive(Copy, Eq, Hash)]
+    #[serde(rename_all = "snake_case")]
+    pub enum NodeRolloutState {
+        Running,
+        Paused,
+        Completed,
+        Cancelled,
+    }
+
+    /// Source that initiated a fleet update rollout.
+    #[derive(Copy, Eq, Hash)]
+    #[serde(rename_all = "snake_case")]
+    pub enum NodeRolloutTrigger {
+        Manual,
+        Auto,
+    }
+
+    /// Source that initiated an individual worker node update record.
+    #[derive(Copy, Eq, Hash)]
+    #[serde(rename_all = "snake_case")]
+    pub enum NodeUpdateTrigger {
+        Manual,
+        Auto,
+        Rollout,
+    }
+
+    /// Status snapshot of an active or historical fleet worker rollout (`Event::NodeRollout` and
+    /// `GET /api/nodes/update-policy`).
+    pub struct NodeRolloutStatus {
+        pub id: Uuid,
+        pub state: NodeRolloutState,
+        pub trigger: NodeRolloutTrigger,
+        pub target_version: String,
+        pub drain_mode: NodeUpdateDrainMode,
+        pub max_concurrent: u32,
+        pub pause_on_failure: bool,
+        /// Ordered list of target node identifiers included in this rollout.
+        pub node_ids: Vec<String>,
+        /// Nodes that completed their update successfully.
+        #[serde(default)]
+        pub completed_node_ids: Vec<String>,
+        /// Nodes skipped (e.g. pinned, already up to date, or ineligible).
+        #[serde(default)]
+        pub skipped_node_ids: Vec<String>,
+        /// Node whose failure paused or halted the rollout, if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub failed_node_id: Option<String>,
+        /// Machine-readable or operator-facing reason the rollout is paused.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub pause_reason: Option<String>,
+        /// Error that paused or failed the rollout, if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub last_error: Option<ApiError>,
+        /// Admin user who initiated this rollout (`None` for automatic policy rollouts).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub created_by: Option<Uuid>,
+        #[ts(type = "string")]
+        #[serde(with = "time::serde::rfc3339")]
+        pub created_at: OffsetDateTime,
+        #[ts(type = "string")]
+        #[serde(with = "time::serde::rfc3339")]
+        pub updated_at: OffsetDateTime,
+        #[ts(type = "string", optional)]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "time::serde::rfc3339::option"
+        )]
+        pub finished_at: Option<OffsetDateTime>,
+    }
+
+    /// Historical or in-progress record of a single worker node update (`node_updates`).
+    pub struct NodeUpdateRecord {
+        pub id: Uuid,
+        pub node_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub rollout_id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub job_id: Option<Uuid>,
+        pub trigger: NodeUpdateTrigger,
+        pub state: NodeUpdateState,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub from_version: Option<String>,
+        pub to_version: String,
+        pub drain_mode: NodeUpdateDrainMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub error: Option<ApiError>,
+        #[ts(type = "string")]
+        #[serde(with = "time::serde::rfc3339")]
+        pub started_at: OffsetDateTime,
+        #[ts(type = "string")]
+        #[serde(with = "time::serde::rfc3339")]
+        pub updated_at: OffsetDateTime,
+        #[ts(type = "string", optional)]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "time::serde::rfc3339::option"
+        )]
+        pub finished_at: Option<OffsetDateTime>,
+    }
+
+    /// Metadata for a signed `lab-node` release binary hosted on the controller (`labd`).
+    #[derive(Eq)]
+    pub struct NodeReleaseAsset {
+        /// Semantic version string (without leading `v`, e.g. `"0.4.0"`).
+        pub version: String,
+        /// Rust release target triple (e.g. `"x86_64-unknown-linux-gnu"`, `"aarch64-apple-darwin"`).
+        pub target_triple: String,
+        /// Asset filename (e.g. `"lab-node-v0.4.0-x86_64-unknown-linux-gnu"`).
+        pub filename: String,
+        /// Lowercase hex SHA-256 digest of the hosted binary.
+        pub sha256: String,
+        /// Exact file size of the hosted binary in bytes.
+        pub size_bytes: u64,
+        /// UTC timestamp when this release binary was uploaded/staged on the controller.
+        #[ts(type = "string")]
+        #[serde(with = "time::serde::rfc3339")]
+        pub uploaded_at: OffsetDateTime,
+    }
+
+    /// Response of `GET /api/nodes/update-policy`: controller version, global update policy,
+    /// active/paused fleet rollout, recent per-node update history, and controller-hosted binaries.
+    pub struct NodeUpdateOverview {
+        pub controller_version: String,
+        pub policy: NodeUpdatePolicy,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub rollout: Option<NodeRolloutStatus>,
+        #[serde(default)]
+        pub recent_updates: Vec<NodeUpdateRecord>,
+        /// Signed `lab-node` release binaries hosted directly by the controller.
+        #[serde(default)]
+        pub hosted_releases: Vec<NodeReleaseAsset>,
+    }
+
+    /// `POST /api/nodes/{id}/update` (admin human session only): trigger a single-node update.
+    #[derive(Default, Eq)]
+    #[serde(deny_unknown_fields)]
+    pub struct TriggerNodeUpdateRequest {
+        /// Optional compatible target semver version override (defaults to controller version).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub target_version: Option<String>,
+        /// Optional drain mode override (defaults to global policy `drain_mode`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub drain_mode: Option<NodeUpdateDrainMode>,
+        /// Must be `true` to update a node whose `update_policy` is `pinned`.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        pub force_pinned: bool,
+        /// When `true`, proceed without waiting for interactive browser console streams to close.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        pub force_disconnect_consoles: bool,
+        /// When `true`, instruct the worker to clear `target_version` from its local `failed_versions` blocklist.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        pub retry_failed: bool,
+    }
+
+    /// `POST /api/nodes/updates/rollout` (admin human session only): start a rolling fleet update.
+    #[derive(Default, Eq)]
+    #[serde(deny_unknown_fields)]
+    pub struct StartNodeRolloutRequest {
+        /// Optional explicit subset of node IDs to update (omit to target all eligible outdated nodes).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub node_ids: Option<Vec<String>>,
+        /// Optional compatible target semver version override (defaults to controller version).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub target_version: Option<String>,
+        /// Optional drain mode override (defaults to global policy `drain_mode`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub drain_mode: Option<NodeUpdateDrainMode>,
     }
 
     /// `POST /api/nodes/{id}/cache/warm` (admin human session only): pre-pull a golden image onto a node.
@@ -724,6 +1116,333 @@ api_type! {
     }
 }
 
+/// Metadata returned by a worker after downloading and verifying a staged release binary
+/// (`NodeRpcOp::StageUpdate`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StagedUpdateInfo {
+    /// Verified target semver version string (without leading `v`).
+    pub target_version: String,
+    /// Rust release target triple matched by the staged binary.
+    pub target_triple: String,
+    /// Lowercase hex SHA-256 digest of the verified staged binary.
+    pub sha256: String,
+    /// `true` when the running binary is already at `target_version`.
+    #[serde(default)]
+    pub already_installed: bool,
+}
+
+/// Acknowledgement returned by a worker right before applying a staged update and restarting
+/// (`NodeRpcOp::ApplyUpdate`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ApplyUpdateAck {
+    /// `true` when the worker has triggered the OS applier/watchdog and will restart immediately.
+    pub will_restart: bool,
+}
+
+/// Update verification or autonomous rollback status reported by a worker in `Hello` after restart.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WorkerUpdateBootReport {
+    /// Worker booted the newly installed binary and is awaiting controller Level 2 verification.
+    PendingVerification {
+        update_id: Uuid,
+        previous_version: String,
+    },
+    /// Worker or OS applier rolled back to the previous binary after a failed boot or verification.
+    RolledBack {
+        update_id: Uuid,
+        attempted_version: String,
+        reason: String,
+    },
+}
+
+impl Default for NodeUpdateMaintenanceWindow {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            days: Vec::new(),
+            start_hour_utc: 2,
+            duration_hours: default_maintenance_duration_hours(),
+        }
+    }
+}
+
+impl Default for NodeUpdatePolicy {
+    fn default() -> Self {
+        Self {
+            mode: NodeUpdatePolicyMode::Manual,
+            drain_mode: NodeUpdateDrainMode::Auto,
+            maintenance_window: None,
+            max_concurrent: default_max_concurrent(),
+            pause_on_failure: true,
+            auto_cordon: true,
+            drain_timeout_secs: default_drain_timeout_secs(),
+        }
+    }
+}
+
+impl NodeUpdateState {
+    /// Stable snake-case wire and database identifier.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Staging => "staging",
+            Self::Draining => "draining",
+            Self::Quiescing => "quiescing",
+            Self::Applying => "applying",
+            Self::Restarting => "restarting",
+            Self::Verifying => "verifying",
+            Self::Succeeded => "succeeded",
+            Self::RolledBack => "rolled_back",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    /// Returns `true` when this state represents an in-progress update.
+    pub const fn is_active(self) -> bool {
+        matches!(
+            self,
+            Self::Queued
+                | Self::Staging
+                | Self::Draining
+                | Self::Quiescing
+                | Self::Applying
+                | Self::Restarting
+                | Self::Verifying
+        )
+    }
+
+    /// Returns `true` when this state is terminal (`succeeded`, `rolled_back`, `failed`, `cancelled`).
+    pub const fn is_terminal(self) -> bool {
+        !self.is_active()
+    }
+
+    /// Returns `true` when cancellation is still permitted (before `applying`).
+    pub const fn is_cancellable(self) -> bool {
+        matches!(
+            self,
+            Self::Queued | Self::Staging | Self::Draining | Self::Quiescing
+        )
+    }
+}
+
+impl fmt::Display for NodeUpdateState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for NodeUpdateState {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim() {
+            "queued" => Ok(Self::Queued),
+            "staging" => Ok(Self::Staging),
+            "draining" => Ok(Self::Draining),
+            "quiescing" => Ok(Self::Quiescing),
+            "applying" => Ok(Self::Applying),
+            "restarting" => Ok(Self::Restarting),
+            "verifying" => Ok(Self::Verifying),
+            "succeeded" => Ok(Self::Succeeded),
+            "rolled_back" => Ok(Self::RolledBack),
+            "failed" => Ok(Self::Failed),
+            "cancelled" => Ok(Self::Cancelled),
+            other => Err(format!("unknown node update state '{other}'")),
+        }
+    }
+}
+
+impl NodeUpdateDrainMode {
+    /// Stable snake-case wire and database identifier.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Quiesce => "quiesce",
+            Self::WaitIdle => "wait_idle",
+            Self::HibernateVms => "hibernate_vms",
+            Self::StopVms => "stop_vms",
+        }
+    }
+}
+
+impl fmt::Display for NodeUpdateDrainMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for NodeUpdateDrainMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim() {
+            "auto" => Ok(Self::Auto),
+            "quiesce" => Ok(Self::Quiesce),
+            "wait_idle" => Ok(Self::WaitIdle),
+            "hibernate_vms" => Ok(Self::HibernateVms),
+            "stop_vms" => Ok(Self::StopVms),
+            other => Err(format!("unknown node update drain mode '{other}'")),
+        }
+    }
+}
+
+impl NodeUpdatePolicyMode {
+    /// Stable snake-case wire and database identifier.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Auto => "auto",
+        }
+    }
+}
+
+impl fmt::Display for NodeUpdatePolicyMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for NodeUpdatePolicyMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim() {
+            "manual" => Ok(Self::Manual),
+            "auto" => Ok(Self::Auto),
+            other => Err(format!("unknown node update policy mode '{other}'")),
+        }
+    }
+}
+
+impl NodeUpdateOverride {
+    /// Stable snake-case wire and database identifier.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Inherit => "inherit",
+            Self::Auto => "auto",
+            Self::Manual => "manual",
+            Self::Pinned => "pinned",
+        }
+    }
+}
+
+impl fmt::Display for NodeUpdateOverride {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for NodeUpdateOverride {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim() {
+            "inherit" => Ok(Self::Inherit),
+            "auto" => Ok(Self::Auto),
+            "manual" => Ok(Self::Manual),
+            "pinned" => Ok(Self::Pinned),
+            other => Err(format!("unknown node update override '{other}'")),
+        }
+    }
+}
+
+impl NodeRolloutState {
+    /// Stable snake-case wire and database identifier.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Paused => "paused",
+            Self::Completed => "completed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    /// Returns `true` when this rollout is still active (`running` or `paused`).
+    pub const fn is_active(self) -> bool {
+        matches!(self, Self::Running | Self::Paused)
+    }
+}
+
+impl fmt::Display for NodeRolloutState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for NodeRolloutState {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim() {
+            "running" => Ok(Self::Running),
+            "paused" => Ok(Self::Paused),
+            "completed" => Ok(Self::Completed),
+            "cancelled" => Ok(Self::Cancelled),
+            other => Err(format!("unknown node rollout state '{other}'")),
+        }
+    }
+}
+
+impl NodeRolloutTrigger {
+    /// Stable snake-case wire and database identifier.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Auto => "auto",
+        }
+    }
+}
+
+impl fmt::Display for NodeRolloutTrigger {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for NodeRolloutTrigger {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim() {
+            "manual" => Ok(Self::Manual),
+            "auto" => Ok(Self::Auto),
+            other => Err(format!("unknown node rollout trigger '{other}'")),
+        }
+    }
+}
+
+impl NodeUpdateTrigger {
+    /// Stable snake-case wire and database identifier.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Auto => "auto",
+            Self::Rollout => "rollout",
+        }
+    }
+}
+
+impl fmt::Display for NodeUpdateTrigger {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for NodeUpdateTrigger {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim() {
+            "manual" => Ok(Self::Manual),
+            "auto" => Ok(Self::Auto),
+            "rollout" => Ok(Self::Rollout),
+            other => Err(format!("unknown node update trigger '{other}'")),
+        }
+    }
+}
+
 /// Node-local seed ISO payload (cloud-init YAML or Windows unattend XML) generated on a worker node.
 ///
 /// [`fmt::Debug`] deliberately redacts file contents so plaintext guest passwords are never logged.
@@ -841,6 +1560,14 @@ mod tests {
                 reconnect_count: 1,
                 active_streams: 2,
             }),
+            update_policy: NodeUpdateOverride::Inherit,
+            target_triple: Some("aarch64-apple-darwin".into()),
+            update_hold_reason: None,
+            update_state: None,
+            target_version: None,
+            active_update_job_id: None,
+            last_update_at: None,
+            last_update_error: None,
         };
 
         let json = serde_json::to_string(&info).unwrap();
@@ -960,6 +1687,7 @@ mod tests {
             archive_export: true,
             domain_stats: true,
             cdrom_media: true,
+            remote_update: true,
         };
         let json = serde_json::to_string(&kvm).unwrap();
         let decoded: NodeCapabilities = serde_json::from_str(&json).unwrap();
@@ -1047,5 +1775,226 @@ mod tests {
             serde_json::from_str::<StartUploadResponse>(&resp_json).unwrap(),
             start_resp
         );
+    }
+
+    #[test]
+    fn node_update_contracts_roundtrip_and_omit_none_optionals() {
+        for state in [
+            NodeUpdateState::Queued,
+            NodeUpdateState::Staging,
+            NodeUpdateState::Draining,
+            NodeUpdateState::Quiescing,
+            NodeUpdateState::Applying,
+            NodeUpdateState::Restarting,
+            NodeUpdateState::Verifying,
+            NodeUpdateState::Succeeded,
+            NodeUpdateState::RolledBack,
+            NodeUpdateState::Failed,
+            NodeUpdateState::Cancelled,
+        ] {
+            let s = state.to_string();
+            assert_eq!(s.parse::<NodeUpdateState>().unwrap(), state);
+            let json = serde_json::to_string(&state).unwrap();
+            assert_eq!(
+                serde_json::from_str::<NodeUpdateState>(&json).unwrap(),
+                state
+            );
+            assert_eq!(state.is_active(), !state.is_terminal());
+        }
+        assert!(NodeUpdateState::Quiescing.is_cancellable());
+        assert!(!NodeUpdateState::Applying.is_cancellable());
+        assert!(!NodeUpdateState::Restarting.is_cancellable());
+        assert!(!NodeUpdateState::Verifying.is_cancellable());
+
+        for drain in [
+            NodeUpdateDrainMode::Auto,
+            NodeUpdateDrainMode::Quiesce,
+            NodeUpdateDrainMode::WaitIdle,
+            NodeUpdateDrainMode::HibernateVms,
+            NodeUpdateDrainMode::StopVms,
+        ] {
+            assert_eq!(
+                drain.to_string().parse::<NodeUpdateDrainMode>().unwrap(),
+                drain
+            );
+        }
+        for mode in [NodeUpdatePolicyMode::Manual, NodeUpdatePolicyMode::Auto] {
+            assert_eq!(
+                mode.to_string().parse::<NodeUpdatePolicyMode>().unwrap(),
+                mode
+            );
+        }
+        for ov in [
+            NodeUpdateOverride::Inherit,
+            NodeUpdateOverride::Auto,
+            NodeUpdateOverride::Manual,
+            NodeUpdateOverride::Pinned,
+        ] {
+            assert_eq!(ov.to_string().parse::<NodeUpdateOverride>().unwrap(), ov);
+        }
+        for rs in [
+            NodeRolloutState::Running,
+            NodeRolloutState::Paused,
+            NodeRolloutState::Completed,
+            NodeRolloutState::Cancelled,
+        ] {
+            assert_eq!(rs.to_string().parse::<NodeRolloutState>().unwrap(), rs);
+        }
+        for rt in [NodeRolloutTrigger::Manual, NodeRolloutTrigger::Auto] {
+            assert_eq!(rt.to_string().parse::<NodeRolloutTrigger>().unwrap(), rt);
+        }
+        for ut in [
+            NodeUpdateTrigger::Manual,
+            NodeUpdateTrigger::Auto,
+            NodeUpdateTrigger::Rollout,
+        ] {
+            assert_eq!(ut.to_string().parse::<NodeUpdateTrigger>().unwrap(), ut);
+        }
+
+        let policy: NodeUpdatePolicy = serde_json::from_str("{}").unwrap();
+        assert_eq!(policy, NodeUpdatePolicy::default());
+        assert_eq!(policy.mode, NodeUpdatePolicyMode::Manual);
+        assert_eq!(policy.drain_mode, NodeUpdateDrainMode::Auto);
+        assert_eq!(policy.max_concurrent, 1);
+        assert!(policy.pause_on_failure);
+        assert!(policy.auto_cordon);
+        assert_eq!(policy.drain_timeout_secs, 900);
+        let policy_val = serde_json::to_value(&policy).unwrap();
+        assert!(policy_val.get("maintenance_window").is_none());
+
+        let rollout = NodeRolloutStatus {
+            id: Uuid::nil(),
+            state: NodeRolloutState::Paused,
+            trigger: NodeRolloutTrigger::Auto,
+            target_version: "0.4.0".into(),
+            drain_mode: NodeUpdateDrainMode::Auto,
+            max_concurrent: 1,
+            pause_on_failure: true,
+            node_ids: vec!["kvm-1".into(), "mac-1".into()],
+            completed_node_ids: vec!["kvm-1".into()],
+            skipped_node_ids: Vec::new(),
+            failed_node_id: Some("mac-1".into()),
+            pause_reason: Some("node_failed".into()),
+            last_error: Some(ApiError {
+                code: "backend".into(),
+                message: "doctor failed".into(),
+                hint: None,
+                field: None,
+            }),
+            created_by: None,
+            created_at: OffsetDateTime::UNIX_EPOCH,
+            updated_at: OffsetDateTime::UNIX_EPOCH,
+            finished_at: None,
+        };
+        let rollout_val = serde_json::to_value(&rollout).unwrap();
+        assert!(rollout_val.get("created_by").is_none());
+        assert!(rollout_val.get("finished_at").is_none());
+        assert_eq!(
+            serde_json::from_value::<NodeRolloutStatus>(rollout_val).unwrap(),
+            rollout
+        );
+
+        let ev = crate::Event::NodeRollout(rollout.clone());
+        let ev_json = serde_json::to_string(&ev).unwrap();
+        assert!(ev_json.contains(r#""type":"node_rollout""#));
+        assert_eq!(serde_json::from_str::<crate::Event>(&ev_json).unwrap(), ev);
+
+        let overview = NodeUpdateOverview {
+            controller_version: "0.4.0".into(),
+            policy,
+            rollout: Some(rollout),
+            recent_updates: vec![NodeUpdateRecord {
+                id: Uuid::nil(),
+                node_id: "kvm-1".into(),
+                rollout_id: None,
+                job_id: Some(Uuid::nil()),
+                trigger: NodeUpdateTrigger::Manual,
+                state: NodeUpdateState::Succeeded,
+                from_version: Some("0.3.2".into()),
+                to_version: "0.4.0".into(),
+                drain_mode: NodeUpdateDrainMode::Quiesce,
+                error: None,
+                started_at: OffsetDateTime::UNIX_EPOCH,
+                updated_at: OffsetDateTime::UNIX_EPOCH,
+                finished_at: Some(OffsetDateTime::UNIX_EPOCH),
+            }],
+            hosted_releases: vec![NodeReleaseAsset {
+                version: "0.4.0".into(),
+                target_triple: "x86_64-unknown-linux-gnu".into(),
+                filename: "lab-node-v0.4.0-x86_64-unknown-linux-gnu".into(),
+                sha256: "e".repeat(64),
+                size_bytes: 12_345_678,
+                uploaded_at: OffsetDateTime::UNIX_EPOCH,
+            }],
+        };
+        let ov_val = serde_json::to_value(&overview).unwrap();
+        assert!(ov_val["recent_updates"][0].get("rollout_id").is_none());
+        assert!(ov_val["recent_updates"][0].get("error").is_none());
+        assert_eq!(ov_val["hosted_releases"][0]["version"], "0.4.0");
+        assert_eq!(
+            serde_json::from_value::<NodeUpdateOverview>(ov_val).unwrap(),
+            overview
+        );
+
+        let staged = StagedUpdateInfo {
+            target_version: "0.4.0".into(),
+            target_triple: "x86_64-unknown-linux-gnu".into(),
+            sha256: "a".repeat(64),
+            already_installed: false,
+        };
+        let staged_json = serde_json::to_string(&staged).unwrap();
+        assert_eq!(
+            serde_json::from_str::<StagedUpdateInfo>(&staged_json).unwrap(),
+            staged
+        );
+
+        let ack = ApplyUpdateAck { will_restart: true };
+        assert_eq!(
+            serde_json::from_str::<ApplyUpdateAck>(&serde_json::to_string(&ack).unwrap()).unwrap(),
+            ack
+        );
+
+        for report in [
+            WorkerUpdateBootReport::PendingVerification {
+                update_id: Uuid::nil(),
+                previous_version: "0.3.2".into(),
+            },
+            WorkerUpdateBootReport::RolledBack {
+                update_id: Uuid::nil(),
+                attempted_version: "0.4.0".into(),
+                reason: "crash on boot".into(),
+            },
+        ] {
+            let rj = serde_json::to_string(&report).unwrap();
+            assert_eq!(
+                serde_json::from_str::<WorkerUpdateBootReport>(&rj).unwrap(),
+                report
+            );
+        }
+
+        // System-initiated UpdateNode job omits user_id when None.
+        let sys_job = Job {
+            id: Uuid::nil(),
+            kind: crate::JobKind::UpdateNode,
+            state: crate::JobState::Running,
+            machine_id: None,
+            machine_name: None,
+            machine_imported: None,
+            user_id: None,
+            message: "Updating kvm-1".into(),
+            progress: Some(0.5),
+            eta_seconds: None,
+            step_index: Some(0),
+            step_count: Some(6),
+            step_label: Some("Download and verify worker binary".into()),
+            steps: vec!["Download and verify worker binary".into()],
+            error: None,
+            created_at: OffsetDateTime::UNIX_EPOCH,
+            updated_at: OffsetDateTime::UNIX_EPOCH,
+        };
+        let job_val = serde_json::to_value(&sys_job).unwrap();
+        assert!(job_val.get("user_id").is_none());
+        assert_eq!(job_val["kind"], "update_node");
+        assert_eq!(serde_json::from_value::<Job>(job_val).unwrap(), sys_job);
     }
 }

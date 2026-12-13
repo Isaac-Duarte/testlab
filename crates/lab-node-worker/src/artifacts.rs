@@ -10,8 +10,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use lab_core::node::UploadPurpose;
 use lab_core::{
-    CdromSlot, CreateSpec, EvictCacheResponse, LabError, LabResult, MachineExport,
-    NodeDoctorResponse, Provider,
+    ApplyUpdateAck, CdromSlot, CreateSpec, EvictCacheResponse, LabError, LabResult, MachineExport,
+    NodeDoctorResponse, Provider, StagedUpdateInfo, WorkerUpdateBootReport,
 };
 use lab_node_proto::fsutil::part_path_for;
 use lab_node_proto::protocol::{
@@ -190,6 +190,24 @@ impl NodeHooks for ArtifactNodeHooks {
         self.inner.on_welcome(welcome).await?;
         self.clients.apply_welcome(welcome);
         Ok(())
+    }
+
+    async fn on_welcome_update_only(
+        &self,
+        protocol_version: u32,
+        controller_version: Option<&str>,
+    ) -> Result<(), RpcError> {
+        self.inner
+            .on_welcome_update_only(protocol_version, controller_version)
+            .await
+    }
+
+    async fn boot_update_report(&self) -> Option<WorkerUpdateBootReport> {
+        self.inner.boot_update_report().await
+    }
+
+    async fn on_connect_error(&self, transient: bool, error: &str) {
+        self.inner.on_connect_error(transient, error).await;
     }
 
     async fn ensure_image(&self, image: &ImageRef, ctx: &RpcContext) -> Result<(), RpcError> {
@@ -812,6 +830,50 @@ impl NodeHooks for ArtifactNodeHooks {
         observer.progress(1.0);
         Ok(backend_ref)
     }
+
+    async fn stage_update(
+        &self,
+        update_id: Uuid,
+        target_version: &str,
+        retry_failed: bool,
+        ctx: &RpcContext,
+    ) -> Result<StagedUpdateInfo, RpcError> {
+        self.inner
+            .stage_update(update_id, target_version, retry_failed, ctx)
+            .await
+    }
+
+    async fn apply_update(
+        &self,
+        update_id: Uuid,
+        target_version: &str,
+        expected_sha256: &str,
+        restart_delay_ms: u64,
+        ctx: &RpcContext,
+    ) -> Result<ApplyUpdateAck, RpcError> {
+        self.inner
+            .apply_update(
+                update_id,
+                target_version,
+                expected_sha256,
+                restart_delay_ms,
+                ctx,
+            )
+            .await
+    }
+
+    async fn confirm_update(&self, update_id: Uuid, ctx: &RpcContext) -> Result<(), RpcError> {
+        self.inner.confirm_update(update_id, ctx).await
+    }
+
+    async fn rollback_update(
+        &self,
+        update_id: Uuid,
+        reason: &str,
+        ctx: &RpcContext,
+    ) -> Result<(), RpcError> {
+        self.inner.rollback_update(update_id, reason, ctx).await
+    }
 }
 
 /// Remove leftover staging files under `staging_dir` on worker startup (best-effort).
@@ -1256,6 +1318,8 @@ mod tests {
                     memory_reserve_mib: 2048,
                     artifact_chunk_bytes: 64 * 1024,
                     artifact_storage_origin: None,
+                    controller_version: None,
+                    update_only: false,
                 })
                 .unwrap(),
             )))
@@ -1528,6 +1592,8 @@ mod tests {
                     memory_reserve_mib: 2048,
                     artifact_chunk_bytes: 64 * 1024,
                     artifact_storage_origin: None,
+                    controller_version: None,
+                    update_only: false,
                 })
                 .unwrap(),
             )))
@@ -1673,18 +1739,12 @@ mod tests {
             tx: c2s_raw_tx,
         };
 
-        let session = Arc::new(lab_node::NodeSession::new(lab_node::NodeSessionConfig {
-            node_id: "node-deadlock-test".into(),
-            node_name: "Deadlock Node".into(),
-            expected_provider: Some(ProviderKind::Libvirt),
-            labd_instance_id: "inst-dl".into(),
-            max_vms: None,
-            memory_reserve_mib: 0,
-            artifact_chunk_bytes: 1024 * 1024,
-            artifact_storage_origin: None,
-            liveness_timeout: Duration::from_secs(30),
-            stream_credit_window: 256 * 1024,
-        }));
+        let session = Arc::new(lab_node::NodeSession::new(
+            lab_node::NodeSessionConfig::new("node-deadlock-test", "Deadlock Node", "inst-dl")
+                .with_expected_provider(ProviderKind::Libvirt)
+                .with_liveness_timeout(Duration::from_secs(30))
+                .with_stream_credit_window(256 * 1024),
+        ));
         let client = NodeClient::new(
             NodeClientConfig::new(
                 "ws://127.0.0.1:1/api/node/ws",
@@ -2115,6 +2175,8 @@ mod tests {
                     memory_reserve_mib: 2048,
                     artifact_chunk_bytes: 64 * 1024,
                     artifact_storage_origin: None,
+                    controller_version: None,
+                    update_only: false,
                 })
                 .unwrap(),
             )))

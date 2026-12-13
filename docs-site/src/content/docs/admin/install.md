@@ -91,17 +91,20 @@ sudo /usr/local/share/testlab/uninstall.sh --purge  # deletes /etc/labd, data_di
 
 ## Upgrade
 
-- **Docker Compose:**
-  ```sh
-  docker compose -f deploy/compose.yaml pull
-  docker compose -f deploy/compose.yaml up -d
-  # Include `-f deploy/compose.r2.yaml` (or set COMPOSE_FILE) if Cloudflare R2 is enabled.
-  ```
-- **Bare metal:**
-  ```sh
-  git pull && sudo deploy/install.sh
-  ```
-- **Worker nodes:** `sudo lab-node upgrade --version <semver>` followed by restarting the `lab-node` service (running VMs continue uninterrupted).
+Always upgrade in **controller-first order**: upgrade `labd` first, then update `lab-node` compute workers. Existing Protocol v2 workers remain connected while `labd` restarts and can be updated immediately afterward.
+
+1. **Upgrade `labd` (Docker Compose):**
+   ```sh
+   docker compose -f deploy/compose.yaml pull
+   docker compose -f deploy/compose.yaml up -d
+   # Include `-f deploy/compose.r2.yaml` (or set COMPOSE_FILE) if Cloudflare R2 is enabled.
+   ```
+   **Or bare metal:**
+   ```sh
+   git pull && sudo deploy/install.sh
+   ```
+2. **Publish signed worker binaries (self-hosted, zero CI):** Build and Minisign-sign `lab-node` locally with `deploy/release-node.sh` and upload via **Admin → Nodes → Updates** (`/admin/nodes?tab=updates`) or `labd node release import <binary> <minisig>` (or host on GitHub Releases). See [Self-hosted releases (zero CI)](/docs/admin/nodes/#self-hosted-releases-zero-ci).
+3. **Update `lab-node` workers:** Trigger one-click per-node or rolling fleet updates from **Admin → Nodes**, enable opt-in automatic updates under **Admin → Nodes → Updates**, or run `sudo lab-node upgrade --version <semver>` manually on hosts where remote updates are disabled. See [Controller-managed worker updates](/docs/admin/nodes/#controller-managed-worker-updates).
 
 PostgreSQL schema migrations apply automatically on `labd` startup. Upgrading restarts `labd`, interrupting in-flight jobs while leaving running VMs untouched on worker nodes.
 

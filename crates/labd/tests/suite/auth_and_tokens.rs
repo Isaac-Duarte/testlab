@@ -640,7 +640,7 @@ async fn deleted_machine_job_isolation_and_sse_event_filtering() {
         machine_id: Some(imported_id),
         machine_name: None,
         machine_imported: None,
-        user_id: alice.id,
+        user_id: Some(alice.id),
         message: "stopped".into(),
         progress: Some(1.0),
         eta_seconds: None,
@@ -668,7 +668,7 @@ async fn deleted_machine_job_isolation_and_sse_event_filtering() {
     let bob_job = Job {
         id: Uuid::new_v4(),
         machine_id: Some(bob_machine_id),
-        user_id: bob.id,
+        user_id: Some(bob.id),
         ..imported_job.clone()
     };
     db::insert_job(&state.db, &bob_job).await.unwrap();
@@ -907,7 +907,7 @@ async fn bearer_jobs_list_paginates_prefix_scoped_and_excludes_imported_in_sql()
                 machine_id,
                 machine_name: None,
                 machine_imported: None,
-                user_id,
+                user_id: Some(user_id),
                 message: format!("job-{offset_secs}"),
                 progress: Some(1.0),
                 eta_seconds: None,

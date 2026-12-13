@@ -166,6 +166,10 @@ api_type! {
         MachineExpiring,
         /// A background job transitioned to the `failed` state.
         JobFailed,
+        /// A worker node update failed or was rolled back.
+        NodeUpdateFailed,
+        /// A worker node update completed and passed verification.
+        NodeUpdateSucceeded,
     }
 
     /// Outbound HTTP payload format for a webhook endpoint.
@@ -549,6 +553,8 @@ api_type! {
         Clone,
         /// Attach or swap optical media (ISO) on a machine's virtual CD-ROM drive.
         UpdateMedia,
+        /// Update a remote compute worker node binary and verify its health after restart.
+        UpdateNode,
     }
 
     #[derive(Copy, Eq, Hash)]
@@ -569,7 +575,10 @@ api_type! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         pub machine_imported: Option<bool>,
-        pub user_id: Uuid,
+        /// User who initiated the job (`None` for autonomous system-initiated jobs such as auto node updates).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub user_id: Option<Uuid>,
         /// Human-readable current step, e.g. "Downloading Windows 11 (3.1 of 6.2 GB)"
         pub message: String,
         /// 0.0..=1.0 when known
@@ -799,6 +808,8 @@ impl WebhookEventKind {
         Self::NodeHighLoad,
         Self::MachineExpiring,
         Self::JobFailed,
+        Self::NodeUpdateFailed,
+        Self::NodeUpdateSucceeded,
     ];
 
     /// Stable snake-case wire and database identifier.
@@ -811,6 +822,8 @@ impl WebhookEventKind {
             Self::NodeHighLoad => "node_high_load",
             Self::MachineExpiring => "machine_expiring",
             Self::JobFailed => "job_failed",
+            Self::NodeUpdateFailed => "node_update_failed",
+            Self::NodeUpdateSucceeded => "node_update_succeeded",
         }
     }
 }
@@ -833,6 +846,8 @@ impl std::str::FromStr for WebhookEventKind {
             "node_high_load" => Ok(Self::NodeHighLoad),
             "machine_expiring" => Ok(Self::MachineExpiring),
             "job_failed" => Ok(Self::JobFailed),
+            "node_update_failed" => Ok(Self::NodeUpdateFailed),
+            "node_update_succeeded" => Ok(Self::NodeUpdateSucceeded),
             other => Err(format!("unknown webhook event kind '{other}'")),
         }
     }

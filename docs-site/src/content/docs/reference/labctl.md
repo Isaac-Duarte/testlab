@@ -44,7 +44,7 @@ Commands:
   jobs             Recent jobs (newest first)
   capacity         Host capacity: memory, disk, CPU, and any connected remote compute nodes
   nodes            Compute nodes: status, RAM, disk, and VM slots (alias for `labctl node list`)
-  node             Inspect distributed compute nodes (`list`, `inspect`, `metrics`)
+  node             Inspect distributed compute nodes (`list`, `inspect`, `metrics`, `updates`)
   catalog          What can be created right now (and why not), with the size presets
   images           The image library: installer discs and golden images
   login            Sign in to a Testlab server (`labctl login https://...`), saving mode-0600 credentials to `~/.config/labctl/config.toml` and verifying `/api/me`
@@ -1491,7 +1491,7 @@ Options:
 ## labctl node
 
 ```text
-Inspect distributed compute nodes (`list`, `inspect`, `metrics`)
+Inspect distributed compute nodes (`list`, `inspect`, `metrics`, `updates`)
 
 Usage: labctl node [OPTIONS] <COMMAND>
 
@@ -1499,6 +1499,7 @@ Commands:
   list     List all registered compute nodes
   inspect  Inspect one compute node's status, capabilities, labels, and capacity
   metrics  Show recent host CPU, load, RAM, disk, I/O, and WebSocket RTT samples for a compute node
+  updates  Show fleet node update policy, active rollout progress, hosted releases, and recent updates
   help     Print this message or the help of the given subcommand(s)
 
 Options:
@@ -1618,6 +1619,41 @@ Options:
       --limit <LIMIT>
           Maximum number of samples to return (1-360, newest samples)
 
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help
+```
+
+## labctl node updates
+
+```text
+Show fleet node update policy, active rollout progress, hosted releases, and recent updates
+
+Usage: labctl node updates [OPTIONS]
+
+Options:
       --url <URL>
           labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
           

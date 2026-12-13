@@ -84,6 +84,7 @@ impl NodeMetricsProbe for MacNodeMetricsProbe {
             archive_export: false,
             domain_stats: true,
             cdrom_media: false,
+            remote_update: false,
         }
     }
 }

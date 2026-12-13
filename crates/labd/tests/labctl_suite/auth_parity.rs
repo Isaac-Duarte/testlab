@@ -550,6 +550,7 @@ async fn every_api_backed_labctl_command_works_with_scoped_bearer_tokens() {
         ("node list", &["node", "list"][..]),
         ("node inspect", &["node", "inspect", "local"][..]),
         ("node metrics", &["node", "metrics", "local"][..]),
+        ("node updates", &["node", "updates"][..]),
         ("catalog", &["catalog"][..]),
         ("images", &["images"][..]),
         ("jobs", &["jobs"][..]),

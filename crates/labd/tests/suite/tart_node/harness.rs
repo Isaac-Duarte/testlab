@@ -60,6 +60,7 @@ pub(super) fn default_tart_capabilities() -> NodeCapabilities {
         archive_export: false,
         domain_stats: false,
         cdrom_media: false,
+        remote_update: false,
     }
 }
 
@@ -266,6 +267,11 @@ pub(super) async fn connect_fake_node(
         supported_os: vec![OsFamily::MacOs],
         capabilities: default_tart_capabilities(),
         capacity: initial_cap,
+        target_triple: None,
+        boot_id: None,
+        min_protocol_version: None,
+        max_protocol_version: None,
+        update_report: None,
     };
     sink.send(TungMsg::Text(serde_json::to_string(&hello).unwrap().into()))
         .await

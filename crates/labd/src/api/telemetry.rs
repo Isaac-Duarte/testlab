@@ -9,7 +9,7 @@ use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use lab_core::{
     ComponentHealth, ComponentStatus, LabError, MachineMetricsHistory, NodeMetricsHistory,
-    NodeStatus, StorageKind, SystemHealthReport,
+    NodeRolloutState, NodeStatus, NodeVersionStatus, StorageKind, SystemHealthReport,
 };
 use serde::Deserialize;
 use time::OffsetDateTime;
@@ -304,27 +304,46 @@ pub async fn probe_system_health(st: &AppState, detailed: bool) -> SystemHealthR
     };
     components.push(storage_component);
 
-    // 5. Compute node fleet status (non-fatal degraded when nodes are offline or none enrolled).
+    // 5. Compute node fleet status (non-fatal degraded when nodes are offline, incompatible,
+    // none enrolled, or an active fleet rollout is paused on failure).
     let nodes = st.nodes.all_node_infos();
     let total_nodes = nodes.len();
     let online_nodes = nodes
         .iter()
         .filter(|n| n.status == NodeStatus::Online)
         .count();
+    let incompatible_nodes = nodes
+        .iter()
+        .filter(|n| n.version_status == NodeVersionStatus::Incompatible)
+        .count();
+    let paused_rollout = crate::db::get_active_node_rollout(&st.db)
+        .await
+        .ok()
+        .flatten()
+        .filter(|r| r.state == NodeRolloutState::Paused);
     let (nodes_status, nodes_detail) = if total_nodes == 0 {
         (
             ComponentStatus::Degraded,
             "No compute nodes enrolled".to_owned(),
         )
-    } else if online_nodes == total_nodes {
-        (
-            ComponentStatus::Ok,
-            format!("{online_nodes}/{total_nodes} compute nodes online"),
-        )
     } else {
+        let mut notes = vec![format!("{online_nodes}/{total_nodes} compute nodes online")];
+        if incompatible_nodes > 0 {
+            notes.push(format!("{incompatible_nodes} incompatible"));
+        }
+        if let Some(ref rollout) = paused_rollout {
+            let reason = rollout.pause_reason.as_deref().unwrap_or("paused");
+            notes.push(format!("fleet update rollout paused ({reason})"));
+        }
+        let degraded =
+            online_nodes < total_nodes || incompatible_nodes > 0 || paused_rollout.is_some();
         (
-            ComponentStatus::Degraded,
-            format!("{online_nodes}/{total_nodes} compute nodes online"),
+            if degraded {
+                ComponentStatus::Degraded
+            } else {
+                ComponentStatus::Ok
+            },
+            notes.join("; "),
         )
     };
     components.push(ComponentHealth {

@@ -21,6 +21,7 @@ time.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "net", "sync", "time"] }
 tokio-util.workspace = true
 tracing.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

@@ -23,6 +23,7 @@ pub struct MacOsFacts {
     pub fstype: Option<String>,
     pub pmset: Cmd,
     pub memsize_bytes: Option<u64>,
+    pub remote_update_path: Result<PathBuf, String>,
 }
 
 /// Collect live macOS host facts asynchronously.
@@ -52,6 +53,10 @@ pub async fn probe(data_dir: &Path) -> MacOsFacts {
     let disk = probe_statvfs_bytes(&tart_home).map(|(total, free, _)| (total, free));
     let fstype = diskutil_cmd.success().and_then(parse_diskutil_fstype);
     let memsize_bytes = mem_cmd.success().and_then(|s| s.trim().parse::<u64>().ok());
+    let remote_update_path = match std::env::current_exe() {
+        Ok(exe) => crate::service::is_macos_path_remote_updatable(&exe).map(|()| exe),
+        Err(e) => Err(format!("couldn't determine current lab-node path: {e}")),
+    };
 
     MacOsFacts {
         os: std::env::consts::OS.to_owned(),
@@ -63,6 +68,7 @@ pub async fn probe(data_dir: &Path) -> MacOsFacts {
         fstype,
         pmset,
         memsize_bytes,
+        remote_update_path,
     }
 }
 
@@ -95,6 +101,7 @@ pub fn evaluate(f: &MacOsFacts) -> Vec<CheckResult> {
         check_apfs(f),
         check_pmset(f),
         check_memory(f),
+        check_remote_update(f),
     ]
 }
 
@@ -274,6 +281,27 @@ fn check_memory(f: &MacOsFacts) -> CheckResult {
     }
 }
 
+fn check_remote_update(f: &MacOsFacts) -> CheckResult {
+    const ID: &str = "remote-update";
+    const T: &str = "Remote node updates";
+    match &f.remote_update_path {
+        Ok(path) => pass(
+            ID,
+            T,
+            format!(
+                "{} is in a user-writable non-Homebrew directory; remote binary updates are enabled.",
+                path.display()
+            ),
+        ),
+        Err(reason) => warn(
+            ID,
+            T,
+            format!("Remote updates are unavailable: {reason}."),
+            "Install into ~/.local/share/lab-node/bin via deploy/install-node.sh and run `lab-node service install`.",
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use lab_core::doctor::Status;
@@ -293,6 +321,9 @@ mod tests {
                 "System-wide power settings:\n sleep                0\n displaysleep         10\n",
             ),
             memsize_bytes: Some(48 << 30),
+            remote_update_path: Ok(PathBuf::from(
+                "/Users/lab/.local/share/lab-node/bin/lab-node",
+            )),
         }
     }
 
@@ -348,5 +379,16 @@ mod tests {
             parse_pmset_sleep(" sleep   30 (sleep prevented by ...)\n"),
             Some(30)
         );
+    }
+
+    #[test]
+    fn homebrew_or_non_writable_path_warns_on_remote_update() {
+        let mut f = healthy_mac();
+        f.remote_update_path = Err("/opt/homebrew/bin/lab-node is managed by Homebrew".into());
+        let results = evaluate(&f);
+        assert_eq!(lab_core::doctor::report::exit_code(&results), 1);
+        let check = results.iter().find(|r| r.id == "remote-update").unwrap();
+        assert_eq!(check.status, Status::Warn);
+        assert!(check.detail.contains("Homebrew"), "{}", check.detail);
     }
 }

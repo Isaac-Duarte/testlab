@@ -83,7 +83,20 @@ fn job_kind_label(kind: JobKind) -> &'static str {
         JobKind::RunRunbook => "run_runbook",
         JobKind::Clone => "clone",
         JobKind::UpdateMedia => "update_media",
+        JobKind::UpdateNode => "update_node",
     }
+}
+
+/// Outcome of requesting cancellation for a background job via [`JobManager::cancel`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelOutcome {
+    /// Cancellation token fired for an active cancellable job.
+    Cancelled,
+    /// Job is no longer queued or running.
+    AlreadyFinished,
+    /// Job reached a point of no return (e.g. `UpdateNode` in `applying`/`restarting`/`verifying`)
+    /// and cannot be cancelled.
+    NonCancellable,
 }
 
 #[derive(Clone)]
@@ -92,9 +105,13 @@ struct Active {
     token: CancellationToken,
     /// `true` only when explicitly cancelled via [`JobManager::cancel`], never on shutdown.
     user_cancelled: Arc<AtomicBool>,
+    /// `false` once a job crosses its point of no return (e.g. `ApplyUpdate`).
+    cancellable: Arc<AtomicBool>,
     machine_id: Option<Uuid>,
     /// Additional machines locked for the duration of this job (e.g. clone source machine).
     extra_machines: Vec<Uuid>,
+    /// Compute node IDs targeted by this job (for update drain quiesce checks).
+    node_ids: Vec<String>,
     /// The job's task, set right after it is spawned.
     task: Option<AbortHandle>,
     since: Instant,
@@ -137,7 +154,10 @@ pub struct JobSpec {
     pub source_machine_id: Option<Uuid>,
     /// Additional machines to hold busy while this job is queued or running (e.g. clone source).
     pub extra_machines: Vec<Uuid>,
-    pub user_id: Uuid,
+    /// Compute node IDs touched by this job (used by worker update drain/quiesce checks).
+    pub node_ids: Vec<String>,
+    /// Initiating user (`None` for autonomous system-initiated jobs such as auto node updates).
+    pub user_id: Option<Uuid>,
     pub message: String,
     pub steps: Vec<String>,
     pub gate: Option<Arc<Semaphore>>,
@@ -178,6 +198,7 @@ pub struct JobCtx {
     events: EventBus,
     token: CancellationToken,
     user_cancelled: Arc<AtomicBool>,
+    cancellable: Arc<AtomicBool>,
     active: Arc<Mutex<HashMap<Uuid, Active>>>,
     machine_epochs: Arc<Mutex<HashMap<Uuid, u64>>>,
     /// What to record this run's duration as, if it succeeds (see [`Self::time_as`]).
@@ -294,6 +315,17 @@ impl JobCtx {
     /// Returns `true` when this job was explicitly cancelled by a user (not controller shutdown).
     pub fn is_user_cancelled(&self) -> bool {
         self.user_cancelled.load(Ordering::SeqCst)
+    }
+
+    /// Enable or disable user cancellation (set to `false` once a job crosses its point of no
+    /// return, e.g. right before sending `ApplyUpdate` to a worker).
+    pub fn set_cancellable(&self, cancellable: bool) {
+        self.cancellable.store(cancellable, Ordering::SeqCst);
+    }
+
+    /// Returns `true` if user cancellation is currently allowed for this job.
+    pub fn is_cancellable(&self) -> bool {
+        self.cancellable.load(Ordering::SeqCst)
     }
 
     /// Release an auxiliary machine lock (e.g. a clone's source machine once Step 0 disk copying
@@ -471,6 +503,16 @@ impl JobManager {
             .any(|a| a.kind == JobKind::BuildGolden)
     }
 
+    /// Count active jobs currently targeting `node_id` (excluding `exclude_job` when provided,
+    /// such as an in-progress `UpdateNode` job checking whether all other workloads have drained).
+    #[must_use]
+    pub fn active_jobs_on_node(&self, node_id: &str, exclude_job: Option<Uuid>) -> usize {
+        crate::lock_unpoison(&self.active)
+            .iter()
+            .filter(|(id, a)| Some(**id) != exclude_job && a.node_ids.iter().any(|n| n == node_id))
+            .count()
+    }
+
     /// Queue `work` as a job. At most one job per machine runs at a time; a second one is
     /// rejected rather than queued, so users never stack up conflicting operations.
     pub async fn submit<F, Fut>(
@@ -510,11 +552,51 @@ impl JobManager {
                 machine_id,
                 source_machine_id: None,
                 extra_machines: Vec::new(),
-                user_id,
+                node_ids: Vec::new(),
+                user_id: Some(user_id),
                 message: message.into(),
                 steps,
                 gate: None,
                 on_cancel: None,
+            },
+            work,
+        )
+        .await
+    }
+
+    /// Submit a job targeting specific compute node(s) with optional `user_id` (`None` for
+    /// autonomous system-initiated jobs such as policy-driven worker updates).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "ergonomic node-scoped job submission helper"
+    )]
+    pub async fn submit_for_nodes_with_steps<F, Fut>(
+        &self,
+        kind: JobKind,
+        machine_id: Option<Uuid>,
+        node_ids: Vec<String>,
+        user_id: Option<Uuid>,
+        message: impl Into<String>,
+        steps: Vec<String>,
+        on_cancel: Option<CancelHook>,
+        work: F,
+    ) -> LabResult<Job>
+    where
+        F: FnOnce(JobCtx) -> Fut + Send + 'static,
+        Fut: Future<Output = LabResult<()>> + Send + 'static,
+    {
+        self.submit_gated(
+            JobSpec {
+                kind,
+                machine_id,
+                source_machine_id: None,
+                extra_machines: Vec::new(),
+                node_ids,
+                user_id,
+                message: message.into(),
+                steps,
+                gate: None,
+                on_cancel,
             },
             work,
         )
@@ -534,6 +616,7 @@ impl JobManager {
             machine_id,
             source_machine_id,
             extra_machines,
+            node_ids,
             user_id,
             message,
             steps,
@@ -552,6 +635,7 @@ impl JobManager {
             ));
         }
         let user_cancelled = Arc::new(AtomicBool::new(false));
+        let cancellable = Arc::new(AtomicBool::new(true));
         {
             let mut active = crate::lock_unpoison(&self.active);
             let primary_blocker = machine_id.and_then(|m| {
@@ -594,8 +678,10 @@ impl JobManager {
                     kind,
                     token: token.clone(),
                     user_cancelled: user_cancelled.clone(),
+                    cancellable: cancellable.clone(),
                     machine_id,
                     extra_machines,
+                    node_ids,
                     task: None,
                     since: Instant::now(),
                 },
@@ -642,8 +728,16 @@ impl JobManager {
             }
             this.events.send(Event::Job(job.clone()));
             let _ = queued_tx.send(Ok(job.clone()));
-            this.run(job, token, user_cancelled, gate, on_cancel, work)
-                .await;
+            this.run(
+                job,
+                token,
+                user_cancelled,
+                cancellable,
+                gate,
+                on_cancel,
+                work,
+            )
+            .await;
         };
         let task = match self.tracker.get() {
             Some(tracker) => tracker.spawn(fut),
@@ -700,15 +794,21 @@ impl JobManager {
         freed
     }
 
-    /// Request cancellation. `Ok(false)` if the job isn't queued/running any more.
-    pub fn cancel(&self, job_id: Uuid) -> bool {
+    /// Request cancellation for an active job.
+    ///
+    /// Returns [`CancelOutcome::NonCancellable`] without firing the cancellation token if the job
+    /// has already crossed its point of no return (e.g. `ApplyUpdate`).
+    pub fn cancel(&self, job_id: Uuid) -> CancelOutcome {
         match crate::lock_unpoison(&self.active).get(&job_id) {
             Some(a) => {
+                if !a.cancellable.load(Ordering::SeqCst) {
+                    return CancelOutcome::NonCancellable;
+                }
                 a.user_cancelled.store(true, Ordering::SeqCst);
                 a.token.cancel();
-                true
+                CancelOutcome::Cancelled
             }
-            None => false,
+            None => CancelOutcome::AlreadyFinished,
         }
     }
 
@@ -719,11 +819,16 @@ impl JobManager {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal job runner carrying cancellation and lifecycle primitives"
+    )]
     async fn run<F, Fut>(
         self,
         job: Job,
         token: CancellationToken,
         user_cancelled: Arc<AtomicBool>,
+        cancellable: Arc<AtomicBool>,
         gate: Option<Arc<Semaphore>>,
         on_cancel: Option<CancelHook>,
         work: F,
@@ -739,6 +844,7 @@ impl JobManager {
             events: self.events.clone(),
             token: token.clone(),
             user_cancelled: user_cancelled.clone(),
+            cancellable,
             active: self.active.clone(),
             machine_epochs: self.machine_epochs.clone(),
             timing: timing.clone(),

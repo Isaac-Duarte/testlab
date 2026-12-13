@@ -113,6 +113,13 @@ pub async fn open_console(
     }
 
     let node = node_for_machine(&st, &m).await?;
+    if node.is_quiescing() {
+        return Err(LabError::conflict(
+            "Node is restarting for an update",
+            Some("Wait for the worker node update to finish, then reopen the console."),
+        )
+        .into());
+    }
     let provider = node.provider();
     let mut endpoints = match provider.consoles(&m.backend_ref).await {
         Ok(eps) => eps,
@@ -305,6 +312,13 @@ pub async fn open_build_console(
         )
         .into());
     };
+    if node.is_quiescing() {
+        return Err(LabError::conflict(
+            "Node is restarting for an update",
+            Some("Wait for the worker node update to finish, then try again."),
+        )
+        .into());
+    }
 
     let endpoints = match node.provider().consoles(&vm_name).await {
         Ok(eps) => eps,
@@ -397,6 +411,16 @@ pub async fn console_ws(
     let revoked = crate::auth::watch_auth_revoked(&st, &user);
     // Redeem now, so the token is spent even if the upgrade never completes.
     let ticket = st.consoles.redeem(&q.token);
+    if let Ok(ref t) = ticket
+        && let Some(node) = st.nodes.get(&t.node_id)
+        && node.is_quiescing()
+    {
+        return Err(LabError::conflict(
+            "Node is restarting for an update",
+            Some("Wait for the worker node update to finish, then reopen the console."),
+        )
+        .into());
+    }
     Ok(ws
         .protocols([lab_guac::SUBPROTOCOL])
         .max_message_size(MAX_CONSOLE_WS_MESSAGE_BYTES)

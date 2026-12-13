@@ -3,4 +3,4 @@
 /**
  * Event category that can trigger an outbound webhook notification.
  */
-export type WebhookEventKind = "hitl_requested" | "node_offline" | "node_online" | "node_disk_low" | "node_high_load" | "machine_expiring" | "job_failed";
+export type WebhookEventKind = "hitl_requested" | "node_offline" | "node_online" | "node_disk_low" | "node_high_load" | "machine_expiring" | "job_failed" | "node_update_failed" | "node_update_succeeded";

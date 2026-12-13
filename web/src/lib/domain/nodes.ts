@@ -6,11 +6,46 @@ import type { Machine } from '#lib/api/types/Machine.js';
 import type { NodeCapabilities } from '#lib/api/types/NodeCapabilities.js';
 import type { NodeInfo } from '#lib/api/types/NodeInfo.js';
 import type { NodeJoinTokenInfo } from '#lib/api/types/NodeJoinTokenInfo.js';
+import type { NodeRolloutState } from '#lib/api/types/NodeRolloutState.js';
+import type { NodeUpdateDrainMode } from '#lib/api/types/NodeUpdateDrainMode.js';
+import type { NodeUpdateOverride } from '#lib/api/types/NodeUpdateOverride.js';
+import type { NodeUpdatePolicyMode } from '#lib/api/types/NodeUpdatePolicyMode.js';
+import type { NodeUpdateState } from '#lib/api/types/NodeUpdateState.js';
 import type { NodeVersionStatus } from '#lib/api/types/NodeVersionStatus.js';
 import type { OsFamily } from '#lib/api/types/OsFamily.js';
-import type { StatusLook } from './status.js';
+import type { Shape, StatusLook } from './status.js';
 
-export function nodeStatusLook(node: Pick<NodeInfo, 'status' | 'draining'>): StatusLook {
+const ACTIVE_UPDATE_STATES = new Set<NodeUpdateState>([
+	'queued',
+	'staging',
+	'draining',
+	'quiescing',
+	'applying',
+	'restarting',
+	'verifying'
+]);
+
+const CANCELLABLE_UPDATE_STATES = new Set<NodeUpdateState>([
+	'queued',
+	'staging',
+	'draining',
+	'quiescing'
+]);
+
+export function isNodeUpdating(state: NodeUpdateState | null | undefined): boolean {
+	return !!state && ACTIVE_UPDATE_STATES.has(state);
+}
+
+export function isNodeUpdateCancellable(state: NodeUpdateState | null | undefined): boolean {
+	return !!state && CANCELLABLE_UPDATE_STATES.has(state);
+}
+
+export function nodeStatusLook(
+	node: Pick<NodeInfo, 'status' | 'draining'> & Partial<Pick<NodeInfo, 'update_state'>>
+): StatusLook {
+	if (isNodeUpdating(node.update_state)) {
+		return { tone: 'busy', shape: 'ring', label: 'Updating' };
+	}
 	if (node.status === 'offline') {
 		return { tone: 'err', shape: 'square', label: 'Offline' };
 	}
@@ -34,6 +69,135 @@ export function versionStatusLook(status: NodeVersionStatus): {
 	}
 }
 
+export function versionStatusShape(status: NodeVersionStatus): Shape {
+	switch (status) {
+		case 'up_to_date':
+			return 'circle';
+		case 'update_available':
+			return 'triangle';
+		case 'incompatible':
+			return 'square';
+	}
+}
+
+/** Format a node's version chip: `v0.3.2 → v0.4.0` when outdated, else `v0.4.0 · Up to date`. */
+export function formatVersionChip(
+	node: Pick<NodeInfo, 'version' | 'version_status' | 'target_version'>,
+	controllerVersion?: string
+): string {
+	const ver = versionStatusLook(node.version_status);
+	const target =
+		node.target_version ?? (node.version_status !== 'up_to_date' ? controllerVersion : undefined);
+	if (node.version && target && target !== node.version) {
+		return `v${node.version} → v${target}`;
+	}
+	if (node.version) {
+		return `v${node.version} · ${ver.label}`;
+	}
+	return ver.label;
+}
+
+export function updateStateLabel(state: NodeUpdateState): string {
+	switch (state) {
+		case 'queued':
+			return 'Queued';
+		case 'staging':
+			return 'Downloading binary';
+		case 'draining':
+			return 'Draining workloads';
+		case 'quiescing':
+			return 'Quiescing connections';
+		case 'applying':
+			return 'Applying update';
+		case 'restarting':
+			return 'Restarting worker';
+		case 'verifying':
+			return 'Verifying health';
+		case 'succeeded':
+			return 'Succeeded';
+		case 'rolled_back':
+			return 'Rolled back';
+		case 'failed':
+			return 'Failed';
+		case 'cancelled':
+			return 'Cancelled';
+	}
+}
+
+export function updateStateLook(state: NodeUpdateState): StatusLook {
+	switch (state) {
+		case 'queued':
+		case 'staging':
+		case 'draining':
+		case 'quiescing':
+		case 'applying':
+		case 'restarting':
+		case 'verifying':
+			return { tone: 'busy', shape: 'ring', label: updateStateLabel(state) };
+		case 'succeeded':
+			return { tone: 'run', shape: 'circle', label: 'Succeeded' };
+		case 'rolled_back':
+			return { tone: 'err', shape: 'triangle', label: 'Rolled back' };
+		case 'failed':
+			return { tone: 'err', shape: 'triangle', label: 'Failed' };
+		case 'cancelled':
+			return { tone: 'stop', shape: 'square', label: 'Cancelled' };
+	}
+}
+
+export function rolloutStateLook(state: NodeRolloutState): StatusLook {
+	switch (state) {
+		case 'running':
+			return { tone: 'busy', shape: 'ring', label: 'Rolling out' };
+		case 'paused':
+			return { tone: 'err', shape: 'bars', label: 'Paused' };
+		case 'completed':
+			return { tone: 'run', shape: 'circle', label: 'Completed' };
+		case 'cancelled':
+			return { tone: 'stop', shape: 'square', label: 'Cancelled' };
+	}
+}
+
+export function drainModeLabel(mode: NodeUpdateDrainMode): string {
+	switch (mode) {
+		case 'auto':
+			return 'Automatic';
+		case 'quiesce':
+			return 'Quiesce connections';
+		case 'wait_idle':
+			return 'Wait until idle';
+		case 'hibernate_vms':
+			return 'Hibernate VMs';
+		case 'stop_vms':
+			return 'Stop VMs';
+	}
+}
+
+export function updatePolicyLabel(policy: NodeUpdateOverride | NodeUpdatePolicyMode): string {
+	switch (policy) {
+		case 'inherit':
+			return 'Inherit';
+		case 'auto':
+			return 'Automatic';
+		case 'manual':
+			return 'Manual';
+		case 'pinned':
+			return 'Pinned';
+	}
+}
+
+/** Manual host CLI fallback when a worker does not report `capabilities.remote_update`. */
+export function manualUpgradeCommand(
+	node: Pick<NodeInfo, 'provider' | 'target_version'>,
+	controllerVersion?: string
+): string {
+	const target = node.target_version ?? controllerVersion;
+	const verArg = target ? ` --version ${target}` : '';
+	return node.provider === 'libvirt'
+		? `sudo lab-node upgrade${verArg}`
+		: `lab-node upgrade${verArg}`;
+}
+
 export const CAPABILITY_LABELS: readonly [keyof NodeCapabilities, string][] = [
 	['live_snapshots', 'Live snapshots'],
 	['hibernate', 'Hibernate'],
@@ -42,7 +206,8 @@ export const CAPABILITY_LABELS: readonly [keyof NodeCapabilities, string][] = [
 	['net_slow_tc', 'Traffic shaping'],
 	['flatten_disk', 'Base images'],
 	['archive_export', 'Archives'],
-	['domain_stats', 'Live stats']
+	['domain_stats', 'Live stats'],
+	['remote_update', 'Remote updates']
 ];
 
 export function enabledCapabilities(caps: NodeCapabilities): string[] {

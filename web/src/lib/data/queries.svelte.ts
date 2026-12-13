@@ -66,6 +66,20 @@ export function nodesQuery(enabled: () => boolean = () => true) {
 	}));
 }
 
+/** Global node update policy, active/paused fleet rollout, recent update history, and hosted releases. */
+export function nodeUpdatePolicyQuery(enabled: () => boolean = () => true) {
+	return createQuery(() => ({
+		queryKey: keys.nodeUpdatePolicy,
+		queryFn: ({ signal }) => nodesApi.getNodeUpdateOverview(signal),
+		refetchInterval: (q) => {
+			const r = q.state.data?.rollout;
+			return r && (r.state === 'running' || r.state === 'paused') ? 10_000 : 30_000;
+		},
+		staleTime: 10_000,
+		enabled: enabled()
+	}));
+}
+
 /** Recent telemetry samples for a compute node (polled every 25 s while open). */
 export function nodeMetricsQuery(
 	id: () => string,

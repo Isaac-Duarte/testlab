@@ -27,6 +27,9 @@ use uuid::Uuid;
 /// Current wire protocol version exchanged in `Hello` / `Welcome`.
 pub const PROTOCOL_VERSION: u32 = 2;
 
+/// Minimum wire protocol version accepted for `update_only` version-skew recovery sessions.
+pub const MIN_UPDATE_PROTOCOL_VERSION: u32 = 2;
+
 /// Maximum raw payload size per binary WebSocket stream frame (64 KiB).
 pub const MAX_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
@@ -71,7 +74,7 @@ pub enum WsFrame {
     Close(Option<String>),
 }
 
-pub use lab_core::NodeCapabilities;
+pub use lab_core::{ApplyUpdateAck, NodeCapabilities, StagedUpdateInfo, WorkerUpdateBootReport};
 
 /// Machine-readable error category sent across the node wire protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -579,6 +582,31 @@ pub enum NodeRpcOp {
     DiscardExport {
         export: MachineExport,
     },
+
+    // Remote worker binary self-update (strictly `target > current`; no wire downgrade flag)
+    /// Download and cryptographically verify a target `lab-node` binary into staging.
+    StageUpdate {
+        update_id: Uuid,
+        target_version: String,
+        #[serde(default)]
+        retry_failed: bool,
+    },
+    /// Atomically swap the verified staged binary and schedule worker service restart.
+    ApplyUpdate {
+        update_id: Uuid,
+        target_version: String,
+        expected_sha256: String,
+        restart_delay_ms: u64,
+    },
+    /// Confirm Level 2 verification succeeded so rollback backups can be removed.
+    ConfirmUpdate {
+        update_id: Uuid,
+    },
+    /// Immediately restore `.lab-node.prev` after a failed Level 2 verification.
+    RollbackUpdate {
+        update_id: Uuid,
+        reason: String,
+    },
 }
 
 impl NodeRpcOp {
@@ -628,7 +656,24 @@ impl NodeRpcOp {
             Self::ExportSize { .. } => "export_size",
             Self::RemoveExported { .. } => "remove_exported",
             Self::DiscardExport { .. } => "discard_export",
+            Self::StageUpdate { .. } => "stage_update",
+            Self::ApplyUpdate { .. } => "apply_update",
+            Self::ConfirmUpdate { .. } => "confirm_update",
+            Self::RollbackUpdate { .. } => "rollback_update",
         }
+    }
+
+    /// Returns `true` when this RPC is permitted during an `update_only` version-skew recovery
+    /// session (or while a node is quiescing for an update restart).
+    pub const fn allowed_in_update_only(&self) -> bool {
+        matches!(
+            self,
+            Self::StageUpdate { .. }
+                | Self::ApplyUpdate { .. }
+                | Self::ConfirmUpdate { .. }
+                | Self::RollbackUpdate { .. }
+                | Self::Doctor
+        )
     }
 
     /// Target machine backend reference if this op addresses a single machine.
@@ -677,7 +722,11 @@ impl NodeRpcOp {
             | Self::EnsureImage { .. }
             | Self::EvictImage { .. }
             | Self::EvictCache { .. }
-            | Self::Doctor => None,
+            | Self::Doctor
+            | Self::StageUpdate { .. }
+            | Self::ApplyUpdate { .. }
+            | Self::ConfirmUpdate { .. }
+            | Self::RollbackUpdate { .. } => None,
         }
     }
 }
@@ -759,6 +808,8 @@ pub enum NodeRpcResult {
     MediaSlot(CdromSlot),
     Doctor(NodeDoctorResponse),
     EvictCache(EvictCacheResponse),
+    UpdateStaged(StagedUpdateInfo),
+    UpdateApplying(ApplyUpdateAck),
 }
 
 impl fmt::Debug for NodeRpcResult {
@@ -813,6 +864,8 @@ impl fmt::Debug for NodeRpcResult {
                 .field("skipped_in_use", &res.skipped_in_use.len())
                 .field("freed_bytes", &res.freed_bytes)
                 .finish(),
+            Self::UpdateStaged(info) => f.debug_tuple("UpdateStaged").field(info).finish(),
+            Self::UpdateApplying(ack) => f.debug_tuple("UpdateApplying").field(ack).finish(),
         }
     }
 }
@@ -834,6 +887,10 @@ mod base64_bytes {
 }
 
 /// Top-level Protocol v2 JSON control messages exchanged on WebSocket text frames.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "NodeMessage is deserialized per-frame on the control lane; keeping Hello fields unboxed preserves ergonomic matching across controller and worker crates"
+)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum NodeMessage {
@@ -848,6 +905,21 @@ pub enum NodeMessage {
         supported_os: Vec<OsFamily>,
         capabilities: NodeCapabilities,
         capacity: NodeCapacity,
+        /// Rust release target triple (e.g. `"x86_64-unknown-linux-gnu"`, `"aarch64-apple-darwin"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_triple: Option<String>,
+        /// Ephemeral process-scoped boot identifier distinguishing a real restart from a reconnect.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        boot_id: Option<String>,
+        /// Minimum wire protocol version this worker can negotiate.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_protocol_version: Option<u32>,
+        /// Maximum wire protocol version this worker can negotiate.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_protocol_version: Option<u32>,
+        /// Pending verification or autonomous rollback report from a recent self-update.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        update_report: Option<WorkerUpdateBootReport>,
     },
     /// Server acknowledgement carrying `labd`'s ADR-0003 ownership id and effective limits.
     Welcome {
@@ -859,6 +931,13 @@ pub enum NodeMessage {
         artifact_chunk_bytes: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         artifact_storage_origin: Option<String>,
+        /// Controller semver version string (`env!("CARGO_PKG_VERSION")`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        controller_version: Option<String>,
+        /// When `true`, the worker enters update-only recovery mode and admits only update RPCs,
+        /// `Doctor`, and `Heartbeat` (skipping hypervisor provider binding).
+        #[serde(default)]
+        update_only: bool,
     },
     /// Periodic liveness, capacity, and capability refresh sent by the node.
     Heartbeat {
@@ -959,6 +1038,7 @@ mod tests {
             archive_export: true,
             domain_stats: true,
             cdrom_media: true,
+            remote_update: true,
         };
         let cap = NodeCapacity {
             hostname: "kvm-1.internal".into(),
@@ -983,6 +1063,14 @@ mod tests {
             supported_os: vec![OsFamily::Windows, OsFamily::Linux],
             capabilities: caps.clone(),
             capacity: cap.clone(),
+            target_triple: Some("x86_64-unknown-linux-gnu".into()),
+            boot_id: Some("boot-123".into()),
+            min_protocol_version: Some(MIN_UPDATE_PROTOCOL_VERSION),
+            max_protocol_version: Some(PROTOCOL_VERSION),
+            update_report: Some(WorkerUpdateBootReport::PendingVerification {
+                update_id: Uuid::nil(),
+                previous_version: "0.1.9".into(),
+            }),
         };
         let json = serde_json::to_string(&hello).unwrap();
         let decoded: NodeMessage = serde_json::from_str(&json).unwrap();
@@ -991,6 +1079,9 @@ mod tests {
             NodeMessage::Hello {
                 protocol_version: 2,
                 provider: ProviderKind::Libvirt,
+                target_triple: Some(_),
+                boot_id: Some(_),
+                update_report: Some(WorkerUpdateBootReport::PendingVerification { .. }),
                 ..
             }
         ));
@@ -1002,6 +1093,8 @@ mod tests {
             memory_reserve_mib: 4096,
             artifact_chunk_bytes: DEFAULT_ARTIFACT_CHUNK_BYTES,
             artifact_storage_origin: Some("https://acct.r2.cloudflarestorage.com".into()),
+            controller_version: Some("0.2.0".into()),
+            update_only: false,
         };
         let wjson = serde_json::to_string(&welcome).unwrap();
         assert!(wjson.contains("artifact_storage_origin"));
@@ -1347,5 +1440,135 @@ mod tests {
         assert_eq!(decoded.code, RpcErrorCode::Forbidden);
         let round_tripped = decoded.into_lab_error();
         assert_eq!(round_tripped.code(), "forbidden");
+    }
+
+    #[test]
+    fn legacy_v2_hello_and_welcome_deserialize_with_default_update_fields() {
+        let legacy_hello = r#"{
+            "type": "hello",
+            "protocol_version": 2,
+            "node_id": "kvm-legacy",
+            "node_name": "Legacy KVM",
+            "node_version": "0.1.0",
+            "provider": "libvirt",
+            "arch": "x86_64",
+            "supported_os": ["linux"],
+            "capabilities": {"live_snapshots": true},
+            "capacity": {
+                "hostname": "legacy.internal",
+                "memory_total_mib": 16384,
+                "memory_available_mib": 8192,
+                "memory_reserved_mib": 2048,
+                "disk_total_gib": 500,
+                "disk_free_gib": 250,
+                "cpu_threads": 8,
+                "max_vms": 0,
+                "running_vms": 0
+            }
+        }"#;
+        match serde_json::from_str::<NodeMessage>(legacy_hello).unwrap() {
+            NodeMessage::Hello {
+                protocol_version,
+                capabilities,
+                target_triple,
+                boot_id,
+                min_protocol_version,
+                max_protocol_version,
+                update_report,
+                ..
+            } => {
+                assert_eq!(protocol_version, 2);
+                assert!(capabilities.live_snapshots);
+                assert!(!capabilities.remote_update);
+                assert!(target_triple.is_none());
+                assert!(boot_id.is_none());
+                assert!(min_protocol_version.is_none());
+                assert!(max_protocol_version.is_none());
+                assert!(update_report.is_none());
+            }
+            other => panic!("expected Hello, got {other:?}"),
+        }
+
+        let legacy_welcome = r#"{
+            "type": "welcome",
+            "protocol_version": 2,
+            "labd_instance_id": "inst-legacy",
+            "memory_reserve_mib": 2048,
+            "artifact_chunk_bytes": 67108864
+        }"#;
+        match serde_json::from_str::<NodeMessage>(legacy_welcome).unwrap() {
+            NodeMessage::Welcome {
+                protocol_version,
+                controller_version,
+                update_only,
+                ..
+            } => {
+                assert_eq!(protocol_version, 2);
+                assert!(controller_version.is_none());
+                assert!(!update_only);
+            }
+            other => panic!("expected Welcome, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn update_rpc_ops_results_and_update_only_gating_round_trip() {
+        let uid = Uuid::nil();
+        let ops = [
+            NodeRpcOp::StageUpdate {
+                update_id: uid,
+                target_version: "0.4.0".into(),
+                retry_failed: true,
+            },
+            NodeRpcOp::ApplyUpdate {
+                update_id: uid,
+                target_version: "0.4.0".into(),
+                expected_sha256: "a".repeat(64),
+                restart_delay_ms: 500,
+            },
+            NodeRpcOp::ConfirmUpdate { update_id: uid },
+            NodeRpcOp::RollbackUpdate {
+                update_id: uid,
+                reason: "doctor check failed".into(),
+            },
+        ];
+
+        for op in ops {
+            assert!(op.allowed_in_update_only());
+            assert_eq!(op.backend_ref(), None);
+            let msg = NodeMessage::RpcRequest {
+                id: 77,
+                timeout_ms: 60_000,
+                op,
+            };
+            let json = serde_json::to_string(&msg).unwrap();
+            assert!(!json.contains("allow_downgrade"));
+            let _: NodeMessage = serde_json::from_str(&json).unwrap();
+        }
+        assert!(NodeRpcOp::Doctor.allowed_in_update_only());
+        assert!(!NodeRpcOp::List.allowed_in_update_only());
+        assert!(
+            !NodeRpcOp::Start {
+                backend_ref: "vm-1".into()
+            }
+            .allowed_in_update_only()
+        );
+
+        for res in [
+            NodeRpcResult::UpdateStaged(StagedUpdateInfo {
+                target_version: "0.4.0".into(),
+                target_triple: "x86_64-unknown-linux-gnu".into(),
+                sha256: "b".repeat(64),
+                already_installed: false,
+            }),
+            NodeRpcResult::UpdateApplying(ApplyUpdateAck { will_restart: true }),
+        ] {
+            let msg = NodeMessage::RpcResponse {
+                id: 77,
+                result: Ok(res),
+            };
+            let json = serde_json::to_string(&msg).unwrap();
+            let _: NodeMessage = serde_json::from_str(&json).unwrap();
+        }
     }
 }

@@ -38,7 +38,7 @@ use crate::jobs::JobCtx;
 use crate::providers::NodeHandle;
 use crate::services::archive::{MANIFEST, MachineManifest, reporter};
 use crate::services::machines::{
-    AuditedJobSpec, FORCE_STOP_HINT, admit_node, audited_job, check_running_quota, emit_machine,
+    AuditedJobSpec, FORCE_STOP_HINT, admit_node, check_running_quota, emit_machine,
     load_manageable, node_for_machine, not_archived, not_while_transient, refresh_state, set_state,
 };
 use crate::state::AppState;
@@ -344,7 +344,8 @@ pub async fn submit_move(
         initiated_by: user.0.login.clone(),
     };
 
-    audited_job(
+    let extra_nodes = vec![to_node_id.clone()];
+    super::audited_job_with_extra_nodes(
         st,
         user,
         AuditedJobSpec {
@@ -361,6 +362,7 @@ pub async fn submit_move(
                 "keep_running": restart_after,
             }),
         },
+        extra_nodes,
         move |ctx| run_move(st2, ctx, job_spec),
     )
     .await

@@ -1707,6 +1707,14 @@ async fn nodes_command_and_capacity_with_nodes() {
             ..NodeCapacity::default()
         }),
         transport: None,
+        update_policy: lab_core::NodeUpdateOverride::Inherit,
+        target_triple: Some("aarch64-apple-darwin".into()),
+        update_hold_reason: None,
+        update_state: None,
+        target_version: None,
+        active_update_job_id: None,
+        last_update_at: None,
+        last_update_error: None,
     };
     let nodes_payload = vec![online.clone()];
     let cap_payload = HostCapacity {
@@ -1742,13 +1750,13 @@ async fn nodes_command_and_capacity_with_nodes() {
     assert_eq!(o.code, 0, "{}", o.stderr);
     assert!(
         o.stdout
-            .starts_with("NAME         ID        PROVIDER  STATUS  VMS"),
+            .starts_with("NAME         ID        PROVIDER  STATUS  VERSION  VMS"),
         "{}",
         o.stdout
     );
     assert!(
         o.stdout
-            .contains("MacBook Pro  mac-node  tart      online  1/2"),
+            .contains("MacBook Pro  mac-node  tart      online  0.1.0    1/2"),
         "{}",
         o.stdout
     );
@@ -1884,7 +1892,7 @@ async fn node_subcommands_and_create_node_flag() {
 
     let o = labctl(&url, &["node", "inspect", "local"]).await;
     assert_eq!(o.code, 0, "{}", o.stderr);
-    assert!(o.stdout.contains("ID:           local"), "{}", o.stdout);
+    assert!(o.stdout.contains("ID:            local"), "{}", o.stdout);
 
     // Draining a node via admin API blocks `create --node local`, and undraining allows it again.
     c.request(

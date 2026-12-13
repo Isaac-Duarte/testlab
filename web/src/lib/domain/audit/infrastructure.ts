@@ -117,13 +117,160 @@ export function describeInfrastructureAudit({
 						? d.schedulable
 							? 'schedulable'
 							: 'unschedulable'
-						: ''
+						: '',
+					str(d.update_policy) ? `policy ${str(d.update_policy)}` : ''
 				]
 					.filter(Boolean)
 					.join(', '),
 				group: 'admin',
 				tone: 'admin'
 			};
+		case 'node.update_policy': {
+			const after =
+				d.after && typeof d.after === 'object' ? (d.after as Record<string, unknown>) : d;
+			const parts: string[] = [];
+			if (str(after.mode)) parts.push(`mode ${str(after.mode)}`);
+			if (str(after.drain_mode)) parts.push(`drain ${str(after.drain_mode).replace(/_/g, ' ')}`);
+			if (typeof after.max_concurrent === 'number')
+				parts.push(`max ${after.max_concurrent} concurrent`);
+			return {
+				what: 'Changed node update policy',
+				on: 'Fleet updates',
+				details: parts.join(', '),
+				group: 'admin',
+				tone: 'admin'
+			};
+		}
+		case 'node.update.start': {
+			const fromVer = str(d.from_version);
+			const toVer = str(d.to_version) || str(d.target_version);
+			const ver = fromVer && toVer ? `v${fromVer} → v${toVer}` : toVer ? `v${toVer}` : '';
+			const drain = str(d.drain_mode).replace(/_/g, ' ');
+			return {
+				what: 'Started node update',
+				on: name,
+				details: [ver, drain].filter(Boolean).join(', '),
+				group: 'admin',
+				tone: 'admin'
+			};
+		}
+		case 'node.update.succeeded': {
+			const fromVer = str(d.from_version);
+			const toVer = str(d.to_version) || str(d.target_version);
+			const ver = fromVer && toVer ? `v${fromVer} → v${toVer}` : toVer ? `v${toVer}` : '';
+			return {
+				what: 'Updated node binary',
+				on: name,
+				details: ver,
+				group: 'admin',
+				tone: 'ok'
+			};
+		}
+		case 'node.update.failed': {
+			const toVer = str(d.to_version) || str(d.target_version);
+			const errMsg =
+				str(d.error) ||
+				str(d.reason) ||
+				(d.error && typeof d.error === 'object'
+					? str((d.error as Record<string, unknown>).message)
+					: '');
+			const rolled = d.rolled_back === true || str(d.state) === 'rolled_back' ? 'rolled back' : '';
+			return {
+				what: rolled ? 'Rolled back node update' : 'Node update failed',
+				on: name,
+				details: [toVer ? `v${toVer}` : '', rolled, errMsg].filter(Boolean).join(' — '),
+				group: 'admin',
+				tone: 'err'
+			};
+		}
+		case 'node.update.cancelled': {
+			const toVer = str(d.to_version) || str(d.target_version);
+			return {
+				what: 'Cancelled node update',
+				on: name,
+				details: toVer ? `v${toVer}` : '',
+				group: 'admin',
+				tone: 'admin'
+			};
+		}
+		case 'node.rollout.start': {
+			const ver = str(d.target_version);
+			const count = typeof d.node_count === 'number' ? plural(d.node_count, 'node') : '';
+			return {
+				what: 'Started fleet update rollout',
+				on: 'Fleet updates',
+				details: [ver ? `v${ver}` : '', count].filter(Boolean).join(', '),
+				group: 'admin',
+				tone: 'admin'
+			};
+		}
+		case 'node.rollout.pause':
+			return {
+				what: 'Paused fleet update rollout',
+				on: 'Fleet updates',
+				details: str(d.reason) || str(d.pause_reason),
+				group: 'admin',
+				tone: 'admin'
+			};
+		case 'node.rollout.resume': {
+			const ver = str(d.target_version);
+			return {
+				what: 'Resumed fleet update rollout',
+				on: 'Fleet updates',
+				details: ver ? `v${ver}` : '',
+				group: 'admin',
+				tone: 'admin'
+			};
+		}
+		case 'node.rollout.cancel': {
+			const ver = str(d.target_version);
+			return {
+				what: 'Cancelled fleet update rollout',
+				on: 'Fleet updates',
+				details: ver ? `v${ver}` : '',
+				group: 'admin',
+				tone: 'admin'
+			};
+		}
+		case 'node.rollout.complete': {
+			const ver = str(d.target_version);
+			const done = typeof d.completed === 'number' ? `${plural(d.completed, 'node')} updated` : '';
+			return {
+				what: 'Completed fleet update rollout',
+				on: 'Fleet updates',
+				details: [ver ? `v${ver}` : '', done].filter(Boolean).join(', '),
+				group: 'admin',
+				tone: 'ok'
+			};
+		}
+		case 'node.release.upload': {
+			const ver = str(d.version);
+			const triple = str(d.target_triple);
+			const size =
+				typeof d.size_bytes === 'number' && d.size_bytes > 0 ? diskSize(d.size_bytes) : '';
+			const label =
+				str(d.filename) || [ver ? `v${ver}` : '', triple].filter(Boolean).join(' ') || name;
+			return {
+				what: 'Uploaded node release binary',
+				on: label,
+				details: [ver ? `v${ver}` : '', triple, size].filter(Boolean).join(', '),
+				group: 'admin',
+				tone: 'ok'
+			};
+		}
+		case 'node.release.delete': {
+			const ver = str(d.version);
+			const triple = str(d.target_triple);
+			const label =
+				str(d.filename) || [ver ? `v${ver}` : '', triple].filter(Boolean).join(' ') || name;
+			return {
+				what: 'Deleted node release binary',
+				on: label,
+				details: [ver ? `v${ver}` : '', triple].filter(Boolean).join(', '),
+				group: 'admin',
+				tone: 'admin'
+			};
+		}
 		case 'node.revoke':
 			return {
 				what: 'Revoked compute node',

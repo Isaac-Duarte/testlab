@@ -116,6 +116,23 @@ enum NodeCmd {
         #[command(subcommand)]
         command: JoinTokenCmd,
     },
+    /// Manage controller-hosted signed `lab-node` release binaries (zero GitHub CI required).
+    Release {
+        #[command(subcommand)]
+        command: NodeReleaseCmd,
+    },
+}
+
+#[derive(clap::Subcommand)]
+enum NodeReleaseCmd {
+    /// Import a locally built and Minisign-signed `lab-node` binary and its `.minisig` into the
+    /// controller's artifact store and `node_releases` table.
+    Import {
+        /// Path to the `lab-node-v<version>-<target_triple>` binary.
+        binary: PathBuf,
+        /// Path to the matching `.minisig` signature file.
+        minisig: PathBuf,
+    },
 }
 
 #[derive(clap::Subcommand)]
@@ -456,6 +473,10 @@ async fn main() -> anyhow::Result<()> {
     state.tracker.spawn(async move {
         let _ = netcond_handle.await;
     });
+    if let Err(e) = labd::services::node_updates::recover_on_startup(&state).await {
+        tracing::warn!(error = %e, "node update startup recovery failed");
+    }
+    labd::services::node_updates::spawn(&state);
 
     let listener = tokio::net::TcpListener::bind(listen)
         .await
@@ -788,6 +809,55 @@ async fn run_node_cmd(cmd: NodeCmd, config: Config) -> anyhow::Result<()> {
             writeln!(
                 out,
                 "\nEnroll on the worker host:\n  printf '%s\\n' '<token>' | lab-node join <controller-url> --token-stdin"
+            )?;
+            Ok(())
+        }
+        NodeCmd::Release {
+            command: NodeReleaseCmd::Import { binary, minisig },
+        } => {
+            let filename = binary
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| anyhow::anyhow!("binary path must end with a valid UTF-8 filename"))?
+                .to_owned();
+            let minisig_bytes = tokio::fs::read(&minisig)
+                .await
+                .with_context(|| format!("failed to read minisig file {}", minisig.display()))?;
+            let storage = Arc::new(labd::storage::Storage::new(
+                &config,
+                Arc::new(labd::storage::RealFs),
+            ));
+            let artifacts = labd::artifacts::build_artifact_store(&config, storage)
+                .context("failed to initialize configured artifact store")?;
+            let asset = labd::services::node_updates::store_node_release_from_paths(
+                &db,
+                &artifacts,
+                &filename,
+                &binary,
+                &minisig_bytes,
+                None,
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            db::audit_system(
+                &db,
+                "node.release.upload",
+                "node_release",
+                Some(format!("v{}/{}", asset.version, asset.target_triple)),
+                serde_json::json!({
+                    "auth_method": "host_cli",
+                    "version": asset.version,
+                    "target_triple": asset.target_triple,
+                    "filename": asset.filename,
+                    "sha256": asset.sha256,
+                    "size_bytes": asset.size_bytes,
+                }),
+            )
+            .await?;
+            writeln!(
+                out,
+                "Imported controller-hosted release {} (v{}, {}, {} bytes, sha256={}).",
+                asset.filename, asset.version, asset.target_triple, asset.size_bytes, asset.sha256
             )?;
             Ok(())
         }

@@ -361,6 +361,20 @@ impl ActiveConsoles {
         inner.is_paused(machine_id)
     }
 
+    /// Count active browser consoles and headless recordings targeting any machine in `machine_ids`.
+    #[must_use]
+    pub fn active_count_for_machines(&self, machine_ids: &[Uuid]) -> usize {
+        let inner = crate::lock_unpoison(&self.inner);
+        machine_ids
+            .iter()
+            .map(|id| {
+                let consoles = inner.by_machine.get(id).map_or(0, Vec::len);
+                let headless = inner.headless_recordings.get(id).map_or(0, Vec::len);
+                consoles + headless
+            })
+            .sum()
+    }
+
     /// Return `(recording_id, elapsed_ms)` for an active recording on `machine_id`, preferring an
     /// active headless recording and falling back to a recorded browser console session.
     #[must_use]

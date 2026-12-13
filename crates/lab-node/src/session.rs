@@ -4,7 +4,7 @@
 //! and liveness supervision.
 
 use std::collections::HashMap;
-use std::fmt::Display;
+use std::fmt::{self, Display};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -12,18 +12,20 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use futures_util::{Sink, SinkExt as _, Stream, StreamExt as _};
 use lab_core::{
-    EvictCacheResponse, LabError, LabResult, NodeCapacity, NodeDoctorResponse, NodeInfo,
-    NodeStatus, NodeTransportStats, OsFamily, ProviderKind,
+    ApplyUpdateAck, EvictCacheResponse, LabError, LabResult, NodeCapacity, NodeDoctorResponse,
+    NodeInfo, NodeStatus, NodeTransportStats, NodeUpdateOverride, OsFamily, ProviderKind,
+    StagedUpdateInfo, WorkerUpdateBootReport,
 };
 use time::OffsetDateTime;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 use lab_node_proto::protocol::{
     DEFAULT_ARTIFACT_CHUNK_BYTES, DEFAULT_STREAM_CREDIT_WINDOW, HANDSHAKE_TIMEOUT,
-    LIVENESS_TIMEOUT, MAX_STREAM_CHUNK_BYTES, NodeCapabilities, NodeMessage, NodeRpcOp,
-    NodeRpcResult, PROTOCOL_VERSION, RpcError, StreamTarget, WsFrame, decode_stream_frame,
-    encode_stream_frame,
+    LIVENESS_TIMEOUT, MAX_STREAM_CHUNK_BYTES, MIN_UPDATE_PROTOCOL_VERSION, NodeCapabilities,
+    NodeMessage, NodeRpcOp, NodeRpcResult, PROTOCOL_VERSION, RpcError, StreamTarget, WsFrame,
+    decode_stream_frame, encode_stream_frame,
 };
 use lab_node_proto::util::{
     add_bounded_credits, lock_unpoison, read_unpoison, saturating_sub_atomic, send_json,
@@ -43,6 +45,35 @@ const DOCTOR_RPC_TIMEOUT: Duration = Duration::from_secs(60);
 /// Default timeout for remote node cache eviction (`NodeRpcOp::EvictCache`).
 const EVICT_CACHE_RPC_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Context from a worker's `Hello` handshake passed to [`HandshakePolicy`] during `accept_session`.
+#[derive(Debug, Clone)]
+pub struct HandshakeContext<'a> {
+    /// Worker binary semver string (`Hello.node_version`).
+    pub node_version: &'a str,
+    /// Negotiated wire protocol version in `[MIN_UPDATE_PROTOCOL_VERSION, PROTOCOL_VERSION]`.
+    pub negotiated_protocol_version: u32,
+    /// Dynamically probed feature capabilities advertised in `Hello`.
+    pub capabilities: &'a NodeCapabilities,
+    /// Rust release target triple advertised in `Hello`, if present.
+    pub target_triple: Option<&'a str>,
+}
+
+/// Session admission decision returned by [`HandshakePolicy`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HandshakeDecision {
+    /// Admit a normal full-capability session (`Welcome.update_only = false`).
+    Normal,
+    /// Admit a restricted version-skew recovery session (`Welcome.update_only = true`): only
+    /// update RPCs, `Doctor`, and `Heartbeat` are permitted; hypervisor RPCs and streams are rejected.
+    UpdateOnly,
+    /// Reject the handshake with a WebSocket close reason.
+    Reject(String),
+}
+
+/// Controller callback deciding whether a connecting worker enters normal, `update_only`, or
+/// rejected mode based on semver and negotiated protocol compatibility.
+pub type HandshakePolicy = Arc<dyn Fn(&HandshakeContext<'_>) -> HandshakeDecision + Send + Sync>;
+
 /// Lifecycle and telemetry events emitted by a [`NodeSession`] for controller observers.
 #[derive(Debug, Clone)]
 pub enum NodeSessionEvent {
@@ -51,6 +82,11 @@ pub enum NodeSessionEvent {
         node_id: String,
         capacity: NodeCapacity,
         transport: NodeTransportStats,
+        protocol_version: u32,
+        boot_id: Option<String>,
+        target_triple: Option<String>,
+        update_report: Option<WorkerUpdateBootReport>,
+        update_only: bool,
     },
     /// Worker sent a periodic `Heartbeat` with updated capacity and transport metrics.
     Heartbeat {
@@ -66,7 +102,7 @@ pub enum NodeSessionEvent {
 pub type NodeSessionEventListener = Arc<dyn Fn(NodeSessionEvent) + Send + Sync>;
 
 /// Server-side configuration for a [`NodeSession`] bound to one authenticated node identity.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct NodeSessionConfig {
     /// Authoritative node identifier derived from DB authentication (`Hello.node_id` must match).
     pub node_id: String,
@@ -88,6 +124,29 @@ pub struct NodeSessionConfig {
     pub liveness_timeout: Duration,
     /// Per-stream credit window in bytes limiting in-flight data per multiplexed stream.
     pub stream_credit_window: u32,
+    /// Controller semver version string advertised in `Welcome.controller_version`.
+    pub controller_version: Option<String>,
+    /// Optional policy callback deciding whether a worker enters normal, `update_only`, or rejected mode.
+    pub handshake_policy: Option<HandshakePolicy>,
+}
+
+impl fmt::Debug for NodeSessionConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NodeSessionConfig")
+            .field("node_id", &self.node_id)
+            .field("node_name", &self.node_name)
+            .field("expected_provider", &self.expected_provider)
+            .field("labd_instance_id", &self.labd_instance_id)
+            .field("max_vms", &self.max_vms)
+            .field("memory_reserve_mib", &self.memory_reserve_mib)
+            .field("artifact_chunk_bytes", &self.artifact_chunk_bytes)
+            .field("artifact_storage_origin", &self.artifact_storage_origin)
+            .field("liveness_timeout", &self.liveness_timeout)
+            .field("stream_credit_window", &self.stream_credit_window)
+            .field("controller_version", &self.controller_version)
+            .field("has_handshake_policy", &self.handshake_policy.is_some())
+            .finish()
+    }
 }
 
 impl NodeSessionConfig {
@@ -108,6 +167,8 @@ impl NodeSessionConfig {
             artifact_storage_origin: None,
             liveness_timeout: LIVENESS_TIMEOUT,
             stream_credit_window: DEFAULT_STREAM_CREDIT_WINDOW,
+            controller_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+            handshake_policy: None,
         }
     }
 
@@ -146,6 +207,18 @@ impl NodeSessionConfig {
         self.stream_credit_window = window_bytes;
         self
     }
+
+    #[must_use]
+    pub fn with_controller_version(mut self, version: Option<String>) -> Self {
+        self.controller_version = version;
+        self
+    }
+
+    #[must_use]
+    pub fn with_handshake_policy(mut self, policy: HandshakePolicy) -> Self {
+        self.handshake_policy = Some(policy);
+        self
+    }
 }
 
 /// Snapshot of live metadata observed from a connected (or previously connected) worker node.
@@ -158,6 +231,11 @@ pub struct NodeSessionSnapshot {
     pub supported_os: Vec<OsFamily>,
     pub status: NodeStatus,
     pub version: Option<String>,
+    pub protocol_version: Option<u32>,
+    pub boot_id: Option<String>,
+    pub target_triple: Option<String>,
+    pub update_report: Option<WorkerUpdateBootReport>,
+    pub update_only: bool,
     pub last_seen_at: Option<OffsetDateTime>,
     pub capacity: Option<NodeCapacity>,
     pub capabilities: NodeCapabilities,
@@ -267,6 +345,11 @@ type StreamMap = Arc<Mutex<HashMap<u32, StreamSlot>>>;
 #[derive(Clone)]
 struct ActiveSession {
     session_id: u64,
+    protocol_version: u32,
+    boot_id: Option<String>,
+    target_triple: Option<String>,
+    update_report: Option<WorkerUpdateBootReport>,
+    update_only: bool,
     control_tx: mpsc::Sender<WsFrame>,
     data_tx: mpsc::Sender<WsFrame>,
     pending_rpcs: RpcMap,
@@ -311,6 +394,11 @@ struct SessionState {
     supported_os: Vec<OsFamily>,
     status: NodeStatus,
     version: Option<String>,
+    protocol_version: Option<u32>,
+    boot_id: Option<String>,
+    target_triple: Option<String>,
+    update_report: Option<WorkerUpdateBootReport>,
+    update_only: bool,
     last_seen_at: Option<OffsetDateTime>,
     capacity: Option<NodeCapacity>,
     capabilities: NodeCapabilities,
@@ -330,6 +418,7 @@ pub struct NodeSession {
     config: NodeSessionConfig,
     state: RwLock<SessionState>,
     event_listener: RwLock<Option<NodeSessionEventListener>>,
+    quiescing: AtomicBool,
     next_session_id: AtomicU64,
     next_rpc_id: AtomicU64,
     next_stream_id: AtomicU32,
@@ -351,6 +440,11 @@ impl NodeSession {
                 supported_os: Vec::new(),
                 status: NodeStatus::Offline,
                 version: None,
+                protocol_version: None,
+                boot_id: None,
+                target_triple: None,
+                update_report: None,
+                update_only: false,
                 last_seen_at: None,
                 capacity: None,
                 capabilities: NodeCapabilities::default(),
@@ -362,6 +456,7 @@ impl NodeSession {
                 active: None,
             }),
             event_listener: RwLock::new(None),
+            quiescing: AtomicBool::new(false),
             next_session_id: AtomicU64::new(1),
             next_rpc_id: AtomicU64::new(1),
             next_stream_id: AtomicU32::new(1),
@@ -419,6 +514,45 @@ impl NodeSession {
     pub fn is_online(&self) -> bool {
         let s = read_unpoison(&self.state);
         s.status == NodeStatus::Online && s.active.is_some()
+    }
+
+    /// Whether the currently active session is restricted to `update_only` recovery mode.
+    pub fn is_update_only(&self) -> bool {
+        read_unpoison(&self.state)
+            .active
+            .as_ref()
+            .is_some_and(|a| a.update_only)
+    }
+
+    /// Enable or disable the transient in-memory quiesce gate used right before restarting a node
+    /// for an update. While enabled, non-update RPCs and streams are rejected with `Conflict`.
+    pub fn set_quiescing(&self, quiescing: bool) {
+        self.quiescing.store(quiescing, Ordering::Release);
+    }
+
+    /// Returns `true` while the transient update quiesce gate is active on this node.
+    pub fn is_quiescing(&self) -> bool {
+        self.quiescing.load(Ordering::Acquire)
+    }
+
+    /// Number of currently in-flight RPCs on the active session (`0` when offline).
+    #[must_use]
+    pub fn active_rpc_count(&self) -> usize {
+        let rpcs = read_unpoison(&self.state)
+            .active
+            .as_ref()
+            .map(|a| a.pending_rpcs.clone());
+        rpcs.map_or(0, |m| lock_unpoison(&m).len())
+    }
+
+    /// Number of currently open multiplexed binary streams on the active session (`0` when offline).
+    #[must_use]
+    pub fn active_stream_count(&self) -> usize {
+        let streams = read_unpoison(&self.state)
+            .active
+            .as_ref()
+            .map(|a| a.streams.clone());
+        streams.map_or(0, |m| lock_unpoison(&m).len())
     }
 
     /// Current effective VM concurrency cap (`None` = unlimited).
@@ -556,6 +690,117 @@ impl NodeSession {
         }
     }
 
+    /// Download and cryptographically verify a target `lab-node` binary on the worker
+    /// (`NodeRpcOp::StageUpdate`), streaming progress/logs and honoring cancellation via `opts`.
+    pub async fn stage_update(
+        &self,
+        update_id: Uuid,
+        target_version: impl Into<String>,
+        retry_failed: bool,
+        timeout: Duration,
+        opts: RpcOptions<'_>,
+    ) -> LabResult<StagedUpdateInfo> {
+        match self
+            .call_with_options(
+                NodeRpcOp::StageUpdate {
+                    update_id,
+                    target_version: target_version.into(),
+                    retry_failed,
+                },
+                timeout,
+                opts,
+            )
+            .await?
+        {
+            NodeRpcResult::UpdateStaged(info) => Ok(info),
+            other => Err(LabError::backend(
+                format!(
+                    "Node '{}' returned an unexpected reply to stage_update: {:?}",
+                    self.config.node_id, other
+                ),
+                None,
+            )),
+        }
+    }
+
+    /// Instruct the worker to atomically swap the verified staged binary and restart
+    /// (`NodeRpcOp::ApplyUpdate`).
+    pub async fn apply_update(
+        &self,
+        update_id: Uuid,
+        target_version: impl Into<String>,
+        expected_sha256: impl Into<String>,
+        restart_delay_ms: u64,
+        timeout: Duration,
+    ) -> LabResult<ApplyUpdateAck> {
+        match self
+            .call(
+                NodeRpcOp::ApplyUpdate {
+                    update_id,
+                    target_version: target_version.into(),
+                    expected_sha256: expected_sha256.into(),
+                    restart_delay_ms,
+                },
+                timeout,
+            )
+            .await?
+        {
+            NodeRpcResult::UpdateApplying(ack) => Ok(ack),
+            other => Err(LabError::backend(
+                format!(
+                    "Node '{}' returned an unexpected reply to apply_update: {:?}",
+                    self.config.node_id, other
+                ),
+                None,
+            )),
+        }
+    }
+
+    /// Confirm Level 2 controller health verification succeeded (`NodeRpcOp::ConfirmUpdate`).
+    pub async fn confirm_update(&self, update_id: Uuid, timeout: Duration) -> LabResult<()> {
+        match self
+            .call(NodeRpcOp::ConfirmUpdate { update_id }, timeout)
+            .await?
+        {
+            NodeRpcResult::Unit => Ok(()),
+            other => Err(LabError::backend(
+                format!(
+                    "Node '{}' returned an unexpected reply to confirm_update: {:?}",
+                    self.config.node_id, other
+                ),
+                None,
+            )),
+        }
+    }
+
+    /// Request immediate local rollback to `.lab-node.prev` (`NodeRpcOp::RollbackUpdate`).
+    pub async fn rollback_update(
+        &self,
+        update_id: Uuid,
+        reason: impl Into<String>,
+        timeout: Duration,
+    ) -> LabResult<()> {
+        match self
+            .call(
+                NodeRpcOp::RollbackUpdate {
+                    update_id,
+                    reason: reason.into(),
+                },
+                timeout,
+            )
+            .await?
+        {
+            NodeRpcResult::Unit => Ok(()),
+            other => Err(LabError::backend(
+                format!(
+                    "Node '{}' returned an unexpected reply to rollback_update: {:?}",
+                    self.config.node_id, other
+                ),
+                None,
+            )),
+        }
+    }
+
     /// Latest runtime capabilities reported by the node.
     pub fn capabilities(&self) -> NodeCapabilities {
         read_unpoison(&self.state).capabilities.clone()
@@ -580,6 +825,27 @@ impl NodeSession {
                     supported_os: s.supported_os.clone(),
                     status: s.status,
                     version: s.version.clone(),
+                    protocol_version: s
+                        .active
+                        .as_ref()
+                        .map(|a| a.protocol_version)
+                        .or(s.protocol_version),
+                    boot_id: s
+                        .active
+                        .as_ref()
+                        .and_then(|a| a.boot_id.clone())
+                        .or_else(|| s.boot_id.clone()),
+                    target_triple: s
+                        .active
+                        .as_ref()
+                        .and_then(|a| a.target_triple.clone())
+                        .or_else(|| s.target_triple.clone()),
+                    update_report: s
+                        .active
+                        .as_ref()
+                        .and_then(|a| a.update_report.clone())
+                        .or_else(|| s.update_report.clone()),
+                    update_only: s.active.as_ref().map_or(s.update_only, |a| a.update_only),
                     last_seen_at: s.last_seen_at,
                     capacity,
                     capabilities: s.capabilities.clone(),
@@ -622,6 +888,14 @@ impl NodeSession {
             last_seen_at: snap.last_seen_at,
             capacity: snap.capacity,
             transport: Some(snap.transport),
+            update_policy: NodeUpdateOverride::Inherit,
+            target_triple: snap.target_triple,
+            update_hold_reason: None,
+            update_state: None,
+            target_version: None,
+            active_update_job_id: None,
+            last_update_at: None,
+            last_update_error: None,
         }
     }
 
@@ -630,6 +904,7 @@ impl NodeSession {
         let active = {
             let mut st = write_unpoison(&self.state);
             st.status = NodeStatus::Offline;
+            st.update_only = false;
             st.connected_since = None;
             st.ws_rtt_ms = None;
             st.active.take()
@@ -657,6 +932,23 @@ impl NodeSession {
         opts: RpcOptions<'_>,
     ) -> LabResult<NodeRpcResult> {
         let session = self.active_session()?;
+        if session.update_only && !op.allowed_in_update_only() {
+            return Err(RpcError::unsupported(
+                format!(
+                    "Node '{}' is in update-only recovery mode and cannot execute '{}'",
+                    self.config.node_id,
+                    op.op_name()
+                ),
+                Some("Update this worker node to a compatible release first."),
+            )
+            .into_lab_error());
+        }
+        if self.is_quiescing() && !op.allowed_in_update_only() {
+            return Err(LabError::conflict(
+                "Node is restarting for an update",
+                Some("Wait for the worker node update to finish and retry."),
+            ));
+        }
         let id = self.next_rpc_id.fetch_add(1, Ordering::Relaxed);
         let (reply_tx, mut reply_rx) = oneshot::channel();
         let (updates_tx, mut updates_rx) = if opts.on_progress.is_some() || opts.on_log.is_some() {
@@ -789,6 +1081,22 @@ impl NodeSession {
         open_timeout: Duration,
     ) -> LabResult<OpenedStream> {
         let session = self.active_session()?;
+        if session.update_only {
+            return Err(RpcError::unsupported(
+                format!(
+                    "Node '{}' is in update-only recovery mode and cannot open streams",
+                    self.config.node_id
+                ),
+                Some("Update this worker node to a compatible release first."),
+            )
+            .into_lab_error());
+        }
+        if self.is_quiescing() {
+            return Err(LabError::conflict(
+                "Node is restarting for an update",
+                Some("Wait for the worker node update to finish and retry."),
+            ));
+        }
         let stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
         let credit_window = session.credit_window.max(1);
         let (ready_tx, ready_rx) = oneshot::channel();
@@ -951,6 +1259,11 @@ impl NodeSession {
             supported_os,
             capabilities,
             capacity,
+            target_triple,
+            boot_id,
+            min_protocol_version,
+            max_protocol_version,
+            update_report,
         } = hello
         else {
             let _ = ws_sink
@@ -959,14 +1272,23 @@ impl NodeSession {
             return Err("first message was not Hello".to_owned());
         };
 
-        if protocol_version != PROTOCOL_VERSION {
+        let worker_min = min_protocol_version.unwrap_or(protocol_version);
+        let worker_max = max_protocol_version.unwrap_or(protocol_version);
+        if worker_min > worker_max {
+            let reason =
+                format!("invalid protocol version range: min={worker_min} > max={worker_max}");
+            let _ = ws_sink.send(WsFrame::Close(Some(reason.clone()))).await;
+            return Err(reason);
+        }
+        let negotiated_protocol = PROTOCOL_VERSION.min(worker_max);
+        if negotiated_protocol < MIN_UPDATE_PROTOCOL_VERSION || negotiated_protocol < worker_min {
             let _ = ws_sink
                 .send(WsFrame::Close(Some(format!(
-                    "protocol version mismatch: expected {PROTOCOL_VERSION}, got {protocol_version}"
+                    "protocol version mismatch: expected {MIN_UPDATE_PROTOCOL_VERSION}..={PROTOCOL_VERSION}, got {protocol_version}"
                 ))))
                 .await;
             return Err(format!(
-                "unsupported protocol version {protocol_version} (expected {PROTOCOL_VERSION})"
+                "unsupported protocol version {protocol_version} (supported {MIN_UPDATE_PROTOCOL_VERSION}..={PROTOCOL_VERSION})"
             ));
         }
 
@@ -993,6 +1315,48 @@ impl NodeSession {
             ));
         }
 
+        let ctx = HandshakeContext {
+            node_version: &node_version,
+            negotiated_protocol_version: negotiated_protocol,
+            capabilities: &capabilities,
+            target_triple: target_triple.as_deref(),
+        };
+        let decision = match &self.config.handshake_policy {
+            Some(policy) => policy(&ctx),
+            None => {
+                if negotiated_protocol < PROTOCOL_VERSION {
+                    if capabilities.remote_update {
+                        HandshakeDecision::UpdateOnly
+                    } else {
+                        HandshakeDecision::Reject(format!(
+                            "protocol version mismatch: expected {PROTOCOL_VERSION}, got {protocol_version}"
+                        ))
+                    }
+                } else {
+                    HandshakeDecision::Normal
+                }
+            }
+        };
+        let update_only = match decision {
+            HandshakeDecision::Normal if negotiated_protocol < PROTOCOL_VERSION => {
+                if capabilities.remote_update {
+                    true
+                } else {
+                    let reason = format!(
+                        "protocol version {negotiated_protocol} requires update_only recovery"
+                    );
+                    let _ = ws_sink.send(WsFrame::Close(Some(reason.clone()))).await;
+                    return Err(reason);
+                }
+            }
+            HandshakeDecision::Normal => false,
+            HandshakeDecision::UpdateOnly => true,
+            HandshakeDecision::Reject(reason) => {
+                let _ = ws_sink.send(WsFrame::Close(Some(reason.clone()))).await;
+                return Err(reason);
+            }
+        };
+
         let effective_max_vms = self.config.max_vms.map(|limit| {
             if capacity.max_vms > 0 {
                 limit.min(capacity.max_vms)
@@ -1007,12 +1371,14 @@ impl NodeSession {
 
         // 2. Send Welcome before activating session.
         let welcome = NodeMessage::Welcome {
-            protocol_version: PROTOCOL_VERSION,
+            protocol_version: negotiated_protocol,
             labd_instance_id: self.config.labd_instance_id.clone(),
             effective_max_vms,
             memory_reserve_mib: effective_reserve,
             artifact_chunk_bytes: self.config.artifact_chunk_bytes,
             artifact_storage_origin: self.config.artifact_storage_origin.clone(),
+            controller_version: self.config.controller_version.clone(),
+            update_only,
         };
         let welcome_json =
             serde_json::to_string(&welcome).map_err(|e| format!("encode Welcome: {e}"))?;
@@ -1028,6 +1394,11 @@ impl NodeSession {
         let credit_window = self.config.stream_credit_window.max(1);
         let session = ActiveSession {
             session_id,
+            protocol_version: negotiated_protocol,
+            boot_id: boot_id.clone(),
+            target_triple: target_triple.clone(),
+            update_report: update_report.clone(),
+            update_only,
             control_tx: control_tx.clone(),
             data_tx,
             pending_rpcs: Arc::new(Mutex::new(HashMap::new())),
@@ -1047,6 +1418,13 @@ impl NodeSession {
             st.supported_os = supported_os;
             st.status = NodeStatus::Online;
             st.version = Some(node_version.clone());
+            st.protocol_version = Some(negotiated_protocol);
+            st.boot_id.clone_from(&boot_id);
+            if target_triple.is_some() {
+                st.target_triple.clone_from(&target_triple);
+            }
+            st.update_report.clone_from(&update_report);
+            st.update_only = update_only;
             st.last_seen_at = Some(now);
             st.connected_since = Some(now);
             st.ws_rtt_ms = None;
@@ -1083,11 +1461,18 @@ impl NodeSession {
             node_id: self.config.node_id.clone(),
             capacity: initial_cap,
             transport: initial_transport,
+            protocol_version: negotiated_protocol,
+            boot_id,
+            target_triple,
+            update_report,
+            update_only,
         });
         tracing::info!(
             node_id = %self.config.node_id,
             ?provider,
             version = %node_version,
+            protocol_version = negotiated_protocol,
+            update_only,
             session_id,
             "worker node connected"
         );
@@ -1235,6 +1620,7 @@ impl NodeSession {
             {
                 st.active = None;
                 st.status = NodeStatus::Offline;
+                st.update_only = false;
                 st.connected_since = None;
                 st.ws_rtt_ms = None;
                 tracing::warn!(
@@ -1782,6 +2168,11 @@ mod tests {
         let (data_tx, data_rx) = mpsc::channel(data_cap);
         let active = ActiveSession {
             session_id: 1,
+            protocol_version: PROTOCOL_VERSION,
+            boot_id: Some("boot-test".into()),
+            target_triple: Some("x86_64-unknown-linux-gnu".into()),
+            update_report: None,
+            update_only: false,
             control_tx,
             data_tx,
             pending_rpcs: Arc::new(Mutex::new(HashMap::new())),
@@ -2206,6 +2597,11 @@ mod tests {
                 cpu_threads: 8,
                 ..NodeCapacity::default()
             },
+            target_triple: Some("x86_64-unknown-linux-gnu".into()),
+            boot_id: Some("boot-obs-1".into()),
+            min_protocol_version: Some(MIN_UPDATE_PROTOCOL_VERSION),
+            max_protocol_version: Some(PROTOCOL_VERSION),
+            update_report: None,
         };
 
         // First connection: reconnect_count == 0, RTT measured on Ping/Pong, Heartbeat emitted.
@@ -2277,5 +2673,381 @@ mod tests {
             recorded.contains(&"disconnected".to_owned()),
             "{recorded:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn quiescing_gate_and_active_counts_behave_accurately() {
+        let (ns, active, mut control_rx, _data_rx) = make_active_session(16, 16, 64);
+        assert!(!ns.is_quiescing());
+        assert_eq!(ns.active_rpc_count(), 0);
+        assert_eq!(ns.active_stream_count(), 0);
+
+        // Start one in-flight RPC and one open stream to verify active counts.
+        let (reply_tx, _reply_rx) = oneshot::channel();
+        lock_unpoison(&active.pending_rpcs).insert(
+            101,
+            PendingRpc {
+                reply_tx,
+                updates_tx: None,
+                dropped_updates: Arc::new(AtomicU64::new(0)),
+            },
+        );
+        let (events_tx, _events_rx) = mpsc::unbounded_channel();
+        lock_unpoison(&active.streams).insert(
+            202,
+            StreamSlot {
+                ready_tx: None,
+                events_tx,
+                send_credits: Arc::new(Semaphore::new(64)),
+                inbound_queued: Arc::new(AtomicU64::new(0)),
+                fin_seen: false,
+            },
+        );
+        assert_eq!(ns.active_rpc_count(), 1);
+        assert_eq!(ns.active_stream_count(), 1);
+
+        // Enable quiescing gate: hypervisor RPCs and streams fail with Conflict, while update RPCs succeed.
+        ns.set_quiescing(true);
+        assert!(ns.is_quiescing());
+        let list_err = ns
+            .call(NodeRpcOp::List, Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert_eq!(list_err.code(), "conflict");
+        let stream_err = ns
+            .open_stream(
+                StreamTarget::Screenshot {
+                    backend_ref: "vm-1".into(),
+                },
+                Duration::from_secs(5),
+            )
+            .await
+            .err()
+            .expect("expected conflict error while quiescing");
+        assert_eq!(stream_err.code(), "conflict");
+
+        let uid = Uuid::nil();
+        let ns_ref = &ns;
+        let active_ref = &active;
+        let (apply_res, ()) = tokio::join!(
+            ns_ref.apply_update(uid, "0.4.0", "a".repeat(64), 250, Duration::from_secs(5)),
+            async {
+                let WsFrame::Text(txt) = control_rx.recv().await.unwrap() else {
+                    panic!("expected RpcRequest");
+                };
+                let NodeMessage::RpcRequest { id, op, .. } = serde_json::from_str(&txt).unwrap()
+                else {
+                    panic!("expected RpcRequest");
+                };
+                assert!(matches!(
+                    op,
+                    NodeRpcOp::ApplyUpdate {
+                        update_id,
+                        restart_delay_ms: 250,
+                        ..
+                    } if update_id == uid
+                ));
+                let slot = lock_unpoison(&active_ref.pending_rpcs).remove(&id).unwrap();
+                let _ = slot
+                    .reply_tx
+                    .send(Ok(NodeRpcResult::UpdateApplying(ApplyUpdateAck {
+                        will_restart: true,
+                    })));
+            }
+        );
+        assert_eq!(apply_res.unwrap(), ApplyUpdateAck { will_restart: true });
+
+        ns.set_quiescing(false);
+        assert!(!ns.is_quiescing());
+        ns.disconnect("test done");
+        assert_eq!(ns.active_rpc_count(), 0);
+        assert_eq!(ns.active_stream_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn update_only_handshake_enforces_rpc_and_stream_gating_and_tracks_boot_metadata() {
+        struct ChannelWs {
+            tx: mpsc::UnboundedSender<WsFrame>,
+            rx: mpsc::UnboundedReceiver<WsFrame>,
+        }
+        impl Stream for ChannelWs {
+            type Item = Result<WsFrame, &'static str>;
+            fn poll_next(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Option<Self::Item>> {
+                self.rx.poll_recv(cx).map(|opt| opt.map(Ok))
+            }
+        }
+        impl Sink<WsFrame> for ChannelWs {
+            type Error = &'static str;
+            fn poll_ready(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Result<(), Self::Error>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+            fn start_send(
+                self: std::pin::Pin<&mut Self>,
+                item: WsFrame,
+            ) -> Result<(), Self::Error> {
+                self.tx.send(item).map_err(|_| "closed")
+            }
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Result<(), Self::Error>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+            fn poll_close(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Result<(), Self::Error>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+
+        #[derive(Debug, PartialEq, Eq)]
+        struct ConnectedMeta {
+            protocol_version: u32,
+            boot_id: Option<String>,
+            target_triple: Option<String>,
+            update_only: bool,
+        }
+        let connected_meta: Arc<Mutex<Option<ConnectedMeta>>> = Arc::new(Mutex::new(None));
+        let connected_meta_cb = connected_meta.clone();
+
+        let cfg = NodeSessionConfig::new("node-skew", "Skew Node", "inst-skew")
+            .with_controller_version(Some("0.5.0".into()))
+            .with_handshake_policy(Arc::new(|ctx| {
+                if ctx.node_version == "0.3.0" && ctx.capabilities.remote_update {
+                    HandshakeDecision::UpdateOnly
+                } else {
+                    HandshakeDecision::Reject("incompatible worker".into())
+                }
+            }));
+        let ns = Arc::new(NodeSession::new(cfg));
+        ns.set_event_listener(Arc::new(move |ev| {
+            if let NodeSessionEvent::Connected {
+                protocol_version,
+                boot_id,
+                target_triple,
+                update_only,
+                ..
+            } = ev
+            {
+                *lock_unpoison(&connected_meta_cb) = Some(ConnectedMeta {
+                    protocol_version,
+                    boot_id,
+                    target_triple,
+                    update_only,
+                });
+            }
+        }));
+
+        let (tx1, rx1) = mpsc::unbounded_channel();
+        let (tx2, rx2) = mpsc::unbounded_channel();
+        let srv_ws = ChannelWs { tx: tx1, rx: rx2 };
+        let mut cli_ws = ChannelWs { tx: tx2, rx: rx1 };
+
+        let shut = CancellationToken::new();
+        let shut_c = shut.clone();
+        let ns_srv = ns.clone();
+        let srv_task = tokio::spawn(async move { ns_srv.accept_session(srv_ws, shut_c).await });
+
+        let uid = Uuid::nil();
+        let hello = NodeMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            node_id: "node-skew".into(),
+            node_name: "Skew Node".into(),
+            node_version: "0.3.0".into(),
+            provider: ProviderKind::Libvirt,
+            arch: "x86_64".into(),
+            supported_os: vec![OsFamily::Linux],
+            capabilities: NodeCapabilities {
+                remote_update: true,
+                ..NodeCapabilities::default()
+            },
+            capacity: NodeCapacity::default(),
+            target_triple: Some("x86_64-unknown-linux-gnu".into()),
+            boot_id: Some("boot-skew-1".into()),
+            min_protocol_version: Some(MIN_UPDATE_PROTOCOL_VERSION),
+            max_protocol_version: Some(PROTOCOL_VERSION),
+            update_report: Some(WorkerUpdateBootReport::PendingVerification {
+                update_id: uid,
+                previous_version: "0.2.9".into(),
+            }),
+        };
+        cli_ws
+            .send(WsFrame::Text(serde_json::to_string(&hello).unwrap()))
+            .await
+            .unwrap();
+
+        let WsFrame::Text(wtxt) = cli_ws.next().await.unwrap().unwrap() else {
+            panic!("expected Welcome text frame");
+        };
+        match serde_json::from_str::<NodeMessage>(&wtxt).unwrap() {
+            NodeMessage::Welcome {
+                protocol_version,
+                controller_version,
+                update_only,
+                ..
+            } => {
+                assert_eq!(protocol_version, PROTOCOL_VERSION);
+                assert_eq!(controller_version.as_deref(), Some("0.5.0"));
+                assert!(update_only);
+            }
+            other => panic!("expected Welcome, got {other:?}"),
+        }
+
+        // Snapshot and Connected event carry all new fields.
+        let snap = ns.snapshot();
+        assert_eq!(snap.protocol_version, Some(PROTOCOL_VERSION));
+        assert_eq!(snap.boot_id.as_deref(), Some("boot-skew-1"));
+        assert_eq!(
+            snap.target_triple.as_deref(),
+            Some("x86_64-unknown-linux-gnu")
+        );
+        assert!(snap.update_only);
+        assert!(ns.is_update_only());
+        assert!(matches!(
+            snap.update_report,
+            Some(WorkerUpdateBootReport::PendingVerification { update_id, .. }) if update_id == uid
+        ));
+        assert_eq!(
+            *lock_unpoison(&connected_meta),
+            Some(ConnectedMeta {
+                protocol_version: PROTOCOL_VERSION,
+                boot_id: Some("boot-skew-1".into()),
+                target_triple: Some("x86_64-unknown-linux-gnu".into()),
+                update_only: true,
+            })
+        );
+
+        // Hypervisor RPCs and streams are rejected with Unsupported.
+        let list_err = ns
+            .call(NodeRpcOp::List, Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert_eq!(list_err.code(), "unsupported");
+        let stream_err = ns
+            .open_stream(
+                StreamTarget::Screenshot {
+                    backend_ref: "vm-1".into(),
+                },
+                Duration::from_secs(5),
+            )
+            .await
+            .err()
+            .expect("expected unsupported error in update_only mode");
+        assert_eq!(stream_err.code(), "unsupported");
+
+        // Update RPCs (StageUpdate, ConfirmUpdate, RollbackUpdate) are permitted.
+        let ns_call = ns.clone();
+        let stage_task = tokio::spawn(async move {
+            ns_call
+                .stage_update(
+                    uid,
+                    "0.5.0",
+                    true,
+                    Duration::from_secs(5),
+                    RpcOptions::default(),
+                )
+                .await
+        });
+        let WsFrame::Text(req_txt) = cli_ws.next().await.unwrap().unwrap() else {
+            panic!("expected RpcRequest");
+        };
+        let NodeMessage::RpcRequest { id, op, .. } = serde_json::from_str(&req_txt).unwrap() else {
+            panic!("expected RpcRequest");
+        };
+        assert!(matches!(
+            op,
+            NodeRpcOp::StageUpdate {
+                update_id,
+                ref target_version,
+                retry_failed: true
+            } if update_id == uid && target_version == "0.5.0"
+        ));
+        let staged = StagedUpdateInfo {
+            target_version: "0.5.0".into(),
+            target_triple: "x86_64-unknown-linux-gnu".into(),
+            sha256: "c".repeat(64),
+            already_installed: false,
+        };
+        cli_ws
+            .send(WsFrame::Text(
+                serde_json::to_string(&NodeMessage::RpcResponse {
+                    id,
+                    result: Ok(NodeRpcResult::UpdateStaged(staged.clone())),
+                })
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(stage_task.await.unwrap().unwrap(), staged);
+
+        // ConfirmUpdate & RollbackUpdate helpers also round-trip.
+        let ns_confirm = ns.clone();
+        let confirm_task =
+            tokio::spawn(
+                async move { ns_confirm.confirm_update(uid, Duration::from_secs(5)).await },
+            );
+        let WsFrame::Text(ct) = cli_ws.next().await.unwrap().unwrap() else {
+            panic!("expected ConfirmUpdate RpcRequest");
+        };
+        let NodeMessage::RpcRequest {
+            id: cid, op: cop, ..
+        } = serde_json::from_str(&ct).unwrap()
+        else {
+            panic!("expected ConfirmUpdate");
+        };
+        assert!(matches!(cop, NodeRpcOp::ConfirmUpdate { update_id } if update_id == uid));
+        cli_ws
+            .send(WsFrame::Text(
+                serde_json::to_string(&NodeMessage::RpcResponse {
+                    id: cid,
+                    result: Ok(NodeRpcResult::Unit),
+                })
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+        confirm_task.await.unwrap().unwrap();
+
+        let ns_rb = ns.clone();
+        let rb_task = tokio::spawn(async move {
+            ns_rb
+                .rollback_update(uid, "health check failed", Duration::from_secs(5))
+                .await
+        });
+        let WsFrame::Text(rt) = cli_ws.next().await.unwrap().unwrap() else {
+            panic!("expected RollbackUpdate RpcRequest");
+        };
+        let NodeMessage::RpcRequest {
+            id: rid, op: rop, ..
+        } = serde_json::from_str(&rt).unwrap()
+        else {
+            panic!("expected RollbackUpdate");
+        };
+        assert!(matches!(
+            rop,
+            NodeRpcOp::RollbackUpdate { update_id, ref reason }
+                if update_id == uid && reason == "health check failed"
+        ));
+        cli_ws
+            .send(WsFrame::Text(
+                serde_json::to_string(&NodeMessage::RpcResponse {
+                    id: rid,
+                    result: Ok(NodeRpcResult::Unit),
+                })
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+        rb_task.await.unwrap().unwrap();
+
+        shut.cancel();
+        srv_task.await.unwrap().unwrap();
     }
 }

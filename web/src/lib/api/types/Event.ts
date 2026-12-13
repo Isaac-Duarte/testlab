@@ -2,8 +2,9 @@
 import type { Job } from "./Job.js";
 import type { Machine } from "./Machine.js";
 import type { NodeInfo } from "./NodeInfo.js";
+import type { NodeRolloutStatus } from "./NodeRolloutStatus.js";
 
 /**
  * One Server-Sent Event on `GET /api/events`: `{"type": "job", "data": {...}}`.
  */
-export type Event = { "type": "job", "data": Job } | { "type": "machine", "data": Machine } | { "type": "machine_deleted", "data": { id: string, } } | { "type": "node", "data": NodeInfo } | { "type": "resync" };
+export type Event = { "type": "job", "data": Job } | { "type": "machine", "data": Machine } | { "type": "machine_deleted", "data": { id: string, } } | { "type": "node", "data": NodeInfo } | { "type": "node_rollout", "data": NodeRolloutStatus } | { "type": "resync" };

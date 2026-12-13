@@ -19,10 +19,19 @@ const SERVICE_CMD_MAX_BYTES: usize = 64 * 1024;
 
 /// Default systemd service unit path on Linux.
 pub const SYSTEMD_UNIT_PATH: &str = "/etc/systemd/system/lab-node.service";
+/// Systemd path unit watching `<data_dir>/updates/apply.request` on Linux.
+pub const SYSTEMD_UPDATER_PATH_UNIT: &str = "/etc/systemd/system/lab-node-updater.path";
+/// Systemd oneshot root applier service unit on Linux.
+pub const SYSTEMD_UPDATER_SERVICE_UNIT: &str = "/etc/systemd/system/lab-node-updater.service";
 /// Optional companion systemd unit path for Docker `DOCKER-USER` rules on Linux.
 pub const DOCKER_USER_UNIT_PATH: &str = "/etc/systemd/system/testlab-docker-user.service";
+/// Directory holding auxiliary helper scripts on Linux KVM hosts.
+pub const DOCKER_USER_HELPER_DIR: &str = "/usr/local/libexec/testlab";
 /// Installed path of the `testlab-docker-user` helper script on Linux KVM hosts.
 pub const DOCKER_USER_HELPER_PATH: &str = "/usr/local/libexec/testlab/testlab-docker-user";
+/// Rollback backup path for the `testlab-docker-user` helper script.
+pub const DOCKER_USER_HELPER_PREV_PATH: &str =
+    "/usr/local/libexec/testlab/.testlab-docker-user.prev";
 /// Embedded `deploy/libexec/testlab-docker-user` helper script so remote Linux KVM workers
 /// work standalone via `lab-node service install --with-docker-user` without `deploy/install.sh`.
 pub const DOCKER_USER_HELPER_SCRIPT: &str =
@@ -176,9 +185,211 @@ WantedBy=docker.service
     .to_owned()
 }
 
+/// Render the Linux `lab-node-updater.path` unit that triggers the root applier when the
+/// unprivileged `lab-node` worker writes `<data_dir>/updates/apply.request`.
+pub fn render_systemd_updater_path(opts: &SystemdUnitOptions) -> String {
+    let apply_request = opts.data_dir.join("updates").join("apply.request");
+    format!(
+        "\
+# Managed by `lab-node service install`.
+[Unit]
+Description=Testlab worker node staged update watcher
+
+[Path]
+PathExists={req}
+TriggerLimitBurst=5
+TriggerLimitIntervalSec=300s
+
+[Install]
+WantedBy=multi-user.target
+",
+        req = apply_request.display(),
+    )
+}
+
+/// Render the networkless root `lab-node-updater.service` oneshot applier unit on Linux.
+pub fn render_systemd_updater_service(opts: &SystemdUnitOptions) -> String {
+    let bin_dir = opts
+        .binary_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("/usr/local/bin"));
+    let updates_dir = opts.data_dir.join("updates");
+    format!(
+        "\
+# Managed by `lab-node service install`.
+[Unit]
+Description=Testlab worker node staged update applier
+
+[Service]
+Type=oneshot
+User=root
+TimeoutStartSec=120s
+ExecStart={bin} apply-staged-update --config {cfg}
+RestrictAddressFamilies=AF_UNIX
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths={bin_dir} {helper_dir} {updates_dir}
+",
+        bin = opts.binary_path.display(),
+        cfg = opts.config_path.display(),
+        bin_dir = bin_dir.display(),
+        helper_dir = DOCKER_USER_HELPER_DIR,
+        updates_dir = updates_dir.display(),
+    )
+}
+
 /// Atomically install the embedded `testlab-docker-user` helper script at `dest` with mode `0755`.
 pub fn write_docker_user_helper(dest: &Path) -> anyhow::Result<()> {
     write_atomic_file(dest, DOCKER_USER_HELPER_SCRIPT.as_bytes(), 0o755)
+}
+
+/// Atomically refresh `helper_path` to match the embedded `testlab-docker-user` script if changed,
+/// backing up the prior file to `prev_path` (mode `0755`) for rollback.
+///
+/// Returns `Ok(true)` if the helper was updated (or would be updated in `dry_run`), or `Ok(false)`
+/// if it already matches the embedded script.
+pub fn refresh_helpers(
+    helper_path: &Path,
+    prev_path: &Path,
+    dry_run: bool,
+    out: &mut dyn Write,
+) -> anyhow::Result<bool> {
+    let expected = DOCKER_USER_HELPER_SCRIPT.as_bytes();
+    let existing = match std::fs::read(helper_path) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("failed to read helper {}", helper_path.display()));
+        }
+    };
+    if existing.as_deref() == Some(expected) {
+        writeln!(
+            out,
+            "Helper {} is already up to date.",
+            helper_path.display()
+        )?;
+        return Ok(false);
+    }
+    if dry_run {
+        if existing.is_some() {
+            writeln!(
+                out,
+                "# Would back up {} to {} (0755)",
+                helper_path.display(),
+                prev_path.display()
+            )?;
+        }
+        writeln!(out, "# Would update {} (0755)", helper_path.display())?;
+        return Ok(true);
+    }
+    if let Some(old_bytes) = existing {
+        write_atomic_file(prev_path, &old_bytes, 0o755)?;
+    }
+    write_docker_user_helper(helper_path)?;
+    writeln!(out, "Refreshed helper {}", helper_path.display())?;
+    Ok(true)
+}
+
+/// Execute `lab-node service refresh-helpers` against the default Linux helper path.
+pub fn run_refresh_helpers(dry_run: bool, out: &mut dyn Write) -> anyhow::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = dry_run;
+        writeln!(out, "No platform helper scripts to refresh on macOS.")?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = refresh_helpers(
+            Path::new(DOCKER_USER_HELPER_PATH),
+            Path::new(DOCKER_USER_HELPER_PREV_PATH),
+            dry_run,
+            out,
+        )?;
+        Ok(())
+    }
+}
+
+/// Evaluate whether a macOS `lab-node` executable path is eligible for remote self-updates:
+/// its parent directory must be writable by the current user and the binary must not reside under
+/// Homebrew prefixes (`/opt/homebrew` or `/usr/local/Cellar`).
+pub fn is_macos_path_remote_updatable(exe_path: &Path) -> Result<(), String> {
+    let check_prefix = |p: &Path| -> Result<(), String> {
+        if p.starts_with("/opt/homebrew") || p.starts_with("/usr/local/Cellar") {
+            return Err(format!(
+                "{} is managed by Homebrew (update via `brew upgrade` or reinstall to ~/.local/share/lab-node/bin)",
+                p.display()
+            ));
+        }
+        Ok(())
+    };
+    check_prefix(exe_path)?;
+    if let Ok(canon) = std::fs::canonicalize(exe_path) {
+        check_prefix(&canon)?;
+    }
+    let parent = exe_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| format!("executable {} has no parent directory", exe_path.display()))?;
+    if !parent.is_dir() {
+        return Err(format!(
+            "executable directory {} does not exist",
+            parent.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        if rustix::fs::access(
+            parent,
+            rustix::fs::Access::WRITE_OK | rustix::fs::Access::EXEC_OK,
+        )
+        .is_err()
+        {
+            return Err(format!(
+                "executable directory {} is not writable by current user",
+                parent.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Query whether Linux `lab-node-updater.path` is currently active via `systemctl is-active`.
+pub async fn is_linux_updater_path_active() -> bool {
+    match run_bounded_command(
+        "systemctl",
+        &["--no-ask-password", "is-active", "lab-node-updater.path"],
+        None,
+        SERVICE_CMD_MAX_BYTES,
+        SERVICE_CMD_MAX_BYTES,
+        SERVICE_QUERY_TIMEOUT,
+    )
+    .await
+    {
+        Ok(out) => out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "active",
+        Err(_) => false,
+    }
+}
+
+/// Probe whether this worker is currently capable of executing controller-orchestrated remote
+/// updates (`NodeCapabilities.remote_update`).
+pub async fn probe_remote_update_capable(auto_update: bool) -> bool {
+    if !auto_update {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::env::current_exe()
+            .ok()
+            .is_some_and(|p| is_macos_path_remote_updatable(&p).is_ok())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        is_linux_updater_path_active().await
+    }
 }
 
 /// Resolve the macOS LaunchAgent plist path under `$HOME`.
@@ -295,6 +506,8 @@ pub async fn install_service(
     {
         let opts = SystemdUnitOptions::from_config(bin, config_path.to_path_buf(), cfg);
         let unit = render_systemd_unit(&opts);
+        let updater_path_unit = render_systemd_updater_path(&opts);
+        let updater_service_unit = render_systemd_updater_service(&opts);
         let install_docker_unit = with_docker_user || which::which("docker").is_ok();
         let docker_unit = install_docker_unit.then(render_docker_user_unit);
 
@@ -309,6 +522,10 @@ pub async fn install_service(
             )?;
             writeln!(out, "# Would write {SYSTEMD_UNIT_PATH}")?;
             write!(out, "{unit}")?;
+            writeln!(out, "\n# Would write {SYSTEMD_UPDATER_PATH_UNIT}")?;
+            write!(out, "{updater_path_unit}")?;
+            writeln!(out, "\n# Would write {SYSTEMD_UPDATER_SERVICE_UNIT}")?;
+            write!(out, "{updater_service_unit}")?;
             if let Some(du) = docker_unit {
                 writeln!(out, "\n# Would write {DOCKER_USER_HELPER_PATH} (0755)")?;
                 writeln!(out, "\n# Would write {DOCKER_USER_UNIT_PATH}")?;
@@ -320,14 +537,31 @@ pub async fn install_service(
             }
             writeln!(
                 out,
+                "# Would run: systemctl enable --now lab-node-updater.path"
+            )?;
+            writeln!(
+                out,
                 "# Would run: systemctl enable lab-node.service && systemctl restart lab-node.service"
             )?;
             return Ok(());
         }
 
         ensure_linux_service_ownership(config_path, cfg, &opts.user, &opts.group).await?;
+        tokio::fs::create_dir_all(DOCKER_USER_HELPER_DIR)
+            .await
+            .with_context(|| format!("failed to create {DOCKER_USER_HELPER_DIR}"))?;
 
         write_atomic_file(Path::new(SYSTEMD_UNIT_PATH), unit.as_bytes(), 0o644)?;
+        write_atomic_file(
+            Path::new(SYSTEMD_UPDATER_PATH_UNIT),
+            updater_path_unit.as_bytes(),
+            0o644,
+        )?;
+        write_atomic_file(
+            Path::new(SYSTEMD_UPDATER_SERVICE_UNIT),
+            updater_service_unit.as_bytes(),
+            0o644,
+        )?;
         if let Some(du) = &docker_unit {
             write_docker_user_helper(Path::new(DOCKER_USER_HELPER_PATH))?;
             write_atomic_file(Path::new(DOCKER_USER_UNIT_PATH), du.as_bytes(), 0o644)?;
@@ -345,6 +579,16 @@ pub async fn install_service(
             )
             .await;
         }
+        run_service_cmd(
+            "systemctl",
+            &[
+                "--no-ask-password",
+                "enable",
+                "--now",
+                "lab-node-updater.path",
+            ],
+        )
+        .await?;
         run_service_cmd(
             "systemctl",
             &["--no-ask-password", "enable", "lab-node.service"],
@@ -389,15 +633,22 @@ pub async fn uninstall_service(dry_run: bool, out: &mut dyn Write) -> anyhow::Re
         if dry_run {
             writeln!(
                 out,
-                "# Would disable/stop lab-node.service and remove {SYSTEMD_UNIT_PATH}"
+                "# Would disable/stop lab-node.service and lab-node-updater.path and remove {SYSTEMD_UNIT_PATH}, {SYSTEMD_UPDATER_PATH_UNIT}, {SYSTEMD_UPDATER_SERVICE_UNIT}"
             )?;
             return Ok(());
         }
+        let _ = run_service_cmd("systemctl", &["disable", "--now", "lab-node-updater.path"]).await;
         let _ = run_service_cmd("systemctl", &["disable", "--now", "lab-node.service"]).await;
-        let unit = Path::new(SYSTEMD_UNIT_PATH);
-        if std::fs::symlink_metadata(unit).is_ok() {
-            std::fs::remove_file(unit)
-                .with_context(|| format!("failed to remove {}", unit.display()))?;
+        for unit_str in [
+            SYSTEMD_UNIT_PATH,
+            SYSTEMD_UPDATER_PATH_UNIT,
+            SYSTEMD_UPDATER_SERVICE_UNIT,
+        ] {
+            let unit = Path::new(unit_str);
+            if std::fs::symlink_metadata(unit).is_ok() {
+                std::fs::remove_file(unit)
+                    .with_context(|| format!("failed to remove {}", unit.display()))?;
+            }
         }
         let docker_unit = Path::new(DOCKER_USER_UNIT_PATH);
         if std::fs::symlink_metadata(docker_unit).is_ok() {
@@ -479,6 +730,12 @@ async fn ensure_linux_service_ownership(
             .with_context(|| format!("failed to create data_dir {}", cfg.data_dir.display()))?;
         let data_dir_str = cfg.data_dir.to_string_lossy().into_owned();
         run_service_cmd("chown", &[&owner_spec, &data_dir_str]).await?;
+        let updates_dir = cfg.data_dir.join("updates");
+        tokio::fs::create_dir_all(&updates_dir)
+            .await
+            .with_context(|| format!("failed to create updates dir {}", updates_dir.display()))?;
+        let updates_dir_str = updates_dir.to_string_lossy().into_owned();
+        run_service_cmd("chown", &[&owner_spec, &updates_dir_str]).await?;
 
         if std::fs::symlink_metadata(&cfg.token_file).is_ok() {
             use std::os::unix::fs::PermissionsExt as _;
@@ -683,5 +940,91 @@ mod tests {
         assert!(text.contains(DOCKER_USER_UNIT_PATH), "{text}");
         assert!(text.contains("testlab-docker-user.service"), "{text}");
         assert!(text.contains(SYSTEMD_UNIT_PATH), "{text}");
+        assert!(text.contains(SYSTEMD_UPDATER_PATH_UNIT), "{text}");
+        assert!(text.contains(SYSTEMD_UPDATER_SERVICE_UNIT), "{text}");
+        assert!(text.contains("lab-node-updater.path"), "{text}");
+    }
+
+    #[test]
+    fn renders_systemd_updater_path_and_service_units() {
+        let opts = SystemdUnitOptions {
+            binary_path: PathBuf::from("/usr/local/bin/lab-node"),
+            config_path: PathBuf::from("/etc/lab-node/config.toml"),
+            data_dir: PathBuf::from("/var/lib/lab-node"),
+            local_artifact_dir: None,
+            user: "lab-node".into(),
+            group: "lab-node".into(),
+        };
+
+        let path_unit = render_systemd_updater_path(&opts);
+        assert!(path_unit.contains("PathExists=/var/lib/lab-node/updates/apply.request"));
+        assert!(path_unit.contains("TriggerLimitBurst=5"));
+        assert!(path_unit.contains("TriggerLimitIntervalSec=300s"));
+        assert!(path_unit.contains("WantedBy=multi-user.target"));
+
+        let svc_unit = render_systemd_updater_service(&opts);
+        assert!(svc_unit.contains("Type=oneshot"));
+        assert!(svc_unit.contains("User=root"));
+        assert!(svc_unit.contains("TimeoutStartSec=120s"));
+        assert!(
+            svc_unit.contains(
+                "ExecStart=/usr/local/bin/lab-node apply-staged-update --config /etc/lab-node/config.toml"
+            )
+        );
+        assert!(svc_unit.contains("RestrictAddressFamilies=AF_UNIX"));
+        assert!(svc_unit.contains("ProtectSystem=strict"));
+        assert!(svc_unit.contains("ProtectHome=yes"));
+        assert!(svc_unit.contains("PrivateTmp=yes"));
+        assert!(svc_unit.contains(
+            "ReadWritePaths=/usr/local/bin /usr/local/libexec/testlab /var/lib/lab-node/updates"
+        ));
+    }
+
+    #[test]
+    fn refresh_helpers_backs_up_changed_helper_and_skips_identical() {
+        let tmp = tempfile::tempdir().unwrap();
+        let helper = tmp.path().join("testlab-docker-user");
+        let prev = tmp.path().join(".testlab-docker-user.prev");
+
+        std::fs::write(&helper, "#!/usr/bin/env bash\n# old version\n").unwrap();
+        let mut out = Vec::new();
+        assert!(refresh_helpers(&helper, &prev, false, &mut out).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(&helper).unwrap(),
+            DOCKER_USER_HELPER_SCRIPT
+        );
+        assert_eq!(
+            std::fs::read_to_string(&prev).unwrap(),
+            "#!/usr/bin/env bash\n# old version\n"
+        );
+
+        // Second run with identical contents must be a no-op and preserve `.prev`.
+        out.clear();
+        assert!(!refresh_helpers(&helper, &prev, false, &mut out).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(&prev).unwrap(),
+            "#!/usr/bin/env bash\n# old version\n"
+        );
+    }
+
+    #[test]
+    fn macos_remote_updatable_rejects_homebrew_and_accepts_writable_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let writable_bin = tmp.path().join("lab-node");
+        std::fs::write(&writable_bin, b"bin").unwrap();
+        assert!(is_macos_path_remote_updatable(&writable_bin).is_ok());
+
+        let hb = Path::new("/opt/homebrew/bin/lab-node");
+        assert!(
+            is_macos_path_remote_updatable(hb)
+                .unwrap_err()
+                .contains("Homebrew")
+        );
+        let cellar = Path::new("/usr/local/Cellar/lab-node/0.1.0/bin/lab-node");
+        assert!(
+            is_macos_path_remote_updatable(cellar)
+                .unwrap_err()
+                .contains("Homebrew")
+        );
     }
 }

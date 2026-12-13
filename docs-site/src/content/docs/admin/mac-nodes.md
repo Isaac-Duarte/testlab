@@ -25,17 +25,18 @@ Each Mac connects **strictly outbound** over `wss://` to `labd`’s `/api/node/w
 
 ## Join the Mac node
 
-1. Install the signed `lab-node` binary (`install-node.sh` verifies the `.minisig` Ed25519 signature and signed trusted comments via `minisign` before installing to `/opt/homebrew/bin/lab-node`), or build from source on the Mac (zero Linux/libvirt dependencies):
+1. Install the signed `lab-node` binary (`install-node.sh` verifies the `.minisig` Ed25519 signature and signed trusted comments via `minisign` and installs to `~/.local/share/lab-node/bin/lab-node` by default on macOS, with an optional `~/.local/bin/lab-node` symlink so the user-owned LaunchAgent can self-update), or build from source on the Mac (zero Linux/libvirt dependencies):
    ```sh
-   # Signed release binary (fetched directly from your controller):
+   # Signed release binary (fetched directly from your controller; installs to ~/.local/share/lab-node/bin):
    curl -fsSL https://testlab.example.com/api/node/install-node.sh -o install-node.sh && \
      chmod +x install-node.sh && \
-     ./install-node.sh --install-dir /opt/homebrew/bin --server-url https://testlab.example.com
+     ./install-node.sh --server-url https://testlab.example.com
 
    # Or build from source:
    cargo build --release -p lab-node-bin
-   mkdir -p ~/.local/bin && cp target/release/lab-node ~/.local/bin/lab-node
+   mkdir -p ~/.local/share/lab-node/bin && cp target/release/lab-node ~/.local/share/lab-node/bin/lab-node
    ```
+   *(Installing under Homebrew `/opt/homebrew/bin` or root-owned `/usr/local/bin` still works, but disables controller-managed remote updates—see below.)*
 2. Mint a one-time 15-minute `labjoin_...` token from **Admin → Nodes → Add Node** in the Web UI (optionally pinning provider `tart`; requires a human Admin session, zero `labd` restart).
 3. Join **without `sudo`** so the LaunchAgent runs in your user GUI session with access to `~/.tart` and Apple `Virtualization.framework` entitlements:
    ```sh
@@ -54,7 +55,8 @@ lab-node status
 lab-node doctor
 tail -f ~/Library/Logs/lab-node.stderr.log
 
-# Upgrade in place (minisign-verified; restart LaunchAgent afterward — running VMs stay up):
+# Manual upgrade fallback (when remote_update is disabled or on Homebrew/root-owned paths):
+# Stop or hibernate running Tart VMs first — restarting lab-node stops child tart processes.
 lab-node upgrade --version <semver>
 launchctl kickstart -k "gui/$(id -u)/io.testlab.node"
 launchctl print "gui/$(id -u)/io.testlab.node"
@@ -64,10 +66,23 @@ lab-node leave
 
 # From anywhere with labctl:
 labctl nodes
+labctl node updates
 labctl capacity
 ```
 
 When the Mac sleeps or changes networks, `labd` marks the node **Offline** after 75 seconds while preserving all macOS machine records. On wake, `lab-node` reconnects with jittered exponential backoff and resumes automatically.
+
+## Controller-managed updates and Tart draining
+
+- **User-writable install path (`~/.local/share/lab-node/bin`):** `lab-node` reports `capabilities.remote_update = true` on macOS only when `auto_update = true` and the running binary’s parent directory is writable by your user and outside Homebrew prefixes (`/opt/homebrew`, `/usr/local/Cellar`). Workers installed under Homebrew or root-owned `/usr/local/bin` automatically report `remote_update = false`, and both `lab-node doctor` and **Admin → Nodes** show the manual `lab-node upgrade` fallback command.
+- **LaunchAgent `setsid` watchdog & AMFI-safe swap:** Because `io.testlab.node.plist` uses `KeepAlive: { SuccessfulExit: false }`, applying an update spawns a detached `setsid` watchdog (`lab-node apply-staged-update --launchd`) that independently re-verifies `.minisig`, Mach-O headers, and `codesign -v`, backs up `.lab-node.prev`, atomically renames a brand-new sibling file (preventing macOS AMFI/vnode signature cache kills), and runs `launchctl kickstart -k gui/<uid>/io.testlab.node`. If the new binary crashes or fails verification within 60 seconds, the watchdog restores `.lab-node.prev` and restarts automatically.
+- **Tart drain semantics (`wait_idle` / `hibernate_vms`):** Unlike Linux KVM VMs (which live under `libvirtd`), Tart VM processes are managed as child processes of `lab-node` and **do not survive** a worker restart. To avoid terminating active VMs:
+  - `drain_mode = "auto"` automatically selects **`wait_idle`** on Tart nodes (waits until all running VMs stop before applying the update).
+  - Set `drain_mode = "hibernate_vms"` (requires `suspendable = true`, the default) to hibernate running managed macOS VMs before restarting and **automatically resume them** once Level 2 verification succeeds.
+  - `drain_mode = "stop_vms"` gracefully shuts down running managed VMs before restarting.
+  - `drain_mode = "quiesce"` is Linux KVM-only and is rejected (`400`) on Tart nodes.
+
+See [Multi-node compute fleet](/docs/admin/nodes/#controller-managed-worker-updates) for fleet policies, pinning, and self-hosted release signing.
 
 ## Key `~/.config/lab-node/config.toml` settings
 
@@ -84,6 +99,8 @@ When the Mac sleeps or changes networks, `labd` marks the node **Offline** after
 | `suspendable` | `true` | Enables VM hibernation (`tart suspend` → `state.vzvmsave`) |
 | `tart_bin` | `"/opt/homebrew/bin/tart"` | Explicit Homebrew `tart` path for `launchd` |
 | `pre_pull` | `[]` | Optional OCI base images to pre-pull at startup |
+| `auto_update` | `true` | Advertise `remote_update` when installed in a user-writable non-Homebrew path |
+| `update_source` | `"auto"` | Release fetch source: `"auto"` (controller first, GitHub fallback), `"controller"`, or `"github"` |
 
 ## macOS node specifics
 

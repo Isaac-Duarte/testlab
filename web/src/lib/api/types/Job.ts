@@ -14,7 +14,11 @@ machine_name?: string,
 /**
  * Whether the target machine was imported (preserved after machine deletion for prefix/scope checks).
  */
-machine_imported?: boolean, user_id: string, 
+machine_imported?: boolean, 
+/**
+ * User who initiated the job (`None` for autonomous system-initiated jobs such as auto node updates).
+ */
+user_id?: string, 
 /**
  * Human-readable current step, e.g. "Downloading Windows 11 (3.1 of 6.2 GB)"
  */

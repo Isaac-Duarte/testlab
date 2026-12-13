@@ -1,14 +1,17 @@
 <script lang="ts">
 	// Edit compute node settings (`PATCH /api/nodes/{id}`): display name, RAM reserve,
-	// max concurrent VMs, labels, and schedulable flag.
+	// max concurrent VMs, labels, schedulable flag, and update policy override.
+	import { untrack } from 'svelte';
 	import { nodesApi } from '#lib/api/nodes.js';
 	import type { NodeInfo } from '#lib/api/types/NodeInfo.js';
+	import type { NodeUpdateOverride } from '#lib/api/types/NodeUpdateOverride.js';
 	import { refresh } from '#lib/data/actions.js';
 	import { keys } from '#lib/data/query.js';
 	import { toasts } from '#lib/data/toasts.svelte.js';
 	import { parseNodeLabels } from '#lib/domain/nodes.js';
 	import Dialog from '#lib/ui/Dialog.svelte';
 	import ErrorNote from '#lib/ui/ErrorNote.svelte';
+	import Segmented from '#lib/ui/Segmented.svelte';
 
 	let {
 		open = $bindable(false),
@@ -18,22 +21,35 @@
 		node: NodeInfo;
 	} = $props();
 
+	const POLICY_OPTIONS: { value: NodeUpdateOverride; label: string }[] = [
+		{ value: 'inherit', label: 'Inherit' },
+		{ value: 'auto', label: 'Auto' },
+		{ value: 'manual', label: 'Manual' },
+		{ value: 'pinned', label: 'Pinned' }
+	];
+
 	let name = $state('');
 	let reserveGb = $state(0);
 	let maxVms = $state(0);
 	let labelsText = $state('');
 	let schedulable = $state(true);
+	let updatePolicy = $state<NodeUpdateOverride>('inherit');
+	let holdReason = $state('');
 	let busy = $state(false);
 	let error = $state<unknown>(null);
 
 	$effect(() => {
 		if (open) {
-			name = node.name;
-			reserveGb = Math.round(node.memory_reserve_mib / 1024);
-			maxVms = node.max_vms ?? 0;
-			labelsText = node.labels.join(', ');
-			schedulable = node.schedulable;
-			error = null;
+			untrack(() => {
+				name = node.name;
+				reserveGb = Math.round(node.memory_reserve_mib / 1024);
+				maxVms = node.max_vms ?? 0;
+				labelsText = node.labels.join(', ');
+				schedulable = node.schedulable;
+				updatePolicy = node.update_policy;
+				holdReason = node.update_hold_reason ?? '';
+				error = null;
+			});
 		}
 	});
 
@@ -48,7 +64,9 @@
 				memory_reserve_mib: Math.max(0, Math.round(reserveGb * 1024)),
 				max_vms: Math.max(0, Math.round(maxVms)),
 				labels: parseNodeLabels(labelsText),
-				schedulable
+				schedulable,
+				update_policy: updatePolicy,
+				update_hold_reason: updatePolicy === 'pinned' ? holdReason.trim() : ''
 			});
 			open = false;
 			toasts.success(`Updated ${name.trim()}`);
@@ -112,6 +130,44 @@
 			/>
 			<span class="help">Comma-separated placement tags.</span>
 		</div>
+		<div class="field">
+			<span class="label" id="en-update-policy-lbl">Update policy</span>
+			<div class="self-start">
+				<Segmented
+					bind:value={updatePolicy}
+					options={POLICY_OPTIONS}
+					label="Node update policy"
+					wrap
+				/>
+			</div>
+			<span class="help">
+				{#if updatePolicy === 'inherit'}
+					Follows the global fleet policy.
+				{:else if updatePolicy === 'auto'}
+					Updates automatically during the maintenance window.
+				{:else if updatePolicy === 'manual'}
+					Requires a manual trigger from an admin.
+				{:else}
+					Skipped by automatic rollouts and fleet updates until unpinned.
+				{/if}
+			</span>
+		</div>
+		{#if updatePolicy === 'pinned'}
+			<div class="field">
+				<label class="label" for="en-hold-reason">
+					Hold reason <span class="opt">(optional)</span>
+				</label>
+				<input
+					id="en-hold-reason"
+					class="input"
+					type="text"
+					maxlength="140"
+					bind:value={holdReason}
+					placeholder="Soak test in progress"
+				/>
+				<span class="help">Shown on the node card while pinned (up to 140 characters).</span>
+			</div>
+		{/if}
 		<label class="check">
 			<input type="checkbox" bind:checked={schedulable} />
 			<span>
@@ -136,7 +192,7 @@
 <style>
 	.two-col {
 		display: grid;
-		grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+		grid-template-columns: repeat(auto-fit, minmax(min(160px, 100%), 1fr));
 		gap: 12px;
 	}
 </style>

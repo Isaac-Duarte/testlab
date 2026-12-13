@@ -77,6 +77,7 @@ pub struct LinuxFacts {
     pub libvirt_hook: Option<String>,
     pub disk: Result<DiskSnapshot, String>,
     pub save_space: Option<DiskSnapshot>,
+    pub updater_path_active: Cmd,
 }
 
 /// Collect live Linux host facts asynchronously.
@@ -104,7 +105,13 @@ pub async fn probe(data_dir: &Path) -> LinuxFacts {
     let swtpm = which::which("swtpm").ok();
     let docker_bin = which::which("docker").ok();
 
-    let ((virsh_version, virsh_net_info), swtpm_ldd, iptables_docker_user, iptables_forward) = tokio::join!(
+    let (
+        (virsh_version, virsh_net_info),
+        swtpm_ldd,
+        iptables_docker_user,
+        iptables_forward,
+        updater_path_active,
+    ) = tokio::join!(
         async {
             if virsh.is_none() {
                 return (Cmd::NotFound, Cmd::NotFound);
@@ -140,6 +147,10 @@ pub async fn probe(data_dir: &Path) -> LinuxFacts {
                 Cmd::NotFound
             }
         },
+        run_cmd(
+            "systemctl",
+            &["--no-ask-password", "is-active", "lab-node-updater.path"],
+        ),
     );
 
     let ovmf = probe_ovmf(data_dir);
@@ -182,6 +193,7 @@ pub async fn probe(data_dir: &Path) -> LinuxFacts {
         libvirt_hook,
         disk,
         save_space,
+        updater_path_active,
     }
 }
 
@@ -231,6 +243,7 @@ pub fn evaluate(f: &LinuxFacts) -> Vec<CheckResult> {
         check_disk_space(f),
         check_save_space(f),
         check_memory(f),
+        check_remote_update(f),
     ]
 }
 
@@ -689,6 +702,28 @@ fn check_memory(f: &LinuxFacts) -> CheckResult {
     }
 }
 
+fn check_remote_update(f: &LinuxFacts) -> CheckResult {
+    const ID: &str = "remote-update";
+    const T: &str = "Remote node updates";
+    if f.updater_path_active
+        .success()
+        .is_some_and(|s| s.trim() == "active")
+    {
+        pass(
+            ID,
+            T,
+            "lab-node-updater.path is active; remote binary updates are enabled.",
+        )
+    } else {
+        warn(
+            ID,
+            T,
+            "lab-node-updater.path is not active; remote updates from the controller are unavailable (manual `lab-node upgrade` still works).",
+            "sudo lab-node service install",
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use lab_core::doctor::Status;
@@ -729,6 +764,7 @@ mod tests {
                 total_bytes: 500 << 30,
                 free_bytes: 200 << 30,
             }),
+            updater_path_active: Cmd::ok("active\n"),
         }
     }
 
@@ -858,5 +894,16 @@ mod tests {
             assert!(check.detail.contains("seed ISOs"), "{}", check.detail);
             assert_eq!(check.fix.as_deref(), Some(expected_cmd));
         }
+    }
+
+    #[test]
+    fn inactive_updater_path_warns_without_hard_failing() {
+        let mut f = healthy_facts();
+        f.updater_path_active = Cmd::err(3, "inactive\n");
+        let results = evaluate(&f);
+        assert_eq!(lab_core::doctor::report::exit_code(&results), 1);
+        let check = results.iter().find(|r| r.id == "remote-update").unwrap();
+        assert_eq!(check.status, Status::Warn);
+        assert!(check.fix.as_deref().unwrap().contains("service install"));
     }
 }

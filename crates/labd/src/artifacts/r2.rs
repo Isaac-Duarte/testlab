@@ -18,7 +18,7 @@ use object_store::{ClientOptions, ObjectStore as _, ObjectStoreExt as _, PutPayl
 use time::OffsetDateTime;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-use super::{ArtifactDownload, ArtifactMeta, ArtifactStore, PRESIGNED_URL_TTL};
+use super::{ArtifactByteStream, ArtifactDownload, ArtifactMeta, ArtifactStore, PRESIGNED_URL_TTL};
 use crate::config::{ArtifactBackend, ArtifactsConfig};
 use crate::db::UploadTargetKind;
 
@@ -374,6 +374,20 @@ impl ArtifactStore for R2ArtifactStore {
             let _ = tokio::fs::remove_file(&part).await;
         }
         copy_res
+    }
+
+    async fn get_stream(&self, key: &str) -> LabResult<Option<(u64, ArtifactByteStream)>> {
+        let path = Self::obj_path(key)?;
+        let resp = match self.client.get(&path).await {
+            Ok(r) => r,
+            Err(object_store::Error::NotFound { .. }) => return Ok(None),
+            Err(e) => return Err(Self::map_err("get", key, &e)),
+        };
+        let size = resp.meta.size;
+        let stream = resp
+            .into_stream()
+            .map(|res| res.map_err(|e| std::io::Error::other(e.to_string())));
+        Ok(Some((size, Box::pin(stream))))
     }
 
     async fn create_multipart(&self, key: &str) -> LabResult<String> {

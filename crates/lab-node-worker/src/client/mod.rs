@@ -18,9 +18,10 @@ use std::time::{Duration, Instant};
 
 use backon::{BackoffBuilder as _, ExponentialBackoff, ExponentialBuilder};
 use futures_util::{Sink, SinkExt as _, Stream, StreamExt as _};
-use lab_core::{LabError, LabResult, OsFamily, Provider};
+use lab_core::{LabError, LabResult, OsFamily, Provider, WorkerUpdateBootReport};
 use lab_node_proto::protocol::{
-    DEFAULT_STREAM_CREDIT_WINDOW, HEARTBEAT_INTERVAL, LIVENESS_TIMEOUT, WsFrame,
+    DEFAULT_STREAM_CREDIT_WINDOW, HEARTBEAT_INTERVAL, LIVENESS_TIMEOUT,
+    MIN_UPDATE_PROTOCOL_VERSION, PROTOCOL_VERSION, WsFrame,
 };
 pub use lab_node_proto::{
     ConsoleDialer, DefaultNodeHooks, NodeHooks, NodeMetricsProbe, ProviderConsoleDialer,
@@ -30,6 +31,7 @@ use tokio_tungstenite::tungstenite::Message as TungMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::cache::parse_retry_after_value;
@@ -110,6 +112,22 @@ fn next_reconnect_wait(
     }
 }
 
+/// Canonical Rust release target triple for the currently compiled binary, if supported.
+#[must_use]
+pub const fn current_target_triple() -> Option<&'static str> {
+    if cfg!(all(target_arch = "x86_64", target_os = "linux")) {
+        Some("x86_64-unknown-linux-gnu")
+    } else if cfg!(all(target_arch = "aarch64", target_os = "linux")) {
+        Some("aarch64-unknown-linux-gnu")
+    } else if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
+        Some("aarch64-apple-darwin")
+    } else if cfg!(all(target_arch = "x86_64", target_os = "macos")) {
+        Some("x86_64-apple-darwin")
+    } else {
+        None
+    }
+}
+
 /// Static identity and connection configuration for [`NodeClient`].
 #[derive(Clone)]
 pub struct NodeClientConfig {
@@ -123,6 +141,16 @@ pub struct NodeClientConfig {
     pub node_version: String,
     /// CPU architecture string (`"x86_64"`, `"aarch64"`).
     pub arch: String,
+    /// Rust release target triple reported in `Hello.target_triple`.
+    pub target_triple: Option<String>,
+    /// Process-scoped ephemeral boot identifier reported in `Hello.boot_id`.
+    pub boot_id: String,
+    /// Minimum wire protocol version this worker can negotiate (`Hello.min_protocol_version`).
+    pub min_protocol_version: u32,
+    /// Maximum wire protocol version this worker can negotiate (`Hello.max_protocol_version`).
+    pub max_protocol_version: u32,
+    /// Optional static boot update report fallback when `NodeHooks::boot_update_report` returns `None`.
+    pub update_report: Option<WorkerUpdateBootReport>,
     /// Operating systems this worker can run.
     pub supported_os: Vec<OsFamily>,
     /// Bearer node token (`labnode_<8hex>_<secret>`), zeroized on drop.
@@ -158,6 +186,11 @@ impl NodeClientConfig {
             node_name: node_name.into(),
             node_version: env!("CARGO_PKG_VERSION").to_owned(),
             arch: std::env::consts::ARCH.to_owned(),
+            target_triple: current_target_triple().map(str::to_owned),
+            boot_id: Uuid::new_v4().to_string(),
+            min_protocol_version: MIN_UPDATE_PROTOCOL_VERSION,
+            max_protocol_version: PROTOCOL_VERSION,
+            update_report: None,
             supported_os,
             token: Zeroizing::new(token.into()),
             cf_service_token: None,
@@ -295,6 +328,7 @@ impl NodeClient {
                 }
                 Ok(Err(e)) => {
                     let outcome = classify_ws_connect_error(&e);
+                    let err_str = e.to_string();
                     match outcome {
                         WsConnectOutcome::AuthRejected(status) => {
                             tracing::warn!(
@@ -303,6 +337,7 @@ impl NodeClient {
                                 http_status = status,
                                 "controller rejected node authentication; backing off before retrying"
                             );
+                            self.hooks.on_connect_error(false, &err_str).await;
                         }
                         WsConnectOutcome::RateLimited(retry_after) => {
                             tracing::warn!(
@@ -311,6 +346,7 @@ impl NodeClient {
                                 retry_after_secs = retry_after.map(|d| d.as_secs()),
                                 "controller rate-limited WebSocket connect (HTTP 429); backing off"
                             );
+                            self.hooks.on_connect_error(true, &err_str).await;
                         }
                         WsConnectOutcome::Connected | WsConnectOutcome::OtherError => {
                             tracing::warn!(
@@ -319,6 +355,7 @@ impl NodeClient {
                                 error = %e,
                                 "failed to connect to controller"
                             );
+                            self.hooks.on_connect_error(true, &err_str).await;
                         }
                     }
                     outcome
@@ -330,6 +367,9 @@ impl NodeClient {
                         timeout_secs = WS_CONNECT_TIMEOUT.as_secs(),
                         "timed out connecting to controller"
                     );
+                    self.hooks
+                        .on_connect_error(true, "timed out connecting to controller")
+                        .await;
                     WsConnectOutcome::OtherError
                 }
             };

@@ -155,10 +155,10 @@ fn format_timestamp(ts: OffsetDateTime) -> String {
 
 fn discord_color(event: &str) -> u32 {
     match event {
-        "node_offline" | "job_failed" => 0x00DC_2626, // red
+        "node_offline" | "job_failed" | "node_update_failed" => 0x00DC_2626, // red
         "node_disk_low" | "node_high_load" | "machine_expiring" | "hitl_requested" => 0x00D9_7706, // amber
-        "node_online" | "test" => 0x0016_A34A, // green
-        _ => 0x0052_525B,                      // neutral zinc
+        "node_online" | "node_update_succeeded" | "test" => 0x0016_A34A, // green
+        _ => 0x0052_525B,                                                // neutral zinc
     }
 }
 

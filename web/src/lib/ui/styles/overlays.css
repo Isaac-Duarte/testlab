@@ -395,6 +395,7 @@ code.mono {
 }
 @media (prefers-reduced-motion: reduce) {
 	.spin,
+	.topo-ring-spin,
 	.skel,
 	.reveal-rise,
 	.tray-in,

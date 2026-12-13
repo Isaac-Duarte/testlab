@@ -567,10 +567,6 @@ api_type! {
     }
 
     /// One Server-Sent Event on `GET /api/events`: `{"type": "job", "data": {...}}`.
-    #[expect(
-        clippy::large_enum_variant,
-        reason = "Machine is the most frequent event variant; boxing adds heap allocation on the hot path"
-    )]
     #[serde(tag = "type", content = "data", rename_all = "snake_case")]
     pub enum Event {
         /// A job was created or changed (state, message, progress).
@@ -581,6 +577,8 @@ api_type! {
         MachineDeleted { id: Uuid },
         /// A compute node connected, disconnected, or updated its capacity/settings.
         Node(crate::NodeInfo),
+        /// A fleet worker node rollout started, progressed, paused, resumed, completed, or was cancelled.
+        NodeRollout(crate::NodeRolloutStatus),
         /// This client missed events: refetch everything.
         Resync,
     }

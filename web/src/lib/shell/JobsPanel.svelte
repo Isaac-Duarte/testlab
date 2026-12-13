@@ -60,6 +60,14 @@
 							>
 								{title}
 							</a>
+						{:else if j.kind === 'update_node'}
+							<a
+								href="/admin/nodes"
+								style="color:inherit;text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0"
+								title={j.message}
+							>
+								{title}
+							</a>
 						{:else}
 							<span
 								style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0"

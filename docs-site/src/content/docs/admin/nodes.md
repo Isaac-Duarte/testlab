@@ -48,20 +48,94 @@ printf '%s\n' 'labjoin_...' | lab-node join https://testlab.example.com --token-
 
 ## Day-2 fleet operations
 
-Manage nodes from **Admin → Nodes** (node mutations require a human Admin session; `labctl nodes` and `labctl capacity` provide read-only fleet inspection):
+Manage nodes from **Admin → Nodes** (node mutations require a human Admin session; `labctl nodes`, `labctl node inspect <id>`, `labctl node updates`, and `labctl capacity` provide read-only fleet inspection):
 
 - **Drain / Undrain:** Draining stops new machine placements, base-image builds, and archive restores on that node while keeping existing VMs controllable. Use **Drain VMs** to hibernate or stop running VMs before host maintenance.
-- **Edit limits & labels:** Adjust `memory_reserve_mib`, `max_vms`, display name, or node labels without restarting `labd`.
+- **Edit limits, labels & update policy:** Adjust `memory_reserve_mib`, `max_vms`, display name, placement labels, or per-node `update_policy` (`inherit`, `auto`, `manual`, or `pinned` with an optional hold reason) without restarting `labd`.
 - **Warm cache:** Pre-stage a golden base image onto a KVM node ahead of time (**Admin → Nodes → Warm image cache…**).
-- **Version skew & signed self-upgrade:** **Admin → Nodes** flags nodes behind the controller version (`version_status`). Upgrade in place without stopping running VMs:
-  ```sh
-  sudo lab-node upgrade --version <semver>
-  # Then restart the worker service to activate the new binary:
-  sudo systemctl restart lab-node                       # Linux
-  launchctl kickstart -k "gui/$(id -u)/io.testlab.node" # macOS (without sudo)
-  ```
-  `lab-node upgrade` fetches from the pinned official release origin, verifies `.minisig` + signed trusted comments against the embedded public key, enforces anti-downgrade (`target >= current`), and atomically replaces the binary; restart the `lab-node` service afterward to activate the new binary while QEMU/Tart VMs keep running.
 - **Revoke / Remove / Leave:** Revoking a node drops its live WebSocket immediately. Run `sudo lab-node leave` on a decommissioned host to uninstall the service without touching existing VMs.
+
+## Controller-managed worker updates
+
+`labd` can update enrolled Linux KVM and Apple Silicon macOS workers directly from **Admin → Nodes** (one-click per-node update or fleet rollout) or on an opt-in automatic schedule—without breaking worker sandboxing or zero-trust boundaries:
+
+- **Zero trust inversion:** `labd` sends only a target semver (`target_version`), never a download URL. Each worker fetches from its configured release source (`update_source = "auto"` tries the controller’s authenticated `/api/node/releases/v{ver}/{asset}` store first and falls back to pinned GitHub Releases on `404`), verifies the Ed25519 `.minisig` signature and signed trusted comments (`version`, `target`, `file`) against embedded release public keys, and enforces strict `target > current` anti-downgrade.
+- **Stage before draining:** Workers stream and cryptographically verify the new binary into a `0700` staging directory before `labd` cordons the node, so download or signature failures cause zero disruption.
+- **Provider-aware draining & quiescing:** `drain_mode = "auto"` resolves to `quiesce` on Linux KVM (waits for active jobs and console streams to finish; QEMU/libvirt VMs keep running uninterrupted across the restart) and `wait_idle` on macOS Tart (see [Apple Silicon macOS nodes](/docs/admin/mac-nodes/#controller-managed-updates-and-tart-draining)). Prior `nodes.draining` state is preserved and restored after verification.
+- **Two-level verification & automatic rollback:**
+  1. **Level 1 (worker applier / watchdog, 60s window):** After backing up `.lab-node.prev` and atomically swapping the binary, the OS applier restarts `lab-node` and watches for immediate crashes or timeouts. On crash or timeout, it restores `.lab-node.prev`, restarts the previous binary, and records the failed version locally to prevent crash-loops (overridable only by an explicit manual **Retry update**). If `labd` itself is restarting concurrently, the new worker writes a local-ready verdict so it does not falsely roll back while waiting for `labd` to return.
+  2. **Level 2 (controller health check):** Once the new binary reconnects with a fresh `boot_id` and expected version, `labd` runs remote `Doctor` (checking for new failures relative to baseline), reconciles `provider.list()`, waits through a short stability hold, and sends `ConfirmUpdate` (removing `.lab-node.prev`)—or `RollbackUpdate` if verification fails (leaving the node cordoned and pausing any active fleet rollout).
+- **Version-skew recovery (`update_only` mode):** Workers whose semver band or deprecated protocol version makes them `incompatible` are excluded from VM scheduling, but if they advertise `remote_update = true`, `labd` admits them into an `update_only` WebSocket session that rejects hypervisor RPCs while allowing in-band signed updates to recover them cleanly.
+
+### Global policy, pinning & rollout controls
+
+Configure fleet update behavior under **Admin → Nodes → Updates** (`/admin/nodes?tab=updates`):
+
+- **Global mode:** `manual` *(default — safe opt-in)* or `auto` (rolls out compatible releases to eligible nodes automatically).
+- **Drain mode:** `auto` *(default)*, `quiesce` *(Linux KVM only)*, `wait_idle`, `hibernate_vms` *(auto-resumes hibernated VMs after verification succeeds)*, or `stop_vms`.
+- **Concurrency & safety rails:** `max_concurrent` (`1..=10`, default `1`), `pause_on_failure` (default `true` — halts the rollout immediately on any node failure or rollback), `auto_cordon` (default `true`), `drain_timeout_secs` (default `900`), and an optional recurring **UTC maintenance window** gating automatic rollouts. Automatic rollouts preserve at least one online schedulable node per `(provider, arch)` pool when two or more exist.
+- **Per-node policy & pinning:** Set any node to `inherit`, `auto`, `manual`, or `pinned` (with an optional hold reason). Pinned nodes are skipped by automatic updates and **Update all** unless an admin explicitly confirms a forced single-node update.
+- **Rollout controls:** Start, pause, resume, or cancel fleet rollouts from **Admin → Nodes**. Individual updates can be cancelled during `queued`, `staging`, `draining`, or `quiescing`; once the worker enters `applying` (binary swap), cancellation is rejected (`409 Conflict`) so the atomic swap and rollback watchdog finish deterministically.
+
+### Linux hardened applier (`lab-node-updater.path` & `.service`)
+
+On Linux KVM hosts, `lab-node.service` remains unprivileged (`User=lab-node`, `ProtectSystem=strict`, `NoNewPrivileges=yes`, root-owned `/usr/local/bin/lab-node`). `sudo lab-node service install` (and `lab-node join`) installs two companion units:
+
+- `/etc/systemd/system/lab-node-updater.path` — watches `/var/lib/lab-node/updates/apply.request` (rate-limited).
+- `/etc/systemd/system/lab-node-updater.service` — a `Type=oneshot` root applier with `RestrictAddressFamilies=AF_UNIX` (zero network access), `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, and `TimeoutStartSec=120s`. It consumes `apply.request` first, copies staged files via `O_NOFOLLOW`, independently re-verifies `.minisig` + trusted comments + dropped-privilege `--version`, atomically swaps `/usr/local/bin/lab-node`, refreshes `/usr/local/libexec/testlab/testlab-docker-user` if needed, and manages `.lab-node.prev` rollback.
+
+Existing Linux nodes enrolled before automatic updates were added report `remote_update = false` until upgraded once manually (or until `sudo lab-node service install` is re-run):
+
+```sh
+sudo lab-node upgrade --version <semver>
+sudo lab-node service install
+sudo systemctl restart lab-node
+```
+
+## Self-hosted releases (zero CI)
+
+You do not need GitHub Actions or public GitHub Releases to build, sign, and roll out `lab-node` updates. Use `deploy/release-node.sh` locally on your build machine(s) and host the signed binaries directly on `labd`:
+
+### 1. Generate a signing keypair once (outside the git repo)
+
+```sh
+deploy/release-node.sh --init-key
+```
+
+This creates an Ed25519 Minisign keypair at `${XDG_CONFIG_HOME:-~/.config}/testlab/release.key` (`0600`) and `release.key.pub` (`0644`), refuses paths inside the repository, and prints the exact public key lines to embed in `crates/lab-node-bin/src/upgrade.rs` (`EMBEDDED_RELEASE_PUBLIC_KEYS`) and `deploy/install-node.sh` (`RELEASE_PUBLIC_KEYS`).
+
+### 2. Build, codesign (macOS), sign & verify locally
+
+Run on each target host (Linux `x86_64` / `aarch64`, Apple Silicon macOS `aarch64-apple-darwin`), or pass `--binary <path> --target <triple>` for a prebuilt binary:
+
+```sh
+deploy/release-node.sh
+# Emits ./dist/releases/v<ver>/:
+#   lab-node-v<ver>-<triple>
+#   lab-node-v<ver>-<triple>.minisig
+#   SHA256SUMS
+```
+
+On macOS, `deploy/release-node.sh` runs `codesign` (ad-hoc by default, or Developer ID via `--sign-identity` / `APPLE_SIGNING_IDENTITY`) **before** Minisign pre-hashed signing (`minisign -S -H`), then immediately verifies the signature and trusted comment bindings.
+
+### 3. Publish to `labd` (or optional GitHub Releases)
+
+Choose any of three delivery options—workers always enforce local `.minisig` verification regardless of where the bytes are fetched:
+
+- **Web UI upload (recommended):** Open **Admin → Nodes → Updates** (`/admin/nodes?tab=updates`) and upload the `lab-node-v<ver>-<triple>` binary and its `.minisig` file. `labd` validates the filename, binary header, and Minisign structure and stores both in your configured artifact backend (`LocalFS` or R2).
+- **Controller host CLI import:** Import directly on the controller host without opening a browser:
+  ```sh
+  labd node release import \
+    ./dist/releases/v<ver>/lab-node-v<ver>-<triple> \
+    ./dist/releases/v<ver>/lab-node-v<ver>-<triple>.minisig
+  ```
+- **Local directory fallback (`LAB_NODE_RELEASES_DIR`):** Copy signed artifacts atomically into a directory mounted into `labd`:
+  ```sh
+  deploy/release-node.sh --copy-to /var/lib/testlab/releases
+  ```
+- **Optional GitHub Releases:** If you also publish on GitHub, pass `--gh-release` (with optional `--draft` / `--prerelease`) to `deploy/release-node.sh`, or trigger `.github/workflows/release.yml` on `v*` tags.
+
+Workers default to `update_source = "auto"` (try `labd` first, fall back to GitHub Releases on `404`). For air-gapped deployments, set `update_source = "controller"` in `config.toml` so workers never contact GitHub.
 
 ## Offline nodes & ownership isolation
 

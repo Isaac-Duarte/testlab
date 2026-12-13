@@ -8,7 +8,7 @@ use std::sync::RwLock;
 use lab_core::{
     LabResult, Machine, MachineMetricsHistory, MachineMetricsPoint, MachineState, MachineStats,
     NodeCapacity, NodeInfo, NodeMetricsHistory, NodeMetricsPoint, NodeStatus, NodeTransportStats,
-    OsFamily, ProviderKind,
+    NodeVersionStatus, OsFamily, ProviderKind,
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -211,6 +211,23 @@ const fn os_label(os: OsFamily) -> &'static str {
     }
 }
 
+const fn version_status_label(status: NodeVersionStatus) -> &'static str {
+    match status {
+        NodeVersionStatus::UpToDate => "up_to_date",
+        NodeVersionStatus::UpdateAvailable => "update_available",
+        NodeVersionStatus::Incompatible => "incompatible",
+    }
+}
+
+/// Additional DB-backed node update counters and rollout state rendered by [`render_prometheus`].
+#[derive(Debug, Default)]
+pub struct NodeUpdateMetricsSnapshot {
+    /// `(node_id, outcome, total_count)` tuples from `node_updates`.
+    pub outcome_counts: Vec<(String, String, u64)>,
+    /// Whether the active fleet rollout is currently paused (`1` or `0`).
+    pub rollout_paused: bool,
+}
+
 /// Render all Testlab metrics in Prometheus text exposition format (`0.0.4`) from live controller state.
 pub async fn render_prometheus(st: &AppState) -> LabResult<String> {
     let nodes = st.nodes.all_node_infos();
@@ -232,21 +249,46 @@ pub async fn render_prometheus(st: &AppState) -> LabResult<String> {
 
     let active_jobs = st.jobs.active_count();
     let active_consoles = MAX_CONSOLE_WS.saturating_sub(st.ws_concurrency.available_permits());
-    Ok(render_prometheus_snapshot(
+    let update_metrics = NodeUpdateMetricsSnapshot {
+        outcome_counts: db::count_node_updates_by_outcome(&st.db)
+            .await
+            .unwrap_or_default(),
+        rollout_paused: db::is_active_rollout_paused(&st.db).await.unwrap_or(false),
+    };
+    Ok(render_prometheus_snapshot_with_updates(
         &nodes,
         &machines,
         active_jobs,
         active_consoles,
+        &update_metrics,
     ))
 }
 
-/// Pure Prometheus text exposition renderer used by [`render_prometheus`] and unit tests.
+/// Pure Prometheus text exposition renderer used by unit tests (with empty update history).
 #[must_use]
 pub fn render_prometheus_snapshot(
     nodes: &[NodeInfo],
     machines: &[Machine],
     active_jobs: usize,
     active_consoles: usize,
+) -> String {
+    render_prometheus_snapshot_with_updates(
+        nodes,
+        machines,
+        active_jobs,
+        active_consoles,
+        &NodeUpdateMetricsSnapshot::default(),
+    )
+}
+
+/// Pure Prometheus text exposition renderer including worker node update metrics.
+#[must_use]
+pub fn render_prometheus_snapshot_with_updates(
+    nodes: &[NodeInfo],
+    machines: &[Machine],
+    active_jobs: usize,
+    active_consoles: usize,
+    updates: &NodeUpdateMetricsSnapshot,
 ) -> String {
     let mut out = String::with_capacity(4096);
 
@@ -560,6 +602,64 @@ pub fn render_prometheus_snapshot(
     let _ = writeln!(out, "# TYPE testlab_consoles_active gauge");
     let _ = writeln!(out, "testlab_consoles_active {active_consoles}");
 
+    // 4. Worker node versions, active updates, historical outcomes, and rollout circuit breaker.
+    let _ = writeln!(
+        out,
+        "# HELP testlab_node_version_info Compute node binary version and compatibility status."
+    );
+    let _ = writeln!(out, "# TYPE testlab_node_version_info gauge");
+    for n in nodes {
+        let node = escape_prom_label(&n.id);
+        let version = escape_prom_label(n.version.as_deref().unwrap_or("unknown"));
+        let status = version_status_label(n.version_status);
+        let _ = writeln!(
+            out,
+            "testlab_node_version_info{{node=\"{node}\",version=\"{version}\",version_status=\"{status}\"}} 1"
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP testlab_node_update_in_progress Whether a worker node update is currently in progress (1) or idle (0)."
+    );
+    let _ = writeln!(out, "# TYPE testlab_node_update_in_progress gauge");
+    for n in nodes {
+        let node = escape_prom_label(&n.id);
+        let active = u8::from(
+            n.update_state
+                .is_some_and(lab_core::NodeUpdateState::is_active),
+        );
+        let _ = writeln!(
+            out,
+            "testlab_node_update_in_progress{{node=\"{node}\"}} {active}"
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP testlab_node_updates_total Total completed worker node updates grouped by node and outcome."
+    );
+    let _ = writeln!(out, "# TYPE testlab_node_updates_total counter");
+    for (node_id, outcome, count) in &updates.outcome_counts {
+        let node = escape_prom_label(node_id);
+        let outcome = escape_prom_label(outcome);
+        let _ = writeln!(
+            out,
+            "testlab_node_updates_total{{node=\"{node}\",outcome=\"{outcome}\"}} {count}"
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP testlab_node_rollout_paused Whether an active fleet node update rollout is currently paused (1) or not (0)."
+    );
+    let _ = writeln!(out, "# TYPE testlab_node_rollout_paused gauge");
+    let _ = writeln!(
+        out,
+        "testlab_node_rollout_paused {}",
+        u8::from(updates.rollout_paused)
+    );
+
     out
 }
 
@@ -679,6 +779,14 @@ mod tests {
                 reconnect_count: 0,
                 active_streams: 1,
             }),
+            update_policy: lab_core::NodeUpdateOverride::Inherit,
+            target_triple: Some("x86_64-unknown-linux-gnu".into()),
+            update_hold_reason: None,
+            update_state: None,
+            target_version: None,
+            active_update_job_id: None,
+            last_update_at: None,
+            last_update_error: None,
         };
 
         let mid = Uuid::nil();

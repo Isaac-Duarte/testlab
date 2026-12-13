@@ -7,6 +7,7 @@ import type { Job } from '#lib/api/types/Job.js';
 import type { JobsPage } from '#lib/api/types/JobsPage.js';
 import type { Machine } from '#lib/api/types/Machine.js';
 import type { NodeInfo } from '#lib/api/types/NodeInfo.js';
+import type { NodeUpdateOverview } from '#lib/api/types/NodeUpdateOverview.js';
 import { PACK_JOB_KINDS } from '#lib/domain/packs.js';
 import { keys } from './query.js';
 
@@ -168,6 +169,15 @@ export function applyEvent(qc: QueryClient, ev: Event, sinks: EventSinks = {}): 
 				}
 				qc.setQueryData<Job>(keys.job(job.id), job);
 			}
+			if (job.kind === 'update_node') {
+				const known = qc.getQueryData<Job>(keys.job(job.id));
+				if (!known || known.state !== job.state || TERMINAL.has(job.state)) {
+					void qc.invalidateQueries({ queryKey: keys.nodes });
+					void qc.invalidateQueries({ queryKey: keys.nodeUpdatePolicy });
+					void qc.invalidateQueries({ queryKey: ['audit'] });
+				}
+				qc.setQueryData<Job>(keys.job(job.id), job);
+			}
 			if (job.machine_id) {
 				// A create job that finished frees the image it cloned (its "used by" count).
 				if (job.kind === 'create_machine' || job.kind === 'delete_machine') {
@@ -200,11 +210,27 @@ export function applyEvent(qc: QueryClient, ev: Event, sinks: EventSinks = {}): 
 		}
 		case 'node': {
 			const n = ev.data;
+			const prev = qc.getQueryData<NodeInfo[]>(keys.nodes)?.find((x) => x.id === n.id);
 			qc.setQueryData<NodeInfo[]>(keys.nodes, (list) => upsertById(list, n));
 			qc.setQueryData<HostCapacity>(keys.capacity, (cap) =>
 				cap ? { ...cap, nodes: upsertById(cap.nodes, n) ?? cap.nodes } : cap
 			);
 			void qc.invalidateQueries({ queryKey: keys.capacity });
+			if (prev?.update_state !== n.update_state) {
+				void qc.invalidateQueries({ queryKey: keys.nodeUpdatePolicy });
+			}
+			break;
+		}
+		case 'node_rollout': {
+			const rollout = ev.data;
+			qc.setQueryData<NodeUpdateOverview>(keys.nodeUpdatePolicy, (prev) =>
+				prev ? { ...prev, rollout } : prev
+			);
+			if (rollout.state === 'completed' || rollout.state === 'cancelled') {
+				void qc.invalidateQueries({ queryKey: keys.nodeUpdatePolicy });
+				void qc.invalidateQueries({ queryKey: keys.nodes });
+				void qc.invalidateQueries({ queryKey: ['audit'] });
+			}
 			break;
 		}
 		case 'resync': {
@@ -224,7 +250,7 @@ export function parseEvent(data: string): Event | null {
 			typeof ev === 'object' &&
 			'type' in ev &&
 			typeof ev.type === 'string' &&
-			['job', 'machine', 'machine_deleted', 'node', 'resync'].includes(ev.type)
+			['job', 'machine', 'machine_deleted', 'node', 'node_rollout', 'resync'].includes(ev.type)
 		)
 			return ev as Event;
 	} catch {

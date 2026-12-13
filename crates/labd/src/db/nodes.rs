@@ -5,7 +5,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chacha20poly1305::Key;
 use chacha20poly1305::aead::Generate as _;
-use lab_core::{LabError, LabResult, NodeCapabilities, ProviderKind};
+use lab_core::{ApiError, LabError, LabResult, NodeCapabilities, NodeUpdateOverride, ProviderKind};
 use sqlx::FromRow;
 use sqlx::types::Json;
 use subtle::ConstantTimeEq as _;
@@ -22,13 +22,17 @@ pub const LOCAL_NODE_ID: &str = "local";
 /// Prefix for one-time worker enrollment tokens (`labjoin_<8hex>_<32B>`).
 pub const JOIN_TOKEN_PREFIX: &str = "labjoin_";
 
+/// Reserved path segments under `/api/nodes/*` that no enrolled node slug may shadow.
+pub const RESERVED_NODE_SLUGS: &[&str] = &["join-tokens", "update-policy", "updates", "releases"];
+
 /// Persisted compute node record (`nodes` table).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct NodeRecord {
     pub id: String,
     pub name: String,
     pub provider: ProviderKind,
     pub arch: String,
+    pub target_triple: String,
     pub token_prefix: String,
     pub token_hash: String,
     pub draining: bool,
@@ -38,6 +42,10 @@ pub struct NodeRecord {
     pub labels: Vec<String>,
     pub capabilities: NodeCapabilities,
     pub version: Option<String>,
+    pub update_policy: NodeUpdateOverride,
+    pub update_hold_reason: Option<String>,
+    pub last_update_at: Option<OffsetDateTime>,
+    pub last_update_error: Option<ApiError>,
     pub last_seen_at: Option<OffsetDateTime>,
     pub created_at: OffsetDateTime,
 }
@@ -48,6 +56,7 @@ struct NodeRow {
     name: String,
     provider: String,
     arch: String,
+    target_triple: String,
     token_prefix: String,
     token_hash: String,
     draining: bool,
@@ -57,6 +66,10 @@ struct NodeRow {
     labels_json: Json<Vec<String>>,
     capabilities_json: Json<NodeCapabilities>,
     version: Option<String>,
+    update_policy: String,
+    update_hold_reason: Option<String>,
+    last_update_at: Option<OffsetDateTime>,
+    last_update_error_json: Option<Json<ApiError>>,
     last_seen_at: Option<OffsetDateTime>,
     created_at: OffsetDateTime,
 }
@@ -70,6 +83,7 @@ impl TryFrom<NodeRow> for NodeRecord {
             name: r.name,
             provider: dec(&r.provider)?,
             arch: r.arch,
+            target_triple: r.target_triple,
             token_prefix: r.token_prefix,
             token_hash: r.token_hash,
             draining: r.draining,
@@ -79,6 +93,13 @@ impl TryFrom<NodeRow> for NodeRecord {
             labels: r.labels_json.0,
             capabilities: r.capabilities_json.0,
             version: r.version,
+            update_policy: r
+                .update_policy
+                .parse()
+                .map_err(|e: String| LabError::Other(e.into()))?,
+            update_hold_reason: r.update_hold_reason,
+            last_update_at: r.last_update_at,
+            last_update_error: r.last_update_error_json.map(|e| e.0),
             last_seen_at: r.last_seen_at,
             created_at: r.created_at,
         })
@@ -163,15 +184,17 @@ pub fn generate_join_token() -> (String, String, String) {
 /// Insert a new compute node row.
 pub async fn insert_node(db: &Db, n: &NodeRecord) -> LabResult<()> {
     let res = sqlx::query(
-        "INSERT INTO nodes (id, name, provider, arch, token_prefix, token_hash, draining,
+        "INSERT INTO nodes (id, name, provider, arch, target_triple, token_prefix, token_hash, draining,
                             schedulable, memory_reserve_mib, max_vms, labels_json,
-                            capabilities_json, version, last_seen_at, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
+                            capabilities_json, version, update_policy, update_hold_reason,
+                            last_update_at, last_update_error_json, last_seen_at, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)",
     )
     .bind(&n.id)
     .bind(&n.name)
     .bind(enc(&n.provider)?)
     .bind(&n.arch)
+    .bind(&n.target_triple)
     .bind(&n.token_prefix)
     .bind(&n.token_hash)
     .bind(n.draining)
@@ -181,6 +204,10 @@ pub async fn insert_node(db: &Db, n: &NodeRecord) -> LabResult<()> {
     .bind(Json(&n.labels))
     .bind(Json(&n.capabilities))
     .bind(&n.version)
+    .bind(n.update_policy.as_str())
+    .bind(&n.update_hold_reason)
+    .bind(n.last_update_at)
+    .bind(n.last_update_error.as_ref().map(Json))
     .bind(n.last_seen_at)
     .bind(n.created_at)
     .execute(db)
@@ -216,6 +243,7 @@ pub async fn ensure_local_node(
         archive_export: true,
         domain_stats: true,
         cdrom_media: provider == ProviderKind::Libvirt,
+        remote_update: false,
     };
     sqlx::query(
         "INSERT INTO nodes (id, name, provider, arch, token_prefix, token_hash, draining,
@@ -318,27 +346,35 @@ pub async fn list_nodes(db: &Db) -> LabResult<Vec<NodeRecord>> {
 }
 
 /// Update runtime metadata observed in `Hello` / connect / disconnect events.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "direct column update for node runtime handshake metadata"
+)]
 pub async fn update_node_runtime(
     db: &Db,
     id: &str,
     name: Option<&str>,
     arch: &str,
+    target_triple: Option<&str>,
     version: Option<&str>,
     capabilities: &NodeCapabilities,
     last_seen_at: OffsetDateTime,
 ) -> LabResult<()> {
+    let triple = target_triple.map_or("", str::trim);
     sqlx::query(
         "UPDATE nodes
          SET name = COALESCE($2, name),
              arch = CASE WHEN $3 = '' THEN arch ELSE $3 END,
-             version = COALESCE($4, version),
-             capabilities_json = $5,
-             last_seen_at = $6
+             target_triple = CASE WHEN $4 = '' THEN target_triple ELSE $4 END,
+             version = COALESCE($5, version),
+             capabilities_json = $6,
+             last_seen_at = $7
          WHERE id = $1",
     )
     .bind(id)
     .bind(name.filter(|s| !s.trim().is_empty()))
     .bind(arch)
+    .bind(triple)
     .bind(version)
     .bind(Json(capabilities))
     .bind(last_seen_at)
@@ -346,6 +382,41 @@ pub async fn update_node_runtime(
     .await
     .db()?;
     Ok(())
+}
+
+/// Persist the last update completion timestamp and/or error on a node row.
+pub async fn record_node_update_outcome(
+    db: &Db,
+    id: &str,
+    last_update_at: Option<OffsetDateTime>,
+    last_update_error: Option<&ApiError>,
+    clear_error: bool,
+) -> LabResult<Option<NodeRecord>> {
+    sqlx::query(
+        "UPDATE nodes
+         SET last_update_at = COALESCE($2, last_update_at),
+             last_update_error_json = CASE WHEN $3 THEN $4 ELSE last_update_error_json END
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(last_update_at)
+    .bind(clear_error || last_update_error.is_some())
+    .bind(last_update_error.map(Json))
+    .execute(db)
+    .await
+    .db()?;
+    get_node(db, id).await
+}
+
+/// Set or clear a node's `draining` flag in PostgreSQL and return the updated row.
+pub async fn set_node_draining(db: &Db, id: &str, draining: bool) -> LabResult<Option<NodeRecord>> {
+    sqlx::query("UPDATE nodes SET draining = $2 WHERE id = $1")
+        .bind(id)
+        .bind(draining)
+        .execute(db)
+        .await
+        .db()?;
+    get_node(db, id).await
 }
 
 /// Update `last_seen_at` on connect, disconnect, or debounced intervals.
@@ -359,7 +430,8 @@ pub async fn touch_node_last_seen(db: &Db, id: &str, at: OffsetDateTime) -> LabR
     Ok(())
 }
 
-/// Update administrative settings for a node (name, draining, schedulable, limits, labels).
+/// Update administrative settings for a node (name, draining, schedulable, limits, labels,
+/// update policy, and hold reason).
 #[expect(
     clippy::too_many_arguments,
     reason = "direct column update for node settings"
@@ -373,6 +445,8 @@ pub async fn update_node_settings(
     memory_reserve_mib: Option<u64>,
     max_vms: Option<Option<u32>>,
     labels: Option<&[String]>,
+    update_policy: Option<NodeUpdateOverride>,
+    update_hold_reason: Option<Option<&str>>,
 ) -> LabResult<Option<NodeRecord>> {
     sqlx::query(
         "UPDATE nodes
@@ -381,7 +455,9 @@ pub async fn update_node_settings(
              schedulable = COALESCE($4, schedulable),
              memory_reserve_mib = COALESCE($5, memory_reserve_mib),
              max_vms = CASE WHEN $6 THEN $7 ELSE max_vms END,
-             labels_json = COALESCE($8, labels_json)
+             labels_json = COALESCE($8, labels_json),
+             update_policy = COALESCE($9, update_policy),
+             update_hold_reason = CASE WHEN $10 THEN $11 ELSE update_hold_reason END
          WHERE id = $1",
     )
     .bind(id)
@@ -392,6 +468,9 @@ pub async fn update_node_settings(
     .bind(max_vms.is_some())
     .bind(max_vms.flatten().map(|v| v as i32))
     .bind(labels.map(Json))
+    .bind(update_policy.map(NodeUpdateOverride::as_str))
+    .bind(update_hold_reason.is_some())
+    .bind(update_hold_reason.flatten())
     .execute(db)
     .await
     .db()?;
@@ -600,6 +679,8 @@ pub fn slugify_node_id(raw: &str) -> String {
     let trimmed = slug.trim_matches('-').to_owned();
     if trimmed.is_empty() {
         "node".to_owned()
+    } else if RESERVED_NODE_SLUGS.contains(&trimmed.as_str()) {
+        format!("{trimmed}-node")
     } else {
         trimmed
     }
@@ -721,7 +802,14 @@ async fn enroll_node_inner(
         .to_owned();
 
     let node_id = if let Some(explicit) = explicit_node_id {
-        explicit.to_owned()
+        let trimmed = explicit.trim();
+        if RESERVED_NODE_SLUGS.contains(&trimmed) {
+            return Err(LabError::invalid(
+                format!("Node id \"{trimmed}\" is reserved"),
+                Some("Pick a different node id."),
+            ));
+        }
+        trimmed.to_owned()
     } else {
         let base_slug = slugify_node_id(&effective_name);
         let mut candidate = base_slug.clone();
@@ -797,6 +885,7 @@ async fn enroll_node_inner(
         name: effective_name,
         provider: p.provider,
         arch: p.arch.to_owned(),
+        target_triple: String::new(),
         token_prefix: node_prefix,
         token_hash: node_hash,
         draining: false,
@@ -806,6 +895,10 @@ async fn enroll_node_inner(
         labels: p.labels.to_vec(),
         capabilities: p.capabilities.clone(),
         version,
+        update_policy: NodeUpdateOverride::Inherit,
+        update_hold_reason: None,
+        last_update_at: None,
+        last_update_error: None,
         last_seen_at: None,
         created_at: now_ts,
     };

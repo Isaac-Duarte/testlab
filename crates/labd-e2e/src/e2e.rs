@@ -101,6 +101,9 @@ pub struct Fixture {
     /// lacks `CAP_NET_ADMIN`: the Slow options show as unavailable.
     #[serde(default = "default_true")]
     pub net_shaping: bool,
+    /// Optional `PATCH /api/nodes/update-policy` body applied as the first admin.
+    #[serde(default)]
+    pub node_update_policy: Option<Value>,
 }
 
 /// A ready custom ISO in the library (`images.custom_iso`).
@@ -1340,6 +1343,20 @@ async fn seed(
         .await?;
     }
 
+    if let Some(body) = &f.node_update_policy {
+        let who = admin.as_deref().ok_or_else(|| {
+            anyhow::anyhow!("fixture node_update_policy settings need an admin user")
+        })?;
+        ok(
+            router,
+            "PATCH",
+            "/api/nodes/update-policy",
+            who,
+            Some(body.clone()),
+        )
+        .await?;
+    }
+
     // Custom base images, made from fixture machines.
     for c in &f.custom_images {
         let creator = c.creator.trim().to_lowercase();
@@ -1819,6 +1836,77 @@ mod tests {
         assert_eq!(m["iso_boot"], true);
         assert_eq!(m["attached_media"].as_array().map(Vec::len), Some(1));
         assert_eq!(m["hardware"]["disk_bus"], "virtio");
+
+        tokio::task::spawn_blocking(move || lab.shutdown())
+            .await
+            .expect("shutdown blocking");
+    }
+
+    #[tokio::test]
+    async fn node_update_policy_and_releases_routes_work_in_e2e_mode() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_dir = dir.path().join("data");
+        let fixtures_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/e2e/fixtures");
+        let lab = FakeLab::new(Options {
+            data_dir,
+            fixtures_dir,
+            job_delay_ms: Some(0),
+        });
+        let _ = lab.reset("default", Some(0)).await.expect("reset default");
+        let router = {
+            let cur = labd::read_unpoison(&lab.current);
+            cur.as_ref().expect("current state").router.clone()
+        };
+
+        let (st, overview) = call(
+            &router,
+            "GET",
+            "/api/nodes/update-policy",
+            "admin@example.com",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{overview}");
+        assert_eq!(overview["policy"]["mode"], "manual");
+        assert_eq!(
+            overview["hosted_releases"].as_array().map(Vec::len),
+            Some(0)
+        );
+
+        let (st, patched) = call(
+            &router,
+            "PATCH",
+            "/api/nodes/update-policy",
+            "admin@example.com",
+            Some(json!({ "mode": "auto", "max_concurrent": 2 })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{patched}");
+        assert_eq!(patched["mode"], "auto");
+        assert_eq!(patched["max_concurrent"], 2);
+
+        let (st, node) = call(
+            &router,
+            "PATCH",
+            "/api/nodes/local",
+            "admin@example.com",
+            Some(json!({ "update_policy": "pinned", "update_hold_reason": "Demo hold" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{node}");
+        assert_eq!(node["update_policy"], "pinned");
+        assert_eq!(node["update_hold_reason"], "Demo hold");
+
+        let (st, rels) = call(
+            &router,
+            "GET",
+            "/api/nodes/releases",
+            "admin@example.com",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{rels}");
+        assert!(rels.as_array().is_some());
 
         tokio::task::spawn_blocking(move || lab.shutdown())
             .await

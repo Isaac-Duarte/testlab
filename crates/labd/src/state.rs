@@ -112,6 +112,8 @@ pub struct Inner {
     pub node_artifacts_concurrency: Arc<Semaphore>,
     /// Dedicated `/api/images/uploads/*` & `/api/packs/uploads/*` concurrency cap (outside `http_concurrency`, §6.4).
     pub uploads_concurrency: Arc<Semaphore>,
+    /// Worker node automatic update & fleet rollout coordinator.
+    pub node_updates: Arc<crate::services::node_updates::NodeUpdateCoordinator>,
 }
 
 #[derive(Clone)]
@@ -259,10 +261,13 @@ impl AppState {
             }));
         }
 
+        let node_updates = Arc::new(crate::services::node_updates::NodeUpdateCoordinator::new());
+
         {
             let nodes_weak = Arc::downgrade(&d.nodes);
             let events_cb = events.clone();
             let telemetry_cb = telemetry.clone();
+            let node_updates_cb = node_updates.clone();
             let wh = backends.webhooks.clone();
             let db = d.db.clone();
             let secrets = d.secrets.clone();
@@ -273,25 +278,43 @@ impl AppState {
                     node_id,
                     capacity,
                     transport,
+                    protocol_version: _,
+                    boot_id,
+                    target_triple: _,
+                    update_report,
+                    update_only,
                 } => {
                     telemetry_cb.record_node(&node_id, &capacity, Some(&transport));
+                    let restarting = node_updates_cb.is_node_restarting(&node_id);
                     if let Some(handle) = nodes_weak.upgrade().and_then(|n| n.get(&node_id)) {
                         let info = handle.node_info();
                         let display = info.name.clone();
+                        let version = info.version.clone();
                         events_cb.send(crate::events::Event::Node(info));
-                        wh.emit_with(
-                            db.clone(),
-                            secrets.clone(),
-                            shut.clone(),
-                            &trk,
-                            lab_core::WebhookEventKind::NodeOnline,
-                            format!("Compute node '{display}' online"),
-                            format!("Worker node '{display}' ({node_id}) connected."),
-                            serde_json::json!({
-                                "node_id": node_id,
-                                "node_name": display,
-                            }),
+                        node_updates_cb.notify_node_connected(
+                            crate::services::node_updates::NodeReconnectEvent {
+                                node_id: node_id.clone(),
+                                version,
+                                boot_id,
+                                update_report,
+                                update_only,
+                            },
                         );
+                        if !restarting {
+                            wh.emit_with(
+                                db.clone(),
+                                secrets.clone(),
+                                shut.clone(),
+                                &trk,
+                                lab_core::WebhookEventKind::NodeOnline,
+                                format!("Compute node '{display}' online"),
+                                format!("Worker node '{display}' ({node_id}) connected."),
+                                serde_json::json!({
+                                    "node_id": node_id,
+                                    "node_name": display,
+                                }),
+                            );
+                        }
                     }
                 }
                 lab_node::NodeSessionEvent::Heartbeat {
@@ -372,6 +395,7 @@ impl AppState {
                     }
                 }
                 lab_node::NodeSessionEvent::Disconnected { node_id, reason } => {
+                    let restarting = node_updates_cb.is_node_restarting(&node_id);
                     let display =
                         if let Some(handle) = nodes_weak.upgrade().and_then(|n| n.get(&node_id)) {
                             let info = handle.node_info();
@@ -381,20 +405,22 @@ impl AppState {
                         } else {
                             node_id.clone()
                         };
-                    wh.emit_with(
-                        db.clone(),
-                        secrets.clone(),
-                        shut.clone(),
-                        &trk,
-                        lab_core::WebhookEventKind::NodeOffline,
-                        format!("Compute node '{display}' offline"),
-                        format!("Worker node '{display}' ({node_id}) disconnected: {reason}"),
-                        serde_json::json!({
-                            "node_id": node_id,
-                            "node_name": display,
-                            "reason": reason,
-                        }),
-                    );
+                    if !restarting {
+                        wh.emit_with(
+                            db.clone(),
+                            secrets.clone(),
+                            shut.clone(),
+                            &trk,
+                            lab_core::WebhookEventKind::NodeOffline,
+                            format!("Compute node '{display}' offline"),
+                            format!("Worker node '{display}' ({node_id}) disconnected: {reason}"),
+                            serde_json::json!({
+                                "node_id": node_id,
+                                "node_name": display,
+                                "reason": reason,
+                            }),
+                        );
+                    }
                 }
             }));
         }
@@ -443,6 +469,7 @@ impl AppState {
             node_ws_concurrency: Arc::new(Semaphore::new(MAX_NODE_WS)),
             node_artifacts_concurrency: Arc::new(Semaphore::new(MAX_NODE_ARTIFACTS)),
             uploads_concurrency: Arc::new(Semaphore::new(MAX_UPLOADS)),
+            node_updates,
         }))
     }
 }

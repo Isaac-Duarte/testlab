@@ -631,6 +631,7 @@ impl NodeMetricsProbe for LinuxNodeMetricsProbe {
             archive_export: true,
             domain_stats: true,
             cdrom_media: true,
+            remote_update: false,
         }
     }
 }

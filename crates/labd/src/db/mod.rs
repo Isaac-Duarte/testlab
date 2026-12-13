@@ -9,6 +9,7 @@ pub mod audit;
 pub mod instance;
 pub mod jobs;
 pub mod machines;
+pub mod node_updates;
 pub mod nodes;
 pub mod recordings;
 pub mod sessions;
@@ -24,6 +25,7 @@ pub use audit::*;
 pub use instance::*;
 pub use jobs::*;
 pub use machines::*;
+pub use node_updates::*;
 pub use nodes::*;
 pub use recordings::*;
 pub use sessions::*;
@@ -855,6 +857,8 @@ mod tests {
             Some(8192),
             Some(Some(4)),
             Some(&["gpu".into(), "nvme".into()]),
+            Some(lab_core::NodeUpdateOverride::Pinned),
+            Some(Some("Soak test")),
         )
         .await
         .unwrap()
@@ -865,6 +869,8 @@ mod tests {
         assert_eq!(updated.memory_reserve_mib, 8192);
         assert_eq!(updated.max_vms, Some(4));
         assert_eq!(updated.labels, vec!["gpu", "nvme"]);
+        assert_eq!(updated.update_policy, lab_core::NodeUpdateOverride::Pinned);
+        assert_eq!(updated.update_hold_reason.as_deref(), Some("Soak test"));
 
         assert!(delete_node(&tdb, "kvm-1").await.unwrap());
         assert!(get_node(&tdb, "kvm-1").await.unwrap().is_none());
@@ -1737,7 +1743,7 @@ mod tests {
                 machine_id: None,
                 machine_name: None,
                 machine_imported: None,
-                user_id: user.id,
+                user_id: Some(user.id),
                 message: "Done".into(),
                 progress: Some(1.0),
                 eta_seconds: None,
@@ -1773,7 +1779,7 @@ mod tests {
                 machine_id: None,
                 machine_name: None,
                 machine_imported: None,
-                user_id: user.id,
+                user_id: Some(user.id),
                 message: "Working".into(),
                 progress: Some(0.5),
                 eta_seconds: None,

@@ -159,6 +159,7 @@ impl MockMetrics {
                 archive_export: true,
                 domain_stats: true,
                 cdrom_media: true,
+                remote_update: true,
             },
             reserve_mib: 2048,
         }
@@ -846,6 +847,11 @@ async fn handshake_validates_version_identity_provider_and_populates_welcome() {
             supported_os: vec![OsFamily::Linux],
             capabilities: NodeCapabilities::default(),
             capacity: base_cap.clone(),
+            target_triple: None,
+            boot_id: None,
+            min_protocol_version: None,
+            max_protocol_version: None,
+            update_report: None,
         };
         cli_ws
             .send(WsFrame::Text(serde_json::to_string(&hello).unwrap()))
@@ -1145,6 +1151,11 @@ async fn per_stream_credit_isolation_stalled_stream_never_blocks_rpc_or_other_st
         supported_os: vec![OsFamily::Linux],
         capabilities: NodeCapabilities::default(),
         capacity: MockMetrics::kvm().sample_capacity(None).await,
+        target_triple: None,
+        boot_id: None,
+        min_protocol_version: None,
+        max_protocol_version: None,
+        update_report: None,
     };
     peer_ws
         .send(WsFrame::Text(serde_json::to_string(&hello).unwrap()))
@@ -1288,6 +1299,11 @@ async fn priority_control_lane_preempts_queued_binary_data_chunks() {
         supported_os: vec![OsFamily::Linux],
         capabilities: NodeCapabilities::default(),
         capacity: MockMetrics::kvm().sample_capacity(None).await,
+        target_triple: None,
+        boot_id: None,
+        min_protocol_version: None,
+        max_protocol_version: None,
+        update_report: None,
     };
     c2s_tx
         .send(WsFrame::Text(serde_json::to_string(&hello).unwrap()))
@@ -1496,6 +1512,8 @@ async fn slow_metrics_probe_never_starves_pings_and_liveness_watchdogs_fire() {
         memory_reserve_mib: 2048,
         artifact_chunk_bytes: DEFAULT_ARTIFACT_CHUNK_BYTES,
         artifact_storage_origin: None,
+        controller_version: Some("0.2.0".into()),
+        update_only: false,
     };
     server_ws
         .send(WsFrame::Text(serde_json::to_string(&welcome).unwrap()))
@@ -1537,6 +1555,11 @@ async fn slow_metrics_probe_never_starves_pings_and_liveness_watchdogs_fire() {
         supported_os: vec![OsFamily::Linux],
         capabilities: NodeCapabilities::default(),
         capacity: MockMetrics::kvm().sample_capacity(None).await,
+        target_triple: None,
+        boot_id: None,
+        min_protocol_version: None,
+        max_protocol_version: None,
+        update_report: None,
     };
     c_ws.send(WsFrame::Text(serde_json::to_string(&hello).unwrap()))
         .await
@@ -1962,4 +1985,419 @@ async fn screenshot_stream_ignores_spurious_fin_without_dropping_chunks() {
     assert_eq!(received.len(), big_png.len());
     assert_eq!(received, big_png);
     shutdown.cancel();
+}
+
+// ---------------------------------------------------------------------------
+// 11. Remote worker update RPCs, StageUpdate cancel/progress, ApplyUpdate graceful close,
+//     and worker-side update_only gating
+// ---------------------------------------------------------------------------
+
+struct UpdateTestHooks {
+    welcome_called: AtomicBool,
+    update_only_welcome_called: AtomicBool,
+    stage_cancel_observed: Arc<Notify>,
+    block_stage: AtomicBool,
+    confirmed: Mutex<Vec<uuid::Uuid>>,
+    rolled_back: Mutex<Vec<(uuid::Uuid, String)>>,
+    boot_report: Mutex<Option<lab_core::WorkerUpdateBootReport>>,
+}
+
+impl UpdateTestHooks {
+    fn new(boot_report: Option<lab_core::WorkerUpdateBootReport>) -> Self {
+        Self {
+            welcome_called: AtomicBool::new(false),
+            update_only_welcome_called: AtomicBool::new(false),
+            stage_cancel_observed: Arc::new(Notify::new()),
+            block_stage: AtomicBool::new(false),
+            confirmed: Mutex::new(Vec::new()),
+            rolled_back: Mutex::new(Vec::new()),
+            boot_report: Mutex::new(boot_report),
+        }
+    }
+}
+
+#[async_trait]
+impl NodeHooks for UpdateTestHooks {
+    async fn on_welcome(&self, _welcome: &WelcomeInfo) -> Result<(), RpcError> {
+        self.welcome_called.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn on_welcome_update_only(
+        &self,
+        _protocol_version: u32,
+        _controller_version: Option<&str>,
+    ) -> Result<(), RpcError> {
+        self.update_only_welcome_called
+            .store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn boot_update_report(&self) -> Option<lab_core::WorkerUpdateBootReport> {
+        self.boot_report.lock().unwrap().clone()
+    }
+
+    async fn stage_update(
+        &self,
+        _update_id: uuid::Uuid,
+        target_version: &str,
+        _retry_failed: bool,
+        ctx: &RpcContext,
+    ) -> Result<lab_core::StagedUpdateInfo, RpcError> {
+        ctx.log(format!("Downloading v{target_version}")).await;
+        ctx.progress(0.25).await;
+        if self.block_stage.load(Ordering::SeqCst) {
+            ctx.cancel_token().cancelled().await;
+            self.stage_cancel_observed.notify_one();
+            return Err(RpcError::cancelled("stage_update cancelled"));
+        }
+        ctx.progress(1.0).await;
+        Ok(lab_core::StagedUpdateInfo {
+            target_version: target_version.to_owned(),
+            target_triple: "x86_64-unknown-linux-gnu".into(),
+            sha256: "d".repeat(64),
+            already_installed: false,
+        })
+    }
+
+    async fn apply_update(
+        &self,
+        _update_id: uuid::Uuid,
+        _target_version: &str,
+        _expected_sha256: &str,
+        _restart_delay_ms: u64,
+        _ctx: &RpcContext,
+    ) -> Result<lab_core::ApplyUpdateAck, RpcError> {
+        Ok(lab_core::ApplyUpdateAck { will_restart: true })
+    }
+
+    async fn confirm_update(
+        &self,
+        update_id: uuid::Uuid,
+        _ctx: &RpcContext,
+    ) -> Result<(), RpcError> {
+        self.confirmed.lock().unwrap().push(update_id);
+        Ok(())
+    }
+
+    async fn rollback_update(
+        &self,
+        update_id: uuid::Uuid,
+        reason: &str,
+        _ctx: &RpcContext,
+    ) -> Result<(), RpcError> {
+        self.rolled_back
+            .lock()
+            .unwrap()
+            .push((update_id, reason.to_owned()));
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn worker_update_rpcs_progress_cancel_and_apply_graceful_close() {
+    let uid = uuid::Uuid::new_v4();
+    let report = lab_core::WorkerUpdateBootReport::PendingVerification {
+        update_id: uid,
+        previous_version: "0.3.0".into(),
+    };
+    let hooks = Arc::new(UpdateTestHooks::new(Some(report.clone())));
+    let provider: Arc<dyn Provider> = Arc::new(FakeProvider::new(ProviderKind::Libvirt));
+    let metrics: Arc<dyn NodeMetricsProbe> = Arc::new(MockMetrics::kvm());
+    let dialer: Arc<dyn ConsoleDialer> = Arc::new(ProviderConsoleDialer::new(provider.clone()));
+
+    let mut client_cfg = NodeClientConfig::new(
+        "ws://127.0.0.1:1/api/node/ws",
+        "kvm-upd",
+        "KVM Updater",
+        "labnode_upd_tok",
+        vec![OsFamily::Linux],
+    );
+    let expected_boot_id = client_cfg.boot_id.clone();
+    client_cfg.target_triple = Some("x86_64-unknown-linux-gnu".into());
+
+    let client = NodeClient::new(client_cfg, provider, metrics, dialer).with_hooks(hooks.clone());
+    let session = Arc::new(NodeSession::new(
+        NodeSessionConfig::new("kvm-upd", "KVM Updater", "inst-upd")
+            .with_controller_version(Some("0.4.0".into())),
+    ));
+
+    let (srv_ws, cli_ws) = ws_pair();
+    let shutdown = CancellationToken::new();
+    let s_srv = session.clone();
+    let shut_srv = shutdown.clone();
+    let srv_task = tokio::spawn(async move { s_srv.accept_session(srv_ws, shut_srv).await });
+    let shut_cli = shutdown.clone();
+    let cli_task = tokio::spawn(async move { client.run_session(cli_ws, shut_cli).await });
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !session.is_online() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Verify boot_id, target_triple, protocol_version, and boot_update_report propagated to snapshot.
+    let snap = session.snapshot();
+    assert_eq!(snap.protocol_version, Some(PROTOCOL_VERSION));
+    assert_eq!(snap.boot_id.as_deref(), Some(expected_boot_id.as_str()));
+    assert_eq!(
+        snap.target_triple.as_deref(),
+        Some("x86_64-unknown-linux-gnu")
+    );
+    assert_eq!(snap.update_report, Some(report));
+    assert!(!snap.update_only);
+    assert!(hooks.welcome_called.load(Ordering::SeqCst));
+
+    // 1. StageUpdate streams progress + logs and returns StagedUpdateInfo.
+    let progress_pts = Arc::new(Mutex::new(Vec::new()));
+    let logs = Arc::new(Mutex::new(Vec::new()));
+    let p_cb = {
+        let pts = progress_pts.clone();
+        move |p: f32| pts.lock().unwrap().push(p)
+    };
+    let l_cb = {
+        let ls = logs.clone();
+        move |line: &str| ls.lock().unwrap().push(line.to_owned())
+    };
+    let staged = session
+        .stage_update(
+            uid,
+            "0.4.0",
+            false,
+            Duration::from_secs(5),
+            RpcOptions {
+                on_progress: Some(&p_cb),
+                on_log: Some(&l_cb),
+                cancel: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(staged.target_version, "0.4.0");
+    assert_eq!(staged.sha256, "d".repeat(64));
+    assert!(!progress_pts.lock().unwrap().is_empty());
+    assert!(
+        logs.lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.contains("Downloading v0.4.0"))
+    );
+
+    // 2. StageUpdate honors RpcCancel.
+    hooks.block_stage.store(true, Ordering::SeqCst);
+    let cancel_tok = CancellationToken::new();
+    let cancel_trigger = cancel_tok.clone();
+    let s_cancel = session.clone();
+    let cancelled_call = tokio::spawn(async move {
+        s_cancel
+            .stage_update(
+                uid,
+                "0.4.1",
+                false,
+                Duration::from_secs(10),
+                RpcOptions {
+                    cancel: Some(cancel_tok),
+                    ..RpcOptions::default()
+                },
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    cancel_trigger.cancel();
+    assert!(cancelled_call.await.unwrap().is_err());
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        hooks.stage_cancel_observed.notified(),
+    )
+    .await
+    .expect("worker did not observe RpcCancel on StageUpdate");
+    hooks.block_stage.store(false, Ordering::SeqCst);
+
+    // 3. ConfirmUpdate & RollbackUpdate dispatch to hooks.
+    session
+        .confirm_update(uid, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(*hooks.confirmed.lock().unwrap(), vec![uid]);
+
+    session
+        .rollback_update(uid, "doctor regression", Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(
+        *hooks.rolled_back.lock().unwrap(),
+        vec![(uid, "doctor regression".to_owned())]
+    );
+
+    // 4. ApplyUpdate with will_restart=true returns UpdateApplying AND then cleanly closes WS.
+    let ack = session
+        .apply_update(uid, "0.4.0", "d".repeat(64), 100, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert!(ack.will_restart);
+
+    let cli_res = tokio::time::timeout(Duration::from_secs(3), cli_task)
+        .await
+        .expect("worker did not close WS after ApplyUpdate")
+        .unwrap();
+    assert!(cli_res.is_ok(), "expected clean close, got {cli_res:?}");
+
+    let srv_res = tokio::time::timeout(Duration::from_secs(3), srv_task)
+        .await
+        .expect("server did not finish after worker close")
+        .unwrap();
+    assert!(srv_res.is_ok());
+    assert!(!session.is_online());
+}
+
+#[tokio::test]
+async fn worker_enforces_update_only_gating_and_skips_hypervisor_on_welcome() {
+    let hooks = Arc::new(UpdateTestHooks::new(None));
+    let provider: Arc<dyn Provider> = Arc::new(FakeProvider::new(ProviderKind::Libvirt));
+    let metrics: Arc<dyn NodeMetricsProbe> = Arc::new(MockMetrics::kvm());
+    let dialer: Arc<dyn ConsoleDialer> = Arc::new(ProviderConsoleDialer::new(provider.clone()));
+
+    let client = NodeClient::new(
+        NodeClientConfig::new(
+            "ws://127.0.0.1:1/api/node/ws",
+            "kvm-uo",
+            "KVM UpdateOnly",
+            "labnode_uo_tok",
+            vec![OsFamily::Linux],
+        ),
+        provider,
+        metrics,
+        dialer,
+    )
+    .with_hooks(hooks.clone());
+
+    let (mut srv_ws, cli_ws) = ws_pair();
+    let shutdown = CancellationToken::new();
+    let shut_cli = shutdown.clone();
+    let cli_task = tokio::spawn(async move { client.run_session(cli_ws, shut_cli).await });
+
+    // Receive Hello and reply with update_only: true.
+    let WsFrame::Text(hello_txt) = srv_ws.next().await.unwrap().unwrap() else {
+        panic!("expected Hello");
+    };
+    assert!(matches!(
+        serde_json::from_str::<NodeMessage>(&hello_txt).unwrap(),
+        NodeMessage::Hello {
+            boot_id: Some(_),
+            min_protocol_version: Some(_),
+            max_protocol_version: Some(_),
+            ..
+        }
+    ));
+    let welcome = NodeMessage::Welcome {
+        protocol_version: PROTOCOL_VERSION,
+        labd_instance_id: "inst-uo".into(),
+        effective_max_vms: None,
+        memory_reserve_mib: 0,
+        artifact_chunk_bytes: DEFAULT_ARTIFACT_CHUNK_BYTES,
+        artifact_storage_origin: None,
+        controller_version: Some("0.5.0".into()),
+        update_only: true,
+    };
+    srv_ws
+        .send(WsFrame::Text(serde_json::to_string(&welcome).unwrap()))
+        .await
+        .unwrap();
+
+    // Send a hypervisor RPC (List): worker MUST reject with Unsupported without calling provider.
+    srv_ws
+        .send(WsFrame::Text(
+            serde_json::to_string(&NodeMessage::RpcRequest {
+                id: 1,
+                timeout_ms: 5_000,
+                op: lab_node::NodeRpcOp::List,
+            })
+            .unwrap(),
+        ))
+        .await
+        .unwrap();
+    let list_reply = loop {
+        if let WsFrame::Text(t) = srv_ws.next().await.unwrap().unwrap() {
+            let msg: NodeMessage = serde_json::from_str(&t).unwrap();
+            if matches!(msg, NodeMessage::RpcResponse { id: 1, .. }) {
+                break msg;
+            }
+        }
+    };
+    match list_reply {
+        NodeMessage::RpcResponse {
+            result: Err(err), ..
+        } => assert_eq!(err.code, lab_node::RpcErrorCode::Unsupported),
+        other => panic!("expected Unsupported RpcResponse, got {other:?}"),
+    }
+
+    // Send a StreamOpen: worker MUST reject with StreamClose(Unsupported).
+    srv_ws
+        .send(WsFrame::Text(
+            serde_json::to_string(&NodeMessage::StreamOpen {
+                stream_id: 9,
+                target: StreamTarget::Screenshot {
+                    backend_ref: "vm-1".into(),
+                },
+            })
+            .unwrap(),
+        ))
+        .await
+        .unwrap();
+    let stream_reply = loop {
+        if let WsFrame::Text(t) = srv_ws.next().await.unwrap().unwrap() {
+            let msg: NodeMessage = serde_json::from_str(&t).unwrap();
+            if matches!(msg, NodeMessage::StreamClose { stream_id: 9, .. }) {
+                break msg;
+            }
+        }
+    };
+    match stream_reply {
+        NodeMessage::StreamClose {
+            error: Some(err), ..
+        } => assert_eq!(err.code, lab_node::RpcErrorCode::Unsupported),
+        other => panic!("expected Unsupported StreamClose, got {other:?}"),
+    }
+
+    // Send StageUpdate: worker MUST permit it in update_only mode!
+    let uid = uuid::Uuid::nil();
+    srv_ws
+        .send(WsFrame::Text(
+            serde_json::to_string(&NodeMessage::RpcRequest {
+                id: 2,
+                timeout_ms: 5_000,
+                op: lab_node::NodeRpcOp::StageUpdate {
+                    update_id: uid,
+                    target_version: "0.5.0".into(),
+                    retry_failed: false,
+                },
+            })
+            .unwrap(),
+        ))
+        .await
+        .unwrap();
+    let stage_reply = loop {
+        if let WsFrame::Text(t) = srv_ws.next().await.unwrap().unwrap() {
+            let msg: NodeMessage = serde_json::from_str(&t).unwrap();
+            if matches!(msg, NodeMessage::RpcResponse { id: 2, .. }) {
+                break msg;
+            }
+        }
+    };
+    assert!(matches!(
+        stage_reply,
+        NodeMessage::RpcResponse {
+            result: Ok(lab_node::NodeRpcResult::UpdateStaged(_)),
+            ..
+        }
+    ));
+
+    // Hypervisor on_welcome was NOT called; on_welcome_update_only WAS called.
+    assert!(!hooks.welcome_called.load(Ordering::SeqCst));
+    assert!(hooks.update_only_welcome_called.load(Ordering::SeqCst));
+
+    shutdown.cancel();
+    let _ = cli_task.await;
 }

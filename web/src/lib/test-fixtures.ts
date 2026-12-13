@@ -110,6 +110,7 @@ export function nodeCapabilities(p: Partial<NodeCapabilities> = {}): NodeCapabil
 		archive_export: false,
 		domain_stats: true,
 		cdrom_media: false,
+		remote_update: false,
 		...p
 	};
 }
@@ -148,6 +149,7 @@ export function node(p: Partial<NodeInfo> = {}): NodeInfo {
 		version_status: 'up_to_date',
 		last_seen_at: '2026-12-08T10:00:00Z',
 		capacity: nodeCapacity(),
+		update_policy: 'inherit',
 		...p
 	};
 }

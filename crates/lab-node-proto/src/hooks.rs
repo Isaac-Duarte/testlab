@@ -7,12 +7,13 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use lab_core::{
-    CdromSlot, ConsoleProtocol, ConsoleScope, EvictCacheResponse, MachineExport, NodeCapacity,
-    NodeDoctorResponse, Provider,
+    ApplyUpdateAck, CdromSlot, ConsoleProtocol, ConsoleScope, EvictCacheResponse, MachineExport,
+    NodeCapacity, NodeDoctorResponse, Provider, StagedUpdateInfo, WorkerUpdateBootReport,
 };
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 use crate::ip::is_disallowed_guest_ip;
 use crate::protocol::{
@@ -239,6 +240,30 @@ pub trait NodeHooks: Send + Sync {
         Ok(())
     }
 
+    /// Called instead of [`Self::on_welcome`] when `Welcome.update_only == true`.
+    ///
+    /// Hypervisor providers remain ADR-0003 gated in update-only sessions; only update RPCs,
+    /// `Doctor`, and `Heartbeat` are admitted.
+    async fn on_welcome_update_only(
+        &self,
+        _protocol_version: u32,
+        _controller_version: Option<&str>,
+    ) -> Result<(), RpcError> {
+        Ok(())
+    }
+
+    /// Optional dynamic boot update report included in `Hello.update_report` (e.g.
+    /// `PendingVerification` or `RolledBack` read from `<data_dir>/updates/`).
+    async fn boot_update_report(&self) -> Option<WorkerUpdateBootReport> {
+        None
+    }
+
+    /// Best-effort notification when a WebSocket connect or handshake attempt fails.
+    ///
+    /// `transient` is `true` for transport/5xx/rate-limit outages (e.g. concurrent `labd`
+    /// restart) and `false` for hard authentication or protocol rejections.
+    async fn on_connect_error(&self, _transient: bool, _error: &str) {}
+
     /// Optional custom handler for `NodeRpcOp::Create` (e.g. resolving `ImageRef::Artifact` and
     /// building `SeedSpec` locally with progress/logs/cancellation). Return `Ok(None)` to fall
     /// back to `Provider::create`.
@@ -320,6 +345,49 @@ pub trait NodeHooks: Send + Sync {
         _ctx: &RpcContext,
     ) -> Result<String, RpcError> {
         Err(RpcError::unsupported("Distributed archive import", None))
+    }
+
+    /// Download and cryptographically verify a target `lab-node` binary into staging
+    /// (`NodeRpcOp::StageUpdate`). Implementations stream progress/logs and observe cancellation
+    /// via `ctx`.
+    async fn stage_update(
+        &self,
+        _update_id: Uuid,
+        _target_version: &str,
+        _retry_failed: bool,
+        _ctx: &RpcContext,
+    ) -> Result<StagedUpdateInfo, RpcError> {
+        Err(RpcError::unsupported("Remote worker node updates", None))
+    }
+
+    /// Atomically swap the verified staged binary and schedule a worker service restart
+    /// (`NodeRpcOp::ApplyUpdate`).
+    async fn apply_update(
+        &self,
+        _update_id: Uuid,
+        _target_version: &str,
+        _expected_sha256: &str,
+        _restart_delay_ms: u64,
+        _ctx: &RpcContext,
+    ) -> Result<ApplyUpdateAck, RpcError> {
+        Err(RpcError::unsupported("Remote worker node updates", None))
+    }
+
+    /// Confirm Level 2 controller health verification succeeded so rollback backups can be removed
+    /// (`NodeRpcOp::ConfirmUpdate`).
+    async fn confirm_update(&self, _update_id: Uuid, _ctx: &RpcContext) -> Result<(), RpcError> {
+        Err(RpcError::unsupported("Remote worker node updates", None))
+    }
+
+    /// Trigger immediate rollback to `.lab-node.prev` after a failed Level 2 verification
+    /// (`NodeRpcOp::RollbackUpdate`).
+    async fn rollback_update(
+        &self,
+        _update_id: Uuid,
+        _reason: &str,
+        _ctx: &RpcContext,
+    ) -> Result<(), RpcError> {
+        Err(RpcError::unsupported("Remote worker node updates", None))
     }
 }
 

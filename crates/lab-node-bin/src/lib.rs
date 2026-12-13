@@ -4,6 +4,7 @@
 //! `lab-tart` only on macOS, sharing the Protocol v2 worker runtime in [`lab_node_worker`],
 //! wire/trait contracts in [`lab_node_proto`], and pure doctor contracts in [`lab_core::doctor`].
 
+pub mod applier;
 pub mod cli;
 pub mod config;
 pub mod doctor;

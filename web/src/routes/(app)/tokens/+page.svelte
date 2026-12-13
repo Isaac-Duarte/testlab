@@ -29,6 +29,7 @@
 	import Segmented from '#lib/ui/Segmented.svelte';
 	import Skeleton from '#lib/ui/Skeleton.svelte';
 	import StatusShape from '#lib/ui/StatusShape.svelte';
+	import ClientSetupTray from './ClientSetupTray.svelte';
 
 	const tokens = tokensQuery();
 
@@ -48,6 +49,8 @@
 	];
 
 	let showForm = $state(false);
+	let showSetup = $state(false);
+	let mintedSetupOpen = $state(false);
 	let draft = $state<TokenDraft>(emptyDraft());
 	let expiryPreset = $state<ExpiryPreset>('90');
 	let touched = $state(false);
@@ -58,6 +61,9 @@
 	let revokeBusy = $state(false);
 	let nameInput = $state<HTMLInputElement>();
 	let expiresInput = $state<HTMLInputElement>();
+
+	const baseUrl =
+		typeof window !== 'undefined' ? window.location.origin : 'https://testlab.example.com';
 
 	const errors = $derived(validateTokenDraft(draft));
 	const invalid = $derived(hasTokenDraftErrors(errors));
@@ -130,6 +136,7 @@
 				expires_in_days: draft.expiresDays
 			});
 			minted = res;
+			mintedSetupOpen = false;
 			showForm = false;
 			draft = emptyDraft();
 			expiryPreset = '90';
@@ -183,12 +190,27 @@
 				Tokens can never manage other tokens, reveal guest passwords, open consoles, or change admin settings.
 			</p>
 		</div>
-		{#if !showForm}
-			<button type="button" class="btn btn-pri" onclick={openForm}>
-				<Icon name="plus" />New token
+		<div class="row g-8">
+			<button
+				type="button"
+				class="btn btn-sec"
+				aria-expanded={showSetup}
+				aria-controls="client-setup-tray"
+				onclick={() => (showSetup = !showSetup)}
+			>
+				<Icon name="terminal" />Client setup
 			</button>
-		{/if}
+			{#if !showForm}
+				<button type="button" class="btn btn-pri" onclick={openForm}>
+					<Icon name="plus" />New token
+				</button>
+			{/if}
+		</div>
 	</div>
+
+	{#if showSetup}
+		<ClientSetupTray {baseUrl} onclose={() => (showSetup = false)} />
+	{/if}
 
 	{#if minted}
 		<section class="card pad stack g-12 tray-in" aria-labelledby="minted-t">
@@ -217,15 +239,36 @@
 					role="region"
 					aria-label="New API token">{minted.secret}</pre>
 			</div>
-			<div class="row xs muted g-12">
-				<span>Scopes: {minted.token.scopes.join(', ')}</span>
-				{#if minted.token.machine_prefix}
-					<span>Machine prefix: <code class="mono">{minted.token.machine_prefix}</code></span>
-				{/if}
-				{#if minted.token.expires_at}
-					<span>Expires {dateOnly(minted.token.expires_at)}</span>
-				{/if}
+			<div class="between g-10">
+				<div class="row xs muted g-12">
+					<span>Scopes: {minted.token.scopes.join(', ')}</span>
+					{#if minted.token.machine_prefix}
+						<span>Machine prefix: <code class="mono">{minted.token.machine_prefix}</code></span>
+					{/if}
+					{#if minted.token.expires_at}
+						<span>Expires {dateOnly(minted.token.expires_at)}</span>
+					{/if}
+				</div>
+				<button
+					type="button"
+					class="disclosure-btn"
+					aria-expanded={mintedSetupOpen}
+					aria-controls="minted-client-setup"
+					onclick={() => (mintedSetupOpen = !mintedSetupOpen)}
+				>
+					<span>Client setup</span>
+					<Icon name="chevronDown" size={14} />
+				</button>
 			</div>
+			{#if mintedSetupOpen}
+				<ClientSetupTray
+					{baseUrl}
+					embedded
+					scopes={minted.token.scopes}
+					machinePrefix={minted.token.machine_prefix}
+					tokenName={minted.token.name}
+				/>
+			{/if}
 		</section>
 	{/if}
 

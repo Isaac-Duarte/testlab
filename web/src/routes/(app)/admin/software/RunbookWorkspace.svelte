@@ -24,6 +24,7 @@
 	import Icon from '#lib/ui/Icon.svelte';
 	import Segmented from '#lib/ui/Segmented.svelte';
 	import StatusBadge from '#lib/ui/StatusBadge.svelte';
+	import AgentGuideTray from './AgentGuideTray.svelte';
 	import {
 		cloneRunbookManifest,
 		defaultShellForOs,
@@ -125,6 +126,12 @@
 	const configuredOsCount = $derived(
 		PACK_OSES.filter((item) => scriptLineCount(manifest.os[item.os]?.script) > 0).length
 	);
+	const currentTomlForGuide = $derived.by(() => {
+		if (isNew && createMode === 'toml') return importTomlText.trim();
+		if (activeTab === 'toml' && tomlDirty) return tomlText.trim();
+		if (!isNew || isDirty) return runbookManifestToToml(manifest).trim();
+		return '';
+	});
 	const osOptions = $derived(
 		PACK_OSES.map((item) => ({
 			value: item.os,
@@ -412,13 +419,32 @@
 	{/if}
 
 	{#if isNew}
-		<Segmented
-			bind:value={createMode}
-			label="Runbook creation mode"
-			options={[
-				{ value: 'visual', label: 'Visual builder' },
-				{ value: 'toml', label: 'Import .runbook.toml' }
-			]}
+		<AgentGuideTray
+			kind="runbook"
+			currentToml={currentTomlForGuide}
+			itemName={manifest.name}
+			itemSlug={manifest.slug}
+			allowIncludeCurrent={isDirty}
+			includeLabel="Include current draft"
+		>
+			{#snippet leading()}
+				<Segmented
+					bind:value={createMode}
+					label="Runbook creation mode"
+					options={[
+						{ value: 'visual', label: 'Visual builder' },
+						{ value: 'toml', label: 'Import .runbook.toml' }
+					]}
+				/>
+			{/snippet}
+		</AgentGuideTray>
+	{:else}
+		<AgentGuideTray
+			kind="runbook"
+			currentToml={currentTomlForGuide}
+			itemName={runbook?.name ?? manifest.name}
+			itemSlug={runbook?.slug ?? manifest.slug}
+			allowIncludeCurrent
 		/>
 	{/if}
 

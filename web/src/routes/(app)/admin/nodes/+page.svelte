@@ -39,6 +39,7 @@
 	import StatusShape from '#lib/ui/StatusShape.svelte';
 	import AddNodeComposer from './AddNodeComposer.svelte';
 	import EditNodeDialog from './EditNodeDialog.svelte';
+	import NodeSetupGuide from './NodeSetupGuide.svelte';
 	import WarmCacheTray from './WarmCacheTray.svelte';
 
 	const session = getSession();
@@ -48,6 +49,8 @@
 
 	let addOpen = $state(false);
 	let composerAnchor = $state.raw<HTMLDivElement | null>(null);
+	let guideOpen = $state(false);
+	let guideAnchor = $state.raw<HTMLDivElement | null>(null);
 	let editingNode = $state<NodeInfo | null>(null);
 	let editOpen = $state(false);
 	let warmingNodeId = $state<string | null>(null);
@@ -65,12 +68,22 @@
 	const lvl = (l: 'ok' | 'warn' | 'err') => (l === 'ok' ? 'used' : l);
 
 	async function openAddComposer() {
+		guideOpen = false;
 		addOpen = true;
 		await tick();
 		const reduced =
 			typeof window !== 'undefined' &&
 			window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 		composerAnchor?.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'nearest' });
+	}
+
+	async function openSetupGuide() {
+		guideOpen = true;
+		await tick();
+		const reduced =
+			typeof window !== 'undefined' &&
+			window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+		guideAnchor?.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'nearest' });
 	}
 
 	function pendingForNode(nodeId: string): number {
@@ -222,10 +235,19 @@
 			<h1>Compute nodes</h1>
 			<p class="lead">Connected KVM and Tart workers, capacity, image caches, and join tokens.</p>
 		</div>
-		{#if session.isAdmin && !addOpen}
-			<button type="button" class="btn btn-pri" onclick={() => void openAddComposer()}>
-				<Icon name="plus" size={16} />Add node
-			</button>
+		{#if session.isAdmin && (!addOpen || !guideOpen)}
+			<div class="row g-8">
+				{#if !guideOpen}
+					<button type="button" class="btn btn-sec" onclick={() => void openSetupGuide()}>
+						<Icon name="terminal" size={16} />Setup guide
+					</button>
+				{/if}
+				{#if !addOpen}
+					<button type="button" class="btn btn-pri" onclick={() => void openAddComposer()}>
+						<Icon name="plus" size={16} />Add node
+					</button>
+				{/if}
+			</div>
 		{/if}
 	</div>
 
@@ -234,6 +256,11 @@
 			<span>Admins only. Ask an admin to manage compute nodes.</span>
 		</div>
 	{:else}
+		{#if guideOpen}
+			<div bind:this={guideAnchor}>
+				<NodeSetupGuide onclose={() => (guideOpen = false)} />
+			</div>
+		{/if}
 		{#if addOpen}
 			<div bind:this={composerAnchor}>
 				<AddNodeComposer onclose={() => (addOpen = false)} />
@@ -253,10 +280,23 @@
 		{:else if !nodes.data || nodes.data.length === 0}
 			<section class="card pad stack g-12" style="align-items:flex-start">
 				<p class="sm muted">No compute nodes enrolled yet. Add a node to run machines.</p>
-				{#if !addOpen}
-					<button type="button" class="btn btn-sec btn-sm" onclick={() => void openAddComposer()}>
-						<Icon name="plus" size={15} />Add node
-					</button>
+				{#if !addOpen || !guideOpen}
+					<div class="row g-8">
+						{#if !addOpen}
+							<button
+								type="button"
+								class="btn btn-sec btn-sm"
+								onclick={() => void openAddComposer()}
+							>
+								<Icon name="plus" size={15} />Add node
+							</button>
+						{/if}
+						{#if !guideOpen}
+							<button type="button" class="btn btn-gh btn-sm" onclick={() => void openSetupGuide()}>
+								<Icon name="terminal" size={15} />Setup guide
+							</button>
+						{/if}
+					</div>
 				{/if}
 			</section>
 		{:else}

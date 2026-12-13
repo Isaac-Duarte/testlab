@@ -11,6 +11,7 @@
 	import ErrorNote from '#lib/ui/ErrorNote.svelte';
 	import Icon from '#lib/ui/Icon.svelte';
 	import Segmented from '#lib/ui/Segmented.svelte';
+	import NodeSetupGuide from './NodeSetupGuide.svelte';
 
 	type ExpectedProvider = '' | 'libvirt' | 'tart';
 	type TtlPreset = '15' | '60' | '1440' | 'custom';
@@ -37,6 +38,7 @@
 	let busy = $state(false);
 	let error = $state<unknown>(null);
 	let minted = $state<CreateJoinTokenResponse | null>(null);
+	let prereqsOpen = $state(false);
 
 	const effectiveTtl = $derived(
 		ttlPreset === 'custom'
@@ -209,6 +211,26 @@
 			</div>
 		</form>
 	{/if}
+
+	<div class="divider-top stack g-10">
+		<div class="between g-8">
+			<button
+				type="button"
+				class="disclosure-btn"
+				aria-expanded={prereqsOpen}
+				onclick={() => (prereqsOpen = !prereqsOpen)}
+			>
+				<span>Host prerequisites &amp; packages</span>
+				<Icon name="chevronDown" size={14} />
+			</button>
+			<span class="xs muted">
+				Distro install commands, services, and <code class="mono">lab-node doctor</code>.
+			</span>
+		</div>
+		{#if prereqsOpen}
+			<NodeSetupGuide providerHint={expectedProvider} embedded />
+		{/if}
+	</div>
 </section>
 
 <style>

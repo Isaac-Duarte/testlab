@@ -33,6 +33,7 @@
 	import Tip from '#lib/ui/Tip.svelte';
 	import GuestLogin from './GuestLogin.svelte';
 	import LifecycleControls from './LifecycleControls.svelte';
+	import MachineAgentTray from './MachineAgentTray.svelte';
 	import NetworkControl from './NetworkControl.svelte';
 	import { createLiveScreenshot } from './screenshot.svelte.js';
 
@@ -423,6 +424,7 @@
 			</label>
 			{#if !m.imported}<LifecycleControls {m} settings={lifecycle.data} />{/if}
 		{/if}
+		<MachineAgentTray {m} {snapshotCount} />
 	</section>
 </div>
 

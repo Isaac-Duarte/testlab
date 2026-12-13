@@ -11,6 +11,7 @@
 		startMachine,
 		stopMachine
 	} from '#lib/data/actions.js';
+	import { copyToClipboard } from '#lib/data/clipboard.js';
 	import { jobs } from '#lib/data/jobs.svelte.js';
 	import { live } from '#lib/data/live.svelte.js';
 	import {
@@ -26,6 +27,7 @@
 	import { about, kindOf, opensTerminal, osLabel } from '#lib/domain/catalog.js';
 	import { firstName, sizeLine, timeLeft } from '#lib/domain/format.js';
 	import { canMakeBaseImage, defaultMakeImageSecs } from '#lib/domain/images.js';
+	import { buildMachineAgentMarkdown } from '#lib/domain/machine-agent-brief.js';
 	import { isNodeOffline } from '#lib/domain/nodes.js';
 	import { machineStatus } from '#lib/domain/status.js';
 	import { archiveBlocker } from '#lib/domain/archive.js';
@@ -195,6 +197,19 @@
 		snapFormOpen = true;
 	}
 
+	const baseUrl =
+		typeof window !== 'undefined' ? window.location.origin : 'https://testlab.example.com';
+
+	function copyAgentBrief() {
+		if (!m) return;
+		const md = buildMachineAgentMarkdown({
+			machine: m,
+			snapshotCount: snapshots.data?.length,
+			baseUrl
+		});
+		void copyToClipboard(md, 'Agent brief');
+	}
+
 	const menu: MenuItem[] = $derived.by(() => {
 		if (!m) return [];
 		const items: MenuItem[] = [];
@@ -232,8 +247,13 @@
 			});
 		}
 		if (m.state === 'archived') {
+			items.push({
+				label: 'Copy agent brief',
+				aside: 'Markdown',
+				run: copyAgentBrief
+			});
 			if (canManage) {
-				items.push({ label: 'Rename…', run: () => (renameOpen = true) });
+				items.push({ label: 'Rename…', sep: true, run: () => (renameOpen = true) });
 				items.push({
 					label: 'Delete machine…',
 					red: true,
@@ -243,6 +263,12 @@
 			}
 			return items;
 		}
+		items.push({
+			label: 'Copy agent brief',
+			aside: 'Markdown',
+			sep: items.length > 0,
+			run: copyAgentBrief
+		});
 		if (canUse) {
 			items.push({
 				label: 'Clone / Fork…',

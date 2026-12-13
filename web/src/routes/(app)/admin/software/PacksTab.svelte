@@ -18,6 +18,7 @@
 	import Segmented from '#lib/ui/Segmented.svelte';
 	import Skeleton from '#lib/ui/Skeleton.svelte';
 	import StatusBadge from '#lib/ui/StatusBadge.svelte';
+	import AgentGuideTray from './AgentGuideTray.svelte';
 
 	let {
 		allProfiles = []
@@ -108,6 +109,8 @@
 			/>
 		</div>
 	{/if}
+
+	<AgentGuideTray kind="pack" />
 
 	{#if packs.isPending}
 		<div class="stack g-10" aria-busy="true">

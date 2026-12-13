@@ -24,6 +24,7 @@
 	import Icon from '#lib/ui/Icon.svelte';
 	import Segmented from '#lib/ui/Segmented.svelte';
 	import StatusBadge from '#lib/ui/StatusBadge.svelte';
+	import AgentGuideTray from './AgentGuideTray.svelte';
 	import PackActionsSection from './pack-editor/PackActionsSection.svelte';
 	import PackGeneralSection from './pack-editor/PackGeneralSection.svelte';
 	import PackOptionsSection from './pack-editor/PackOptionsSection.svelte';
@@ -145,6 +146,12 @@
 		(manifest.params?.length ?? 0) + (manifest.install_options?.length ?? 0)
 	);
 	const profileCount = $derived(profiles.data?.length ?? pack?.profile_count ?? 0);
+	const currentTomlForGuide = $derived.by(() => {
+		if (isNew && createMode === 'toml') return importTomlText.trim();
+		if (activeTab === 'toml' && tomlDirty) return tomlText.trim();
+		if (!isNew || isDirty) return packManifestToToml(manifest).trim();
+		return '';
+	});
 
 	beforeNavigate((nav) => {
 		if (bypassGuard || !isDirty || !nav.to) return;
@@ -476,16 +483,33 @@
 	{/if}
 
 	{#if isNew}
-		<div class="between">
-			<Segmented
-				bind:value={createMode}
-				label="Pack creation mode"
-				options={[
-					{ value: 'visual', label: 'Visual builder' },
-					{ value: 'toml', label: 'Import .pack.toml' }
-				]}
-			/>
-		</div>
+		<AgentGuideTray
+			kind="pack"
+			currentToml={currentTomlForGuide}
+			itemName={manifest.name}
+			itemSlug={manifest.slug}
+			allowIncludeCurrent={isDirty}
+			includeLabel="Include current draft"
+		>
+			{#snippet leading()}
+				<Segmented
+					bind:value={createMode}
+					label="Pack creation mode"
+					options={[
+						{ value: 'visual', label: 'Visual builder' },
+						{ value: 'toml', label: 'Import .pack.toml' }
+					]}
+				/>
+			{/snippet}
+		</AgentGuideTray>
+	{:else}
+		<AgentGuideTray
+			kind="pack"
+			currentToml={currentTomlForGuide}
+			itemName={pack?.name ?? manifest.name}
+			itemSlug={pack?.slug ?? manifest.slug}
+			allowIncludeCurrent
+		/>
 	{/if}
 
 	{#if isNew && createMode === 'toml'}

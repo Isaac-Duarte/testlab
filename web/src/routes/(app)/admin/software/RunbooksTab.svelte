@@ -14,6 +14,7 @@
 	import Icon from '#lib/ui/Icon.svelte';
 	import SearchBox from '#lib/ui/SearchBox.svelte';
 	import Skeleton from '#lib/ui/Skeleton.svelte';
+	import AgentGuideTray from './AgentGuideTray.svelte';
 
 	const runbooks = runbooksQuery();
 
@@ -73,6 +74,8 @@
 			<p class="xs muted">Standalone guest diagnostic and maintenance scripts.</p>
 		</div>
 	{/if}
+
+	<AgentGuideTray kind="runbook" />
 
 	{#if runbooks.isPending}
 		<div class="stack g-10" aria-busy="true">

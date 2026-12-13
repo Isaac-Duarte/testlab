@@ -105,8 +105,12 @@ Testlab is a self-hosted multi-node VM test portal: a pure-controller Rust daemo
 | Rust tests (start Postgres first) | `just test-db && just test && just test-doc` |
 | Web frontend CI | `just web-ci` (`cd web && npm run format:check && npm run lint && npm run check && npm test && npm run build`) |
 | Docs site CI (includes `href`/`src` link checker) | `just docs-ci` |
-| Shell scripts (`bash -n` + `shellcheck`) | `just shellcheck` (covers `ci.sh`, `deploy/install.sh`, `deploy/install-node.sh`, `deploy/uninstall.sh`, `deploy/libexec/testlab-docker-user`) |
+| Shell scripts (`bash -n` + `shellcheck`) | `just shellcheck` (covers `ci.sh`, `deploy/install.sh`, `deploy/install-node.sh`, `deploy/release-node.sh`, `deploy/uninstall.sh`, `deploy/libexec/testlab-docker-user`) |
 | Full local CI (without / with Playwright E2E) | `./ci.sh --no-e2e` (`just ci-all`) / `./ci.sh` |
 
+- **Workspace version bumps (mandatory before pushing to `main`):** Every push to `main` that changes `labd`, `lab-node`, `labctl`, or `web` MUST increment `[workspace.package].version` in `Cargo.toml` and sync `Cargo.lock` (`cargo check --workspace`) so `labd` detects version skew and controller-managed node updates (`target > current`) trigger cleanly.
+  - Pre-1.0 (`0.x.y`): bump **patch** (`0.1.0` → `0.1.1`) for compatible fixes and features so existing workers stay schedulable (`UpdateAvailable`) and roll cleanly; bump **minor** (`0.1.x` → `0.2.0`) **only** for breaking protocol/controller-worker changes (which puts older workers into `Incompatible` / `update_only` mode until updated).
+  - Post-1.0 (`x.y.z`): bump patch/minor for compatible changes and major for breaking changes.
+  - Docs-only or CI-only pushes do not require a version bump.
 - Keep diffs minimal and focused on the task; avoid adding dependencies unless strictly necessary.
 - **Never commit or push** unless explicitly asked by the user.

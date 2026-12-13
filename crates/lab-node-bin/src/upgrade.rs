@@ -75,7 +75,7 @@ const STREAM_COPY_BUF_BYTES: usize = 64 * 1024;
 /// Supports zero-downtime key rotation by verifying signatures against every embedded key.
 /// Must remain in sync with `RELEASE_PUBLIC_KEYS` in `deploy/install-node.sh`.
 pub const EMBEDDED_RELEASE_PUBLIC_KEYS: &[&str] =
-    &["RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3"];
+    &["RWQyWJYrtQ6XcKHMmCHryGyRFAUzoVxQxht1MoqSfOvRD0sg2Clg8Hew"];
 
 /// Current compiled `lab-node` semver string.
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");

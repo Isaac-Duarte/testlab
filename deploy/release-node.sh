@@ -504,7 +504,12 @@ run_init_key() {
   mkdir -p -- "$key_dir" "$pub_dir"
   chmod 0700 "$key_dir"
 
-  local -a gen_args=(-G -p "$PUB_FILE" -s "$KEY_FILE")
+  local -a gen_args=(-G)
+  if (minisign -h 2>&1 || true) | grep -q -- '-E '; then
+    # minisign 2.x defaults to SLH-DSA; -E selects Ed25519 compatible with minisign-verify 0.3.
+    gen_args+=(-E)
+  fi
+  gen_args+=(-p "$PUB_FILE" -s "$KEY_FILE")
   if ((FORCE)); then
     gen_args+=(-f)
   fi
@@ -682,7 +687,8 @@ fi
 mv -f -- "$STAGE_BIN" "$OUT_BIN"
 ok "Staged ${OUT_BIN}"
 
-# Step 4: Sign with Minisign pre-hashed Ed25519 (-S -H) and exact trusted comment.
+# Step 4: Sign with Minisign pre-hashed Ed25519 and exact trusted comment.
+# minisign 2.x defaults to pre-hashed Ed25519 and removed -H from -S; older 0.9-0.12 accepts -S -H.
 SIGN_TS="$(date -u +%s)"
 TRUSTED_COMMENT="$(printf 'timestamp:%s\tversion:%s\ttarget:%s\tfile:%s' "$SIGN_TS" "$VERSION" "$TARGET_TRIPLE" "$ASSET_NAME")"
 UNTRUSTED_COMMENT="signature from Testlab release signing key"
@@ -690,28 +696,19 @@ UNTRUSTED_COMMENT="signature from Testlab release signing key"
 STAGE_SIG="$(mktemp "${OUT_DIR%/}/.${ASSET_NAME}.minisig.XXXXXX")"
 CLEANUP_PATHS+=("$STAGE_SIG")
 
+declare -a SIGN_ARGS=(-S)
+if ! (minisign -h 2>&1 || true) | grep -q -- '-E '; then
+  SIGN_ARGS+=(-H)
+fi
+SIGN_ARGS+=(-s "$KEY_FILE" -m "$OUT_BIN" -x "$STAGE_SIG" -t "$TRUSTED_COMMENT" -c "$UNTRUSTED_COMMENT")
+
 info "Signing ${ASSET_NAME} with Minisign pre-hashed Ed25519..."
 if [[ -n "${MINISIGN_PASSWORD:-}" ]]; then
-  printf '%s\n' "$MINISIGN_PASSWORD" | minisign -S -H \
-    -s "$KEY_FILE" \
-    -m "$OUT_BIN" \
-    -x "$STAGE_SIG" \
-    -t "$TRUSTED_COMMENT" \
-    -c "$UNTRUSTED_COMMENT"
+  printf '%s\n' "$MINISIGN_PASSWORD" | minisign "${SIGN_ARGS[@]}"
 elif ((NO_PASSWORD)); then
-  minisign -S -H \
-    -s "$KEY_FILE" \
-    -m "$OUT_BIN" \
-    -x "$STAGE_SIG" \
-    -t "$TRUSTED_COMMENT" \
-    -c "$UNTRUSTED_COMMENT" </dev/null
+  minisign "${SIGN_ARGS[@]}" </dev/null
 else
-  minisign -S -H \
-    -s "$KEY_FILE" \
-    -m "$OUT_BIN" \
-    -x "$STAGE_SIG" \
-    -t "$TRUSTED_COMMENT" \
-    -c "$UNTRUSTED_COMMENT"
+  minisign "${SIGN_ARGS[@]}"
 fi
 
 chmod 0644 "$STAGE_SIG"

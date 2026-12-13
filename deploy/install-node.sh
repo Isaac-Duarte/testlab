@@ -23,7 +23,7 @@ set -Eeuo pipefail
 readonly RELEASE_ORIGIN="https://github.com/Isaac-Duarte/testlab/releases/download"
 readonly LATEST_API_URL="https://api.github.com/repos/Isaac-Duarte/testlab/releases/latest"
 readonly -a RELEASE_PUBLIC_KEYS=(
-  "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3"
+  "RWQyWJYrtQ6XcKHMmCHryGyRFAUzoVxQxht1MoqSfOvRD0sg2Clg8Hew"
 )
 
 # Active key set: defaults to pinned RELEASE_PUBLIC_KEYS; honors an explicit

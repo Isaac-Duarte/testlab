@@ -114,8 +114,8 @@ test('System storage: on a phone the free space wraps below instead of squeezing
 test('phone top bar keeps its height on a short page', async ({ page }) => {
 	await page.setViewportSize({ width: 390, height: 844 });
 	await loginAs(page, 'member');
-	await page.goto('/admin/software');
-	await expect(page.getByRole('heading', { level: 1, name: 'Software' })).toBeVisible();
+	await page.goto('/admin/team');
+	await expect(page.getByRole('heading', { level: 1, name: 'Team' })).toBeVisible();
 	// The page is shorter than the viewport; the bar used to take a share of the spare height.
 	const m = await page.evaluate(() => ({
 		rail: document.querySelector('.side-rail')!.getBoundingClientRect().height,

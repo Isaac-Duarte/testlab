@@ -9,6 +9,7 @@ import type { HostCapacity } from '#lib/api/types/HostCapacity.js';
 import type { Machine } from '#lib/api/types/Machine.js';
 import type { NodeCapacity } from '#lib/api/types/NodeCapacity.js';
 import type { NodeInfo } from '#lib/api/types/NodeInfo.js';
+import type { OsFamily } from '#lib/api/types/OsFamily.js';
 import type { ProviderKind } from '#lib/api/types/ProviderKind.js';
 import type { Resources } from '#lib/api/types/Resources.js';
 import type { User } from '#lib/api/types/User.js';
@@ -59,7 +60,7 @@ export function pendingMibFor(machines: Machine[], provider: ProviderKind): numb
 }
 
 /** RAM promised to creating/starting machines scheduled on a specific compute node. */
-export function pendingMibForNode(machines: Machine[], nodeId: string): number {
+export function pendingMibForNode(machines: readonly Machine[], nodeId: string): number {
 	return machines
 		.filter((m) => m.node_id === nodeId && (m.state === 'creating' || m.state === 'starting'))
 		.reduce((n, m) => n + m.resources.memory_mib, 0);
@@ -250,12 +251,16 @@ export interface CostContext {
 	/** RAM promised to creating/starting machines on the target host/node (`pendingMibFor`). */
 	pending?: number;
 	/**
-	 * When sizing a machine on a remote compute node (e.g. macOS on a Tart node), pass the
-	 * node record here (`null` if none is configured). Omit for machines on the main Linux host.
+	 * When sizing a machine on a remote compute node (e.g. macOS on a Tart node or a selected/best-fit KVM node),
+	 * pass the node record here (`null` if none is online/eligible). Omit for fallback aggregate sizing.
 	 */
 	node?: NodeInfo | null;
 	/** Active machines already tracked on `node` (combined with `node.capacity.running_vms`). */
 	nodeActive?: number;
+	/** OS family being sized (improves no-node messaging when `node === null`). */
+	os?: OsFamily;
+	/** Placement labels required by the machine, image, or selected packs. */
+	requiredLabels?: readonly string[];
 }
 
 interface TargetFit {
@@ -285,15 +290,26 @@ function evaluateTarget(
 
 	const node = ctx.node;
 	if (!node || node.status !== 'online') {
+		const missingMessage = node
+			? node.provider === 'tart'
+				? `${node.name} is offline. Reconnect the Mac node to create or start macOS machines.`
+				: `${node.name} is offline. Reconnect this node or pick another node.`
+			: ctx.os && ctx.os !== 'mac_os'
+				? ctx.requiredLabels?.length
+					? `No online node matches labels: ${ctx.requiredLabels.join(', ')}.`
+					: 'No eligible compute node is online right now.'
+				: 'No Mac node is connected. Connect a Tart Mac node to run macOS machines.';
 		problems.push({
 			kind: 'node-offline',
-			message: node
-				? node.provider === 'tart'
-					? `${node.name} is offline. Reconnect the Mac node to create or start macOS machines.`
-					: `${node.name} is offline. Reconnect this node or pick another node.`
-				: 'No Mac node is connected. Connect a Tart Mac node to run macOS machines.'
+			message: missingMessage
 		});
-		return { ram: null, fits: false, targetLabel: node?.name ?? 'the Mac node', offline: true };
+		return {
+			ram: null,
+			fits: false,
+			targetLabel:
+				node?.name ?? (ctx.os && ctx.os !== 'mac_os' ? 'eligible nodes' : 'the Mac node'),
+			offline: true
+		};
 	}
 
 	const ncap = node.capacity;

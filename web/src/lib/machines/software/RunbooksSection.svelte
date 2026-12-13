@@ -12,6 +12,7 @@
 	import { runMachineRunbook } from '#lib/data/pack-actions.js';
 	import { getSession, runbooksQuery } from '#lib/data/queries.svelte.js';
 	import { fileSize } from '#lib/domain/images.js';
+	import { resourceScopeLabel, resourceVisibilityLabel } from '#lib/domain/roles.js';
 	import Dialog from '#lib/ui/Dialog.svelte';
 	import ErrorNote from '#lib/ui/ErrorNote.svelte';
 	import Icon from '#lib/ui/Icon.svelte';
@@ -32,6 +33,7 @@
 	} = $props();
 
 	const session = getSession();
+	const effectiveCanAct = $derived(canAct && session.canWriteMachines);
 	const allRunbooks = runbooksQuery();
 
 	const compatibleRunbooks = $derived(
@@ -81,8 +83,14 @@
 		}
 	}
 
+	function runbookOwnerName(rb: RunbookScript): string | undefined {
+		if (rb.scope !== 'user') return undefined;
+		return rb.owner_name ?? (rb.owner_id ? session.nameOf(rb.owner_id) : undefined);
+	}
+
 	function runbookSubtitle(rb: RunbookScript): string {
 		const parts = [rb.category];
+		if (rb.scope === 'user') parts.push('Personal');
 		if (rb.manifest.collect_bundle) parts.push('Bundle zip');
 		if (rb.manifest.safety_snapshot) parts.push('Safety snap');
 		return parts.join(' · ');
@@ -137,8 +145,8 @@
 		/>
 	{:else if compatibleRunbooks.length === 0}
 		<p class="sm muted">
-			No runbooks configured for this operating system.{#if session.isAdmin}
-				Add one under <a href="/admin/software?tab=runbooks">Software → Runbooks</a>.{/if}
+			No runbooks configured for this operating system.{#if session.canWriteMachines}
+				&nbsp;Add one under <a href="/software?tab=runbooks">Software → Runbooks</a>.{/if}
 		</p>
 	{:else}
 		{#if compatibleRunbooks.length > 1}
@@ -181,6 +189,10 @@
 						<div class="row g-8">
 							<span class="semi">{selectedRunbook.name}</span>
 							<span class="xs muted">{selectedRunbook.category}</span>
+							<span class="chip">
+								{resourceScopeLabel(selectedRunbook.scope, runbookOwnerName(selectedRunbook))}
+							</span>
+							<span class="chip">{resourceVisibilityLabel(selectedRunbook.visibility)}</span>
 							{#if selectedRunbook.manifest.safety_snapshot}
 								<span class="chip">Safety snapshot</span>
 							{/if}
@@ -254,7 +266,7 @@
 						</div>
 					{/if}
 
-					{#if canAct}
+					{#if effectiveCanAct}
 						<div class="between">
 							<span class="xs muted">
 								{#if selectedRunbook.manifest.safety_snapshot}

@@ -383,6 +383,12 @@ mod tests {
             iso_boot: false,
             attached_media: Vec::new(),
             hardware: None,
+            visibility: lab_core::MachineVisibility::Private,
+            group_id: None,
+            group_name: None,
+            tags: Vec::new(),
+            shares: Vec::new(),
+            can_control: true,
         };
         db::insert_machine_on_node(&db, &m, "local").await.unwrap();
 

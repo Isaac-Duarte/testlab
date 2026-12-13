@@ -933,6 +933,11 @@ script = "echo ok"
                 secrets: secrets.clone(),
                 help_overrides: BTreeMap::new(),
                 os_overrides: PackOsOverrides::default(),
+                scope: None,
+                visibility: None,
+                allowed_roles: None,
+                allowed_group_ids: None,
+                shared_user_ids: None,
             }
         ),
         format!(
@@ -954,6 +959,11 @@ script = "echo ok"
             CreateRunbookRequest {
                 manifest: runbook_manifest.clone(),
                 secrets: secrets.clone(),
+                scope: None,
+                visibility: None,
+                allowed_roles: None,
+                allowed_group_ids: None,
+                shared_user_ids: None,
             }
         ),
         format!(
@@ -962,6 +972,7 @@ script = "echo ok"
                 manifest: Some(runbook_manifest),
                 secrets: Some(secrets),
                 clear_secrets: vec![],
+                ..Default::default()
             }
         ),
     ];
@@ -973,4 +984,43 @@ script = "echo ok"
             "sample #{idx} missing [REDACTED]: {dbg}"
         );
     }
+}
+
+#[test]
+fn pack_manifest_validates_required_node_labels() {
+    let valid = PackManifest::from_toml(
+        r#"
+schema_version = 1
+slug = "gpu-pack"
+name = "GPU Pack"
+required_node_labels = ["gpu=rtx4090", "tier:fast"]
+
+[os.linux]
+mode = "automatic"
+shell = "sh"
+[os.linux.install]
+script = "echo ok"
+"#,
+    )
+    .unwrap();
+    valid.validate().unwrap();
+    assert_eq!(valid.required_node_labels, vec!["gpu=rtx4090", "tier:fast"]);
+
+    let invalid = PackManifest::from_toml(
+        r#"
+schema_version = 1
+slug = "bad-label-pack"
+name = "Bad Label Pack"
+required_node_labels = ["invalid label with spaces"]
+
+[os.linux]
+mode = "automatic"
+shell = "sh"
+[os.linux.install]
+script = "echo ok"
+"#,
+    )
+    .unwrap();
+    let err = invalid.validate().unwrap_err();
+    assert_eq!(err.field(), Some("required_node_labels"));
 }

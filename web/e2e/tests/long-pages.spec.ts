@@ -41,6 +41,10 @@ for (const width of WIDTHS) {
 				.getByRole('group', { name: 'Whose machines' })
 				.getByRole('button', { name: /^Team/ })
 				.click();
+			await expect(main(page).getByRole('link', { name: STOPPED })).toBeVisible();
+			await expectNoOverflow(page);
+			await loginAs(page, ADMIN);
+			await page.goto('/?view=team');
 			await expect(
 				main(page).getByRole('link', { name: 'contractor-private-sandbox-for-escalation-esc-0' })
 			).toBeVisible();
@@ -98,9 +102,9 @@ for (const width of WIDTHS) {
 			await expectNoOverflow(page);
 		});
 
-		test('Admin Software and Nodes pages fit without overflow', async ({ page }) => {
+		test('Software and Nodes pages fit without overflow', async ({ page }) => {
 			await loginAs(page, ADMIN);
-			await page.goto('/admin/software');
+			await page.goto('/software');
 			await expect(page.getByRole('heading', { level: 1, name: 'Software' })).toBeVisible();
 			await expectNoOverflow(page);
 			await page.goto('/admin/nodes');
@@ -115,7 +119,7 @@ for (const width of WIDTHS) {
 			await expectNoOverflow(page);
 		});
 
-		test('Team and System: people, quotas, health, retention, alerts, and audit log', async ({
+		test('Team and System: people, groups, quotas, health, retention, alerts, and audit log', async ({
 			page
 		}) => {
 			await loginAs(page, ADMIN);
@@ -127,6 +131,9 @@ for (const width of WIDTHS) {
 					name: /^Edit Maximiliane Alexandra Theodora von Hohenzollern-Sigmaringen/
 				})
 				.click();
+			await expectNoOverflow(page);
+			await page.getByRole('tab', { name: /^Groups/ }).click();
+			await expect(page.getByRole('region', { name: 'Project groups' })).toBeVisible();
 			await expectNoOverflow(page);
 			await page.getByRole('tab', { name: 'Default quotas' }).click();
 			await expect(page.getByRole('region', { name: 'Default quotas' })).toBeVisible();

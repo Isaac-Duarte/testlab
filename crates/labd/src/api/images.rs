@@ -78,7 +78,7 @@ pub async fn download_image(
     ApiJson(req): ApiJson<DownloadImageRequest>,
 ) -> AppResult<(StatusCode, ApiJson<Job>)> {
     user.require_human_session()?;
-    user.require_admin()?;
+    user.require_operator_or_admin()?;
     let job = library(&st)?
         .start_download(&st, user.0.id, &req.catalog_id)
         .await?;
@@ -104,7 +104,9 @@ pub async fn register_image(
     ApiJson(req): ApiJson<RegisterImageRequest>,
 ) -> AppResult<(StatusCode, ApiJson<Job>)> {
     user.require_human_session()?;
-    user.require_admin()?;
+    user.require_operator_or_admin()?;
+    let required_node_labels = lab_core::validate_node_labels(&req.required_node_labels)
+        .map_err(|e| e.on_field("required_node_labels"))?;
     let lib = library(&st)?;
     let catalog_id = req
         .catalog_id
@@ -112,7 +114,9 @@ pub async fn register_image(
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let (job, target, detail) = if let Some(cid) = catalog_id {
-        let job = lib.register(&st, user.0.id, cid, &req.path).await?;
+        let job = lib
+            .register(&st, user.0.id, cid, &req.path, required_node_labels)
+            .await?;
         (job, cid.to_owned(), serde_json::json!({ "path": req.path }))
     } else {
         let raw_name = req.name.as_deref().ok_or_else(|| {
@@ -145,7 +149,15 @@ pub async fn register_image(
         };
         let description = req.description.as_deref().unwrap_or("");
         let (image_id, job) = lib
-            .register_custom_iso(&st, &user.0, raw_name, os, description, &req.path)
+            .register_custom_iso(
+                &st,
+                &user.0,
+                raw_name,
+                os,
+                description,
+                &req.path,
+                required_node_labels,
+            )
             .await?;
         (
             job,
@@ -172,9 +184,17 @@ pub async fn build_image(
     ApiJson(req): ApiJson<BuildImageRequest>,
 ) -> AppResult<(StatusCode, ApiJson<Job>)> {
     user.require_human_session()?;
-    user.require_admin()?;
+    user.require_operator_or_admin()?;
+    let required_node_labels = lab_core::validate_node_labels(&req.required_node_labels)
+        .map_err(|e| e.on_field("required_node_labels"))?;
     let job = library(&st)?
-        .start_build(&st, user.0.id, &req.catalog_id, req.keep_vm_on_failure)
+        .start_build_with_labels(
+            &st,
+            user.0.id,
+            &req.catalog_id,
+            req.keep_vm_on_failure,
+            required_node_labels,
+        )
         .await?;
     audit_image(
         &st,
@@ -187,19 +207,20 @@ pub async fn build_image(
     Ok((StatusCode::ACCEPTED, ApiJson(job)))
 }
 
-/// The image if `user` may change or delete it: admins any; members only a custom image
-/// they made.
+/// The image if `user` may change or delete it: operators/admins any; members only a custom image
+/// they made; viewers never.
 async fn load_changeable(
     st: &AppState,
     user: &CurrentUser,
     id: Uuid,
     what: &str,
 ) -> LabResult<Image> {
+    user.require_not_viewer()?;
     let img = store::get_image(&st.db, id)
         .await?
         .ok_or_else(|| LabError::not_found("That image"))?
         .image;
-    if user.is_admin() {
+    if user.is_operator_or_admin() {
         return Ok(img);
     }
     let creator = img
@@ -215,14 +236,14 @@ async fn load_changeable(
         Some((created_by, _)) if created_by == user.0.id => Ok(img),
         Some((_, login)) => Err(LabError::forbidden(
             format!(
-                "Only {login} (who made it) or an admin can {what} {}",
+                "Only {login} (who made it) or an operator/admin can {what} {}",
                 img.name
             ),
-            Some(&format!("Ask {login} or an admin.")),
+            Some(&format!("Ask {login}, an operator, or an admin.")),
         )),
         None => Err(LabError::forbidden(
-            format!("Only admins can {what} catalog images"),
-            Some("Ask an admin."),
+            format!("Only operators and admins can {what} catalog images"),
+            Some("Ask an operator or admin."),
         )),
     }
 }
@@ -269,12 +290,39 @@ pub async fn update_image(
 ) -> AppResult<ApiJson<Image>> {
     user.require_human_session()?;
     let img = load_changeable(&st, &user, id, "change").await?;
-    if img.custom.is_none() && img.custom_iso.is_none() {
-        return Err(LabError::invalid(
-            "Catalog images can't be renamed",
-            Some("Only custom base images and custom ISOs have a name and description to edit."),
-        )
-        .into());
+    let required_node_labels = req
+        .required_node_labels
+        .as_deref()
+        .map(lab_core::validate_node_labels)
+        .transpose()
+        .map_err(|e| e.on_field("required_node_labels"))?;
+    let is_custom = img.custom.is_some() || img.custom_iso.is_some();
+    if !is_custom {
+        if req.name.is_some() || req.description.is_some() || req.os.is_some() {
+            return Err(LabError::invalid(
+                "Catalog images can't be renamed",
+                Some(
+                    "Only custom base images and custom ISOs have a name and description to edit.",
+                ),
+            )
+            .into());
+        }
+        if let Some(ref labels) = required_node_labels {
+            store::update_image_required_node_labels(&st.db, id, labels).await?;
+            audit_image(
+                &st,
+                &user,
+                "image.update",
+                Some(id.to_string()),
+                serde_json::json!({ "required_node_labels": labels, "was": img.name }),
+            )
+            .await?;
+        }
+        let img = store::get_image(&st.db, id)
+            .await?
+            .ok_or_else(|| LabError::not_found("That image"))?
+            .image;
+        return Ok(ApiJson(img));
     }
     if req.os.is_some() && img.custom_iso.is_none() {
         return Err(
@@ -316,13 +364,27 @@ pub async fn update_image(
         .on_field("name")
         .into());
     }
-    store::update_custom_image(&st.db, id, name.as_deref(), description.as_deref(), req.os).await?;
+    store::update_custom_image(
+        &st.db,
+        id,
+        name.as_deref(),
+        description.as_deref(),
+        req.os,
+        required_node_labels.as_deref(),
+    )
+    .await?;
     audit_image(
         &st,
         &user,
         "image.update",
         Some(id.to_string()),
-        serde_json::json!({ "name": name, "description": description, "os": req.os, "was": img.name }),
+        serde_json::json!({
+            "name": name,
+            "description": description,
+            "os": req.os,
+            "required_node_labels": required_node_labels,
+            "was": img.name,
+        }),
     )
     .await?;
     let img = store::get_image(&st.db, id)
@@ -375,7 +437,7 @@ pub async fn build_log(
     ApiPath(job_id): ApiPath<Uuid>,
 ) -> AppResult<impl IntoResponse> {
     user.require_human_session()?;
-    user.require_admin()?;
+    user.require_operator_or_admin()?;
     let path = library(&st)?.log_path(job_id);
     let text = tokio::fs::read_to_string(&path)
         .await

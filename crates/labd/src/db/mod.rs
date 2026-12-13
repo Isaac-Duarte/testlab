@@ -6,6 +6,7 @@
 
 pub mod archives;
 pub mod audit;
+pub mod groups;
 pub mod instance;
 pub mod jobs;
 pub mod machines;
@@ -22,6 +23,7 @@ pub mod webhooks;
 
 pub use archives::*;
 pub use audit::*;
+pub use groups::*;
 pub use instance::*;
 pub use jobs::*;
 pub use machines::*;
@@ -1912,6 +1914,7 @@ mod tests {
                 }),
                 custom_iso: None,
                 baked_packs: vec![],
+                required_node_labels: vec![],
             },
             source_url: None,
             built_from: None,

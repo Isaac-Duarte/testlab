@@ -578,6 +578,18 @@ impl ImageLibrary {
         user: Uuid,
         catalog_id: &str,
     ) -> LabResult<Job> {
+        self.start_download_with_labels(st, user, catalog_id, Vec::new())
+            .await
+    }
+
+    /// Start downloading a catalog entry with optional `required_node_labels`.
+    pub async fn start_download_with_labels(
+        &self,
+        st: &AppState,
+        user: Uuid,
+        catalog_id: &str,
+        required_node_labels: Vec<String>,
+    ) -> LabResult<Job> {
         let entry = self.catalog.require(catalog_id)?;
         let src = entry.source().clone();
         let (Some(url), Some(file)) = (src.url.clone(), src.file.clone()) else {
@@ -646,6 +658,7 @@ impl ImageLibrary {
                 custom: None,
                 custom_iso: None,
                 baked_packs: Vec::new(),
+                required_node_labels,
             },
             source_url: Some(url.clone()),
             built_from: None,
@@ -771,6 +784,7 @@ impl ImageLibrary {
         user: Uuid,
         catalog_id: &str,
         path: &str,
+        required_node_labels: Vec<String>,
     ) -> LabResult<Job> {
         let entry = self.catalog.require(catalog_id)?;
         let p = Path::new(path);
@@ -836,6 +850,7 @@ impl ImageLibrary {
                 custom: None,
                 custom_iso: None,
                 baked_packs: Vec::new(),
+                required_node_labels,
             },
             source_url: None,
             built_from: None,
@@ -913,6 +928,10 @@ impl ImageLibrary {
     /// Register a custom (non-catalog) ISO file that is already on the host (never moved,
     /// modified, or deleted by Testlab). Computes its SHA-256 in a background job and uploads
     /// a copy to R2 when running in R2 artifact mode.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "custom ISO registration forwards validated API fields"
+    )]
     pub async fn register_custom_iso(
         &self,
         st: &AppState,
@@ -921,6 +940,7 @@ impl ImageLibrary {
         os: OsFamily,
         raw_description: &str,
         path: &str,
+        required_node_labels: Vec<String>,
     ) -> LabResult<(Uuid, Job)> {
         if !matches!(os, OsFamily::Linux | OsFamily::Windows) {
             return Err(LabError::invalid(
@@ -990,6 +1010,7 @@ impl ImageLibrary {
                     created_by_login: by.login.clone(),
                 }),
                 baked_packs: Vec::new(),
+                required_node_labels,
             },
             source_url: None,
             built_from: None,
@@ -1066,6 +1087,19 @@ impl ImageLibrary {
         catalog_id: &str,
         keep_vm_on_failure: bool,
     ) -> LabResult<Job> {
+        self.start_build_with_labels(st, user, catalog_id, keep_vm_on_failure, Vec::new())
+            .await
+    }
+
+    /// Build the golden image for a catalog entry with optional `required_node_labels`.
+    pub async fn start_build_with_labels(
+        &self,
+        st: &AppState,
+        user: Uuid,
+        catalog_id: &str,
+        keep_vm_on_failure: bool,
+        required_node_labels: Vec<String>,
+    ) -> LabResult<Job> {
         let o = self.catalog.os_entry(catalog_id).ok_or_else(|| {
             LabError::invalid(
                 format!("\"{catalog_id}\" isn't an operating system in the catalog"),
@@ -1076,11 +1110,15 @@ impl ImageLibrary {
             return Err(LabError::invalid(r.clone(), None));
         }
         match o.install {
-            InstallMethod::CloudInit => return self.start_download(st, user, catalog_id).await,
+            InstallMethod::CloudInit => {
+                return self
+                    .start_download_with_labels(st, user, catalog_id, required_node_labels)
+                    .await;
+            }
             InstallMethod::CloudBuild => {
                 let o = o.clone();
                 return self
-                    .start_cloud_build(st, user, &o, keep_vm_on_failure)
+                    .start_cloud_build(st, user, &o, keep_vm_on_failure, required_node_labels)
                     .await;
             }
             InstallMethod::Tart => {
@@ -1198,6 +1236,7 @@ impl ImageLibrary {
                 custom: None,
                 custom_iso: None,
                 baked_packs: Vec::new(),
+                required_node_labels,
             },
             source_url: None,
             built_from: Some(iso.image.id),
@@ -1247,6 +1286,7 @@ impl ImageLibrary {
         user: Uuid,
         o: &OsEntry,
         keep_vm_on_failure: bool,
+        required_node_labels: Vec<String>,
     ) -> LabResult<Job> {
         let build_node =
             crate::services::machines::node_for_provider(st, lab_core::ProviderKind::Libvirt)?;
@@ -1316,6 +1356,7 @@ impl ImageLibrary {
                 custom: None,
                 custom_iso: None,
                 baked_packs: Vec::new(),
+                required_node_labels,
             },
             source_url: None,
             built_from: Some(base.image.id),
@@ -1921,6 +1962,7 @@ mod tests {
                 custom: None,
                 custom_iso: None,
                 baked_packs: vec![],
+                required_node_labels: vec![],
             },
             source_url: None,
             built_from: None,

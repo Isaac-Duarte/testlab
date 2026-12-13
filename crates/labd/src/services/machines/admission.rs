@@ -2,7 +2,8 @@
 
 use lab_core::{
     CreateMachineRequest, DiskBus, ImageKind, ImageState, LabError, LabResult, Machine,
-    MachineHardwareConfig, MachineState, OsFamily, ProviderKind, Resources, Role, User,
+    MachineHardwareConfig, MachineState, MachineVisibility, OsFamily, ProviderKind, Resources,
+    Role, User, validate_machine_tags, validate_node_labels,
 };
 use uuid::Uuid;
 
@@ -251,14 +252,113 @@ pub fn check_running_quota_n(
     Ok(())
 }
 
-/// Check owner running quotas and target node capacity before starting a stopped or hibernated
-/// machine (or reverting to a running snapshot).
+/// Optional group-level disk quota check (counts every non-archived machine in `group_id`).
+pub async fn check_group_disk_quota(
+    db: &db::Db,
+    group_id: Uuid,
+    additional_disk_gib: u64,
+    except: Option<Uuid>,
+) -> LabResult<()> {
+    let Some(group) = db::get_group(db, group_id).await? else {
+        return Ok(());
+    };
+    let Some(max_disk) = group.quota.as_ref().and_then(|q| q.max_disk_gib) else {
+        return Ok(());
+    };
+    let machines = db::list_group_machines(db, group_id).await?;
+    let used: u64 = machines
+        .iter()
+        .filter(|m| Some(m.id) != except && m.state != MachineState::Archived)
+        .map(|m| m.resources.disk_gib)
+        .sum::<u64>()
+        + additional_disk_gib;
+    if used > max_disk {
+        return Err(LabError::Capacity {
+            message: format!(
+                "this would go over group '{}' disk quota: {used} GiB of {max_disk} GiB allowed",
+                group.name
+            ),
+            hint: Some(
+                "Delete a machine in this group, pick a smaller disk, or ask an admin to raise the group's quota.".into(),
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Optional group-level running quota check (vCPUs, RAM, and `max_running`) for `n` machines.
+pub async fn check_group_running_quota_n(
+    db: &db::Db,
+    group_id: Uuid,
+    except: Option<Uuid>,
+    need: &Resources,
+    n: u32,
+) -> LabResult<()> {
+    let Some(group) = db::get_group(db, group_id).await? else {
+        return Ok(());
+    };
+    let Some(q) = group.quota.as_ref() else {
+        return Ok(());
+    };
+    if q.max_running.is_none() && q.max_vcpus.is_none() && q.max_memory_mib.is_none() {
+        return Ok(());
+    }
+    let machines = db::list_group_machines(db, group_id).await?;
+    let active: Vec<&Machine> = machines
+        .iter()
+        .filter(|m| Some(m.id) != except && is_active(&m.state))
+        .collect();
+    let over = |what: String| LabError::Capacity {
+        message: format!("this would go over group '{}' quota: {what}", group.name),
+        hint: Some(
+            "Stop a running machine in this group or ask an admin to raise the group's quota."
+                .into(),
+        ),
+    };
+    if let Some(max_running) = q.max_running {
+        let total = active.len() as u32 + n;
+        if total > max_running {
+            return Err(over(format!(
+                "{total} running machine(s) of {max_running} allowed"
+            )));
+        }
+    }
+    let n64 = u64::from(n);
+    if let Some(max_vcpus) = q.max_vcpus {
+        let cpu: u64 = active
+            .iter()
+            .map(|m| u64::from(m.resources.vcpus))
+            .sum::<u64>()
+            + u64::from(need.vcpus) * n64;
+        if cpu > u64::from(max_vcpus) {
+            return Err(over(format!("{cpu} vCPUs running of {max_vcpus} allowed")));
+        }
+    }
+    if let Some(max_mem) = q.max_memory_mib {
+        let mem: u64 =
+            active.iter().map(|m| m.resources.memory_mib).sum::<u64>() + need.memory_mib * n64;
+        if mem > max_mem {
+            return Err(over(format!(
+                "{} of memory running of {} allowed",
+                gib(mem),
+                gib(max_mem)
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Check owner running quotas, optional group quotas, and target node capacity before starting
+/// a stopped or hibernated machine (or reverting to a running snapshot).
 pub async fn check_can_run(st: &AppState, user: &CurrentUser, m: &Machine) -> LabResult<()> {
     let owner = db::get_user(&st.db, m.owner_id)
         .await?
         .ok_or_else(|| LabError::not_found("The machine's owner"))?;
     let owned = db::list_owned_machines(&st.db, owner.id).await?;
     check_running_quota(&owner, user, &owned, Some(m.id), &m.resources)?;
+    if let Some(gid) = m.group_id {
+        check_group_running_quota_n(&st.db, gid, Some(m.id), &m.resources, 1).await?;
+    }
     let node = node_for_machine(st, m).await?;
     scheduler::admit_node(st, &node, m.resources.memory_mib, 1, 0, Some(m.id)).await
 }
@@ -326,6 +426,10 @@ pub struct CheckedCreate {
     pub virtio_win: Option<crate::images::store::ImageRecord>,
     pub packs: Vec<crate::services::packs::ValidatedCreatePack>,
     pub network_condition: lab_core::NetworkCondition,
+    pub visibility: MachineVisibility,
+    pub group_id: Option<Uuid>,
+    pub group_name: Option<String>,
+    pub tags: Vec<String>,
 }
 
 pub(crate) fn batch_capacity_error(fit: u32, count: u32, reason: LabError) -> LabError {
@@ -353,9 +457,10 @@ async fn image_cache_hints(
     custom: Option<&crate::images::store::ImageRecord>,
     iso: Option<&crate::images::store::ImageRecord>,
     virtio_win: Option<&crate::images::store::ImageRecord>,
-) -> (Vec<String>, u64) {
+) -> (Vec<String>, u64, Vec<String>) {
     let mut keys = Vec::new();
     let mut size_gib = 0u64;
+    let mut labels = Vec::new();
     if let Some(iso_rec) = iso {
         for rec in std::iter::once(iso_rec).chain(virtio_win) {
             if let Some(sha) = rec.image.sha256.as_deref().filter(|s| !s.is_empty()) {
@@ -364,8 +469,9 @@ async fn image_cache_hints(
             if let Some(bytes) = rec.image.size_bytes {
                 size_gib = size_gib.saturating_add(bytes.div_ceil(1 << 30));
             }
+            labels.extend(rec.image.required_node_labels.iter().cloned());
         }
-        return (keys, size_gib);
+        return (keys, size_gib, labels);
     }
     if let Some(rec) = custom {
         if let Some(sha) = rec.image.sha256.as_deref().filter(|s| !s.is_empty()) {
@@ -374,7 +480,8 @@ async fn image_cache_hints(
         if let Some(bytes) = rec.image.size_bytes {
             size_gib = bytes.div_ceil(1 << 30);
         }
-        return (keys, size_gib);
+        labels.extend(rec.image.required_node_labels.iter().cloned());
+        return (keys, size_gib, labels);
     }
     if let Some(entry) = crate::catalog::Catalog::embedded().os_entry(os_variant)
         && let Some(ref oci) = entry.source.oci
@@ -391,8 +498,20 @@ async fn image_cache_hints(
         if let Some(bytes) = golden.image.size_bytes {
             size_gib = bytes.div_ceil(1 << 30);
         }
+        labels.extend(golden.image.required_node_labels.iter().cloned());
     }
-    (keys, size_gib)
+    (keys, size_gib, labels)
+}
+
+fn merge_required_labels(sources: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in sources {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !out.iter().any(|l| l.eq_ignore_ascii_case(trimmed)) {
+            out.push(trimmed.to_owned());
+        }
+    }
+    out
 }
 
 /// Validate a create request for `names` (single machine or batch), check quotas, image
@@ -403,7 +522,39 @@ pub async fn check_create(
     req: &CreateMachineRequest,
     names: &[String],
 ) -> LabResult<CheckedCreate> {
+    user.require_not_viewer()?;
     let count = names.len() as u32;
+    let tags = validate_machine_tags(&req.tags)?;
+    let requested_labels = validate_node_labels(&req.node_labels)?;
+    let visibility = req.visibility.unwrap_or(MachineVisibility::Private);
+    let (group_id, group_name) = if let Some(gid) = req.group_id {
+        let group = db::get_group(&st.db, gid).await?.ok_or_else(|| {
+            LabError::invalid(
+                "Selected group does not exist",
+                Some("Pick an existing group or leave group unset."),
+            )
+            .on_field("group_id")
+        })?;
+        if !user.is_admin() && !user.in_group(gid) {
+            return Err(LabError::forbidden(
+                format!(
+                    "You must be a member of group '{}' to assign a machine to it",
+                    group.name
+                ),
+                Some("Ask a group manager or admin to add you to the group."),
+            ));
+        }
+        (Some(gid), Some(group.name))
+    } else {
+        if visibility == MachineVisibility::Group {
+            return Err(LabError::invalid(
+                "Group visibility requires selecting a group",
+                Some("Pick a group_id or use private or everyone visibility."),
+            )
+            .on_field("group_id"));
+        }
+        (None, None)
+    };
     if req.iso_image_id.is_some() && req.base_image_id.is_some() {
         return Err(LabError::invalid(
             "Choose either an installer ISO or a base image, not both",
@@ -594,9 +745,20 @@ pub async fn check_create(
         return Err(batch_capacity_error(fit, count, reason));
     }
 
-    // 2. Schedule target node(s) atomically (filtered by OS, draining, schedulable, net_* caps,
-    //    isolated-group pinning, uniform per-node admission, cache affinity, and batch spread).
-    let (image_cache_keys, uncached_image_gib) = image_cache_hints(
+    if let Some(gid) = group_id {
+        check_group_disk_quota(&st.db, gid, resources.disk_gib * u64::from(count), None).await?;
+        check_group_running_quota_n(&st.db, gid, None, &resources, count).await?;
+    }
+
+    // 2. Validate packs upfront (including visibility for `user`) so their `required_node_labels`
+    //    feed into node selection.
+    let packs =
+        crate::services::packs::check_create_packs_for_user(st, user, req.os, &req.packs).await?;
+
+    // 3. Schedule target node(s) atomically (filtered by OS, draining, schedulable, net_* caps,
+    //    required_node_labels, isolated-group pinning, uniform per-node admission, cache affinity,
+    //    and batch spread).
+    let (image_cache_keys, uncached_image_gib, image_labels) = image_cache_hints(
         st,
         &os_variant,
         custom.as_ref(),
@@ -604,6 +766,15 @@ pub async fn check_create(
         virtio_win.as_ref(),
     )
     .await;
+    let pack_labels = packs
+        .iter()
+        .flat_map(|p| p.pack.required_node_labels.iter().cloned());
+    let required_node_labels = merge_required_labels(
+        requested_labels
+            .into_iter()
+            .chain(image_labels)
+            .chain(pack_labels),
+    );
     let placements = scheduler::select_nodes(
         st,
         &PlacementRequest {
@@ -614,12 +785,11 @@ pub async fn check_create(
             owner_id: user.0.id,
             image_cache_keys,
             uncached_image_gib,
+            required_node_labels,
             count,
         },
     )
     .await?;
-
-    let packs = crate::services::packs::check_create_packs(st, req.os, &req.packs).await?;
 
     // Local fake provider fallback (no remote capacity reported): keep controller disk guard.
     let local_non_tart_count = placements
@@ -658,5 +828,9 @@ pub async fn check_create(
         virtio_win,
         packs,
         network_condition,
+        visibility,
+        group_id,
+        group_name,
+        tags,
     })
 }

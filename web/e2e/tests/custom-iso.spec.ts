@@ -50,11 +50,11 @@ test('admin adds a custom ISO from host path, edits it, and sees delete blocker 
 	await expect(section.getByRole('button', { name: 'Add custom ISO' })).toHaveCount(0);
 
 	const composer = page.getByRole('region', { name: 'Add custom ISO' });
-	await composer.getByRole('button', { name: 'Use file on host' }).click();
+	await composer.getByRole('button', { name: 'Controller local path' }).click();
 
 	const isoFile = testInfo.outputPath('alpine-virt-3.21.iso');
 	writeFileSync(isoFile, 'fake iso bytes for e2e');
-	await composer.getByLabel('Path on the host').fill(isoFile);
+	await composer.getByLabel('Controller local path').fill(isoFile);
 	await expect(composer.getByLabel('Name')).toHaveValue('alpine virt 3.21');
 	await composer.getByLabel('Name').fill('Alpine 3.21 Virt');
 	await composer.getByLabel(/Description/).fill('Minimal Linux ISO');

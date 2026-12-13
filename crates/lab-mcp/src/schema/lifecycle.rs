@@ -144,6 +144,25 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                         "type": "string",
                         "description": "Optional target compute node id to pin placement to (see list_nodes). Omit for automatic scheduling."
                     },
+                    "node_labels": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional required compute node labels (e.g. ['gpu', 'region=us-east']); scheduler restricts placement to nodes carrying every listed label."
+                    },
+                    "tags": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional machine tags (up to 16 lowercase labels using [a-z0-9._-], e.g. 'qa-env')."
+                    },
+                    "group_id": {
+                        "type": "string",
+                        "description": "Optional project/team group UUID to associate the machine with."
+                    },
+                    "visibility": {
+                        "type": "string",
+                        "enum": ["private", "group", "everyone"],
+                        "description": "Machine visibility ('private' by default, 'group' to share with group_id members, or 'everyone')."
+                    },
                     "network_condition": network_condition_prop(
                         "Optional initial network condition applied after setup: either a mode/preset string ('normal', 'offline', 'isolated', 'slow_wan', etc.) or a NetworkCondition object.",
                     ),
@@ -240,6 +259,25 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                     "node_id": {
                         "type": "string",
                         "description": "Optional target compute node id to pin the entire batch to (see list_nodes). Omit to spread automatically across eligible nodes."
+                    },
+                    "node_labels": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional required compute node labels; scheduler restricts placement to nodes carrying every listed label."
+                    },
+                    "tags": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional machine tags applied to every machine in the batch."
+                    },
+                    "group_id": {
+                        "type": "string",
+                        "description": "Optional project/team group UUID to associate the batch with."
+                    },
+                    "visibility": {
+                        "type": "string",
+                        "enum": ["private", "group", "everyone"],
+                        "description": "Machine visibility ('private' by default, 'group' to share with group_id members, or 'everyone')."
                     },
                     "network_condition": network_condition_prop(
                         "Optional initial network condition applied after setup: either a mode/preset string or a NetworkCondition object.",
@@ -498,6 +536,10 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                     "keep_running": {
                         "type": "boolean",
                         "description": "Whether to start the machine on the destination node once the move completes. Omit to preserve its current running state."
+                    },
+                    "force_break_isolated": {
+                        "type": "boolean",
+                        "description": "Confirm moving a machine out of a node-local isolated network even when sibling VMs remain on the source node."
                     },
                     "wait": wait_prop(),
                     "timeout_secs": timeout_prop(600)

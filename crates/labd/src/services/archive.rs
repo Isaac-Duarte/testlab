@@ -264,7 +264,7 @@ pub async fn archive_machine(st: &AppState, user: &CurrentUser, id: Uuid) -> Lab
     st.jobs.ensure_idle(id)?;
     let node = node_for_machine(st, &m).await?;
     let provider = node.provider();
-    let admin = user.is_admin();
+    let admin = user.is_operator_or_admin();
     let root = st.storage.require_as(StorageKind::Archive, admin)?;
     let need = provider
         .require_archive()?
@@ -582,7 +582,8 @@ pub async fn restore_machine(
     let target_node_id = target_node.id.clone();
     let provider = target_node.provider();
     let dir = PathBuf::from(&archive.path);
-    st.storage.require_readable_as(&dir, user.is_admin())?;
+    st.storage
+        .require_readable_as(&dir, user.is_operator_or_admin())?;
     let manifest = read_manifest(&dir).await?;
     let owner = db::get_user(&st.db, m.owner_id)
         .await?
@@ -637,7 +638,7 @@ pub async fn restore_machine(
             StorageKind::Data,
             need,
             &format!("Restoring {}", m.name),
-            user.is_admin(),
+            user.is_operator_or_admin(),
         )?;
     }
     audit(
@@ -822,7 +823,7 @@ pub async fn discard_archive(
 
 pub async fn backup_image(st: &AppState, user: &CurrentUser, id: Uuid) -> LabResult<Job> {
     user.require_human_session()?;
-    user.require_admin()?;
+    user.require_operator_or_admin()?;
     let rec = image_store::get_image(&st.db, id)
         .await?
         .ok_or_else(|| LabError::not_found("That image"))?;
@@ -1054,7 +1055,7 @@ async fn list_backups_in(root: &Path) -> Vec<ImageBackup> {
 
 pub async fn list_backups(st: &AppState, user: &CurrentUser) -> LabResult<Vec<ImageBackup>> {
     user.require_human_session()?;
-    user.require_admin()?;
+    user.require_operator_or_admin()?;
     let root = st.storage.require(StorageKind::Archive)?;
     Ok(list_backups_in(&root).await)
 }
@@ -1065,7 +1066,7 @@ pub async fn restore_image(
     req: &RestoreImageRequest,
 ) -> LabResult<Job> {
     user.require_human_session()?;
-    user.require_admin()?;
+    user.require_operator_or_admin()?;
     let root = st.storage.require(StorageKind::Archive)?;
     let dir = PathBuf::from(&req.path);
     let inside = dir
@@ -1249,6 +1250,7 @@ mod tests {
                 custom: None,
                 custom_iso: None,
                 baked_packs: vec![],
+                required_node_labels: vec![],
             },
             file: "win11.qcow2".into(),
             source_url: None,
@@ -1463,6 +1465,7 @@ mod tests {
                     custom: None,
                     custom_iso: None,
                     baked_packs: vec![],
+                    required_node_labels: vec![],
                 },
                 source_url: None,
                 built_from: None,

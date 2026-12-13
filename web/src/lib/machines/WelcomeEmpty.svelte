@@ -26,7 +26,7 @@
 		</span>
 		<h2 id="welcome-t" style="font-size:var(--text-3xl);line-height:40px">No machines yet</h2>
 		<p style="font-size:16px;line-height:24px;color:var(--muted-foreground);max-width:460px">
-			A machine is a disposable VM on the shared host. Creating one takes {quickest &&
+			A machine is a disposable VM on a compute node. Creating one takes {quickest &&
 			quickest.minutes <= 1
 				? 'under a minute'
 				: 'a few minutes'}.
@@ -35,12 +35,12 @@
 			<div class="note info" role="note" style="max-width:520px">
 				<Icon name="info" />
 				<span>
-					{#if session.isAdmin}
+					{#if session.canManageInfra}
 						<b style="font-weight:600">No base image yet.</b> Every machine is a copy of one. On Images,
 						download Ubuntu Server (a few minutes) or build Windows 11 (about 15 minutes).
 					{:else}
-						<b style="font-weight:600">No base image yet.</b> An admin needs to prepare one before machines
-						can be created.
+						<b style="font-weight:600">No base image yet.</b> An admin or operator needs to prepare one
+						before machines can be created.
 					{/if}
 				</span>
 			</div>
@@ -55,9 +55,9 @@
 			{/each}
 		</ol>
 		<div class="row" style="padding-top:4px">
-			{#if nothingYet && session.isAdmin}
+			{#if nothingYet && session.canManageInfra}
 				<a class="btn btn-pri btn-lg" href="/images">Set up a base image</a>
-			{:else if !nothingYet}
+			{:else if !nothingYet && session.canWriteMachines}
 				<a class="btn btn-pri btn-lg" href="/machines/new" data-tour="new-machine">
 					Create your first machine
 				</a>
@@ -66,9 +66,9 @@
 		</div>
 		{#if teamCount > 0}
 			<p class="sm muted">
-				{teamCount === 1 ? '1 machine' : `${teamCount} machines`} on the host belong to others. See them
-				under
-				<button type="button" class="link-btn" onclick={onteam}>Team</button>.
+				{teamCount === 1 ? '1 machine' : `${teamCount} machines`} shared with you belong to others. See
+				them under
+				<button type="button" class="link-btn" onclick={onteam}>Shared</button>.
 			</p>
 		{/if}
 	</div>

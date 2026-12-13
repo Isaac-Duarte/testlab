@@ -6,16 +6,21 @@ use std::time::Duration;
 
 use lab_core::{
     CreateMachineRequest, CreateMachineResponse, CreateMachinesRequest, CreateMachinesResponse,
-    DeleteMachineRequest, Job, JobKind, LabError, LabResult, Machine, MachineState, StopRequest,
-    UpdateMachineRequest,
+    DeleteMachineRequest, Job, JobKind, LabError, LabResult, Machine, MachineShareInput,
+    MachineState, MachineVisibility, StopRequest, TransferMachineRequest, UpdateMachineRequest,
+    validate_machine_tags,
 };
 use uuid::Uuid;
 
-use super::admission::{batch_names, check_can_run, check_create, validate_name};
+use super::admission::{
+    batch_names, check_can_run, check_create, check_disk_quota, check_group_disk_quota,
+    check_group_running_quota_n, check_running_quota, is_active, validate_name,
+};
 use super::jobs::{run_delete_maybe_provider, run_hibernate, run_reboot, run_stop, submit_create};
 use super::{
-    AuditedJobSpec, audit, audited_job, emit_machine, load_manageable, load_usable, load_visible,
-    machine_job, node_for_machine, not_while_transient, refresh_state, set_state,
+    AuditedJobSpec, audit, audited_job, decorate_for_user, emit_machine, load_infra_operable,
+    load_manageable, load_usable, load_visible, machine_job, node_for_machine, not_while_transient,
+    refresh_state, set_state,
 };
 use crate::auth::CurrentUser;
 use crate::db;
@@ -35,8 +40,7 @@ pub async fn list_machines(st: &AppState) -> LabResult<Vec<Machine>> {
 
 pub async fn get_machine(st: &AppState, user: &CurrentUser, id: Uuid) -> LabResult<Machine> {
     let mut m = load_visible(st, user, id).await?;
-    user.check_machine_prefix(&m)?;
-    crate::lifecycle::decorate(st, &mut m);
+    decorate_for_user(st, user, &mut m);
     Ok(m)
 }
 
@@ -119,7 +123,12 @@ pub async fn update_machine(
     id: Uuid,
     req: &UpdateMachineRequest,
 ) -> LabResult<Machine> {
-    let m = if req.shared.is_some() {
+    let touches_sharing = req.shared.is_some()
+        || req.visibility.is_some()
+        || req.group_id.is_some()
+        || req.clear_group == Some(true)
+        || req.shares.is_some();
+    let m = if touches_sharing {
         load_manageable(st, user, id, "change who can use this machine").await?
     } else {
         load_manageable(st, user, id, "rename this machine or edit its notes").await?
@@ -149,9 +158,117 @@ pub async fn update_machine(
             None,
         ));
     }
-    let shared = req.shared.unwrap_or(m.shared);
-    db::update_machine_meta(&st.db, id, &name, &notes, shared).await?;
-    let updated = emit_machine(st, id).await?;
+
+    // Resolve group assignment.
+    let group_id = if req.clear_group == Some(true) {
+        None
+    } else if let Some(gid) = req.group_id {
+        let group = db::get_group(&st.db, gid).await?.ok_or_else(|| {
+            LabError::invalid(
+                "Selected group does not exist",
+                Some("Pick an existing group or leave group unset."),
+            )
+            .on_field("group_id")
+        })?;
+        if !user.is_admin() && !user.in_group(gid) {
+            return Err(LabError::forbidden(
+                format!(
+                    "You must be a member of group '{}' to assign a machine to it",
+                    group.name
+                ),
+                Some("Ask a group manager or admin to add you to the group."),
+            ));
+        }
+        Some(gid)
+    } else {
+        m.group_id
+    };
+
+    // Resolve visibility (`visibility` wins over legacy `shared` bool).
+    let visibility = match (req.visibility, req.shared) {
+        (Some(v), _) => v,
+        (None, Some(true)) => MachineVisibility::Everyone,
+        (None, Some(false)) => MachineVisibility::Private,
+        (None, None) => m.visibility,
+    };
+    if visibility == MachineVisibility::Group && group_id.is_none() {
+        return Err(LabError::invalid(
+            "Group visibility requires selecting a group",
+            Some("Pick a group_id or switch visibility to private or everyone."),
+        )
+        .on_field("group_id"));
+    }
+
+    // Check group quota when moving a machine into a different group.
+    if group_id != m.group_id
+        && let Some(gid) = group_id
+    {
+        if m.state != MachineState::Archived {
+            check_group_disk_quota(&st.db, gid, m.resources.disk_gib, Some(m.id)).await?;
+        }
+        if is_active(&m.state) {
+            check_group_running_quota_n(&st.db, gid, Some(m.id), &m.resources, 1).await?;
+        }
+    }
+
+    // Validate tags if supplied.
+    let tags = match &req.tags {
+        Some(raw) => validate_machine_tags(raw)?,
+        None => m.tags.clone(),
+    };
+
+    // Validate direct collaborator shares if supplied.
+    let validated_shares: Option<Vec<MachineShareInput>> = if let Some(entries) = &req.shares {
+        let mut deduped: Vec<MachineShareInput> = Vec::with_capacity(entries.len());
+        for entry in entries {
+            if entry.user_id == m.owner_id {
+                return Err(LabError::invalid(
+                    "The machine's owner already has full access and cannot be added as a share",
+                    Some("Remove the owner from the shares list."),
+                )
+                .on_field("shares"));
+            }
+            let target = db::get_user(&st.db, entry.user_id).await?.ok_or_else(|| {
+                LabError::invalid(
+                    "One of the shared users does not exist",
+                    Some("Pick active users from the user directory."),
+                )
+                .on_field("shares")
+            })?;
+            if target.disabled {
+                return Err(LabError::invalid(
+                    format!(
+                        "{} is disabled and cannot be added as a share",
+                        target.login
+                    ),
+                    Some("Pick an active user."),
+                )
+                .on_field("shares"));
+            }
+            if let Some(existing) = deduped.iter_mut().find(|s| s.user_id == entry.user_id) {
+                existing.access = entry.access;
+            } else {
+                deduped.push(entry.clone());
+            }
+        }
+        Some(deduped)
+    } else {
+        None
+    };
+
+    db::update_machine_full(
+        &st.db,
+        id,
+        &name,
+        &notes,
+        visibility,
+        group_id,
+        &tags,
+        validated_shares.as_deref(),
+    )
+    .await?;
+    let mut updated = emit_machine(st, id).await?;
+    decorate_for_user(st, user, &mut updated);
     let mut detail = serde_json::to_value(req).unwrap_or_default();
     if name != m.name
         && let Some(obj) = detail.as_object_mut()
@@ -159,6 +276,106 @@ pub async fn update_machine(
         obj.insert("previous_name".into(), m.name.clone().into());
     }
     audit(st, user, "machine.update", &updated, detail).await?;
+    Ok(updated)
+}
+
+/// Admin human-only: transfer ownership of a machine to another active non-viewer user.
+pub async fn transfer_machine(
+    st: &AppState,
+    user: &CurrentUser,
+    id: Uuid,
+    req: &TransferMachineRequest,
+) -> LabResult<Machine> {
+    user.require_human_session()?;
+    user.require_admin()?;
+    let m = load_visible(st, user, id).await?;
+    not_while_transient(&m)?;
+
+    let target = db::get_user(&st.db, req.owner_id)
+        .await?
+        .ok_or_else(|| LabError::not_found("Target owner"))?;
+    if target.disabled {
+        return Err(LabError::invalid(
+            format!("{} is disabled and cannot own machines", target.login),
+            Some("Enable the account first or pick another user."),
+        )
+        .on_field("owner_id"));
+    }
+    if target.role.is_viewer() {
+        return Err(LabError::invalid(
+            format!(
+                "{} has the Viewer role and cannot own machines",
+                target.login
+            ),
+            Some("Upgrade the user to Member or higher, or pick another owner."),
+        )
+        .on_field("owner_id"));
+    }
+
+    let new_group_id = if req.clear_group == Some(true) {
+        None
+    } else if let Some(gid) = req.group_id {
+        if db::get_group(&st.db, gid).await?.is_none() {
+            return Err(LabError::invalid(
+                "Selected group does not exist",
+                Some("Pick an existing group or leave group unchanged."),
+            )
+            .on_field("group_id"));
+        }
+        Some(gid)
+    } else {
+        m.group_id
+    };
+    if m.visibility == MachineVisibility::Group && new_group_id.is_none() {
+        return Err(LabError::invalid(
+            "Cannot clear the group while visibility is set to group",
+            Some("Change visibility first or assign a different group."),
+        )
+        .on_field("clear_group"));
+    }
+
+    let override_quota = req.override_quota == Some(true);
+    if !override_quota && target.id != m.owner_id {
+        let target_owned = db::list_owned_machines(&st.db, target.id).await?;
+        let target_actor = CurrentUser::new(target.clone(), crate::auth::AuthMethod::Dev);
+        if m.state != MachineState::Archived {
+            check_disk_quota(&target, &target_actor, &target_owned, &m.resources)?;
+        }
+        if is_active(&m.state) {
+            check_running_quota(&target, &target_actor, &target_owned, None, &m.resources)?;
+        }
+    }
+    if !override_quota
+        && new_group_id != m.group_id
+        && let Some(gid) = new_group_id
+    {
+        if m.state != MachineState::Archived {
+            check_group_disk_quota(&st.db, gid, m.resources.disk_gib, Some(m.id)).await?;
+        }
+        if is_active(&m.state) {
+            check_group_running_quota_n(&st.db, gid, Some(m.id), &m.resources, 1).await?;
+        }
+    }
+
+    db::transfer_machine_owner(&st.db, id, target.id, new_group_id).await?;
+    let mut updated = emit_machine(st, id).await?;
+    decorate_for_user(st, user, &mut updated);
+    audit(
+        st,
+        user,
+        "machine.transfer",
+        &updated,
+        serde_json::json!({
+            "from_owner_id": m.owner_id,
+            "from_owner_login": m.owner_login,
+            "to_owner_id": target.id,
+            "to_owner_login": target.login,
+            "from_group_id": m.group_id,
+            "to_group_id": new_group_id,
+            "override_quota": override_quota,
+        }),
+    )
+    .await?;
     Ok(updated)
 }
 
@@ -319,7 +536,7 @@ pub async fn stop_machine(
     id: Uuid,
     req: StopRequest,
 ) -> LabResult<Job> {
-    let m = load_usable(st, user, id).await?;
+    let m = load_infra_operable(st, user, id).await?;
     st.jobs.ensure_idle(id)?;
     not_while_transient(&m)?;
     let provider = node_for_machine(st, &m).await?.provider();
@@ -368,7 +585,7 @@ pub async fn stop_machine(
 }
 
 pub async fn hibernate_machine(st: &AppState, user: &CurrentUser, id: Uuid) -> LabResult<Job> {
-    let m = load_usable(st, user, id).await?;
+    let m = load_infra_operable(st, user, id).await?;
     st.jobs.ensure_idle(id)?;
     not_while_transient(&m)?;
     let provider = node_for_machine(st, &m).await?.provider();
@@ -625,6 +842,12 @@ mod tests {
             iso_boot: false,
             attached_media: Vec::new(),
             hardware: None,
+            visibility: lab_core::MachineVisibility::Private,
+            group_id: None,
+            group_name: None,
+            tags: Vec::new(),
+            shares: Vec::new(),
+            can_control: true,
         };
         db::insert_machine_on_node(&st.db, &m, "local")
             .await

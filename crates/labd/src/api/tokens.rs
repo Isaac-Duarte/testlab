@@ -147,6 +147,7 @@ pub async fn create_token(
     ApiJson(req): ApiJson<CreateTokenRequest>,
 ) -> AppResult<(StatusCode, ApiJson<CreateTokenResponse>)> {
     user.require_human_session()?;
+    user.require_not_viewer()?;
     let (name, scopes, machine_prefix, days) = validate_token_request(
         &req.name,
         &req.scopes,
@@ -208,6 +209,7 @@ pub async fn revoke_token(
     ApiPath(id): ApiPath<Uuid>,
 ) -> AppResult<StatusCode> {
     user.require_human_session()?;
+    user.require_not_viewer()?;
     let Some(token) = db::get_token(&st.db, id).await? else {
         return Err(LabError::not_found("That API token").into());
     };

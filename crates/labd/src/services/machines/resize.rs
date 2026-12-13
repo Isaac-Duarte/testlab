@@ -9,7 +9,10 @@ use lab_core::{
 };
 use uuid::Uuid;
 
-use super::admission::{check_disk_quota, check_minimum, check_running_quota};
+use super::admission::{
+    check_disk_quota, check_group_disk_quota, check_group_running_quota_n, check_minimum,
+    check_running_quota,
+};
 use super::scheduler;
 use super::{
     AuditedJobSpec, FORCE_STOP_HINT, audited_job, emit_machine, load_manageable, node_for_machine,
@@ -116,9 +119,15 @@ pub async fn resize_machine(
                 ..target.clone()
             };
             check_disk_quota(&owner, user, &owned, &delta)?;
+            if let Some(gid) = m.group_id {
+                check_group_disk_quota(&st.db, gid, target.disk_gib, Some(m.id)).await?;
+            }
         }
         if restart {
             check_running_quota(&owner, user, &owned, Some(m.id), &target)?;
+            if let Some(gid) = m.group_id {
+                check_group_running_quota_n(&st.db, gid, Some(m.id), &target, 1).await?;
+            }
             if target.memory_mib > m.resources.memory_mib {
                 scheduler::admit_node(
                     st,

@@ -150,12 +150,12 @@
 						<text class="ht-label" x="38" y="51" text-anchor="middle">Browser</text>
 					</g>
 
-					<!-- Node 2: Host -->
+					<!-- Node 2: Node -->
 					<g class="ht-node is-{hostNodeState}">
 						<circle class="ht-node-bg" cx="170" cy="22" r="13" />
 						<rect class="ht-node-icon" x="164" y="17" width="12" height="4.2" rx="1.1" />
 						<rect class="ht-node-icon" x="164" y="22.8" width="12" height="4.2" rx="1.1" />
-						<text class="ht-label" x="170" y="51" text-anchor="middle">Host</text>
+						<text class="ht-label" x="170" y="51" text-anchor="middle">Node</text>
 					</g>
 
 					<!-- Node 3: Guest -->
@@ -180,7 +180,7 @@
 								<circle class="step-dot-core" cx="8" cy="8" r="3" />
 							{/if}
 						</svg>
-					</span>Reaching the host
+					</span>Reaching {machine?.node_name || 'the compute node'}
 				</span>
 				<span class="step-line" class:step-wait={!step1Done} class:step-active={step1Done}>
 					<span class="step-mark" aria-hidden="true">

@@ -4,6 +4,7 @@ import { getContext, setContext } from 'svelte';
 import { authApi } from '#lib/api/auth.js';
 import { api } from '#lib/api/client.js';
 import { cuaApi } from '#lib/api/cua.js';
+import { groupsApi } from '#lib/api/groups.js';
 import { machinesApi } from '#lib/api/machines.js';
 import { nodesApi } from '#lib/api/nodes.js';
 import { packsApi } from '#lib/api/packs.js';
@@ -11,6 +12,7 @@ import { retentionApi } from '#lib/api/retention.js';
 import { systemApi } from '#lib/api/system.js';
 import { webhooksApi } from '#lib/api/webhooks.js';
 import type { Machine } from '#lib/api/types/Machine.js';
+import type { Role } from '#lib/api/types/Role.js';
 import type { SoftwarePack } from '#lib/api/types/SoftwarePack.js';
 import type { User } from '#lib/api/types/User.js';
 import { keys, queryClient } from './query.js';
@@ -303,12 +305,46 @@ export function tokensQuery() {
 	}));
 }
 
-export function usersQuery() {
+export function usersQuery(enabled: () => boolean = () => true) {
 	return createQuery(() => ({
 		queryKey: keys.users,
 		queryFn: ({ signal }) => api.users(signal),
-		staleTime: 60_000
+		staleTime: 60_000,
+		enabled: enabled()
 	}));
+}
+
+/** Compact active user directory for sharing pickers (available to all authenticated users). */
+export function userDirectoryQuery(enabled: () => boolean = () => true) {
+	return createQuery(() => ({
+		queryKey: keys.userDirectory,
+		queryFn: ({ signal }) => api.userDirectory(signal),
+		staleTime: 60_000,
+		enabled: enabled()
+	}));
+}
+
+/** Project/team groups visible to the signed-in user (admins see all). */
+export function groupsQuery(enabled: () => boolean = () => true) {
+	return createQuery(() => ({
+		queryKey: keys.groups,
+		queryFn: ({ signal }) => groupsApi.list(signal),
+		staleTime: 30_000,
+		enabled: enabled()
+	}));
+}
+
+/** Members of a specific group. */
+export function groupMembersQuery(groupId: () => string, enabled: () => boolean = () => true) {
+	return createQuery(() => {
+		const gid = groupId();
+		return {
+			queryKey: keys.groupMembers(gid),
+			queryFn: ({ signal }) => groupsApi.members(gid, signal),
+			staleTime: 15_000,
+			enabled: !!gid && enabled()
+		};
+	});
 }
 
 /** Host capacity; polled because RAM use moves without events. */
@@ -330,11 +366,12 @@ export function lifecycleQuery() {
 }
 
 /** What can be created and why not. Image jobs refresh it (apply-event); this is the backup. */
-export function teamSettingsQuery() {
+export function teamSettingsQuery(enabled: () => boolean = () => true) {
 	return createQuery(() => ({
 		queryKey: keys.teamSettings,
 		queryFn: ({ signal }) => api.teamSettings(signal),
-		staleTime: 5 * 60_000
+		staleTime: 5 * 60_000,
+		enabled: enabled()
 	}));
 }
 
@@ -495,15 +532,24 @@ export function auditQuery(enabled: () => boolean, limit = 500) {
 
 export interface Session {
 	readonly me: User;
+	readonly role: Role;
 	readonly isAdmin: boolean;
+	readonly isOperator: boolean;
+	/** Admin or Operator: can manage nodes, images, global software, alerts, and system health. */
+	readonly canManageInfra: boolean;
+	readonly isViewer: boolean;
+	/** Any non-Viewer role: can create/control machines and author personal software. */
+	readonly canWriteMachines: boolean;
 	/** "Dana Kim" for a user id, falling back to the login. */
 	nameOf(userId: string | null | undefined, fallback?: string): string;
 	/** "Dana Kim" for a login, falling back to the login itself. */
 	nameOfLogin(login: string): string;
 	/** The user's own machines out of a list. */
 	mine(list: Machine[] | undefined): Machine[];
-	/** May this user open and use it: console, start, stop, restart, snapshot (owner, admin, or shared)? */
+	/** May this user control the machine (start, stop, interactive console, snapshot)? */
 	canUse(m: Machine): boolean;
+	/** May this user watch the console in read-only mode? */
+	canViewConsole(m: Machine): boolean;
 	/** May this user delete it, go back to/delete snapshots, rename it, share it (owner or admin)? */
 	canManage(m: Machine): boolean;
 }

@@ -42,13 +42,13 @@ Token secrets are shown once; `labd` stores only SHA-256 hashes and checks expir
 
 | Scope | Allows |
 | --- | --- |
-| `lab:read` | Read nodes, capacity, machines, snapshots, jobs, catalog, images, network options, recordings metadata, and sanitized packs/profiles/runbooks; wait for guest agent (`guest_wait`) |
-| `lab:vm` | Create (single or batch), start, stop, hibernate, reboot, resize, clone/fork, rename, share, delete, set expiry, toggle keep-running, cancel jobs, snapshot/revert, change network conditions, and `make-image` |
+| `lab:read` | Read nodes, node/machine metrics, capacity, groups, visible machines, snapshots, jobs, catalog, images, network options, recordings metadata, and sanitized visible packs/profiles/runbooks; wait for guest agent (`guest_wait`) |
+| `lab:vm` | Create (single or batch, with node labels, tags, group, visibility), start, stop, hibernate, reboot, resize, clone/fork, move across nodes, rename, share, delete, set expiry, toggle keep-running, cancel jobs, snapshot/revert, change network conditions, and `make-image` |
 | `lab:packs` | Install/uninstall Software Packs, check pack health, collect scrubbed log zips, run Day-2 pack actions, tick guided steps, and run admin-curated runbooks — without granting `lab:guest` root exec |
 | `lab:guest` | Run guest commands (`exec`), copy files (`cp`), capture screenshots, inspect desktop UI trees, read/write clipboard, unlock console desktop, and send keyboard/mouse input |
 
 - **Server-enforced prefix (`--prefix`):** restricts every read and mutation to machines whose name starts with that prefix and hides imported VMs.
-- **Human-only routes (always `403` for Bearer tokens, even for admins):** `/api/tokens*`, `/api/users/*`, `/api/team/*`, `/api/auth/*`, `/api/audit`, node enrollment/mutations (`/api/nodes*`, `/api/nodes/join-tokens*`), pack/profile/runbook authoring, TOML import, `packs_dir` sync, secret reveals, artifact/ISO uploads, guest logins (`/api/machines/{id}/login`), browser consoles, archive/restore, and image library admin mutations.
+- **Human-only routes (always `403` for Bearer tokens, even for admins):** `/api/tokens*`, `/api/users/*`, `/api/groups` mutations, `/api/team/*`, `/api/auth/*`, `/api/audit`, `/api/webhooks*`, `/api/host/retention*`, `/api/system/health`, `/api/machines/{id}/transfer`, node enrollment/mutations/diagnostics/eviction (`/api/nodes*`, `/api/nodes/join-tokens*`), pack/profile/runbook authoring, TOML import, `packs_dir` sync, secret reveals, artifact/ISO uploads, guest logins (`/api/machines/{id}/login`), browser consoles, archive/restore, and image library admin mutations.
 
 ## HTTP & host security controls
 
@@ -56,13 +56,21 @@ Token secrets are shown once; `labd` stores only SHA-256 hashes and checks expir
 - **Origin, proxy & rate-limit guards:** Exact `Host` (`allowed_hosts`) and `Origin` (`public_origin`) enforcement (mandatory on `/api/console/ws` to stop CSWSH), `Sec-Fetch-Site: cross-site` rejection on cookie mutations, rightmost-untrusted `X-Forwarded-For` parsing against `trusted_proxies` (with `CF-Connecting-IP` stripped by Caddy), and per-IP + per-account rate limits.
 - **Concurrency & SSRF isolation:** Separate bounded semaphores isolate `/api/node/ws` and bulk artifact routes from the 256-permit API guard. Shared `SafeDnsResolver` blocks loopback, private, link-local, metadata, and DNS-rebound targets across redirects.
 
-## Roles & audit log
+## Roles, groups & audit log
 
-| Capability | Member | Admin |
-| --- | --- | --- |
-| Create machines; operate own and shared machines | yes | yes |
-| Operate and change **any** machine | no | yes |
-| Resource quota | enforced | exempt (node RAM admission still applies) |
-| Manage nodes, join tokens, images, Software Packs, profiles, runbooks, invites, roles, quotas, cleanup, audit log | no | yes |
+Testlab enforces a **4-tier RBAC** model:
 
-Every mutation (machines, snapshots, nodes, packs, secret reveals, auth/sessions, API tokens, settings, automatic cleanup) is recorded in the **Audit log** under **Admin → System → Audit log** (retained 1 year by default; configurable 30–3650 days under **Admin → System → Lifecycle & retention**).
+| Capability | Viewer | Member | Operator | Admin |
+| --- | --- | --- | --- | --- |
+| View permitted machines, metrics, recordings, images, and visible software | yes | yes | yes (all machines) | yes (all machines) |
+| Browser console | view-only (input dropped server-side) | full on controllable machines; view-only on `view` shares | full on own/shared; view-only otherwise | full on any machine |
+| Create/manage own machines, snapshots, own API tokens, and shareable User packs/profiles/runbooks | no (`403`) | yes | yes | yes |
+| Manage nodes, images, Global packs/profiles/runbooks, webhooks, lifecycle, retention, and system health | no | no | yes | yes |
+| Manage users, roles, invites, password resets, groups, default quotas, ownership transfer, and audit log | no | no | no | yes |
+| Resource quota | n/a | enforced | enforced | exempt (node RAM admission still applies) |
+
+### Groups / Projects
+
+Admins create project or team groups under **Admin → Team → Groups** (with optional group-wide vCPU, RAM, disk, and running-machine caps) and assign **Manager** or **Member** roles within each group. Group managers can add or remove members in their group. Groups scope both [machine visibility](/docs/machines/sharing/) and [Software sharing](/docs/packs/profiles/); `labctl groups` lists groups for scripts (`lab:read`).
+
+Every mutation (machines, transfers, snapshots, nodes, groups, packs, secret reveals, auth/sessions, API tokens, webhooks, retention, settings, automatic cleanup) is recorded in the **Audit log** under **Admin → System → Audit log** (retained 1 year by default; configurable 30–3650 days under **Admin → System → Lifecycle & retention**).

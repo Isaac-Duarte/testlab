@@ -62,7 +62,7 @@ Test machines.
 | Method | Path | |
 |---|---|---|
 | `GET` | `/api/console/ws` | The console tunnel: a WebSocket (subprotocol `guacamole`) carrying the Guacamole protocol, for guacamole-common-js's `WebSocketTunnel`. Problems after the upgrade (expired token, guacd down) arrive as a Guacamole `error` instruction plus a close frame whose reason is the Guacamole status code. |
-| `GET` | `/api/machines` | Every machine: everyone sees the whole team's machines (ADR-0002 #2). |
+| `GET` | `/api/machines` | List machines visible to the caller, filtered by visibility, token prefix, node, group, and tag. |
 | `POST` | `/api/machines` | Create a machine. Validates, checks quota and RAM, then returns 202 with a job. |
 | `POST` | `/api/machines/batch` | Create 2-10 machines with the same choices, named `<name>-1` to `<name>-<count>`. Quota, host RAM and disk space are checked for all of them up front: if they don't all fit, nothing is created and the error says how many would. The create jobs queue; at most half the job workers run them at a time, so other jobs keep moving. |
 | `GET` | `/api/machines/{id}` | Inspect one machine's current state, resources, network condition, and installed packs. |
@@ -105,6 +105,7 @@ Test machines.
 | `POST` | `/api/machines/{id}/start` | Start a stopped or hibernated machine (subject to your running-machine limit and free host RAM). |
 | `POST` | `/api/machines/{id}/stop` | Shut down (`force: true` = power off, or discard saved state on a hibernated machine). Body is optional. A graceful stop that takes longer than `stop_timeout_secs` fails with the hint "Use Force stop." |
 | `GET` | `/api/machines/{id}/trajectory` | Return recent intent-annotated trajectory events for a machine in chronological order. |
+| `POST` | `/api/machines/{id}/transfer` | Admin human-only: transfer ownership of a machine to another active non-viewer user. |
 | `POST` | `/api/machines/{id}/type-secret` | Inject an admin-managed vault/pack/runbook secret into a running guest while atomically pausing active `.guac` recordings (never reveals plaintext). |
 | `POST` | `/api/machines/{id}/ui-tree` | Inspect visible desktop windows and interactive UI elements inside the active guest desktop. |
 | `POST` | `/api/machines/{id}/unlock` | Unlock or sign into a running machine's graphical console desktop server-side without exposing guest credentials to the caller. |
@@ -166,6 +167,30 @@ Users, team defaults and the audit log (admins).
 | `GET` | `/api/webhooks/{id}/deliveries` | List recent delivery attempts for one webhook endpoint (admin human session only). |
 | `POST` | `/api/webhooks/{id}/test` | Send a synthetic test notification to a webhook endpoint (admin human session only). |
 
+## users
+
+Active user directory.
+
+| Method | Path | |
+|---|---|---|
+| `GET` | `/api/users/directory` | Compact non-sensitive directory of active users for machine sharing and pickers. |
+
+## groups
+
+Project/team groups and group memberships.
+
+| Method | Path | |
+|---|---|---|
+| `GET` | `/api/groups` | List project/team groups with member and machine counts. |
+| `POST` | `/api/groups` | Admins: create a new project/team group. |
+| `GET` | `/api/groups/{id}` | Fetch one project/team group by ID. |
+| `PATCH` | `/api/groups/{id}` | Admins: update a group's slug, name, description, or optional quota caps. |
+| `DELETE` | `/api/groups/{id}` | Admins: delete a group (machines keep existing ownership with `group_id` cleared). |
+| `GET` | `/api/groups/{id}/members` | List members of a project/team group. |
+| `POST` | `/api/groups/{id}/members` | Admins or group managers: add a user to a group (or update their group role). |
+| `PATCH` | `/api/groups/{id}/members/{user_id}` | Admins or group managers: change an existing member's role within a group. |
+| `DELETE` | `/api/groups/{id}/members/{user_id}` | Admins or group managers: remove a user from a group. |
+
 ## host
 
 Host capacity, the RAM reserve, expiry and idle stop.
@@ -174,7 +199,7 @@ Host capacity, the RAM reserve, expiry and idle stop.
 |---|---|---|
 | `GET` | `/api/health` | Minimal unauthenticated liveness check (omits `version` and `instance_id` to avoid leaking host metadata on internet-facing deployments). |
 | `GET` | `/api/health/ready` | Deep readiness probe checking PostgreSQL, leader lock liveness, `guacd`, storage, and nodes. Returns `200 OK` when the controller is `ok` or `degraded`, and `503 Service Unavailable` when a critical control-plane dependency (PostgreSQL or the leader lock) is `down`. |
-| `PATCH` | `/api/host` | Admins: change how much RAM is always left free for non-lab services. Kept in the database (survives restarts) and wins over `memory_reserve_mib` in labd's config. |
+| `PATCH` | `/api/host` | Operators and admins: change how much RAM is always left free for non-lab services. Kept in the database (survives restarts) and wins over `memory_reserve_mib` in labd's config. |
 | `GET` | `/api/host/capacity` | RAM, disk (of the data dir), CPU threads, host name, and each storage location (data, library, archive): free space, whether it's usable now (e.g. its USB drive is mounted), and what kind of disk it's on. Members get the locations without paths, devices or commands (an unusable one says to ask an admin). |
 | `GET` | `/api/host/lifecycle` | What labd does on its own with expired and idle machines. Everyone can read it. |
 | `PATCH` | `/api/host/lifecycle` | Admins: switch automatic deletion of expired machines on or off, and set after how many idle hours running machines are stopped (0 = never). Kept in the database; audited. |
@@ -275,27 +300,27 @@ Generic software packs, profiles, artifacts, and machine software lifecycle.
 | `GET` | `/api/machines/{id}/packs/{pack_id}/logs/{job_id}` | Download a collected scrubbed pack diagnostic logs zip (`lab:packs`). |
 | `POST` | `/api/machines/{id}/packs/{pack_id}/uninstall` | Uninstall a software pack from a running machine (`lab:packs`). |
 | `GET` | `/api/pack-profiles` | List pack profiles (non-`member_visible` params stripped for members and API tokens). |
-| `POST` | `/api/pack-profiles` | Create a pack profile with AEAD-sealed secrets (admin human session only). |
+| `POST` | `/api/pack-profiles` | Create a global or personal pack profile with AEAD-sealed secrets (human session only). |
 | `GET` | `/api/pack-profiles/{id}` | Inspect one pack profile (secrets are never returned; non-`member_visible` params stripped for members/tokens). |
-| `PATCH` | `/api/pack-profiles/{id}` | Update a pack profile (admin human session only). |
-| `DELETE` | `/api/pack-profiles/{id}` | Delete a pack profile (admin human session only). |
-| `PUT` | `/api/pack-profiles/{id}/artifacts/{os}` | Upload a profile-level artifact override (< 64 MiB direct PUT; admin human session only). |
-| `POST` | `/api/pack-profiles/{id}/artifacts/{os}/download` | Download and cache a profile-level artifact override (admin human session only). |
-| `POST` | `/api/pack-profiles/{id}/secrets/{key}/reveal` | Reveal one sealed secret parameter on a pack profile (admin human session only; audited). |
-| `GET` | `/api/packs` | List all configured software packs (sanitized summaries). |
-| `POST` | `/api/packs` | Create a software pack (admin human session only). |
-| `POST` | `/api/packs/import` | Import a `.pack.toml` manifest (admin human session only). |
-| `POST` | `/api/packs/sync` | Sync `.pack.toml` and `.runbook.toml` manifests from configured `packs_dir` (admin human session only). |
+| `PATCH` | `/api/pack-profiles/{id}` | Update a pack profile (owner, admin, or global operator human session). |
+| `DELETE` | `/api/pack-profiles/{id}` | Delete a pack profile (owner, admin, or global operator human session). |
+| `PUT` | `/api/pack-profiles/{id}/artifacts/{os}` | Upload a profile-level artifact override (< 64 MiB direct PUT; profile owner, admin, or global operator human session). |
+| `POST` | `/api/pack-profiles/{id}/artifacts/{os}/download` | Download and cache a profile-level artifact override (profile owner, admin, or global operator human session). |
+| `POST` | `/api/pack-profiles/{id}/secrets/{key}/reveal` | Reveal one sealed secret parameter on a pack profile (profile owner or global admin/operator human session; audited). |
+| `GET` | `/api/packs` | List all software packs visible to the caller (sanitized summaries). |
+| `POST` | `/api/packs` | Create a global (admin/operator) or personal user software pack (human session only). |
+| `POST` | `/api/packs/import` | Import a `.pack.toml` manifest (human session: global for admin/operator, personal for members). |
+| `POST` | `/api/packs/sync` | Sync `.pack.toml` and `.runbook.toml` manifests from configured `packs_dir` (admin/operator human session only). |
 | `POST` | `/api/packs/uploads` | Admin human-only: start a resumable 64 MiB software pack artifact upload (up to 2 GiB, optional `profile_id` for profile overrides; hard-blocked `403` for Bearer API tokens per §9.7). |
 | `PATCH` | `/api/packs/uploads/{id}` | Admin human-only: upload one ≤ 64 MiB chunk of a software pack artifact in `LocalFS` mode. |
 | `POST` | `/api/packs/uploads/{id}/complete` | Admin human-only: finalize a resumable pack artifact upload, promote into `ArtifactStore`, upsert `pack_artifacts` (with optional `profile_id`), and run ref-counted GC on any replaced blob. |
 | `POST` | `/api/packs/uploads/{id}/parts` | Admin human-only: presign 64 MiB R2 `UploadPart` URLs for a pack artifact upload. |
-| `GET` | `/api/packs/{id}` | Inspect one software pack (script bodies stripped for members and API tokens). |
-| `PATCH` | `/api/packs/{id}` | Update a software pack (admin human session only; `GitOps` packs are read-only). |
-| `DELETE` | `/api/packs/{id}` | Delete a software pack (admin human session only). |
-| `PUT` | `/api/packs/{id}/artifacts/{os}` | Upload a pack-level installer artifact (< 64 MiB direct PUT; admin human session only). |
-| `POST` | `/api/packs/{id}/artifacts/{os}/download` | Download and cache a pack-level installer artifact from its configured URL (admin human session only). |
-| `GET` | `/api/packs/{id}/export` | Export a software pack as canonical `.pack.toml` (admin human session only). |
+| `GET` | `/api/packs/{id}` | Inspect one software pack (script bodies stripped unless owner, admin, or global operator human session). |
+| `PATCH` | `/api/packs/{id}` | Update a software pack (owner, admin, or global operator human session; `GitOps` manifests are read-only). |
+| `DELETE` | `/api/packs/{id}` | Delete a software pack (owner, admin, or global operator human session). |
+| `PUT` | `/api/packs/{id}/artifacts/{os}` | Upload a pack-level installer artifact (< 64 MiB direct PUT; pack owner, admin, or global operator human session). |
+| `POST` | `/api/packs/{id}/artifacts/{os}/download` | Download and cache a pack-level installer artifact from its configured URL (pack owner, admin, or global operator human session). |
+| `GET` | `/api/packs/{id}/export` | Export a software pack as canonical `.pack.toml` (owner, admin, or global operator human session). |
 
 ## runbooks
 
@@ -306,10 +331,10 @@ Admin-authored standalone guest runbook scripts.
 | `GET` | `/api/machines/{id}/runbooks/bundles/{job_id}` | Download a diagnostic bundle zip produced by a runbook (`lab:packs`). |
 | `GET` | `/api/machines/{id}/runbooks/runs/{job_id}` | Retrieve structured scrubbed output for a completed runbook job (`lab:packs`). |
 | `POST` | `/api/machines/{id}/runbooks/{slug}/run` | Execute a standalone runbook script on a running machine (`lab:packs`). |
-| `GET` | `/api/runbooks` | List all runbook scripts (script bodies stripped for members and API tokens). |
-| `POST` | `/api/runbooks` | Create a standalone runbook script (admin human session only). |
-| `POST` | `/api/runbooks/import` | Import a `.runbook.toml` manifest (admin human session only). |
-| `GET` | `/api/runbooks/{id}` | Inspect one runbook script (script bodies stripped for members and API tokens). |
-| `PATCH` | `/api/runbooks/{id}` | Update a runbook script and/or rotate its sealed secrets (admin human session only). |
-| `DELETE` | `/api/runbooks/{id}` | Delete a runbook script (admin human session only). |
-| `GET` | `/api/runbooks/{id}/export` | Export a runbook script as canonical `.runbook.toml` (admin human session only). |
+| `GET` | `/api/runbooks` | List all runbook scripts visible to the caller (script bodies stripped unless owner, admin, or global operator human session). |
+| `POST` | `/api/runbooks` | Create a global (admin/operator) or personal user runbook script (human session only). |
+| `POST` | `/api/runbooks/import` | Import a `.runbook.toml` manifest (human session: global for admin/operator, personal for members). |
+| `GET` | `/api/runbooks/{id}` | Inspect one runbook script (script bodies stripped unless owner, admin, or global operator human session). |
+| `PATCH` | `/api/runbooks/{id}` | Update a runbook script and/or rotate its sealed secrets (owner, admin, or global operator human session). |
+| `DELETE` | `/api/runbooks/{id}` | Delete a runbook script (owner, admin, or global operator human session). |
+| `GET` | `/api/runbooks/{id}/export` | Export a runbook script as canonical `.runbook.toml` (owner, admin, or global operator human session). |

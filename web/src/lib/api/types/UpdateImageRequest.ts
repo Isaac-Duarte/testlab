@@ -8,4 +8,8 @@ export type UpdateImageRequest = { name?: string, description?: string,
 /**
  * Target OS family (`linux` or `windows`); valid for custom ISOs only.
  */
-os?: OsFamily, };
+os?: OsFamily, 
+/**
+ * Replace required compute node placement labels for this image.
+ */
+required_node_labels?: Array<string>, };

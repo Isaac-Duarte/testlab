@@ -44,11 +44,11 @@ async fn console_permissions_follow_adr_0002() {
     assert_eq!(v["expires_in_secs"], 60);
     assert_eq!(v["token"].as_str().unwrap().len(), 64);
 
-    // Someone else: 403 with a hint naming the owner.
+    // Someone else: 403 without leaking private machine metadata.
     let (s, v) = open(&app, &mid, CAROL, size()).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
     assert_api_error(&v, "forbidden");
-    assert!(v["hint"].as_str().unwrap().contains(BOB), "{v}");
+    assert!(v["hint"].as_str().is_some_and(|h| !h.is_empty()), "{v}");
 
     // Admins always can.
     let (s, _) = open(&app, &mid, ALICE, size()).await;

@@ -43,10 +43,10 @@ test('shows active viewer badge, Watch (read-only) mode, and plays/scrubs/delete
 		.click();
 	await expect(page.getByRole('tab', { name: /Recordings\s*1/ })).toBeVisible();
 
-	// Watch (read-only) console hides input controls and shows Read-only badge + Record toggle.
+	// Watch (read-only) console hides input controls and shows View only badge + Record toggle.
 	await page.goto(`/machines/${mid}/console?watch=1`);
 	const bar = page.getByRole('toolbar', { name: 'Remote console' });
-	await expect(bar.getByText('Read-only')).toBeVisible();
+	await expect(bar.getByText('View only')).toBeVisible();
 	await expect(bar.getByRole('button', { name: 'Record' })).toBeVisible();
 	await expect(bar.getByRole('button', { name: 'Clipboard' })).toHaveCount(0);
 	await expect(bar.getByRole('button', { name: 'Send Ctrl+Alt+Del' })).toHaveCount(0);

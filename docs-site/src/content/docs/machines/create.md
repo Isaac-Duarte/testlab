@@ -37,7 +37,9 @@ The disk size is a maximum: linked clones store only changes against their base 
 
 **Advanced options** also sets:
 
-- **Target node:** leave on **Auto** (scheduler prefers nodes that already cache the base image and balances free RAM) or pin a specific online node.
+- **Target node & node labels:** leave on **Auto** (scheduler prefers nodes that already cache the base image and balances free RAM and live load) or pin a specific online node. Add **Node labels** (e.g. `gpu`, `region=us-east`; `--node-label` in `labctl create`) to restrict placement to nodes carrying every listed label. The summary sidebar shows live RAM and disk headroom for the selected or best-fit eligible node.
+- **Visibility & group:** **Private** by default, or share with a **Group** or **Everyone**. See [visibility and sharing](/docs/machines/sharing/).
+- **Tags:** up to 16 lowercase tags (`[a-z0-9._-]`) for fleet filtering (`--tag` in `labctl create`).
 - **Network condition:** [offline, isolated, or slow](/docs/machines/network/) (KVM nodes; existing isolated groups pin placement to that group's node).
 - **Delete automatically:** optional expiry date (1–365 days; see [Deletes itself](/docs/machines/lifecycle/)).
 
@@ -59,7 +61,7 @@ Each member has a quota. New members default to 16 vCPU, 32 GB RAM, 400 GB disk,
 
 - **vCPU, RAM, and running machines** count running machines only (including starting and creating). Stop or hibernate a machine to free them.
 - **Disk** counts all non-archived machines, running or stopped.
-- A [shared](/docs/machines/sharing/) machine counts against its **owner's** quota, whoever starts it.
+- A [shared](/docs/machines/sharing/) machine counts against its **owner's** quota (and its **group's** quota if the assigned group has caps), whoever starts it.
 - Admins have no quota.
 
 ## Node RAM admission

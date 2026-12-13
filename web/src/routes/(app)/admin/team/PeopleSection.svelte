@@ -13,6 +13,7 @@
 	import { resolveInviteUrl } from '#lib/domain/auth.js';
 	import { quotaUse } from '#lib/domain/capacity.js';
 	import { dateTime, gb, initials } from '#lib/domain/format.js';
+	import { ALL_ROLES, roleDescription, roleLabel } from '#lib/domain/roles.js';
 	import CopyButton from '#lib/ui/CopyButton.svelte';
 	import Dialog from '#lib/ui/Dialog.svelte';
 	import ErrorNote from '#lib/ui/ErrorNote.svelte';
@@ -246,14 +247,22 @@
 									{#if isNew(u) && !u.disabled}<span class="chip accent">New</span>{/if}
 								</div>
 								<div class="xs muted wrap-any">{u.login}</div>
+								{#if u.groups.length > 0}
+									<div class="row g-4" style="flex-wrap:wrap;margin-top:3px">
+										{#each u.groups as g (g.group_id)}
+											<span class="chip xs">{g.group_name}</span>
+										{/each}
+									</div>
+								{/if}
 							</div>
 						</div>
 						{#if editing === u.id}
 							<div role="cell">
 								<label class="sr-only" for="role-{u.id}">Role for {u.display_name}</label>
 								<select id="role-{u.id}" class="input sm" bind:value={draft.role} disabled={self}>
-									<option value="admin">Admin</option>
-									<option value="member">Member</option>
+									{#each ALL_ROLES as r (r)}
+										<option value={r}>{roleLabel(r)}</option>
+									{/each}
 								</select>
 							</div>
 							{#each QUOTA_FIELDS as [k, label, stepv] (k)}
@@ -264,7 +273,7 @@
 										min="0"
 										step={stepv}
 										aria-label="{label} for {u.display_name}"
-										disabled={draft.role === 'admin'}
+										disabled={draft.role === 'admin' || draft.role === 'viewer'}
 										bind:value={draft[k]}
 									/>
 								</div>
@@ -284,11 +293,15 @@
 							</div>
 						{:else}
 							<div role="cell">
-								<span class="chip {admin ? 'accent' : ''}">{admin ? 'Admin' : 'Member'}</span>
+								<span class="chip {admin ? 'accent' : ''}" title={roleDescription(u.role)}>
+									{roleLabel(u.role)}
+								</span>
 							</div>
 							{#each [[`${u.quota.max_vcpus}`, `${use.vcpus} in use`], [gb(u.quota.max_memory_mib), `${gb(use.memoryMib)} in use`], [`${u.quota.max_disk_gib} GB`, `${use.diskGib} GB in use`], [`${u.quota.max_running}`, `${use.running} running`]] as [limit, used], i (i)}
 								<div role="cell" class="r num">
-									<span class:muted={admin}>{admin ? 'No limit' : limit}</span>
+									<span class:muted={admin || u.role === 'viewer'}>
+										{admin ? 'No limit' : u.role === 'viewer' ? 'Read-only' : limit}
+									</span>
 									<div class="xs muted">{used}</div>
 								</div>
 							{/each}
@@ -312,7 +325,15 @@
 			<p class="xs muted edit-hint">You can’t change your own role. Ask another admin.</p>
 		{:else if editing && draft.role === 'admin'}
 			<p class="xs muted edit-hint">
-				Admins have no quota. Change the role to Member to set limits.
+				Admins have no quota. Change the role to Operator or Member to set limits.
+			</p>
+		{:else if editing && draft.role === 'viewer'}
+			<p class="xs muted edit-hint">
+				Viewers have read-only access and can’t create or control machines.
+			</p>
+		{:else if editing}
+			<p class="xs muted edit-hint">
+				{roleLabel(draft.role)}: {roleDescription(draft.role)}
 			</p>
 		{/if}
 	{/if}

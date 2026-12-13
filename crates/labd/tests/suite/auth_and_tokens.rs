@@ -629,6 +629,12 @@ async fn deleted_machine_job_isolation_and_sse_event_filtering() {
         iso_boot: false,
         attached_media: Vec::new(),
         hardware: None,
+        visibility: lab_core::MachineVisibility::Private,
+        group_id: None,
+        group_name: None,
+        tags: Vec::new(),
+        shares: Vec::new(),
+        can_control: true,
     };
     db::insert_machine(&state.db, &imported_machine)
         .await
@@ -883,6 +889,12 @@ async fn bearer_jobs_list_paginates_prefix_scoped_and_excludes_imported_in_sql()
                 iso_boot: false,
                 attached_media: Vec::new(),
                 hardware: None,
+                visibility: lab_core::MachineVisibility::Everyone,
+                group_id: None,
+                group_name: None,
+                tags: Vec::new(),
+                shares: Vec::new(),
+                can_control: true,
             };
             db::insert_machine(&pool, &m).await.unwrap();
             id
@@ -1189,6 +1201,7 @@ async fn bearer_token_delete_image_enforces_custom_only_scope_and_prefix() {
                 custom,
                 custom_iso: None,
                 baked_packs: Vec::new(),
+                required_node_labels: Vec::new(),
             },
             source_url: None,
             built_from: None,
@@ -1265,6 +1278,12 @@ async fn bearer_token_delete_image_enforces_custom_only_scope_and_prefix() {
             iso_boot: false,
             attached_media: Vec::new(),
             hardware: None,
+            visibility: lab_core::MachineVisibility::Private,
+            group_id: None,
+            group_name: None,
+            tags: Vec::new(),
+            shares: Vec::new(),
+            can_control: true,
         },
     )
     .await

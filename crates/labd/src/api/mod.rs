@@ -16,6 +16,7 @@ pub mod artifacts;
 pub mod auth;
 pub mod console;
 pub mod events;
+pub mod groups;
 pub mod guest;
 pub mod hitl;
 pub mod host;
@@ -93,9 +94,19 @@ const PACK_ARTIFACT_DIRECT_BODY_LIMIT_BYTES: usize =
         tokens::create_token,
         tokens::revoke_token,
         users::list_users,
+        users::user_directory,
         users::update_user,
         users::list_audit,
         users::list_machine_audit,
+        groups::list_groups,
+        groups::create_group,
+        groups::get_group,
+        groups::update_group,
+        groups::delete_group,
+        groups::list_group_members,
+        groups::add_group_member,
+        groups::update_group_member,
+        groups::remove_group_member,
         team::get_team_settings,
         team::update_team_settings,
         host::capacity,
@@ -163,6 +174,7 @@ const PACK_ARTIFACT_DIRECT_BODY_LIMIT_BYTES: usize =
         machines::reboot_machine,
         machines::resize_machine,
         machines::clone_machine,
+        machines::transfer_machine,
         node_ops::move_machine,
         telemetry::machine_metrics,
         machines::list_media,
@@ -301,7 +313,22 @@ const PACK_ARTIFACT_DIRECT_BODY_LIMIT_BYTES: usize =
         lab_core::UpdateTeamSettingsRequest,
         lab_core::Role,
         lab_core::Quota,
+        lab_core::GroupRole,
+        lab_core::GroupMembershipSummary,
+        lab_core::GroupQuota,
+        lab_core::Group,
+        lab_core::GroupMember,
+        lab_core::CreateGroupRequest,
+        lab_core::UpdateGroupRequest,
+        lab_core::AddGroupMemberRequest,
+        lab_core::UpdateGroupMemberRequest,
+        lab_core::UserSummary,
         lab_core::Machine,
+        lab_core::MachineVisibility,
+        lab_core::MachineShareAccess,
+        lab_core::MachineShare,
+        lab_core::MachineShareInput,
+        lab_core::TransferMachineRequest,
         lab_core::MachineState,
         lab_core::MachineStats,
         lab_core::MachineMetricsPoint,
@@ -371,6 +398,7 @@ const PACK_ARTIFACT_DIRECT_BODY_LIMIT_BYTES: usize =
         lab_core::CompleteUploadRequest,
         lab_core::StorageLocation,
         lab_core::StorageKind,
+        lab_core::StorageBackendKind,
         lab_core::MachineArchive,
         lab_core::RestoreMachineRequest,
         lab_core::ImageBackup,
@@ -505,6 +533,8 @@ const PACK_ARTIFACT_DIRECT_BODY_LIMIT_BYTES: usize =
         lab_core::PutSettingRequest,
         lab_core::JobLogLine,
         lab_core::PackSource,
+        lab_core::ResourceScope,
+        lab_core::ResourceVisibility,
         lab_core::ParamKind,
         lab_core::PackMode,
         lab_core::PackShell,
@@ -571,6 +601,8 @@ const PACK_ARTIFACT_DIRECT_BODY_LIMIT_BYTES: usize =
         (name = "snapshots", description = "Machine snapshots"),
         (name = "jobs", description = "Long-running operations"),
         (name = "admin", description = "Users, team defaults and the audit log (admins)"),
+        (name = "users", description = "Active user directory"),
+        (name = "groups", description = "Project/team groups and group memberships"),
         (name = "host", description = "Host capacity, the RAM reserve, expiry and idle stop"),
         (name = "settings", description = "Org settings such as admin-written help text"),
         (name = "events", description = "Live updates (Server-Sent Events)"),
@@ -615,7 +647,26 @@ pub(crate) fn protected_routes(state: AppState) -> Router<AppState> {
         .route("/tokens/{id}", axum::routing::delete(tokens::revoke_token))
         .route("/openapi.json", get(openapi_json))
         .route("/users", get(users::list_users))
+        .route("/users/directory", get(users::user_directory))
         .route("/users/{id}", axum::routing::patch(users::update_user))
+        .route(
+            "/groups",
+            get(groups::list_groups).post(groups::create_group),
+        )
+        .route(
+            "/groups/{id}",
+            get(groups::get_group)
+                .patch(groups::update_group)
+                .delete(groups::delete_group),
+        )
+        .route(
+            "/groups/{id}/members",
+            get(groups::list_group_members).post(groups::add_group_member),
+        )
+        .route(
+            "/groups/{id}/members/{user_id}",
+            axum::routing::patch(groups::update_group_member).delete(groups::remove_group_member),
+        )
         .route("/users/{id}/disable", post(auth::set_user_disabled))
         .route("/users/{id}/enable", post(auth::enable_user))
         .route("/users/{id}/reset-totp", post(auth::admin_reset_totp))
@@ -742,6 +793,7 @@ pub(crate) fn protected_routes(state: AppState) -> Router<AppState> {
         .route("/machines/{id}/reboot", post(machines::reboot_machine))
         .route("/machines/{id}/resize", post(machines::resize_machine))
         .route("/machines/{id}/clone", post(machines::clone_machine))
+        .route("/machines/{id}/transfer", post(machines::transfer_machine))
         .route("/machines/{id}/move", post(node_ops::move_machine))
         .route("/machines/{id}/metrics", get(telemetry::machine_metrics))
         .route(

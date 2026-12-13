@@ -29,7 +29,7 @@ To restore, stop `labd`, restore the key file with mode `0600` first, restore th
 
 `labd` never overwrites an existing key file. If the key is lost:
 
-- Sealed parameters in Pack Profiles and Runbooks cannot be decrypted and must be re-entered under **Admin → Software**.
+- Sealed parameters in Pack Profiles and Runbooks cannot be decrypted and must be re-entered under **Software**.
 - Existing TOTP enrollments must be cleared with `labd user reset-totp` (or by an admin) so users can re-enroll.
 - Stored guest local passwords cannot be revealed; existing VMs continue running and can have passwords reset inside the guest.
 

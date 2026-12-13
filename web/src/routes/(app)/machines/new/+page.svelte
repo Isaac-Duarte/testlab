@@ -38,7 +38,18 @@
 		{#if w.step < 5}<a class="btn btn-gh" href="/">Cancel</a>{/if}
 	</div>
 
-	{#if w.step < 5}
+	{#if !session.canWriteMachines}
+		<div class="card pad stack g-12" role="status">
+			<h2 class="sec-title">Read-only access</h2>
+			<p class="sm muted">
+				Your Viewer account can inspect machines and watch consoles, but can’t create new machines.
+				Ask an admin to upgrade your role if you need to create machines.
+			</p>
+			<div>
+				<a class="btn btn-sec" href="/">Back to machines</a>
+			</div>
+		</div>
+	{:else if w.step < 5}
 		<Stepper steps={w.steps} current={w.stepperCurrent} ongo={w.goStepper} />
 
 		<div class="split">
@@ -67,7 +78,7 @@
 								isoHardwareSummary={w.isoHardwareSummary}
 								loading={!w.cat.data}
 								error={w.cat.isError ? w.cat.error : null}
-								isAdmin={session.isAdmin}
+								isAdmin={session.canManageInfra}
 								nameOf={(id: string | null | undefined, fb?: string) => session.nameOf(id, fb)}
 								onretry={() => void w.cat.refetch()}
 							/>
@@ -83,6 +94,12 @@
 								bind:expiryCustom={w.expiryCustom}
 								bind:nodeId={w.nodeId}
 								nodeOptions={w.nodeOptions}
+								previewNode={w.previewNode}
+								nodeLabels={w.nodeLabels}
+								inheritedNodeLabels={w.inheritedNodeLabels}
+								availableNodeLabels={w.availableNodeLabels}
+								ontoggleNodeLabel={w.toggleNodeLabel}
+								onaddNodeLabels={w.addNodeLabelsFromInput}
 								os={w.os}
 								presetCosts={w.presetCosts}
 								cost={w.cost}
@@ -121,6 +138,14 @@
 								batchMax={BATCH_MAX}
 								n={w.n}
 								countProblem={w.countProblem}
+								bind:tagsRaw={w.tagsRaw}
+								parsedTags={w.parsedTags}
+								tagsProblem={w.tagsProblem}
+								bind:visibility={w.visibility}
+								bind:groupId={w.groupId}
+								availableGroups={w.availableGroups}
+								visibilityProblem={w.visibilityProblem}
+								effectiveNodeLabels={w.effectiveNodeLabels}
 								os={w.os}
 								base={w.base}
 								isIsoBoot={w.isIsoBoot}
@@ -132,7 +157,7 @@
 								netText={w.netText}
 								expiryDays={w.expiryDays}
 								keptText={w.keptText}
-								nodeLabel={w.selectedNode?.name ?? 'Automatic placement'}
+								nodeLabel={w.nodeReviewLabel}
 								softwareSummary={w.softwareSummary}
 								hasSelectedPacks={w.selectedPacks.length > 0}
 								cleanSnap={w.cleanSnap}
@@ -182,7 +207,10 @@
 				resources={w.resources}
 				diskGib={w.diskGib}
 				softwareLabel={w.softwareSidebarLabel}
-				nodeLabel={w.selectedNode?.name ?? 'Auto'}
+				nodeLabel={w.nodeSidebarLabel}
+				previewNode={w.previewNode}
+				targetNodeDisk={w.targetNodeDisk}
+				visibilityLabel={w.visibilitySummary}
 				ram={w.ram}
 				capacityPending={w.cap.isPending}
 				cost={w.cost}

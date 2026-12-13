@@ -26,9 +26,195 @@ api_type! {
     #[serde(rename_all = "snake_case")]
     pub enum MachineState { Creating, Stopped, Starting, Running, Paused, Hibernated, Stopping, Deleting, Error, Unknown, Archived }
 
+    /// User permission tier enforced across REST, SSE, console, and MCP routes.
     #[derive(Copy, Eq, Hash)]
     #[serde(rename_all = "snake_case")]
-    pub enum Role { Admin, Member }
+    pub enum Role {
+        /// Full cluster administration: users, roles, invites, groups, auth, audit log, and all resources.
+        Admin,
+        /// Infrastructure and fleet operations: nodes, images, webhooks, system health, retention, and global software.
+        Operator,
+        /// Standard lab user: create and manage own machines, snapshots, and personal packs/runbooks.
+        Member,
+        /// Read-only observer: view permitted machines, metrics, recordings, and view-only consoles.
+        Viewer,
+    }
+
+    /// Visibility scope of a machine on the fleet listing and SSE stream.
+    #[derive(Copy, Eq, Hash, Default)]
+    #[serde(rename_all = "snake_case")]
+    pub enum MachineVisibility {
+        /// Visible only to the owner, direct collaborators, operators, and admins.
+        #[default]
+        Private,
+        /// Visible to members of the machine's assigned group (plus owner, direct shares, operators, and admins).
+        Group,
+        /// Visible to every signed-in user.
+        Everyone,
+    }
+
+    /// Access level granted to a directly shared machine collaborator.
+    #[derive(Copy, Eq, Hash, Default)]
+    #[serde(rename_all = "snake_case")]
+    pub enum MachineShareAccess {
+        /// Read-only visibility, metrics, recordings, and view-only console access.
+        #[default]
+        View,
+        /// Full interactive control (start, stop, restart, console input, snapshots, packs, runbooks).
+        Control,
+    }
+
+    /// One direct user share attached to a [`Machine`].
+    #[derive(Eq)]
+    pub struct MachineShare {
+        pub user_id: Uuid,
+        pub user_login: String,
+        pub user_display_name: String,
+        pub access: MachineShareAccess,
+    }
+
+    /// Input entry for replacing direct machine shares via `PATCH /api/machines/{id}`.
+    #[derive(Eq)]
+    #[serde(deny_unknown_fields)]
+    pub struct MachineShareInput {
+        pub user_id: Uuid,
+        #[serde(default)]
+        pub access: MachineShareAccess,
+    }
+
+    /// Role held by a user inside a project/team [`Group`].
+    #[derive(Copy, Eq, Hash, Default)]
+    #[serde(rename_all = "snake_case")]
+    pub enum GroupRole {
+        /// Can manage group membership and coordinate group resources.
+        Manager,
+        /// Standard member of the group.
+        #[default]
+        Member,
+    }
+
+    /// Compact group membership embedded on [`User`].
+    #[derive(Eq)]
+    pub struct GroupMembershipSummary {
+        pub group_id: Uuid,
+        pub group_slug: String,
+        pub group_name: String,
+        pub group_role: GroupRole,
+    }
+
+    /// Optional resource quota caps applied to a [`Group`].
+    #[derive(Default, Eq)]
+    #[serde(deny_unknown_fields)]
+    pub struct GroupQuota {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub max_vcpus: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub max_memory_mib: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub max_disk_gib: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub max_running: Option<u32>,
+    }
+
+    /// Project/team group record (`GET /api/groups`).
+    #[derive(Eq)]
+    pub struct Group {
+        pub id: Uuid,
+        pub slug: String,
+        pub name: String,
+        #[serde(default)]
+        pub description: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub quota: Option<GroupQuota>,
+        #[serde(default)]
+        pub member_count: u32,
+        #[serde(default)]
+        pub machine_count: u32,
+        #[ts(type = "string")]
+        #[serde(with = "time::serde::rfc3339")]
+        pub created_at: OffsetDateTime,
+        #[ts(type = "string")]
+        #[serde(with = "time::serde::rfc3339")]
+        pub updated_at: OffsetDateTime,
+    }
+
+    /// One member of a [`Group`] (`GET /api/groups/{id}/members`).
+    #[derive(Eq)]
+    pub struct GroupMember {
+        pub user_id: Uuid,
+        pub user_login: String,
+        pub user_display_name: String,
+        pub user_role: Role,
+        pub group_role: GroupRole,
+        #[ts(type = "string")]
+        #[serde(with = "time::serde::rfc3339")]
+        pub added_at: OffsetDateTime,
+    }
+
+    /// `POST /api/groups` (admin human session only).
+    #[derive(Eq)]
+    #[serde(deny_unknown_fields)]
+    pub struct CreateGroupRequest {
+        pub slug: String,
+        pub name: String,
+        #[serde(default)]
+        pub description: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub quota: Option<GroupQuota>,
+    }
+
+    /// `PATCH /api/groups/{id}` (admin human session only); omitted fields are unchanged.
+    #[derive(Default, Eq)]
+    #[serde(deny_unknown_fields)]
+    pub struct UpdateGroupRequest {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub slug: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub description: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub quota: Option<GroupQuota>,
+        /// When `true`, remove the group's optional quota cap.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub clear_quota: Option<bool>,
+    }
+
+    /// `POST /api/groups/{id}/members` (admin human session only).
+    #[derive(Eq)]
+    #[serde(deny_unknown_fields)]
+    pub struct AddGroupMemberRequest {
+        pub user_id: Uuid,
+        #[serde(default)]
+        pub group_role: GroupRole,
+    }
+
+    /// `PATCH /api/groups/{id}/members/{user_id}` (admin human session only).
+    #[derive(Eq)]
+    #[serde(deny_unknown_fields)]
+    pub struct UpdateGroupMemberRequest {
+        pub group_role: GroupRole,
+    }
+
+    /// Compact non-sensitive user record used in sharing pickers (`GET /api/users/directory`).
+    #[derive(Eq)]
+    pub struct UserSummary {
+        pub id: Uuid,
+        pub login: String,
+        pub display_name: String,
+        pub role: Role,
+    }
 
     #[derive(Copy, Eq, Hash)]
     #[serde(rename_all = "snake_case")]
@@ -146,6 +332,11 @@ api_type! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         pub keep_running: Option<bool>,
+        /// Required (`true`) to move a machine out of an isolated L2 network shared with sibling
+        /// machines still running on the source node.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub force_break_isolated: Option<bool>,
     }
 
     /// Event category that can trigger an outbound webhook notification.
@@ -390,6 +581,9 @@ api_type! {
         /// `true` when an admin has disabled this account (blocks sign-in and revokes sessions/tokens).
         #[serde(default)]
         pub disabled: bool,
+        /// Groups this user belongs to.
+        #[serde(default)]
+        pub groups: Vec<GroupMembershipSummary>,
     }
 
     pub struct Quota {
@@ -512,6 +706,26 @@ api_type! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         pub hardware: Option<MachineHardwareConfig>,
+        /// Visibility scope (`private`, `group`, or `everyone`).
+        #[serde(default)]
+        pub visibility: MachineVisibility,
+        /// Optional project/team group associated with this machine.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub group_id: Option<Uuid>,
+        /// Display name of the associated group, when `group_id` is set.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub group_name: Option<String>,
+        /// Validated lowercase slug tags attached to this machine.
+        #[serde(default)]
+        pub tags: Vec<String>,
+        /// Direct per-user collaborator shares attached to this machine.
+        #[serde(default)]
+        pub shares: Vec<MachineShare>,
+        /// Whether the requesting caller can control/mutate this machine (start, stop, console input).
+        #[serde(default)]
+        pub can_control: bool,
     }
 
     pub struct Snapshot {
@@ -637,6 +851,9 @@ api_type! {
         /// Compute nodes connected to or enrolled on this `labd` controller.
         #[serde(default)]
         pub nodes: Vec<crate::NodeInfo>,
+        /// Active controller artifact storage backend (`local_fs` or `object_store`).
+        #[serde(default)]
+        pub storage_backend: crate::StorageBackendKind,
     }
 
     /// One line of a job's log (`GET /api/jobs/{id}/log`).
@@ -650,6 +867,160 @@ api_type! {
 
 /// Alias for multi-node cluster capacity responses (`GET /api/host/capacity`).
 pub type ClusterCapacity = HostCapacity;
+
+impl Role {
+    /// All supported user roles in descending privilege order.
+    pub const ALL: &[Self] = &[Self::Admin, Self::Operator, Self::Member, Self::Viewer];
+
+    /// Stable snake-case wire and database identifier.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Admin => "admin",
+            Self::Operator => "operator",
+            Self::Member => "member",
+            Self::Viewer => "viewer",
+        }
+    }
+
+    /// Returns `true` if this role is [`Role::Admin`].
+    pub const fn is_admin(self) -> bool {
+        matches!(self, Self::Admin)
+    }
+
+    /// Returns `true` if this role is [`Role::Admin`] or [`Role::Operator`].
+    pub const fn is_operator_or_admin(self) -> bool {
+        matches!(self, Self::Admin | Self::Operator)
+    }
+
+    /// Returns `true` if this role is read-only [`Role::Viewer`].
+    pub const fn is_viewer(self) -> bool {
+        matches!(self, Self::Viewer)
+    }
+
+    /// Returns `true` if this role can manage cluster infrastructure (nodes, images, webhooks, retention, global software).
+    pub const fn can_manage_infra(self) -> bool {
+        self.is_operator_or_admin()
+    }
+
+    /// Returns `true` if this role can create and mutate machines (all roles except [`Role::Viewer`]).
+    pub const fn can_write_machines(self) -> bool {
+        !self.is_viewer()
+    }
+}
+
+impl std::fmt::Display for Role {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for Role {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim() {
+            "admin" => Ok(Self::Admin),
+            "operator" => Ok(Self::Operator),
+            "member" => Ok(Self::Member),
+            "viewer" => Ok(Self::Viewer),
+            other => Err(format!(
+                "unknown role '{other}' (expected admin, operator, member, or viewer)"
+            )),
+        }
+    }
+}
+
+impl MachineVisibility {
+    /// Stable snake-case wire and database identifier.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Private => "private",
+            Self::Group => "group",
+            Self::Everyone => "everyone",
+        }
+    }
+}
+
+impl std::fmt::Display for MachineVisibility {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for MachineVisibility {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim() {
+            "private" => Ok(Self::Private),
+            "group" => Ok(Self::Group),
+            "everyone" => Ok(Self::Everyone),
+            other => Err(format!(
+                "unknown machine visibility '{other}' (expected private, group, or everyone)"
+            )),
+        }
+    }
+}
+
+impl MachineShareAccess {
+    /// Stable snake-case wire and database identifier.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::View => "view",
+            Self::Control => "control",
+        }
+    }
+}
+
+impl std::fmt::Display for MachineShareAccess {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for MachineShareAccess {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim() {
+            "view" => Ok(Self::View),
+            "control" => Ok(Self::Control),
+            other => Err(format!(
+                "unknown machine share access '{other}' (expected view or control)"
+            )),
+        }
+    }
+}
+
+impl GroupRole {
+    /// Stable snake-case wire and database identifier.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Manager => "manager",
+            Self::Member => "member",
+        }
+    }
+}
+
+impl std::fmt::Display for GroupRole {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for GroupRole {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim() {
+            "manager" => Ok(Self::Manager),
+            "member" => Ok(Self::Member),
+            other => Err(format!(
+                "unknown group role '{other}' (expected manager or member)"
+            )),
+        }
+    }
+}
 
 impl Resources {
     pub fn preset(p: &SizePreset, os: &OsFamily) -> Option<Self> {
@@ -970,5 +1341,128 @@ mod observability_tests {
             serde_json::from_value::<SystemHealthReport>(health_val).unwrap(),
             health
         );
+    }
+
+    #[test]
+    fn rbac_role_helpers_and_enum_roundtrips() {
+        assert!(Role::Admin.is_admin());
+        assert!(Role::Admin.is_operator_or_admin());
+        assert!(Role::Admin.can_manage_infra());
+        assert!(Role::Admin.can_write_machines());
+        assert!(!Role::Admin.is_viewer());
+
+        assert!(!Role::Operator.is_admin());
+        assert!(Role::Operator.is_operator_or_admin());
+        assert!(Role::Operator.can_manage_infra());
+        assert!(Role::Operator.can_write_machines());
+        assert!(!Role::Operator.is_viewer());
+
+        assert!(!Role::Member.is_admin());
+        assert!(!Role::Member.is_operator_or_admin());
+        assert!(!Role::Member.can_manage_infra());
+        assert!(Role::Member.can_write_machines());
+        assert!(!Role::Member.is_viewer());
+
+        assert!(!Role::Viewer.is_admin());
+        assert!(!Role::Viewer.is_operator_or_admin());
+        assert!(!Role::Viewer.can_manage_infra());
+        assert!(!Role::Viewer.can_write_machines());
+        assert!(Role::Viewer.is_viewer());
+
+        for &role in Role::ALL {
+            let s = role.to_string();
+            assert_eq!(s.parse::<Role>().unwrap(), role);
+            let json = serde_json::to_string(&role).unwrap();
+            assert_eq!(serde_json::from_str::<Role>(&json).unwrap(), role);
+        }
+
+        for vis in [
+            MachineVisibility::Private,
+            MachineVisibility::Group,
+            MachineVisibility::Everyone,
+        ] {
+            assert_eq!(vis.to_string().parse::<MachineVisibility>().unwrap(), vis);
+            let json = serde_json::to_string(&vis).unwrap();
+            assert_eq!(
+                serde_json::from_str::<MachineVisibility>(&json).unwrap(),
+                vis
+            );
+        }
+
+        for access in [MachineShareAccess::View, MachineShareAccess::Control] {
+            assert_eq!(
+                access.to_string().parse::<MachineShareAccess>().unwrap(),
+                access
+            );
+        }
+
+        for grole in [GroupRole::Manager, GroupRole::Member] {
+            assert_eq!(grole.to_string().parse::<GroupRole>().unwrap(), grole);
+        }
+
+        for backend in [
+            crate::StorageBackendKind::LocalFs,
+            crate::StorageBackendKind::ObjectStore,
+        ] {
+            assert_eq!(
+                backend
+                    .to_string()
+                    .parse::<crate::StorageBackendKind>()
+                    .unwrap(),
+                backend
+            );
+        }
+
+        for scope in [crate::ResourceScope::Global, crate::ResourceScope::User] {
+            assert_eq!(
+                scope.to_string().parse::<crate::ResourceScope>().unwrap(),
+                scope
+            );
+        }
+
+        for rvis in [
+            crate::ResourceVisibility::Private,
+            crate::ResourceVisibility::Scoped,
+            crate::ResourceVisibility::Everyone,
+        ] {
+            assert_eq!(
+                rvis.to_string()
+                    .parse::<crate::ResourceVisibility>()
+                    .unwrap(),
+                rvis
+            );
+        }
+    }
+
+    #[test]
+    fn groups_and_scoping_dtos_omit_none_optional_fields() {
+        let group = Group {
+            id: Uuid::nil(),
+            slug: "qa".into(),
+            name: "QA".into(),
+            description: String::new(),
+            quota: None,
+            member_count: 1,
+            machine_count: 0,
+            created_at: OffsetDateTime::UNIX_EPOCH,
+            updated_at: OffsetDateTime::UNIX_EPOCH,
+        };
+        let group_val = serde_json::to_value(&group).unwrap();
+        assert!(group_val.get("quota").is_none());
+        assert_eq!(serde_json::from_value::<Group>(group_val).unwrap(), group);
+
+        let quota = GroupQuota {
+            max_vcpus: Some(8),
+            max_memory_mib: None,
+            max_disk_gib: None,
+            max_running: Some(2),
+        };
+        let quota_val = serde_json::to_value(&quota).unwrap();
+        assert!(quota_val.get("max_memory_mib").is_none());
+        assert!(quota_val.get("max_disk_gib").is_none());
+
+        let mv: MoveMachineRequest = serde_json::from_str(r#"{"target_node_id":"kvm-2"}"#).unwrap();
+        assert_eq!(mv.keep_running, None);
+        assert_eq!(mv.force_break_isolated, None);
     }
 }

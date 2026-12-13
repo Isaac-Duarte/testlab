@@ -5,9 +5,10 @@
 	import type { HostCapacity } from '#lib/api/types/HostCapacity.js';
 	import type { NetShaping } from '#lib/api/types/NetShaping.js';
 	import type { NetworkOptions } from '#lib/api/types/NetworkOptions.js';
+	import type { NodeInfo } from '#lib/api/types/NodeInfo.js';
 	import type { ProviderKind } from '#lib/api/types/ProviderKind.js';
 	import type { SizePreset } from '#lib/api/types/SizePreset.js';
-	import { tartNode, type Cost } from '#lib/domain/capacity.js';
+	import type { Cost } from '#lib/domain/capacity.js';
 	import { CUSTOM_LIMITS, PRESETS, presetBlurb, type OsChoice } from '#lib/domain/catalog.js';
 	import { EXPIRY_LIMITS } from '#lib/domain/lifecycle.js';
 	import type { NetChoice } from '#lib/domain/network.js';
@@ -32,6 +33,12 @@
 		expiryCustom = $bindable(),
 		nodeId = $bindable(''),
 		nodeOptions = [],
+		previewNode = undefined,
+		nodeLabels = [],
+		inheritedNodeLabels = [],
+		availableNodeLabels = [],
+		ontoggleNodeLabel = () => {},
+		onaddNodeLabels = () => {},
 		os,
 		presetCosts,
 		cost,
@@ -56,6 +63,12 @@
 		expiryCustom: number;
 		nodeId?: string;
 		nodeOptions?: NodeCompatibility[];
+		previewNode?: NodeInfo;
+		nodeLabels?: string[];
+		inheritedNodeLabels?: string[];
+		availableNodeLabels?: string[];
+		ontoggleNodeLabel?: (label: string) => void;
+		onaddNodeLabels?: (raw: string) => void;
 		os: OsChoice;
 		presetCosts: { p: PresetInfo; cost: Cost }[];
 		cost: Cost;
@@ -71,11 +84,28 @@
 		keptText: string;
 	} = $props();
 
+	let customLabelInput = $state('');
+
 	const isMac = $derived(os.os === 'mac_os');
-	const macNode = $derived(tartNode(capacity));
-	const selectedNode = $derived(nodeId ? capacity?.nodes.find((n) => n.id === nodeId) : undefined);
-	const targetNode = $derived(selectedNode ?? (isMac ? macNode : undefined));
+	const targetNode = $derived(previewNode);
+	const allChipLabels = $derived.by(() => {
+		const out = [...availableNodeLabels];
+		for (const lbl of nodeLabels) {
+			if (!out.includes(lbl)) out.push(lbl);
+		}
+		for (const lbl of inheritedNodeLabels) {
+			if (!out.includes(lbl)) out.push(lbl);
+		}
+		return out;
+	});
 	const providerLabel = (provider: ProviderKind) => (provider === 'tart' ? 'macOS' : 'Linux KVM');
+
+	function submitCustomLabel() {
+		const raw = customLabelInput.trim();
+		if (!raw) return;
+		onaddNodeLabels(raw);
+		customLabelInput = '';
+	}
 </script>
 
 <div>
@@ -84,10 +114,10 @@
 		{targetNode
 			? isMac
 				? `RAM and VM slots come from ${targetNode.name}.`
-				: `RAM comes from ${targetNode.name}.`
+				: `RAM and disk headroom come from ${targetNode.name}${nodeId ? '' : ' (best fit)'}.`
 			: isMac
-				? 'RAM and VM slots come from the connected Mac node.'
-				: 'RAM comes from the shared host.'} Each bar shows what the size would take. <LearnMore
+				? 'RAM and VM slots come from an eligible Mac node.'
+				: 'RAM comes from an eligible compute node.'} Each bar shows what the size would take. <LearnMore
 			page="sizes"
 			about="sizes and quotas"
 		/>
@@ -97,7 +127,7 @@
 {#if capacityError}
 	<ErrorNote
 		error={capacityError}
-		context="Couldn’t check how much room the host has"
+		context="Couldn’t check compute node capacity"
 		onretry={onretryCapacity}
 	/>
 {/if}
@@ -129,30 +159,84 @@
 			? targetNode.name
 			: isMac
 				? 'the Mac node'
-				: 'the host'}
+				: 'the node'}
 	</span>
 	<span><span class="key m-add stripes"></span>This machine would add</span>
 	<span><span class="key free"></span>Free</span>
 </div>
 
 {#if nodeOptions.length > 0}
-	<div class="field" style="max-width:420px">
-		<label class="label" for="target-node">
-			Target compute node <span class="opt">(optional)</span>
-		</label>
-		<select id="target-node" class="input" bind:value={nodeId}>
-			<option value="">Automatic placement (best available node)</option>
-			{#each nodeOptions as opt (opt.node.id)}
-				<option value={opt.node.id} disabled={!opt.compatible}>
-					{opt.node.name} ({providerLabel(opt.node.provider)}, {opt.node.arch}){opt.compatible
-						? ''
-						: ` — ${opt.reason}`}
+	<div class="placement-grid">
+		<div class="field">
+			<label class="label" for="target-node">
+				Target compute node <span class="opt">(optional)</span>
+			</label>
+			<select id="target-node" class="input" bind:value={nodeId}>
+				<option value="">
+					Automatic placement{targetNode && !nodeId ? ` (best fit: ${targetNode.name})` : ''}
 				</option>
-			{/each}
-		</select>
-		<span class="help">
-			Leave on automatic to schedule onto an eligible node with cached images and room.
-		</span>
+				{#each nodeOptions as opt (opt.node.id)}
+					<option value={opt.node.id} disabled={!opt.compatible}>
+						{opt.node.name} ({providerLabel(opt.node.provider)}, {opt.node.arch}){opt.compatible
+							? ''
+							: ` — ${opt.reason}`}
+					</option>
+				{/each}
+			</select>
+			<span class="help">
+				Leave on automatic to schedule onto an eligible node with cached images and room.
+			</span>
+		</div>
+
+		<div class="field">
+			<label class="label" for="custom-node-label">
+				Required node labels <span class="opt">(optional)</span>
+			</label>
+			{#if allChipLabels.length > 0}
+				<div class="row g-6 label-chips" role="group" aria-label="Node placement labels">
+					{#each allChipLabels as lbl (lbl)}
+						{@const inherited = inheritedNodeLabels.includes(lbl)}
+						{@const active = inherited || nodeLabels.includes(lbl)}
+						<button
+							type="button"
+							class="label-chip"
+							class:active
+							disabled={inherited}
+							aria-pressed={active}
+							title={inherited ? 'Required by selected image or software pack' : undefined}
+							onclick={() => ontoggleNodeLabel(lbl)}
+						>
+							<span class="mono">{lbl}</span>
+							{#if inherited}<span class="xs muted">req</span>{/if}
+						</button>
+					{/each}
+				</div>
+			{/if}
+			<div class="row g-8">
+				<input
+					id="custom-node-label"
+					class="input mono grow"
+					bind:value={customLabelInput}
+					placeholder="gpu, nvme, lab-eu"
+					spellcheck="false"
+					onkeydown={(e: KeyboardEvent) => {
+						if (e.key === 'Enter') {
+							e.preventDefault();
+							submitCustomLabel();
+						}
+					}}
+				/>
+				<button
+					type="button"
+					class="btn btn-sec"
+					disabled={!customLabelInput.trim()}
+					onclick={submitCustomLabel}
+				>
+					Add
+				</button>
+			</div>
+			<span class="help"> Constrain scheduling to nodes carrying every selected label. </span>
+		</div>
 	</div>
 {/if}
 
@@ -217,8 +301,8 @@
 							minimum,
 							targetNode?.capacity
 								? `${targetNode.name} has ${targetNode.capacity.cpu_threads} CPU threads.`
-								: capacity
-									? `The host has ${capacity.cpu_threads} CPU threads, shared by all machines. 8 vCPU or less is a good limit.`
+								: capacity && capacity.cpu_threads > 0
+									? `Compute nodes expose up to ${capacity.cpu_threads} CPU threads. 8 vCPU or less is a good limit.`
 									: ''
 						]
 							.filter(Boolean)
@@ -294,8 +378,53 @@
 	}
 	.size-wrap :global(.size-grid) {
 		display: grid;
-		grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+		grid-template-columns: repeat(auto-fill, minmax(min(230px, 100%), 1fr));
 		gap: 12px;
+	}
+	.placement-grid {
+		display: grid;
+		grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr));
+		gap: 16px;
+		align-items: start;
+	}
+	.label-chips {
+		flex-wrap: wrap;
+		margin-bottom: 4px;
+	}
+	.label-chip {
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		padding: 4px 10px;
+		border-radius: 999px;
+		border: 1px solid var(--border);
+		background: var(--background);
+		color: var(--muted-foreground);
+		font-size: 12px;
+		cursor: pointer;
+		transition:
+			background-color 120ms ease,
+			border-color 120ms ease,
+			color 120ms ease;
+	}
+	.label-chip:hover:not(:disabled) {
+		border-color: var(--foreground);
+		color: var(--foreground);
+	}
+	.label-chip.active {
+		background: var(--secondary);
+		border-color: var(--foreground);
+		color: var(--foreground);
+		font-weight: 500;
+	}
+	.label-chip:disabled {
+		opacity: 0.85;
+		cursor: default;
+	}
+	@media (prefers-reduced-motion: reduce) {
+		.label-chip {
+			transition: none;
+		}
 	}
 	.legend {
 		gap: 16px;

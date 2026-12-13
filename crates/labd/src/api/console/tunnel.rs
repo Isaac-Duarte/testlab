@@ -19,7 +19,7 @@ use crate::api::recordings::recording_file_path;
 use crate::auth::CurrentUser;
 use crate::console::{LiveConsoleEntry, RedeemError, Ticket, TicketTarget};
 use crate::db;
-use crate::services::machines::{audit, emit_machine};
+use crate::services::machines::{audit, can_control_machine, emit_machine};
 use crate::state::AppState;
 
 /// Connecting to guacd plus the whole handshake.
@@ -253,7 +253,17 @@ pub(super) async fn run_tunnel(
     // Re-check: the machine or build VM may have gone, or permissions changed, since the token was issued.
     let target = match &ticket.target {
         TicketTarget::Machine(machine_id) => match db::get_machine(&st.db, *machine_id).await {
-            Ok(Some(m)) if can_open_console(&user, &m) => ResolvedTarget::Machine(Box::new(m)),
+            Ok(Some(m)) if can_open_console(&user, &m) => {
+                if !ticket.read_only && !can_control_machine(&user, &m) {
+                    return lab_guac::reject(
+                        &mut tx,
+                        Status::ClientForbidden,
+                        "Your console access is now view-only. Reopen the console to watch.",
+                    )
+                    .await;
+                }
+                ResolvedTarget::Machine(Box::new(m))
+            }
             Ok(Some(_)) => {
                 return lab_guac::reject(
                     &mut tx,
@@ -281,11 +291,11 @@ pub(super) async fn run_tunnel(
             }
         },
         TicketTarget::BuildJob { job_id, label } => {
-            if !user.is_admin() {
+            if !user.is_operator_or_admin() {
                 return lab_guac::reject(
                     &mut tx,
                     Status::ClientForbidden,
-                    "Only admins can view image build consoles.",
+                    "Only operators or admins can view image build consoles.",
                 )
                 .await;
             }

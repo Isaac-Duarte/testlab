@@ -55,6 +55,7 @@ struct ImageRow {
     baked_packs_json: Json<Vec<BakedPackInfo>>,
     boot_mode: String,
     hardware_json: Option<serde_json::Value>,
+    required_node_labels: Json<Vec<String>>,
     #[sqlx(default)]
     used_by_machines: Option<String>,
     #[sqlx(default)]
@@ -69,7 +70,7 @@ macro_rules! select {
                 i.size_bytes, i.sha256, i.source_url, i.built_from, i.job_id, i.error,
                 i.created_at, i.custom, i.description, i.os, i.created_by,
                 i.source_machine_id, i.source_machine_name, i.disk_gib,
-                i.baked_packs_json, i.boot_mode, i.hardware_json,
+                i.baked_packs_json, i.boot_mode, i.hardware_json, i.required_node_labels,
                 (SELECT u.login FROM users u WHERE u.id = i.created_by) AS created_by_login,
                 (SELECT COUNT(*) FROM (
                     SELECT g.machine_id AS mid FROM machine_guest g WHERE g.image_id = i.id
@@ -177,6 +178,7 @@ impl ImageRow {
                 custom,
                 custom_iso,
                 baked_packs: self.baked_packs_json.0,
+                required_node_labels: self.required_node_labels.0,
             },
             source_url: self.source_url,
             built_from: self.built_from,
@@ -215,9 +217,10 @@ pub async fn insert_image_with_inputs(
         "INSERT INTO images (id, catalog_id, kind, name, path, managed, state, size_bytes, sha256,
                              source_url, built_from, job_id, error, created_at,
                              custom, description, os, created_by, source_machine_id,
-                             source_machine_name, disk_gib, baked_packs_json, boot_mode, hardware_json)
+                             source_machine_name, disk_gib, baked_packs_json, boot_mode, hardware_json,
+                             required_node_labels)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
-                 $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)",
+                 $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25)",
     )
     .bind(i.id)
     .bind(&i.catalog_id)
@@ -243,6 +246,7 @@ pub async fn insert_image_with_inputs(
     .bind(Json(&i.baked_packs))
     .bind(enc(&boot_mode)?)
     .bind(hardware)
+    .bind(Json(&i.required_node_labels))
     .execute(&mut *tx)
     .await
     .map_err(internal)?;
@@ -303,29 +307,47 @@ pub async fn set_image_baked_packs(
     Ok(())
 }
 
-/// Rename a custom image or custom ISO and/or change its description or OS family.
+/// Rename a custom image or custom ISO and/or change its description, OS family, or required node labels.
 pub async fn update_custom_image(
     db: &Db,
     id: Uuid,
     name: Option<&str>,
     description: Option<&str>,
     os: Option<OsFamily>,
+    required_node_labels: Option<&[String]>,
 ) -> LabResult<()> {
     let os_str = os.map(|o| enc(&o)).transpose()?;
     sqlx::query(
         "UPDATE images
          SET name = COALESCE($2, name),
              description = COALESCE($3, description),
-             os = COALESCE($4, os)
+             os = COALESCE($4, os),
+             required_node_labels = COALESCE($5, required_node_labels)
          WHERE id = $1 AND custom = TRUE",
     )
     .bind(id)
     .bind(name)
     .bind(description)
     .bind(os_str)
+    .bind(required_node_labels.map(Json))
     .execute(db)
     .await
     .map_err(internal)?;
+    Ok(())
+}
+
+/// Update `required_node_labels` on any image (catalog or custom).
+pub async fn update_image_required_node_labels(
+    db: &Db,
+    id: Uuid,
+    required_node_labels: &[String],
+) -> LabResult<()> {
+    sqlx::query("UPDATE images SET required_node_labels = $2 WHERE id = $1")
+        .bind(id)
+        .bind(Json(required_node_labels))
+        .execute(db)
+        .await
+        .map_err(internal)?;
     Ok(())
 }
 

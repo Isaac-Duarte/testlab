@@ -192,6 +192,9 @@ api_type! {
         /// Software packs baked into this image during `MakeImage` (empty for catalog images).
         #[serde(default)]
         pub baked_packs: Vec<crate::BakedPackInfo>,
+        /// Compute node placement labels required when creating machines from this image.
+        #[serde(default)]
+        pub required_node_labels: Vec<String>,
     }
 
     /// Extra metadata carried by a custom installer or utility ISO (`Image::custom_iso`).
@@ -263,6 +266,10 @@ api_type! {
         #[serde(default)]
         #[ts(as = "Option<MakeImageMode>", optional)]
         pub mode: MakeImageMode,
+        /// Optional compute node placement labels required by machines cloned from this image.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(as = "Option<Vec<String>>", optional)]
+        pub required_node_labels: Vec<String>,
     }
 
     /// 202 response of `POST /api/machines/{id}/make-image`.
@@ -285,6 +292,10 @@ api_type! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         pub os: Option<OsFamily>,
+        /// Replace required compute node placement labels for this image.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub required_node_labels: Option<Vec<String>>,
     }
 
     /// `POST /api/images/download` (admins): download a catalog entry's file.
@@ -313,6 +324,10 @@ api_type! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         pub description: Option<String>,
+        /// Optional compute node placement labels required by machines using this image.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(as = "Option<Vec<String>>", optional)]
+        pub required_node_labels: Vec<String>,
     }
 
     /// `POST /api/images/build` (admins): build the golden image for a catalog entry.
@@ -321,6 +336,10 @@ api_type! {
         /// Debugging: leave the build VM (stopped) if the build fails, instead of deleting it.
         #[serde(default)]
         pub keep_vm_on_failure: bool,
+        /// Optional compute node placement labels required for the build and resulting image.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(as = "Option<Vec<String>>", optional)]
+        pub required_node_labels: Vec<String>,
     }
 }
 

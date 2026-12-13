@@ -111,25 +111,22 @@ test('reset to clean asks first, then keeps the current state as a snapshot', as
 test('share and stop sharing', async ({ page, seeded }) => {
 	await loginAs(page, 'admin');
 	await open(page, seeded, 'ada-server');
-	// The Overview's Share switch and Details say whether it's shared.
-	const sharedLine = page
-		.getByRole('definition')
-		.filter({ hasText: 'Yes: anyone can open and use it' });
-	const sw = page.getByRole('checkbox', { name: /^Share/ });
-	await expect(sharedLine).toHaveCount(0);
-	await expect(sw).not.toBeChecked();
+	// Details Visibility row reflects whether the machine is shared with everyone or private.
+	const everyoneLine = page.getByRole('definition').filter({ hasText: 'Everyone' });
+	const privateLine = page.getByRole('definition').filter({ hasText: 'Private' });
+	await expect(everyoneLine).toHaveCount(0);
+	await expect(privateLine).toBeVisible();
 
 	await page.getByRole('button', { name: 'More actions' }).click();
 	await page.getByRole('menuitem', { name: 'Share', exact: true }).click();
 	await expect(toast(page, 'ada-server is shared')).toBeVisible();
-	await expect(sharedLine).toBeVisible();
-	await expect(sw).toBeChecked();
+	await expect(everyoneLine).toBeVisible();
 
 	await page.getByRole('button', { name: 'More actions' }).click();
 	await page.getByRole('menuitem', { name: /Stop sharing/ }).click();
 	await expect(toast(page, 'ada-server is no longer shared')).toBeVisible();
-	await expect(sharedLine).toHaveCount(0);
-	await expect(sw).not.toBeChecked();
+	await expect(everyoneLine).toHaveCount(0);
+	await expect(privateLine).toBeVisible();
 });
 
 test('delete needs the name typed exactly', async ({ page, seeded }) => {

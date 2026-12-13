@@ -3,8 +3,9 @@
 use std::io::IsTerminal;
 
 use lab_core::{
-    AttachMediaRequest, EjectMediaRequest, ImageKind, JobState, MoveMachineRequest, OsFamily,
-    Resources, SizePreset,
+    AttachMediaRequest, EjectMediaRequest, ImageKind, JobState, MachineVisibility,
+    MoveMachineRequest, OsFamily, Resources, SizePreset, validate_machine_tags,
+    validate_node_labels,
 };
 use lab_mcp::helpers::{
     default_size_for_min, parse_disk_bus, parse_iso_os_family, parse_make_image_mode,
@@ -44,6 +45,10 @@ pub(crate) struct CreateArgs {
     pub expires: Option<String>,
     pub net: String,
     pub node: Option<String>,
+    pub node_labels: Vec<String>,
+    pub tags: Vec<String>,
+    pub group: Option<Uuid>,
+    pub visibility: Option<String>,
     pub count: Option<u32>,
     pub wait: bool,
 }
@@ -139,11 +144,13 @@ pub(crate) async fn list(
     ctx: &mut Context<'_>,
     all: bool,
     node: Option<String>,
+    group: Option<Uuid>,
+    tag: Option<String>,
 ) -> Result<(), ClientError> {
     let ms = ctx
         .client
         .api()
-        .machines_filtered(all, node.as_deref())
+        .machines_query(all, node.as_deref(), group, tag.as_deref())
         .await?;
     ctx.emit(&ms, render::machines(&ms));
     Ok(())
@@ -187,6 +194,7 @@ pub(crate) async fn move_machine(
     machine: &str,
     target_node_id: &str,
     keep_running: bool,
+    force_break_isolated: bool,
     no_wait: bool,
 ) -> Result<(), ClientError> {
     let target = target_node_id.trim();
@@ -200,6 +208,7 @@ pub(crate) async fn move_machine(
     let req = MoveMachineRequest {
         target_node_id: target.to_owned(),
         keep_running: keep_running.then_some(true),
+        force_break_isolated: force_break_isolated.then_some(true),
     };
     let job = ctx.client.move_machine(m.id, &req).await?;
     let what = format!("Move {} to node {target}", m.name);
@@ -383,6 +392,10 @@ pub(crate) async fn create(ctx: &mut Context<'_>, args: CreateArgs) -> Result<()
         expires,
         net,
         node,
+        node_labels,
+        tags,
+        group,
+        visibility,
         count,
         wait,
     } = args;
@@ -457,6 +470,22 @@ pub(crate) async fn create(ctx: &mut Context<'_>, args: CreateArgs) -> Result<()
     } else {
         target.default_size
     };
+    let validated_labels = validate_node_labels(&node_labels)
+        .map_err(|e| ClientError::local(e.to_string(), e.hint()))?;
+    let validated_tags =
+        validate_machine_tags(&tags).map_err(|e| ClientError::local(e.to_string(), e.hint()))?;
+    let parsed_visibility = match visibility.as_deref() {
+        None => None,
+        Some("private") => Some(MachineVisibility::Private),
+        Some("group") => Some(MachineVisibility::Group),
+        Some("everyone") => Some(MachineVisibility::Everyone),
+        Some(other) => {
+            return Err(ClientError::local(
+                format!("unknown visibility \"{other}\""),
+                Some("Use private, group, or everyone."),
+            ));
+        }
+    };
     let req = lab_core::CreateMachineRequest {
         name,
         os: target.os,
@@ -479,6 +508,10 @@ pub(crate) async fn create(ctx: &mut Context<'_>, args: CreateArgs) -> Result<()
         secure_boot,
         tpm,
         attach_virtio_win: virtio_win_override,
+        node_labels: validated_labels,
+        tags: validated_tags,
+        group_id: group,
+        visibility: parsed_visibility,
     };
     let created: Vec<lab_core::CreateMachineResponse> = match count {
         None | Some(1) => vec![ctx.client.api().create_machine(&req).await?],
@@ -747,6 +780,7 @@ pub(crate) async fn make_image(
                 name: name.to_owned(),
                 description: description.to_owned(),
                 mode,
+                required_node_labels: Vec::new(),
             },
         )
         .await?;
@@ -2109,7 +2143,258 @@ mod tests {
             assert_eq!(moves[0].keep_running, Some(true));
             assert_eq!(moves[1].target_node_id, "kvm-02");
             assert_eq!(moves[1].keep_running, None);
+            assert_eq!(moves[1].force_break_isolated, None);
         }
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn create_list_move_and_groups_cli_support_rbac_labels_tags_and_groups() {
+        use std::sync::{Arc, Mutex};
+
+        use axum::extract::Query;
+        use axum::http::StatusCode;
+        use axum::{Json, Router, routing::get, routing::post};
+        use clap::Parser as _;
+        use lab_core::{
+            CreateMachineRequest, CreateMachineResponse, Group, Job, JobKind, JobState,
+            MachineVisibility, MoveMachineRequest,
+        };
+        use time::OffsetDateTime;
+
+        use crate::cli::{Cli, run};
+
+        #[derive(serde::Deserialize)]
+        struct MachineQ {
+            node_id: Option<String>,
+            group_id: Option<Uuid>,
+            tag: Option<String>,
+        }
+        type CapturedQuery = Arc<Mutex<Option<(Option<String>, Option<Uuid>, Option<String>)>>>;
+
+        let gid: Uuid = "44444444-4444-4444-4444-444444444444".parse().unwrap();
+        let mid: Uuid = "55555555-5555-5555-5555-555555555555".parse().unwrap();
+        let jid: Uuid = "66666666-6666-6666-6666-666666666666".parse().unwrap();
+        let mut m = crate::client::tests::machine("qa-vm", &mid.to_string());
+        m.group_id = Some(gid);
+        m.group_name = Some("QA".into());
+        m.visibility = MachineVisibility::Group;
+        m.tags = vec!["qa".into(), "gpu-test".into()];
+
+        let captured_create: Arc<Mutex<Option<CreateMachineRequest>>> = Arc::new(Mutex::new(None));
+        let captured_move: Arc<Mutex<Option<MoveMachineRequest>>> = Arc::new(Mutex::new(None));
+        let captured_query: CapturedQuery = Arc::new(Mutex::new(None));
+
+        let job = Job {
+            id: jid,
+            kind: JobKind::CreateMachine,
+            state: JobState::Queued,
+            machine_id: Some(mid),
+            machine_name: Some("qa-vm".into()),
+            machine_imported: None,
+            user_id: Some(Uuid::nil()),
+            message: "Queued".into(),
+            progress: None,
+            eta_seconds: None,
+            step_index: None,
+            step_count: None,
+            step_label: None,
+            steps: vec![],
+            error: None,
+            created_at: OffsetDateTime::UNIX_EPOCH,
+            updated_at: OffsetDateTime::UNIX_EPOCH,
+        };
+
+        let c_create = Arc::clone(&captured_create);
+        let c_move = Arc::clone(&captured_move);
+        let c_query = Arc::clone(&captured_query);
+        let m_create = m.clone();
+        let m_list = vec![m];
+        let job_create = job.clone();
+        let job_move = job;
+
+        let app = Router::new()
+            .route(
+                "/api/catalog",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "os": [{
+                            "id": "ubuntu-24.04-server",
+                            "os": "linux",
+                            "name": "Ubuntu 24.04 Server",
+                            "description": "",
+                            "available": true,
+                            "minutes": 2,
+                            "min": { "vcpus": 1, "memory_mib": 1024, "disk_gib": 16 }
+                        }],
+                        "presets": [{
+                            "id": "small",
+                            "os": "linux",
+                            "vcpus": 2,
+                            "memory_mib": 2048,
+                            "disk_gib": 20
+                        }],
+                        "media": []
+                    }))
+                }),
+            )
+            .route(
+                "/api/machines",
+                get(move |Query(q): Query<MachineQ>| {
+                    let sink = Arc::clone(&c_query);
+                    let ms = m_list.clone();
+                    async move {
+                        *sink.lock().unwrap() = (q.node_id, q.group_id, q.tag).into();
+                        Json(ms)
+                    }
+                })
+                .post(move |Json(req): Json<CreateMachineRequest>| {
+                    let sink = Arc::clone(&c_create);
+                    let machine = m_create.clone();
+                    let job = job_create.clone();
+                    async move {
+                        *sink.lock().unwrap() = Some(req);
+                        (
+                            StatusCode::ACCEPTED,
+                            Json(CreateMachineResponse { machine, job }),
+                        )
+                    }
+                }),
+            )
+            .route(
+                &format!("/api/machines/{mid}/move"),
+                post(move |Json(req): Json<MoveMachineRequest>| {
+                    let sink = Arc::clone(&c_move);
+                    let job = job_move.clone();
+                    async move {
+                        *sink.lock().unwrap() = Some(req);
+                        (StatusCode::ACCEPTED, Json(job))
+                    }
+                }),
+            )
+            .route(
+                "/api/groups",
+                get(move || async move {
+                    Json(vec![Group {
+                        id: gid,
+                        slug: "qa".into(),
+                        name: "QA".into(),
+                        description: "QA engineers".into(),
+                        member_count: 3,
+                        machine_count: 1,
+                        quota: None,
+                        created_at: OffsetDateTime::UNIX_EPOCH,
+                        updated_at: OffsetDateTime::UNIX_EPOCH,
+                    }])
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let url = format!("http://{addr}");
+
+        // 1. labctl create with --node-label, --tag, --group, --visibility
+        let cli = Cli::try_parse_from([
+            "labctl",
+            "--url",
+            &url,
+            "create",
+            "qa-vm",
+            "--os",
+            "ubuntu-24.04-server",
+            "--node-label",
+            "gpu",
+            "--node-label",
+            "region=us-east",
+            "--tag",
+            "QA",
+            "--tag",
+            "gpu-test",
+            "--group",
+            &gid.to_string(),
+            "--visibility",
+            "group",
+        ])
+        .unwrap();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(
+            run(cli, &mut out, &mut err).await,
+            0,
+            "{}",
+            String::from_utf8_lossy(&err)
+        );
+        let req = captured_create.lock().unwrap().take().unwrap();
+        assert_eq!(req.node_labels, vec!["gpu", "region=us-east"]);
+        assert_eq!(req.tags, vec!["qa", "gpu-test"]);
+        assert_eq!(req.group_id, Some(gid));
+        assert_eq!(req.visibility, Some(MachineVisibility::Group));
+
+        // 2. labctl machines --node --group --tag
+        let cli = Cli::try_parse_from([
+            "labctl",
+            "--url",
+            &url,
+            "machines",
+            "--node",
+            "kvm-01",
+            "--group",
+            &gid.to_string(),
+            "--tag",
+            "qa",
+        ])
+        .unwrap();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(
+            run(cli, &mut out, &mut err).await,
+            0,
+            "{}",
+            String::from_utf8_lossy(&err)
+        );
+        let stdout = String::from_utf8(out).unwrap();
+        assert!(stdout.contains("group (QA)"), "{stdout}");
+        assert!(stdout.contains("qa,gpu-test"), "{stdout}");
+        let q = captured_query.lock().unwrap().take().unwrap();
+        assert_eq!(q, (Some("kvm-01".into()), Some(gid), Some("qa".into())));
+
+        // 3. labctl move --force-break-isolated --no-wait
+        let cli = Cli::try_parse_from([
+            "labctl",
+            "--url",
+            &url,
+            "move",
+            "qa-vm",
+            "--node",
+            "kvm-02",
+            "--force-break-isolated",
+            "--no-wait",
+        ])
+        .unwrap();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(
+            run(cli, &mut out, &mut err).await,
+            0,
+            "{}",
+            String::from_utf8_lossy(&err)
+        );
+        let mreq = captured_move.lock().unwrap().take().unwrap();
+        assert_eq!(mreq.force_break_isolated, Some(true));
+
+        // 4. labctl groups
+        let cli = Cli::try_parse_from(["labctl", "--url", &url, "groups"]).unwrap();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(
+            run(cli, &mut out, &mut err).await,
+            0,
+            "{}",
+            String::from_utf8_lossy(&err)
+        );
+        let stdout = String::from_utf8(out).unwrap();
+        assert!(stdout.contains("QA"), "{stdout}");
+        assert!(stdout.contains(&gid.to_string()), "{stdout}");
 
         srv.abort();
     }

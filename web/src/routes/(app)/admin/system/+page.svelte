@@ -15,19 +15,21 @@
 	import WebhooksSection from './WebhooksSection.svelte';
 
 	const session = getSession();
-	const webhooks = webhooksQuery(() => session.isAdmin);
+	const webhooks = webhooksQuery(() => session.canManageInfra);
 
 	type SystemTab = 'health' | 'lifecycle' | 'alerts' | 'audit';
 	const TABS: readonly SystemTab[] = ['health', 'lifecycle', 'alerts', 'audit'];
 
 	const activeTab = $derived.by<SystemTab>(() => {
 		const raw = page.url.searchParams.get('tab') as SystemTab | null;
+		if (raw === 'audit' && !session.isAdmin) return 'health';
 		return raw && TABS.includes(raw) ? raw : 'health';
 	});
 
 	function switchTab(next: string) {
 		const t = next as SystemTab;
 		if (t === activeTab) return;
+		if (t === 'audit' && !session.isAdmin) return;
 		const u = new URL(page.url.href);
 		if (t === 'health') u.searchParams.delete('tab');
 		else u.searchParams.set('tab', t);
@@ -44,18 +46,20 @@
 		<div>
 			<h1>System</h1>
 			<p class="lead">
-				Control plane health, storage, lifecycle cleanup, retention, alerts, and the audit log.
+				Control plane health, storage, lifecycle cleanup, retention, alerts{session.isAdmin
+					? ', and the audit log'
+					: ''}.
 			</p>
 		</div>
-		{#if session.isAdmin}
+		{#if session.canManageInfra}
 			<a class="btn btn-sec" href="/admin/nodes">Manage nodes</a>
 		{/if}
 	</div>
 
-	{#if !session.isAdmin}
+	{#if !session.canManageInfra}
 		<div class="note info">
 			<span>
-				Admins only. Ask an admin to view system health, retention, alerts, or the audit log.
+				Admins and operators only. Ask an admin to view system health, retention, or alerts.
 			</span>
 		</div>
 	{:else}
@@ -67,7 +71,9 @@
 					<Tabs.Trigger class="tab" value="alerts">
 						Alerts{#if webhookCount > 0}<span class="count">{webhookCount}</span>{/if}
 					</Tabs.Trigger>
-					<Tabs.Trigger class="tab" value="audit">Audit log</Tabs.Trigger>
+					{#if session.isAdmin}
+						<Tabs.Trigger class="tab" value="audit">Audit log</Tabs.Trigger>
+					{/if}
 				</Tabs.List>
 
 				<Tabs.Content value="health" class="tab-panel stack g-20">
@@ -87,9 +93,11 @@
 					<WebhooksSection />
 				</Tabs.Content>
 
-				<Tabs.Content value="audit" class="tab-panel">
-					<AuditLogSection />
-				</Tabs.Content>
+				{#if session.isAdmin}
+					<Tabs.Content value="audit" class="tab-panel">
+						<AuditLogSection />
+					</Tabs.Content>
+				{/if}
 			</Tabs.Root>
 		</div>
 	{/if}

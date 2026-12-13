@@ -143,7 +143,7 @@ pub(crate) async fn submit_create(
         packs: Vec::new(),
         ip_address: None,
         notes: String::new(),
-        shared: false,
+        shared: checked.visibility != lab_core::MachineVisibility::Private,
         imported: false,
         created_at: db::now(),
         expires_at: checked.expires_at,
@@ -164,6 +164,12 @@ pub(crate) async fn submit_create(
         iso_boot,
         attached_media: Vec::new(),
         hardware: hardware_opt,
+        visibility: checked.visibility,
+        group_id: checked.group_id,
+        group_name: checked.group_name.clone(),
+        tags: checked.tags.clone(),
+        shares: Vec::new(),
+        can_control: true,
     };
     db::insert_machine_on_node(&st.db, &machine, &placed.node_id).await?;
     if let Some(r) = &checked.custom {

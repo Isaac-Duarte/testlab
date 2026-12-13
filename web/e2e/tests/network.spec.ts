@@ -112,11 +112,25 @@ test('isolated takes a group; a stopped machine gets it when it starts', async (
 	await expect(toast(page, 'max-isolated: Isolated (lab2)')).toBeVisible();
 });
 
-test('people who can’t use a machine see its network but can’t change it', async ({
+test('people with view-only access see a machine’s network but can’t change it', async ({
 	page,
 	request
 }) => {
 	const ids = await resetFixture(request, 'network');
+	// Grant member view-only share on olga-private so they can inspect but not control it.
+	const dirResp = await request.get('/api/users/directory', {
+		headers: { 'x-testlab-test-user': 'olga@example.com' }
+	});
+	expect(dirResp.ok()).toBe(true);
+	const dir = (await dirResp.json()) as { id: string; login: string }[];
+	const member = dir.find((u) => u.login === 'member@example.com');
+	expect(member).toBeDefined();
+	const shareResp = await request.patch(`/api/machines/${ids.machines['olga-private']}`, {
+		headers: { 'x-testlab-test-user': 'olga@example.com' },
+		data: { shares: [{ user_id: member!.id, access: 'view' }] }
+	});
+	expect(shareResp.ok()).toBe(true);
+
 	await loginAs(page, 'member');
 	await open(page, ids, 'olga-private');
 	await expect(network(page).getByTestId('net-current')).toContainText('Offline');

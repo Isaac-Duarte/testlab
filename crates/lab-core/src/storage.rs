@@ -8,6 +8,17 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 api_type! {
+    /// Active controller artifact storage backend (`LocalFS` vs S3/R2 object storage).
+    #[derive(Copy, Eq, Hash, Default)]
+    #[serde(rename_all = "snake_case")]
+    pub enum StorageBackendKind {
+        /// Controller-local filesystem directories (`data_dir`, `library_dir`, `archive_dir`).
+        #[default]
+        LocalFs,
+        /// Remote S3-compatible / Cloudflare R2 object storage bucket.
+        ObjectStore,
+    }
+
     /// The three places Testlab keeps files (see docs/storage.md).
     #[derive(Copy, Eq, Hash)]
     #[serde(rename_all = "snake_case")]
@@ -92,5 +103,35 @@ api_type! {
     pub struct RestoreImageRequest {
         /// `ImageBackup::path`.
         pub path: String,
+    }
+}
+
+impl StorageBackendKind {
+    /// Stable snake-case wire identifier (`"local_fs"` or `"object_store"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LocalFs => "local_fs",
+            Self::ObjectStore => "object_store",
+        }
+    }
+}
+
+impl std::fmt::Display for StorageBackendKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for StorageBackendKind {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim() {
+            "local_fs" => Ok(Self::LocalFs),
+            "object_store" => Ok(Self::ObjectStore),
+            other => Err(format!(
+                "unknown storage backend kind '{other}' (expected local_fs or object_store)"
+            )),
+        }
     }
 }

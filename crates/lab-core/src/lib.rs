@@ -46,6 +46,7 @@ pub mod doctor;
 pub mod error;
 pub mod images;
 pub mod keymap;
+pub mod labels;
 pub mod model;
 pub mod mouse;
 pub mod network;
@@ -64,6 +65,7 @@ pub use auth::*;
 pub use cua::*;
 pub use error::{LabError, LabResult};
 pub use images::*;
+pub use labels::*;
 pub use model::*;
 pub use mouse::{MouseButton, MouseInputEvent};
 pub use network::{

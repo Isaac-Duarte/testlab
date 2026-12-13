@@ -1,15 +1,19 @@
-//! PostgreSQL CRUD and sealed-secret helpers for `pack_profiles` and `pack_profile_secrets`.
+//! PostgreSQL CRUD, sealed-secret, and audience access helpers for `pack_profiles`,
+//! `pack_profile_secrets`, `pack_profile_access_groups`, and `pack_profile_access_users`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
-use lab_core::{LabError, LabResult, PackManifest, PackOsOverrides, PackProfile};
+use lab_core::{
+    LabError, LabResult, PackManifest, PackOsOverrides, PackProfile, ResourceVisibility, Role,
+};
 use sqlx::FromRow;
 use sqlx::types::Json;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use super::ResourceAccessSpec;
 use super::artifacts::list_profile_artifacts;
-use crate::db::{Db, DbExt, is_unique_violation, now};
+use crate::db::{Db, DbExt, dec, enc, is_foreign_key_violation, is_unique_violation, now};
 use crate::error::internal;
 use crate::packs::scrub::pack_secret_aad;
 use crate::secrets::SecretBox;
@@ -23,6 +27,11 @@ struct ProfileRow {
     params_json: Json<BTreeMap<String, serde_json::Value>>,
     help_overrides_json: Json<BTreeMap<String, String>>,
     os_overrides_json: Json<PackOsOverrides>,
+    scope: String,
+    owner_id: Option<Uuid>,
+    owner_name: Option<String>,
+    visibility: String,
+    allowed_roles: Json<Vec<Role>>,
     created_at: OffsetDateTime,
     updated_at: OffsetDateTime,
     machine_count: i64,
@@ -30,12 +39,131 @@ struct ProfileRow {
 
 const PROFILE_SELECT: &str = "SELECT pp.id, pp.pack_id, p.slug AS pack_slug, pp.name,
     pp.params_json, pp.help_overrides_json, pp.os_overrides_json,
+    pp.scope, pp.owner_id,
+    COALESCE(NULLIF(BTRIM(u.display_name), ''), u.login) AS owner_name,
+    pp.visibility, pp.allowed_roles,
     pp.created_at, pp.updated_at,
     (SELECT COUNT(*) FROM machine_packs mp WHERE mp.profile_id = pp.id) AS machine_count
     FROM pack_profiles pp
-    JOIN software_packs p ON p.id = pp.pack_id";
+    JOIN software_packs p ON p.id = pp.pack_id
+    LEFT JOIN users u ON u.id = pp.owner_id";
 
-async fn hydrate_profile(db: &Db, row: ProfileRow) -> LabResult<PackProfile> {
+async fn load_profile_access_ids(db: &Db, profile_id: Uuid) -> LabResult<(Vec<Uuid>, Vec<Uuid>)> {
+    let groups: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT group_id FROM pack_profile_access_groups WHERE profile_id = $1 ORDER BY group_id",
+    )
+    .bind(profile_id)
+    .fetch_all(db)
+    .await
+    .db()?;
+    let users: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT user_id FROM pack_profile_access_users WHERE profile_id = $1 ORDER BY user_id",
+    )
+    .bind(profile_id)
+    .fetch_all(db)
+    .await
+    .db()?;
+    Ok((groups, users))
+}
+
+async fn load_all_profile_access_maps(
+    db: &Db,
+) -> LabResult<(HashMap<Uuid, Vec<Uuid>>, HashMap<Uuid, Vec<Uuid>>)> {
+    let group_rows: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT profile_id, group_id FROM pack_profile_access_groups ORDER BY profile_id, group_id",
+    )
+    .fetch_all(db)
+    .await
+    .db()?;
+    let user_rows: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT profile_id, user_id FROM pack_profile_access_users ORDER BY profile_id, user_id",
+    )
+    .fetch_all(db)
+    .await
+    .db()?;
+    let mut group_map: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
+    for (pid, gid) in group_rows {
+        group_map.entry(pid).or_default().push(gid);
+    }
+    let mut user_map: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
+    for (pid, uid) in user_rows {
+        user_map.entry(pid).or_default().push(uid);
+    }
+    Ok((group_map, user_map))
+}
+
+async fn replace_profile_access_rows(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    profile_id: Uuid,
+    access: &ResourceAccessSpec,
+) -> LabResult<()> {
+    sqlx::query("DELETE FROM pack_profile_access_groups WHERE profile_id = $1")
+        .bind(profile_id)
+        .execute(&mut **tx)
+        .await
+        .db()?;
+    sqlx::query("DELETE FROM pack_profile_access_users WHERE profile_id = $1")
+        .bind(profile_id)
+        .execute(&mut **tx)
+        .await
+        .db()?;
+
+    if access.visibility != ResourceVisibility::Scoped {
+        return Ok(());
+    }
+
+    for &gid in &access.allowed_group_ids {
+        let res = sqlx::query(
+            "INSERT INTO pack_profile_access_groups (profile_id, group_id) VALUES ($1, $2)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(profile_id)
+        .bind(gid)
+        .execute(&mut **tx)
+        .await;
+        match res {
+            Ok(_) => {}
+            Err(e) if is_foreign_key_violation(&e) => {
+                return Err(LabError::invalid(
+                    format!("group '{gid}' does not exist"),
+                    Some("Verify group IDs via GET /api/groups."),
+                )
+                .on_field("allowed_group_ids"));
+            }
+            Err(e) => return Err(internal(e)),
+        }
+    }
+
+    for &uid in &access.shared_user_ids {
+        let res = sqlx::query(
+            "INSERT INTO pack_profile_access_users (profile_id, user_id) VALUES ($1, $2)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(profile_id)
+        .bind(uid)
+        .execute(&mut **tx)
+        .await;
+        match res {
+            Ok(_) => {}
+            Err(e) if is_foreign_key_violation(&e) => {
+                return Err(LabError::invalid(
+                    format!("user '{uid}' does not exist"),
+                    Some("Verify user IDs via GET /api/users/directory."),
+                )
+                .on_field("shared_user_ids"));
+            }
+            Err(e) => return Err(internal(e)),
+        }
+    }
+    Ok(())
+}
+
+async fn hydrate_profile_with_access(
+    db: &Db,
+    row: ProfileRow,
+    allowed_group_ids: Vec<Uuid>,
+    shared_user_ids: Vec<Uuid>,
+) -> LabResult<PackProfile> {
     let id = row.id;
     let secret_keys_set: Vec<String> = sqlx::query_scalar(
         "SELECT param_key FROM pack_profile_secrets WHERE profile_id = $1 ORDER BY param_key",
@@ -56,9 +184,22 @@ async fn hydrate_profile(db: &Db, row: ProfileRow) -> LabResult<PackProfile> {
         os_overrides: row.os_overrides_json.0,
         artifacts,
         machine_count: row.machine_count.max(0) as u32,
+        scope: dec(&row.scope)?,
+        owner_id: row.owner_id,
+        owner_name: row.owner_name,
+        visibility: dec(&row.visibility)?,
+        allowed_roles: row.allowed_roles.0,
+        allowed_group_ids,
+        shared_user_ids,
+        can_edit: false,
         created_at: row.created_at,
         updated_at: row.updated_at,
     })
+}
+
+async fn hydrate_profile(db: &Db, row: ProfileRow) -> LabResult<PackProfile> {
+    let (groups, users) = load_profile_access_ids(db, row.id).await?;
+    hydrate_profile_with_access(db, row, groups, users).await
 }
 
 pub async fn list_profiles(db: &Db, pack_id: Option<Uuid>) -> LabResult<Vec<PackProfile>> {
@@ -77,9 +218,12 @@ pub async fn list_profiles(db: &Db, pack_id: Option<Uuid>) -> LabResult<Vec<Pack
         .await
         .db()?,
     };
+    let (mut group_map, mut user_map) = load_all_profile_access_maps(db).await?;
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
-        out.push(hydrate_profile(db, row).await?);
+        let groups = group_map.remove(&row.id).unwrap_or_default();
+        let users = user_map.remove(&row.id).unwrap_or_default();
+        out.push(hydrate_profile_with_access(db, row, groups, users).await?);
     }
     Ok(out)
 }
@@ -100,7 +244,9 @@ pub async fn get_profile(db: &Db, id: Uuid) -> LabResult<Option<PackProfile>> {
 
 pub async fn get_profile_by_name(db: &Db, name: &str) -> LabResult<Option<PackProfile>> {
     let row: Option<ProfileRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "{PROFILE_SELECT} WHERE LOWER(pp.name) = LOWER($1)"
+        "{PROFILE_SELECT} WHERE LOWER(pp.name) = LOWER($1)
+         ORDER BY CASE WHEN pp.scope = 'global' THEN 0 ELSE 1 END, pp.created_at ASC
+         LIMIT 1"
     )))
     .bind(name.trim())
     .fetch_optional(db)
@@ -120,7 +266,7 @@ pub async fn require_profile(db: &Db, id: Uuid) -> LabResult<PackProfile> {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "atomic profile + sealed secrets creation inside a single transaction"
+    reason = "backwards-compatible global profile creation helper"
 )]
 pub async fn insert_profile(
     db: &Db,
@@ -132,14 +278,45 @@ pub async fn insert_profile(
     help_overrides: &BTreeMap<String, String>,
     os_overrides: &PackOsOverrides,
 ) -> LabResult<PackProfile> {
+    insert_profile_with_access(
+        db,
+        sb,
+        pack_id,
+        name,
+        params,
+        secrets,
+        help_overrides,
+        os_overrides,
+        &ResourceAccessSpec::global_everyone(),
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "atomic profile + sealed secrets + audience access creation inside a single transaction"
+)]
+pub async fn insert_profile_with_access(
+    db: &Db,
+    sb: &SecretBox,
+    pack_id: Uuid,
+    name: &str,
+    params: &BTreeMap<String, serde_json::Value>,
+    secrets: &BTreeMap<String, String>,
+    help_overrides: &BTreeMap<String, String>,
+    os_overrides: &PackOsOverrides,
+    access: &ResourceAccessSpec,
+) -> LabResult<PackProfile> {
     let id = Uuid::new_v4();
     let ts = now();
     let mut tx = db.begin().await.db()?;
 
     let res = sqlx::query(
-        "INSERT INTO pack_profiles (id, pack_id, name, params_json, help_overrides_json,
-                                    os_overrides_json, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $7)",
+        "INSERT INTO pack_profiles (
+             id, pack_id, name, params_json, help_overrides_json, os_overrides_json,
+             scope, owner_id, visibility, allowed_roles, created_at, updated_at
+         )
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11)",
     )
     .bind(id)
     .bind(pack_id)
@@ -147,6 +324,10 @@ pub async fn insert_profile(
     .bind(Json(params))
     .bind(Json(help_overrides))
     .bind(Json(os_overrides))
+    .bind(enc(&access.scope)?)
+    .bind(access.owner_id)
+    .bind(enc(&access.visibility)?)
+    .bind(Json(&access.allowed_roles))
     .bind(ts)
     .execute(&mut *tx)
     .await;
@@ -154,12 +335,14 @@ pub async fn insert_profile(
         Ok(_) => {}
         Err(e) if is_unique_violation(&e) => {
             return Err(LabError::conflict(
-                format!("A pack profile named '{name}' already exists"),
+                format!("A pack profile named '{name}' already exists in this scope"),
                 Some("Pick a different profile name."),
             ));
         }
         Err(e) => return Err(internal(e)),
     }
+
+    replace_profile_access_rows(&mut tx, id, access).await?;
 
     for (key, plain) in secrets {
         if plain.is_empty() {
@@ -185,9 +368,9 @@ pub async fn insert_profile(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "atomic profile + secret rotation/clear update inside a single transaction"
+    reason = "atomic profile + secret rotation/clear + audience access update inside a single transaction"
 )]
-pub async fn update_profile(
+pub async fn update_profile_with_access(
     db: &Db,
     sb: &SecretBox,
     id: Uuid,
@@ -197,6 +380,7 @@ pub async fn update_profile(
     clear_secrets: &[String],
     help_overrides: &BTreeMap<String, String>,
     os_overrides: &PackOsOverrides,
+    access: &ResourceAccessSpec,
 ) -> LabResult<PackProfile> {
     let ts = now();
     let mut tx = db.begin().await.db()?;
@@ -204,7 +388,7 @@ pub async fn update_profile(
     let res = sqlx::query(
         "UPDATE pack_profiles
          SET name = $2, params_json = $3, help_overrides_json = $4,
-             os_overrides_json = $5, updated_at = $6
+             os_overrides_json = $5, visibility = $6, allowed_roles = $7, updated_at = $8
          WHERE id = $1",
     )
     .bind(id)
@@ -212,6 +396,8 @@ pub async fn update_profile(
     .bind(Json(params))
     .bind(Json(help_overrides))
     .bind(Json(os_overrides))
+    .bind(enc(&access.visibility)?)
+    .bind(Json(&access.allowed_roles))
     .bind(ts)
     .execute(&mut *tx)
     .await;
@@ -222,12 +408,14 @@ pub async fn update_profile(
         Ok(_) => {}
         Err(e) if is_unique_violation(&e) => {
             return Err(LabError::conflict(
-                format!("A pack profile named '{name}' already exists"),
+                format!("A pack profile named '{name}' already exists in this scope"),
                 Some("Pick a different profile name."),
             ));
         }
         Err(e) => return Err(internal(e)),
     }
+
+    replace_profile_access_rows(&mut tx, id, access).await?;
 
     for key in clear_secrets {
         sqlx::query("DELETE FROM pack_profile_secrets WHERE profile_id = $1 AND param_key = $2")

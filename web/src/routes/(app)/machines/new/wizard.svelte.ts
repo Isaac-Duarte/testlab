@@ -7,6 +7,7 @@ import type { DiskBus } from '#lib/api/types/DiskBus.js';
 import type { Image } from '#lib/api/types/Image.js';
 import type { Machine } from '#lib/api/types/Machine.js';
 import type { MachinePackInstallSpec } from '#lib/api/types/MachinePackInstallSpec.js';
+import type { MachineVisibility } from '#lib/api/types/MachineVisibility.js';
 import type { NetShaping } from '#lib/api/types/NetShaping.js';
 import type { OsFamily } from '#lib/api/types/OsFamily.js';
 import type { ProviderKind } from '#lib/api/types/ProviderKind.js';
@@ -19,6 +20,7 @@ import {
 	capacityQuery,
 	catalogQuery,
 	getSession,
+	groupsQuery,
 	imagesQuery,
 	machinesQuery,
 	networkOptionsQuery,
@@ -60,8 +62,14 @@ import {
 	unavailable,
 	type NetChoice
 } from '#lib/domain/network.js';
-import { evaluateNodesForOs } from '#lib/domain/nodes.js';
+import {
+	allNodeLabels,
+	evaluateNodesForOs,
+	parseNodeLabels,
+	pickBestFitNode
+} from '#lib/domain/nodes.js';
 import { defaultProfileIdForPack, packsForOs } from '#lib/domain/packs.js';
+import { machineVisibilityLabel, parseMachineTags, validateTagList } from '#lib/domain/roles.js';
 
 export interface SelectedPackEntry {
 	packId: string;
@@ -111,6 +119,7 @@ export class MachineWizard {
 	readonly netOpts = networkOptionsQuery();
 	readonly packs = packsQuery();
 	readonly packProfiles = packProfilesQuery();
+	readonly groups = groupsQuery();
 
 	step = $state(1);
 	sourceMode = $state<WizardSourceMode>(page.url.searchParams.get('iso') ? 'iso' : 'catalog');
@@ -123,6 +132,7 @@ export class MachineWizard {
 	attachVirtioWin = $state(false);
 	hwOpen = $state(false);
 	nodeId = $state('');
+	nodeLabels = $state<string[]>([]);
 	preset = $state<SizePreset>('medium');
 	custom = $state({ vcpus: 4, memoryGb: 8, diskGb: 80 });
 	advOpen = $state(false);
@@ -132,6 +142,9 @@ export class MachineWizard {
 	name = $state('');
 	nameTouched = $state(false);
 	count = $state(1);
+	tagsRaw = $state('');
+	visibility = $state<MachineVisibility>('private');
+	groupId = $state('');
 	selectedPacks = $state<SelectedPackEntry[]>([]);
 	netChoice = $state<NetChoice>('normal');
 	netGroup = $state('');
@@ -257,6 +270,20 @@ export class MachineWizard {
 				this.netChoice = 'normal';
 			}
 		});
+
+		// Auto-clear pinned node if newly selected labels make it incompatible.
+		$effect(() => {
+			if (this.nodeId && this.nodeOptions.some((o) => o.node.id === this.nodeId && !o.compatible)) {
+				this.nodeId = '';
+			}
+		});
+
+		// Default group selection when switching visibility to 'group'.
+		$effect(() => {
+			if (this.visibility === 'group' && !this.groupId && this.availableGroups.length > 0) {
+				this.groupId = this.availableGroups[0]!.id;
+			}
+		});
 	}
 
 	choices = $derived(choicesFrom(this.cat.data?.os));
@@ -375,19 +402,53 @@ export class MachineWizard {
 		)
 	);
 
-	nodeOptions = $derived(evaluateNodesForOs(this.cap.data?.nodes ?? [], this.os.os));
+	inheritedNodeLabels = $derived.by(() => {
+		const out: string[] = [];
+		const push = (lbl: string) => {
+			const trimmed = lbl.trim();
+			if (trimmed && !out.includes(trimmed)) out.push(trimmed);
+		};
+		for (const lbl of this.base?.required_node_labels ?? []) push(lbl);
+		for (const lbl of this.selectedIso?.image.required_node_labels ?? []) push(lbl);
+		for (const sel of this.selectedPacks) {
+			const pack = this.packs.data?.find((p) => p.id === sel.packId);
+			for (const lbl of pack?.required_node_labels ?? []) push(lbl);
+		}
+		return out;
+	});
+
+	effectiveNodeLabels = $derived.by(() => {
+		const out = [...this.inheritedNodeLabels];
+		for (const lbl of this.nodeLabels) {
+			if (!out.includes(lbl)) out.push(lbl);
+		}
+		return out;
+	});
+
+	availableNodeLabels = $derived(allNodeLabels(this.cap.data?.nodes ?? []));
+
+	nodeOptions = $derived(
+		evaluateNodesForOs(this.cap.data?.nodes ?? [], this.os.os, this.effectiveNodeLabels)
+	);
 	selectedNode = $derived(
 		this.nodeId ? this.cap.data?.nodes.find((n) => n.id === this.nodeId) : undefined
 	);
+	bestFitNode = $derived(pickBestFitNode(this.nodeOptions, this.machines.data ?? []));
+	hasOsNodes = $derived(
+		(this.cap.data?.nodes ?? []).some((n) => n.supported_os.includes(this.os.os))
+	);
 
 	isMac = $derived(this.os.os === 'mac_os');
-	macNode = $derived(this.selectedNode ?? tartNode(this.cap.data));
+	macNode = $derived(this.selectedNode ?? this.bestFitNode ?? tartNode(this.cap.data));
+	previewNode = $derived(
+		this.selectedNode ?? this.bestFitNode ?? (this.isMac ? this.macNode : undefined)
+	);
 	provider = $derived<ProviderKind>(this.isMac ? 'tart' : 'libvirt');
 	owned = $derived(this.session.mine(this.machines.data));
 	takenNames = $derived(this.owned.map((m) => m.name));
 	pending = $derived(
-		this.selectedNode
-			? pendingMibForNode(this.machines.data ?? [], this.selectedNode.id)
+		this.previewNode
+			? pendingMibForNode(this.machines.data ?? [], this.previewNode.id)
 			: pendingMibFor(this.machines.data ?? [], this.provider)
 	);
 	activeTartVms = $derived(activeProviderCount(this.machines.data ?? [], 'tart'));
@@ -396,15 +457,70 @@ export class MachineWizard {
 		me: this.session.me,
 		owned: this.owned,
 		pending: this.pending,
-		...(this.isMac || this.selectedNode
+		os: this.os.os,
+		requiredLabels: this.effectiveNodeLabels,
+		...(this.isMac || this.selectedNode || this.hasOsNodes || this.effectiveNodeLabels.length > 0
 			? {
-					node: this.selectedNode ?? this.macNode ?? null,
-					nodeActive: this.selectedNode
-						? (this.selectedNode.capacity?.running_vms ?? 0)
-						: this.activeTartVms
+					node: this.previewNode ?? null,
+					nodeActive: this.previewNode
+						? (this.previewNode.capacity?.running_vms ?? 0)
+						: this.isMac
+							? this.activeTartVms
+							: 0
 				}
 			: {})
 	});
+
+	toggleNodeLabel = (label: string) => {
+		const trimmed = label.trim();
+		if (!trimmed) return;
+		if (this.nodeLabels.includes(trimmed)) {
+			this.nodeLabels = this.nodeLabels.filter((x) => x !== trimmed);
+		} else {
+			this.nodeLabels = [...this.nodeLabels, trimmed];
+		}
+	};
+
+	addNodeLabelsFromInput = (raw: string) => {
+		const next = parseNodeLabels(raw);
+		if (next.length === 0) return;
+		const merged = [...this.nodeLabels];
+		for (const lbl of next) {
+			if (!merged.includes(lbl)) merged.push(lbl);
+		}
+		this.nodeLabels = merged;
+	};
+
+	availableGroups = $derived(this.groups.data ?? []);
+	selectedGroup = $derived(this.availableGroups.find((g) => g.id === this.groupId));
+	parsedTags = $derived(parseMachineTags(this.tagsRaw));
+	tagsProblem = $derived(validateTagList(this.tagsRaw));
+	visibilityProblem = $derived(
+		this.visibility === 'group' && !this.groupId ? 'Pick a group for group visibility.' : ''
+	);
+	visibilitySummary = $derived(machineVisibilityLabel(this.visibility, this.selectedGroup?.name));
+	nodeSidebarLabel = $derived(
+		this.selectedNode
+			? this.selectedNode.name
+			: this.bestFitNode
+				? `Auto (${this.bestFitNode.name})`
+				: 'Auto'
+	);
+	nodeReviewLabel = $derived(
+		this.selectedNode
+			? this.selectedNode.name
+			: this.bestFitNode
+				? `Automatic placement (${this.bestFitNode.name})`
+				: 'Automatic placement'
+	);
+	targetNodeDisk = $derived(
+		this.previewNode?.status === 'online' && this.previewNode.capacity
+			? {
+					totalGib: this.previewNode.capacity.disk_total_gib,
+					freeGib: this.previewNode.capacity.disk_free_gib
+				}
+			: null
+	);
 	n = $derived(
 		this.isIsoBoot
 			? 1
@@ -596,6 +712,8 @@ export class MachineWizard {
 							!this.expiryProblem &&
 							!this.netProblem &&
 							!this.countProblem &&
+							!this.tagsProblem &&
+							!this.visibilityProblem &&
 							!this.submitting
 						: true
 	);
@@ -628,12 +746,10 @@ export class MachineWizard {
 	createAt = $derived(planIndex(this.job, this.plan.length));
 	ready = $derived(this.job?.state === 'succeeded');
 	ram = $derived(
-		this.selectedNode?.status === 'online' && this.selectedNode.capacity
-			? nodeRam(this.selectedNode.capacity, this.pending)
-			: this.isMac
-				? this.macNode?.status === 'online' && this.macNode.capacity
-					? nodeRam(this.macNode.capacity, this.pending)
-					: null
+		this.previewNode?.status === 'online' && this.previewNode.capacity
+			? nodeRam(this.previewNode.capacity, this.pending)
+			: this.isMac || this.hasOsNodes || this.effectiveNodeLabels.length > 0
+				? null
 				: this.cap.data
 					? hostRam(this.cap.data, this.pending)
 					: null
@@ -698,7 +814,9 @@ export class MachineWizard {
 	);
 
 	submit = async () => {
-		if (this.os.unavailable || !this.packsValid) return;
+		if (this.os.unavailable || !this.packsValid || this.tagsProblem || this.visibilityProblem) {
+			return;
+		}
 		if (!this.nameCheck.ok) {
 			this.nameTouched = true;
 			this.name = this.finalName;
@@ -706,6 +824,13 @@ export class MachineWizard {
 		}
 		this.submitting = true;
 		this.submitError = null;
+
+		const sharedMeta = {
+			...(this.nodeLabels.length > 0 ? { node_labels: [...this.nodeLabels] } : {}),
+			...(this.parsedTags.length > 0 ? { tags: [...this.parsedTags] } : {}),
+			...(this.visibility !== 'private' ? { visibility: this.visibility } : {}),
+			...(this.visibility === 'group' && this.groupId ? { group_id: this.groupId } : {})
+		};
 
 		let req: CreateMachineRequest;
 		let effectiveClean = this.cleanSnap;
@@ -730,7 +855,8 @@ export class MachineWizard {
 				...(this.expiryDays !== null ? { expires_in_days: this.expiryDays } : {}),
 				...(this.netCondition.mode !== 'normal'
 					? { network_condition: $state.snapshot(this.netCondition) }
-					: {})
+					: {}),
+				...sharedMeta
 			};
 		} else {
 			const packSpecs: MachinePackInstallSpec[] = this.selectedPacks.map((s) => ({
@@ -756,7 +882,8 @@ export class MachineWizard {
 				...(this.expiryDays !== null ? { expires_in_days: this.expiryDays } : {}),
 				...(!this.isMac && this.netCondition.mode !== 'normal'
 					? { network_condition: $state.snapshot(this.netCondition) }
-					: {})
+					: {}),
+				...sharedMeta
 			};
 		}
 

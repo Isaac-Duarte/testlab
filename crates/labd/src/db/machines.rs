@@ -3,7 +3,8 @@
 use std::collections::HashMap;
 
 use lab_core::{
-    AttachedMedia, LabError, LabResult, Machine, MachineHardwareConfig, MachineState, Resources,
+    AttachedMedia, LabError, LabResult, Machine, MachineHardwareConfig, MachineShare,
+    MachineShareAccess, MachineShareInput, MachineState, MachineVisibility, Resources,
 };
 use sqlx::FromRow;
 use sqlx::types::Json;
@@ -81,6 +82,14 @@ struct MachineRow {
     iso_boot: bool,
     #[sqlx(default)]
     hardware_json: Option<serde_json::Value>,
+    #[sqlx(default)]
+    visibility: Option<String>,
+    #[sqlx(default)]
+    group_id: Option<Uuid>,
+    #[sqlx(default)]
+    group_name: Option<String>,
+    #[sqlx(default)]
+    tags: Option<Json<Vec<String>>>,
 }
 
 /// Bytes -> GiB, rounded to 0.1.
@@ -95,6 +104,17 @@ impl TryFrom<MachineRow> for MachineWithNode {
         let node_name = r.node_name.unwrap_or_else(|| node_id.clone());
         let setup_incomplete = r.setup_incomplete;
         let restore_target_node_id = r.restore_target_node_id;
+        let visibility = match r.visibility.as_deref() {
+            Some(v) => dec(v)?,
+            None => {
+                if r.shared {
+                    MachineVisibility::Everyone
+                } else {
+                    MachineVisibility::Private
+                }
+            }
+        };
+        let shared = r.shared || visibility != MachineVisibility::Private;
         let machine = Machine {
             id: r.id,
             name: r.name,
@@ -115,7 +135,7 @@ impl TryFrom<MachineRow> for MachineWithNode {
             packs: Vec::new(),
             ip_address: r.ip_address,
             notes: r.notes,
-            shared: r.shared,
+            shared,
             imported: r.imported,
             state_changed_at: r.state_changed_at,
             created_at: r.created_at,
@@ -148,6 +168,12 @@ impl TryFrom<MachineRow> for MachineWithNode {
             iso_boot: r.iso_boot,
             attached_media: Vec::new(),
             hardware: r.hardware_json.and_then(|v| serde_json::from_value(v).ok()),
+            visibility,
+            group_id: r.group_id,
+            group_name: r.group_name,
+            tags: r.tags.map(|t| t.0).unwrap_or_default(),
+            shares: Vec::new(),
+            can_control: false,
         };
         Ok(Self {
             machine,
@@ -169,10 +195,12 @@ macro_rules! machine_select {
     ($tail:literal) => {
         concat!(
             "SELECT m.*, u.login AS owner_login, n.name AS node_name, ",
+            "g.name AS group_name, ",
             "a.path AS archive_path, a.size_bytes AS archive_bytes, ",
             "a.archived_at AS archived_at, a.snapshots_json AS archive_snapshots ",
             "FROM machines m JOIN users u ON u.id = m.owner_id ",
             "LEFT JOIN nodes n ON n.id = m.node_id ",
+            "LEFT JOIN groups g ON g.id = m.group_id ",
             "LEFT JOIN machine_archives a ON a.machine_id = m.id ",
             $tail
         )
@@ -187,12 +215,16 @@ async fn hydrate_machines(db: &Db, rows: Vec<MachineRow>) -> LabResult<Vec<Machi
     if !list.is_empty() {
         let mut pack_map = crate::packs::store::list_all_machine_pack_summaries(db).await?;
         let mut media_map = list_all_machine_media(db).await?;
+        let mut share_map = list_all_machine_shares(db).await?;
         for m in &mut list {
             if let Some(packs) = pack_map.remove(&m.id) {
                 m.packs = packs;
             }
             if let Some(media) = media_map.remove(&m.id) {
                 m.attached_media = media;
+            }
+            if let Some(shares) = share_map.remove(&m.id) {
+                m.shares = shares;
             }
         }
     }
@@ -219,6 +251,14 @@ pub async fn insert_machine(db: &Db, m: &Machine) -> LabResult<()> {
 /// Insert a machine row assigned to `node_id`; `owner_login` is ignored and resolved via the
 /// `users` join on read.
 pub async fn insert_machine_on_node(db: &Db, m: &Machine, node_id: &str) -> LabResult<()> {
+    let visibility = if m.visibility != MachineVisibility::Private {
+        m.visibility
+    } else if m.shared {
+        MachineVisibility::Everyone
+    } else {
+        MachineVisibility::Private
+    };
+    let shared = visibility != MachineVisibility::Private;
     let res = sqlx::query(
         "INSERT INTO machines (id, name, owner_id, os, os_variant, provider, node_id, backend_ref, state,
                                vcpus, memory_mib, disk_gib,
@@ -226,9 +266,10 @@ pub async fn insert_machine_on_node(db: &Db, m: &Machine, node_id: &str) -> LabR
                                state_changed_at, keep_running,
                                last_activity_at, expires_set_at, network_condition,
                                forked_from_machine_id, forked_from_machine_name, forked_from_snapshot,
-                               iso_boot, hardware_json)
+                               iso_boot, hardware_json, visibility, group_id, tags)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20,
-                 $21, CASE WHEN $18::timestamptz IS NULL THEN NULL ELSE $17 END, $22, $23, $24, $25, $26, $27)",
+                 $21, CASE WHEN $18::timestamptz IS NULL THEN NULL ELSE $17 END, $22, $23, $24, $25, $26, $27,
+                 $28, $29, $30)",
     )
     .bind(m.id)
     .bind(&m.name)
@@ -244,7 +285,7 @@ pub async fn insert_machine_on_node(db: &Db, m: &Machine, node_id: &str) -> LabR
     .bind(m.resources.disk_gib as i64)
     .bind(&m.ip_address)
     .bind(&m.notes)
-    .bind(m.shared)
+    .bind(shared)
     .bind(m.imported)
     .bind(m.created_at)
     .bind(m.expires_at)
@@ -257,6 +298,9 @@ pub async fn insert_machine_on_node(db: &Db, m: &Machine, node_id: &str) -> LabR
     .bind(&m.forked_from_snapshot)
     .bind(m.iso_boot)
     .bind(hardware_json(m.hardware.as_ref()))
+    .bind(enc(&visibility)?)
+    .bind(m.group_id)
+    .bind(Json(&m.tags))
     .execute(db)
     .await;
     match res {
@@ -284,6 +328,7 @@ pub async fn get_machine_with_node(db: &Db, id: Uuid) -> LabResult<Option<Machin
     if let Some(ref mut item) = mw {
         item.machine.packs = crate::packs::store::list_machine_pack_summaries(db, id).await?;
         item.machine.attached_media = list_machine_media(db, id).await?;
+        item.machine.shares = list_machine_shares(db, id).await?;
     }
     Ok(mw)
 }
@@ -382,12 +427,16 @@ pub async fn list_machines_with_nodes(db: &Db) -> LabResult<Vec<MachineWithNode>
     if !list.is_empty() {
         let mut pack_map = crate::packs::store::list_all_machine_pack_summaries(db).await?;
         let mut media_map = list_all_machine_media(db).await?;
+        let mut share_map = list_all_machine_shares(db).await?;
         for mw in &mut list {
             if let Some(packs) = pack_map.remove(&mw.machine.id) {
                 mw.machine.packs = packs;
             }
             if let Some(media) = media_map.remove(&mw.machine.id) {
                 mw.machine.attached_media = media;
+            }
+            if let Some(shares) = share_map.remove(&mw.machine.id) {
+                mw.machine.shares = shares;
             }
         }
     }
@@ -399,6 +448,18 @@ pub async fn list_owned_machines(db: &Db, owner: Uuid) -> LabResult<Vec<Machine>
         "WHERE m.owner_id = $1 ORDER BY m.created_at"
     ))
     .bind(owner)
+    .fetch_all(db)
+    .await
+    .db()?;
+    hydrate_machines(db, rows).await
+}
+
+/// List all machines currently assigned to `group_id`.
+pub async fn list_group_machines(db: &Db, group_id: Uuid) -> LabResult<Vec<Machine>> {
+    let rows = sqlx::query_as::<_, MachineRow>(machine_select!(
+        "WHERE m.group_id = $1 ORDER BY m.created_at"
+    ))
+    .bind(group_id)
     .fetch_all(db)
     .await
     .db()?;
@@ -584,13 +645,21 @@ pub async fn update_machine_meta(
     notes: &str,
     shared: bool,
 ) -> LabResult<()> {
-    let res = sqlx::query("UPDATE machines SET name = $2, notes = $3, shared = $4 WHERE id = $1")
-        .bind(id)
-        .bind(name)
-        .bind(notes)
-        .bind(shared)
-        .execute(db)
-        .await;
+    let visibility = if shared {
+        MachineVisibility::Everyone
+    } else {
+        MachineVisibility::Private
+    };
+    let res = sqlx::query(
+        "UPDATE machines SET name = $2, notes = $3, shared = $4, visibility = $5 WHERE id = $1",
+    )
+    .bind(id)
+    .bind(name)
+    .bind(notes)
+    .bind(shared)
+    .bind(enc(&visibility)?)
+    .execute(db)
+    .await;
     match res {
         Ok(_) => Ok(()),
         Err(e) if is_unique_violation(&e) => Err(LabError::invalid(
@@ -600,6 +669,184 @@ pub async fn update_machine_meta(
         .on_field("name")),
         Err(e) => Err(internal(e)),
     }
+}
+
+/// Update machine metadata, visibility, group assignment, tags, and optional direct shares atomically.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "atomic machine metadata update passes every persisted column explicitly"
+)]
+pub async fn update_machine_full(
+    db: &Db,
+    id: Uuid,
+    name: &str,
+    notes: &str,
+    visibility: MachineVisibility,
+    group_id: Option<Uuid>,
+    tags: &[String],
+    shares: Option<&[MachineShareInput]>,
+) -> LabResult<()> {
+    let shared = visibility != MachineVisibility::Private;
+    let mut tx = db.begin().await.db()?;
+    let res = sqlx::query(
+        "UPDATE machines
+         SET name = $2,
+             notes = $3,
+             shared = $4,
+             visibility = $5,
+             group_id = $6,
+             tags = $7
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(name)
+    .bind(notes)
+    .bind(shared)
+    .bind(enc(&visibility)?)
+    .bind(group_id)
+    .bind(Json(tags))
+    .execute(&mut *tx)
+    .await;
+    match res {
+        Ok(_) => {}
+        Err(e) if is_unique_violation(&e) => {
+            return Err(LabError::invalid(
+                format!("There's already a machine called \"{name}\""),
+                Some("Pick a different name."),
+            )
+            .on_field("name"));
+        }
+        Err(e) => return Err(internal(e)),
+    }
+
+    if let Some(entries) = shares {
+        sqlx::query("DELETE FROM machine_shares WHERE machine_id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .db()?;
+        let ts = now();
+        for s in entries {
+            sqlx::query(
+                "INSERT INTO machine_shares (machine_id, user_id, access, created_at)
+                 VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (machine_id, user_id) DO UPDATE SET access = EXCLUDED.access",
+            )
+            .bind(id)
+            .bind(s.user_id)
+            .bind(enc(&s.access)?)
+            .bind(ts)
+            .execute(&mut *tx)
+            .await
+            .db()?;
+        }
+    }
+
+    tx.commit().await.db()
+}
+
+/// Transfer machine ownership to `new_owner_id`, optionally updating `group_id` and removing any
+/// stale `machine_shares` row for the new owner.
+pub async fn transfer_machine_owner(
+    db: &Db,
+    id: Uuid,
+    new_owner_id: Uuid,
+    new_group_id: Option<Uuid>,
+) -> LabResult<()> {
+    let mut tx = db.begin().await.db()?;
+    let res = sqlx::query(
+        "UPDATE machines
+         SET owner_id = $2,
+             group_id = $3
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(new_owner_id)
+    .bind(new_group_id)
+    .execute(&mut *tx)
+    .await;
+    match res {
+        Ok(_) => {}
+        Err(e) if is_unique_violation(&e) => {
+            return Err(LabError::conflict(
+                "The target owner already has a machine with that name",
+                Some("Rename the machine first, then transfer ownership."),
+            )
+            .on_field("owner_id"));
+        }
+        Err(e) => return Err(internal(e)),
+    }
+    sqlx::query("DELETE FROM machine_shares WHERE machine_id = $1 AND user_id = $2")
+        .bind(id)
+        .bind(new_owner_id)
+        .execute(&mut *tx)
+        .await
+        .db()?;
+    tx.commit().await.db()
+}
+
+#[derive(FromRow)]
+struct MachineShareRow {
+    machine_id: Uuid,
+    user_id: Uuid,
+    user_login: String,
+    user_display_name: String,
+    access: String,
+}
+
+impl TryFrom<MachineShareRow> for (Uuid, MachineShare) {
+    type Error = LabError;
+
+    fn try_from(r: MachineShareRow) -> LabResult<Self> {
+        Ok((
+            r.machine_id,
+            MachineShare {
+                user_id: r.user_id,
+                user_login: r.user_login,
+                user_display_name: r.user_display_name,
+                access: dec::<MachineShareAccess>(&r.access)?,
+            },
+        ))
+    }
+}
+
+/// List direct collaborator shares for a single machine.
+pub async fn list_machine_shares(db: &Db, machine_id: Uuid) -> LabResult<Vec<MachineShare>> {
+    let rows: Vec<MachineShareRow> = sqlx::query_as(
+        "SELECT s.machine_id, s.user_id, u.login AS user_login,
+                u.display_name AS user_display_name, s.access
+         FROM machine_shares s
+         JOIN users u ON u.id = s.user_id
+         WHERE s.machine_id = $1
+         ORDER BY LOWER(u.display_name), LOWER(u.login)",
+    )
+    .bind(machine_id)
+    .fetch_all(db)
+    .await
+    .db()?;
+    rows.into_iter()
+        .map(|r| <(Uuid, MachineShare)>::try_from(r).map(|(_, share)| share))
+        .collect()
+}
+
+/// Batch-load direct collaborator shares for all machines.
+pub async fn list_all_machine_shares(db: &Db) -> LabResult<HashMap<Uuid, Vec<MachineShare>>> {
+    let rows: Vec<MachineShareRow> = sqlx::query_as(
+        "SELECT s.machine_id, s.user_id, u.login AS user_login,
+                u.display_name AS user_display_name, s.access
+         FROM machine_shares s
+         JOIN users u ON u.id = s.user_id
+         ORDER BY LOWER(u.display_name), LOWER(u.login)",
+    )
+    .fetch_all(db)
+    .await
+    .db()?;
+    let mut map: HashMap<Uuid, Vec<MachineShare>> = HashMap::new();
+    for r in rows {
+        let (mid, share) = <(Uuid, MachineShare)>::try_from(r)?;
+        map.entry(mid).or_default().push(share);
+    }
+    Ok(map)
 }
 
 pub async fn delete_machine(db: &Db, id: Uuid) -> LabResult<()> {

@@ -29,6 +29,7 @@
 	import { canMakeBaseImage, defaultMakeImageSecs } from '#lib/domain/images.js';
 	import { buildMachineAgentMarkdown } from '#lib/domain/machine-agent-brief.js';
 	import { isNodeOffline } from '#lib/domain/nodes.js';
+	import { machineVisibilityLabel } from '#lib/domain/roles.js';
 	import { machineStatus } from '#lib/domain/status.js';
 	import { archiveBlocker } from '#lib/domain/archive.js';
 	import { canResize, resizeBlocker } from '#lib/domain/resize.js';
@@ -49,6 +50,7 @@
 	import RestoreDialog from '#lib/machines/RestoreDialog.svelte';
 	import RevertDialog from '#lib/machines/RevertDialog.svelte';
 	import SnapshotsTab from '#lib/machines/SnapshotsTab.svelte';
+	import TransferMachineDialog from '#lib/machines/TransferMachineDialog.svelte';
 	import Dialog from '#lib/ui/Dialog.svelte';
 	import ErrorNote from '#lib/ui/ErrorNote.svelte';
 	import Icon from '#lib/ui/Icon.svelte';
@@ -111,6 +113,7 @@
 	let renameOpen = $state(false);
 	let resizeOpen = $state(false);
 	let moveOpen = $state(false);
+	let transferOpen = $state(false);
 	let cloneOpen = $state(false);
 	let cloneSnapshot = $state<string | null>(null);
 	let forceStopOpen = $state(false);
@@ -142,6 +145,7 @@
 		renameOpen = false;
 		resizeOpen = false;
 		moveOpen = false;
+		transferOpen = false;
 		cloneOpen = false;
 		cloneSnapshot = null;
 		forceStopOpen = false;
@@ -166,6 +170,7 @@
 	const job = $derived(m ? jobs.activeFor(m.id) : undefined);
 	const look = $derived(m ? machineStatus(m.state, job) : null);
 	const canUse = $derived(m ? session.canUse(m) : false);
+	const canWatch = $derived(m ? session.canViewConsole(m) : false);
 	const canManage = $derived(m ? session.canManage(m) : false);
 	const ownerFirst = $derived(m ? firstName(session.nameOf(m.owner_id, m.owner_login)) : '');
 	const creating = $derived(m?.state === 'creating');
@@ -311,6 +316,12 @@
 				disabled: nodeOffline,
 				run: () => (moveOpen = true)
 			});
+		if (session.isAdmin && !m.imported && m.state !== 'creating' && m.state !== 'deleting')
+			items.push({
+				label: 'Transfer owner…',
+				aside: 'admin',
+				run: () => (transferOpen = true)
+			});
 		if (canMakeImage)
 			items.push({
 				label: 'Make base image…',
@@ -383,7 +394,22 @@
 									</span>
 								{/if}
 								{#if m.imported}<span class="chip">Imported</span>{/if}
-								{#if m.shared}<span class="chip">Shared</span>{/if}
+								{#if m.visibility === 'everyone' || m.shared}
+									<span class="chip" title="Visible to everyone in the lab">Shared</span>
+								{:else if m.visibility === 'group'}
+									<span class="chip" title={machineVisibilityLabel(m.visibility, m.group_name)}>
+										{m.group_name ?? 'Group'}
+									</span>
+								{:else if m.shares.length > 0}
+									<span class="chip">
+										Shared ({m.shares.length})
+									</span>
+								{:else}
+									<span class="chip">Private</span>
+								{/if}
+								{#each m.tags as tag (tag)}
+									<span class="chip mono xs">#{tag}</span>
+								{/each}
 								{#if mountedMedia.length > 0}
 									<span
 										class="chip"
@@ -526,6 +552,21 @@
 							{/if}
 							{#if !busy && menu.length}<Menu label="More actions" items={menu} />{/if}
 						</div>
+					{:else if canWatch}
+						<div class="row">
+							<span class="chip">View only</span>
+							{#if m.state === 'running' && !busy}
+								{#if nodeOffline}
+									<button type="button" class="btn btn-sec" disabled>
+										<Icon name="eye" />Watch (read-only)
+									</button>
+								{:else}
+									<a class="btn btn-sec" href="/machines/{m.id}/console?watch=1">
+										<Icon name="eye" />Watch (read-only)
+									</a>
+								{/if}
+							{/if}
+						</div>
 					{:else}
 						<p class="sm muted" style="max-width:320px">
 							Not shared. Only {ownerFirst} and admins can open or use it.
@@ -631,11 +672,15 @@
 							<OverviewTab
 								{m}
 								{canUse}
+								{canWatch}
 								{canManage}
 								snapshotCount={snapshots.data?.length}
 								ondelete={() => (deleteOpen = true)}
 								onarchive={archiveBlocker(m, busy) ? undefined : () => (archiveOpen = true)}
 								onresize={resizeBlocker(m, busy) ? undefined : () => (resizeOpen = true)}
+								ontransfer={session.isAdmin && !m.imported && !creating
+									? () => (transferOpen = true)
+									: undefined}
 								onsoftware={() => setTab('software')}
 							/>
 						</Tabs.Content>
@@ -682,6 +727,10 @@
 			{#if canManage && !archived && !m.imported}<ResizeDialog bind:open={resizeOpen} {m} />{/if}
 			{#if canManage && !archived && !creating && !m.imported}<MoveMachineDialog
 					bind:open={moveOpen}
+					{m}
+				/>{/if}
+			{#if session.isAdmin && !creating && !m.imported}<TransferMachineDialog
+					bind:open={transferOpen}
 					{m}
 				/>{/if}
 			{#if canUse && !archived && !creating}<CloneDialog

@@ -113,6 +113,8 @@ pub(super) async fn list_images<T: ApiTransport + ?Sized>(
 struct ListMachinesArgs {
     state: Option<MachineState>,
     node_id: Option<String>,
+    group_id: Option<Uuid>,
+    tag: Option<String>,
     #[serde(default)]
     mine_only: bool,
     #[serde(default = "default_true")]
@@ -128,7 +130,16 @@ pub(super) async fn list_machines<T: ApiTransport + ?Sized>(
         Ok(a) => a,
         Err(r) => return r,
     };
-    let mut machines = match client.machines(true).await {
+    let node_id = args
+        .node_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let tag = args.tag.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let mut machines = match client
+        .machines_query(true, node_id, args.group_id, tag)
+        .await
+    {
         Ok(v) => v,
         Err(e) => return CallToolResult::from_client_error(&e),
     };
@@ -149,13 +160,14 @@ pub(super) async fn list_machines<T: ApiTransport + ?Sized>(
     if let Some(state) = args.state {
         machines.retain(|m| m.state == state);
     }
-    if let Some(node_id) = args
-        .node_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(node_id) = node_id {
         machines.retain(|m| m.node_id == node_id);
+    }
+    if let Some(group_id) = args.group_id {
+        machines.retain(|m| m.group_id == Some(group_id));
+    }
+    if let Some(tag) = tag {
+        machines.retain(|m| m.tags.iter().any(|t| t.eq_ignore_ascii_case(tag)));
     }
     CallToolResult::json(&json!({
         "prefix": config.prefix(),

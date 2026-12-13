@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use lab_core::{
     ImageState, Job, JobKind, LabError, LabResult, Machine, MachineExport, MachineState,
-    MoveMachineRequest, Provider, StorageKind,
+    MoveMachineRequest, NetworkMode, Provider, StorageKind,
 };
 use serde::Serialize;
 use sqlx::types::Json;
@@ -39,7 +39,8 @@ use crate::providers::NodeHandle;
 use crate::services::archive::{MANIFEST, MachineManifest, reporter};
 use crate::services::machines::{
     AuditedJobSpec, FORCE_STOP_HINT, admit_node, check_running_quota, emit_machine,
-    load_manageable, node_for_machine, not_archived, not_while_transient, refresh_state, set_state,
+    load_manageable, load_visible, node_for_machine, not_archived, not_while_transient,
+    refresh_state, set_state,
 };
 use crate::state::AppState;
 
@@ -233,7 +234,11 @@ pub async fn submit_move(
     machine_id: Uuid,
     req: MoveMachineRequest,
 ) -> LabResult<Job> {
-    let m = load_manageable(st, user, machine_id, "move this machine").await?;
+    let m = if user.is_operator_or_admin() {
+        load_visible(st, user, machine_id).await?
+    } else {
+        load_manageable(st, user, machine_id, "move this machine").await?
+    };
     not_archived(&m)?;
     if m.imported {
         return Err(LabError::forbidden(
@@ -265,6 +270,39 @@ pub async fn submit_move(
         .get(target_node_id)
         .ok_or_else(|| LabError::not_found(format!("Compute node '{target_node_id}'")))?;
     validate_move_nodes(&m, &source_node, &target_node)?;
+
+    // Isolated L2 networks are node-local: moving one VM away from siblings on the source node
+    // splits their L2 segment unless the caller explicitly confirms `force_break_isolated`.
+    if m.network_condition.mode == NetworkMode::Isolated
+        && req.force_break_isolated != Some(true)
+        && let Some(group_key) = crate::netcond::group_key(&m)
+    {
+        let siblings: Vec<String> = db::list_machines_on_node(&st.db, &source_node.id)
+            .await?
+            .into_iter()
+            .filter(|peer| {
+                peer.id != m.id
+                    && !peer.imported
+                    && peer.state != MachineState::Archived
+                    && crate::netcond::group_key(peer).as_deref() == Some(group_key.as_str())
+            })
+            .map(|peer| peer.name)
+            .collect();
+        if !siblings.is_empty() {
+            let group_label = m.network_condition.group.as_deref().unwrap_or("default");
+            return Err(LabError::conflict(
+                format!(
+                    "{} shares isolated network '{group_label}' on '{}' with: {}",
+                    m.name,
+                    source_node.display_name(),
+                    siblings.join(", ")
+                ),
+                Some(
+                    "Moving it alone will disconnect it from those peers. Pass force_break_isolated: true to move anyway, or move the sibling machines together.",
+                ),
+            ));
+        }
+    }
 
     let source_provider = source_node.provider();
     let target_provider = target_node.provider();
@@ -875,6 +913,12 @@ mod tests {
             iso_boot: false,
             attached_media: Vec::new(),
             hardware: None,
+            visibility: lab_core::MachineVisibility::Private,
+            group_id: None,
+            group_name: None,
+            tags: Vec::new(),
+            shares: Vec::new(),
+            can_control: true,
         }
     }
 

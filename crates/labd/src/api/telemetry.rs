@@ -147,8 +147,8 @@ pub async fn system_health(
     State(st): State<AppState>,
     user: CurrentUser,
 ) -> AppResult<ApiJson<SystemHealthReport>> {
-    user.require_admin()?;
     user.require_human_session()?;
+    user.require_operator_or_admin()?;
     Ok(ApiJson(probe_system_health(&st, true).await))
 }
 

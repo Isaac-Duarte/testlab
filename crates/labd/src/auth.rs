@@ -822,7 +822,19 @@ impl CurrentUser {
     }
 
     pub fn is_admin(&self) -> bool {
-        self.0.role == Role::Admin
+        self.0.role.is_admin()
+    }
+
+    pub fn is_operator_or_admin(&self) -> bool {
+        self.0.role.is_operator_or_admin()
+    }
+
+    pub fn is_viewer(&self) -> bool {
+        self.0.role.is_viewer()
+    }
+
+    pub fn can_manage_infra(&self) -> bool {
+        self.0.role.can_manage_infra()
     }
 
     pub fn require_admin(&self) -> LabResult<()> {
@@ -834,6 +846,46 @@ impl CurrentUser {
                 Some("Ask an admin for access."),
             ))
         }
+    }
+
+    pub fn require_operator_or_admin(&self) -> LabResult<()> {
+        if self.is_operator_or_admin() {
+            Ok(())
+        } else {
+            Err(LabError::forbidden(
+                "Only operators or admins can do that",
+                Some("Ask an operator or admin for access."),
+            ))
+        }
+    }
+
+    pub fn require_not_viewer(&self) -> LabResult<()> {
+        if self.is_viewer() {
+            Err(LabError::forbidden(
+                "Viewer accounts are read-only",
+                Some("Ask an admin to upgrade your role to Member or higher."),
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Group UUIDs this user belongs to.
+    pub fn group_ids(&self) -> Vec<Uuid> {
+        self.0.groups.iter().map(|g| g.group_id).collect()
+    }
+
+    /// Whether this user belongs to `group_id`.
+    pub fn in_group(&self, group_id: Uuid) -> bool {
+        self.0.groups.iter().any(|g| g.group_id == group_id)
+    }
+
+    /// Whether this user is a [`lab_core::GroupRole::Manager`] of `group_id`.
+    pub fn is_group_manager(&self, group_id: Uuid) -> bool {
+        self.0
+            .groups
+            .iter()
+            .any(|g| g.group_id == group_id && g.group_role == lab_core::GroupRole::Manager)
     }
 
     /// How this request authenticated.
@@ -1034,10 +1086,17 @@ pub fn check_api_token_route(
     // Either a single required scope or a slice of acceptable scopes (e.g. sanitized pack
     // discovery is allowed for `lab:read` OR `lab:packs` per §9.7).
     let allowed_scopes: Option<&[TokenScope]> = match (method.as_str(), segs.as_slice()) {
+        // Active user directory and read-only group discovery (`lab:read`) — matched before the
+        // blanket `/users` / mutation blocks below.
+        ("GET", ["users", "directory"] | ["groups"] | ["groups", _] | ["groups", _, "members"]) => {
+            Some(&[TokenScope::Read])
+        }
+
         // Hard-blocked routes (never allowed for Bearer tokens, even for admins).
         // Includes §8.1 + ADR-0008 §9.7 compute node admin mutations, ADR-0006 HITL human
-        // takeover/resume, recording playback/deletion, and pack/profile/runbook authoring,
-        // import, export, GitOps sync, artifact upload/download, and secret reveal.
+        // takeover/resume, recording playback/deletion, group mutations, ownership transfer,
+        // and pack/profile/runbook authoring, import, export, GitOps sync, artifact upload/download,
+        // and secret reveal.
         (
             _,
             [
@@ -1051,7 +1110,10 @@ pub fn check_api_token_route(
         | ("PATCH", ["host"] | ["host", "lifecycle"] | ["images", _])
         | (
             "POST" | "PATCH" | "DELETE" | "PUT",
-            ["nodes" | "packs" | "pack-profiles" | "runbooks", ..],
+            [
+                "nodes" | "groups" | "packs" | "pack-profiles" | "runbooks",
+                ..,
+            ],
         )
         | (
             "GET",
@@ -1064,7 +1126,11 @@ pub fn check_api_token_route(
         | (
             "POST",
             ["host", "retention", "run"]
-            | ["machines", _, "console" | "archive" | "restore"]
+            | [
+                "machines",
+                _,
+                "console" | "archive" | "restore" | "transfer",
+            ]
             | ["machines", _, "hitl", _, "takeover" | "resume"]
             | ["images", "download" | "register" | "build" | "restore"]
             | ["images", _, "backup"]

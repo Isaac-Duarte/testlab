@@ -4,7 +4,8 @@ use std::collections::BTreeMap;
 
 use lab_core::{
     CreateMachineRequest, CreateMachinesRequest, DiskBus, ImageKind, JobState,
-    MachinePackInstallSpec, OsFamily, Resources, SizePreset,
+    MachinePackInstallSpec, MachineVisibility, OsFamily, Resources, SizePreset,
+    validate_machine_tags, validate_node_labels,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -50,6 +51,12 @@ struct CreateMachineArgs {
     take_clean_snapshot: bool,
     expires_in_days: Option<u32>,
     node_id: Option<String>,
+    #[serde(default)]
+    node_labels: Vec<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    group_id: Option<Uuid>,
+    visibility: Option<MachineVisibility>,
     network_condition: Option<Value>,
     #[serde(default = "default_true")]
     wait: bool,
@@ -288,6 +295,11 @@ async fn build_create_machine_request<T: ApiTransport + ?Sized>(
         }
     }
 
+    let node_labels = validate_node_labels(&args.node_labels)
+        .map_err(|e| CallToolResult::error(e.to_string()))?;
+    let tags =
+        validate_machine_tags(&args.tags).map_err(|e| CallToolResult::error(e.to_string()))?;
+
     Ok(CreateMachineRequest {
         name: args.name,
         os: target.os,
@@ -306,6 +318,10 @@ async fn build_create_machine_request<T: ApiTransport + ?Sized>(
         secure_boot: args.secure_boot,
         tpm: args.tpm,
         attach_virtio_win: args.attach_virtio_win,
+        node_labels,
+        tags,
+        group_id: args.group_id,
+        visibility: args.visibility,
     })
 }
 
@@ -380,6 +396,12 @@ struct CreateMachinesArgs {
     take_clean_snapshot: bool,
     expires_in_days: Option<u32>,
     node_id: Option<String>,
+    #[serde(default)]
+    node_labels: Vec<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    group_id: Option<Uuid>,
+    visibility: Option<MachineVisibility>,
     network_condition: Option<Value>,
     #[serde(default = "default_true")]
     wait: bool,
@@ -431,6 +453,10 @@ pub(super) async fn create_machines<T: ApiTransport + ?Sized>(
             take_clean_snapshot: args.take_clean_snapshot,
             expires_in_days: args.expires_in_days,
             node_id: args.node_id,
+            node_labels: args.node_labels,
+            tags: args.tags,
+            group_id: args.group_id,
+            visibility: args.visibility,
             network_condition: args.network_condition,
             wait,
             timeout_secs: args.timeout_secs,

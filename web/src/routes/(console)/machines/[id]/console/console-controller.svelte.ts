@@ -29,6 +29,7 @@ export interface ConsoleControllerDeps<S extends ConsoleSessionLike = ConsoleSes
 	getMachine: () => Pick<Machine, 'id' | 'name' | 'state'> | undefined;
 	getUrl: () => { readonly searchParams: SearchParamsLike };
 	navigate: (url: string) => Promise<void> | void;
+	forceReadOnly?: () => boolean;
 	createSession?: ConsoleSessionFactory<S>;
 }
 
@@ -69,6 +70,7 @@ export function createConsoleController<S extends ConsoleSessionLike = ConsoleSe
 			deps.getUrl().searchParams.get('read_only') === '1' ||
 			deps.getUrl().searchParams.get('read_only') === 'true'
 	);
+	const forcedReadOnly = $derived(deps.forceReadOnly?.() ?? false);
 	const recordParam = $derived(
 		deps.getUrl().searchParams.get('record') === '1' ||
 			deps.getUrl().searchParams.get('record') === 'true'
@@ -81,12 +83,13 @@ export function createConsoleController<S extends ConsoleSessionLike = ConsoleSe
 		const machineId = readyId;
 		const requested = requestedProtocol;
 		const readOnlyFromUrl = readOnlyParam;
-		const record = recordParam;
+		const mustReadOnly = forcedReadOnly;
+		const record = recordParam && !mustReadOnly;
 		if (!el || !machineId) return;
 		const stop = untrack(() => {
 			const m = deps.getMachine();
 			const name = m?.name ?? machineId;
-			const readOnly = readOnlyFromUrl || m?.state === 'creating';
+			const readOnly = readOnlyFromUrl || mustReadOnly || m?.state === 'creating';
 			const s = makeSession(machineId, name, requested, undefined, {
 				readOnly,
 				record,
@@ -121,7 +124,7 @@ export function createConsoleController<S extends ConsoleSessionLike = ConsoleSe
 
 	async function takeover() {
 		const m = deps.getMachine();
-		if (!m) return;
+		if (!m || forcedReadOnly) return;
 		if (session?.readOnly) {
 			pendingTakeoverFocus = true;
 			if (readOnlyParam) {

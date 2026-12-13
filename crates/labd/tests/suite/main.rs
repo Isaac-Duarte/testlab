@@ -44,6 +44,7 @@ mod node_updates;
 mod observability_and_webhooks;
 mod packs;
 mod phase2_multinode;
+mod rbac_groups_fleet;
 mod resize;
 mod security_and_hardening;
 mod sharing_quotas;
@@ -450,9 +451,9 @@ async fn reconciler_imports_existing_vm_read_only() {
     assert_eq!(m["state"], "running");
     assert_eq!(m["resources"]["memory_mib"], 8192);
     assert!(m["ip_address"].is_string());
-    // Members see it too (everyone sees every machine), but can't use it.
+    // Private by default: other members don't see Alice's imported machine and can't stop it.
     let (_, bobs) = get(&app, "/api/machines", BOB).await;
-    assert_eq!(bobs.as_array().unwrap().len(), 1);
+    assert_eq!(bobs.as_array().unwrap().len(), 0);
     let (s, _) = post(
         &app,
         &format!("/api/machines/{}/stop", m["id"].as_str().unwrap()),
@@ -534,10 +535,10 @@ async fn cancel_running_job() {
     assert_eq!(s, StatusCode::CONFLICT);
     assert_api_error(&b, "conflict");
     assert!(b["hint"].as_str().unwrap().contains("cancel"), "{b}");
-    // Bob can see Alice's job (everyone sees every machine) but can't cancel it.
+    // Bob cannot see or cancel Alice's private machine's job (404 avoids leaking private job IDs).
     let (s, v) = post(&app, &format!("/api/jobs/{job_id}/cancel"), BOB, json!({})).await;
-    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
-    assert_api_error(&v, "forbidden");
+    assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
+    assert_api_error(&v, "not_found");
 
     let (s, _) = post(
         &app,

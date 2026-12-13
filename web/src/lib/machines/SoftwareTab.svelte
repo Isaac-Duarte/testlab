@@ -43,10 +43,9 @@
 
 	const compatiblePacks = $derived(packsForOs(allPacks.data, m.os));
 	const installedPackIds = $derived(
-		new Set(
-			(machinePacks.data ?? []).filter((p) => isPackInstalledState(p.state)).map((p) => p.pack_id)
-		)
+		(machinePacks.data ?? []).filter((p) => isPackInstalledState(p.state)).map((p) => p.pack_id)
 	);
+	const effectiveCanAct = $derived(canAct && session.canWriteMachines);
 	const running = $derived(m.state === 'running');
 	const working = $derived(!!jobs.activeFor(m.id));
 	const execDisabledReason = $derived(
@@ -109,7 +108,7 @@
 					checklists.
 				</p>
 			</div>
-			{#if canAct && compatiblePacks.length > 0 && !installOpen}
+			{#if effectiveCanAct && compatiblePacks.length > 0 && !installOpen}
 				{#if execDisabledReason}
 					<Tip text={execDisabledReason}>
 						<button type="button" class="btn btn-sec btn-sm" disabled>
@@ -124,7 +123,7 @@
 			{/if}
 		</div>
 
-		{#if installOpen && canAct && compatiblePacks.length > 0 && !execDisabledReason}
+		{#if installOpen && effectiveCanAct && compatiblePacks.length > 0 && !execDisabledReason}
 			<InstallPackComposer
 				{m}
 				{compatiblePacks}
@@ -151,8 +150,8 @@
 				<div class="stack g-10">
 					<p class="sm muted">
 						{#if compatiblePacks.length === 0}
-							No software packs support this operating system yet.{#if session.isAdmin}
-								Add one on <a href="/admin/software">Software</a>.{/if}
+							No software packs support this operating system yet.{#if session.canWriteMachines}
+								&nbsp;Add one on <a href="/software">Software</a>.{/if}
 						{:else}
 							No software packs installed on {m.name} yet.
 						{/if}
@@ -165,7 +164,7 @@
 					<MachinePackCard
 						{m}
 						pack={p}
-						{canAct}
+						canAct={effectiveCanAct}
 						{execDisabledReason}
 						day2Actions={actionsForPack(p)}
 						{activeTrayKey}
@@ -178,7 +177,7 @@
 			</div>
 		{/if}
 
-		{#if onmakeimage && (machinePacks.data?.some((p) => isPackInstalledState(p.state)) ?? false)}
+		{#if effectiveCanAct && onmakeimage && (machinePacks.data?.some( (p) => isPackInstalledState(p.state) ) ?? false)}
 			<div class="note info">
 				<Icon name="info" />
 				<span>
@@ -189,7 +188,7 @@
 		{/if}
 	</section>
 
-	<RunbooksSection {m} {canAct} {execDisabledReason} />
+	<RunbooksSection {m} canAct={effectiveCanAct} {execDisabledReason} />
 </div>
 
 <PackActionDialog bind:target={actionPrompt} {m} />

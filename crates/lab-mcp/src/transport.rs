@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use lab_core::{
     AttachMediaRequest, AttachedMedia, CatalogResponse, ClipboardRequest, ClipboardResponse,
     CloneMachineRequest, ConsoleRecording, CreateMachineRequest, CreateMachineResponse,
-    CreateMachinesRequest, CreateMachinesResponse, EjectMediaRequest, FocusWindowRequest,
+    CreateMachinesRequest, CreateMachinesResponse, EjectMediaRequest, FocusWindowRequest, Group,
     GuestActRequest, GuestActResponse, GuestActStep, GuestExecRequest, GuestExecResponse,
     GuestPullFileRequest, GuestPullFileResponse, GuestPushFileRequest, GuestTypeSecretRequest,
     GuestWaitForRequest, GuestWaitForResponse, HitlApproval, HitlRequest, HostCapacity, Image,
@@ -152,6 +152,10 @@ impl<'a, T: ApiTransport + ?Sized> ApiClient<'a, T> {
         self.get("/api/nodes").await
     }
 
+    pub async fn groups(&self) -> ClientResult<Vec<Group>> {
+        self.get("/api/groups").await
+    }
+
     pub async fn node_metrics(
         &self,
         node_id: &str,
@@ -202,12 +206,28 @@ impl<'a, T: ApiTransport + ?Sized> ApiClient<'a, T> {
         all: bool,
         node_id: Option<&str>,
     ) -> ClientResult<Vec<Machine>> {
+        self.machines_query(all, node_id, None, None).await
+    }
+
+    pub async fn machines_query(
+        &self,
+        all: bool,
+        node_id: Option<&str>,
+        group_id: Option<Uuid>,
+        tag: Option<&str>,
+    ) -> ClientResult<Vec<Machine>> {
         let mut params = Vec::new();
         if all {
             params.push("all=true".to_owned());
         }
         if let Some(node) = node_id.filter(|s| !s.is_empty()) {
             params.push(format!("node_id={}", encode_segment(node)));
+        }
+        if let Some(gid) = group_id {
+            params.push(format!("group_id={gid}"));
+        }
+        if let Some(t) = tag.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(format!("tag={}", encode_segment(t)));
         }
         let path = if params.is_empty() {
             "/api/machines".to_owned()

@@ -53,4 +53,8 @@ custom_iso?: CustomIsoInfo,
 /**
  * Software packs baked into this image during `MakeImage` (empty for catalog images).
  */
-baked_packs: Array<BakedPackInfo>, };
+baked_packs: Array<BakedPackInfo>, 
+/**
+ * Compute node placement labels required when creating machines from this image.
+ */
+required_node_labels: Array<string>, };

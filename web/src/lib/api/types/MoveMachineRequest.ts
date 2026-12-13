@@ -12,4 +12,9 @@ target_node_id: string,
  * When `true` and the machine was running before migration, start it on the target node
  * once transfer completes.
  */
-keep_running?: boolean, };
+keep_running?: boolean, 
+/**
+ * Required (`true`) to move a machine out of an isolated L2 network shared with sibling
+ * machines still running on the source node.
+ */
+force_break_isolated?: boolean, };

@@ -401,7 +401,14 @@ describe('describeAudit', () => {
 		'node.rollout.cancel',
 		'node.rollout.complete',
 		'node.release.upload',
-		'node.release.delete'
+		'node.release.delete',
+		'machine.transfer',
+		'group.create',
+		'group.update',
+		'group.delete',
+		'group.member_add',
+		'group.member_update',
+		'group.member_remove'
 	];
 	it.each(ACTIONS)('never shows %s raw', (action) => {
 		const l = describeAudit(entry(action, { name: 'x', key: 'team_contact' }));

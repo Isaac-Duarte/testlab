@@ -51,8 +51,8 @@
 
 <section
 	class="card"
-	aria-label={computeNodes.length > 0 ? 'Compute node capacity' : 'Room on the host'}
-	style="padding:16px 20px;display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:16px 28px"
+	aria-label={computeNodes.length > 0 ? 'Compute node capacity' : 'Compute capacity'}
+	style="padding:16px 20px;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(220px,100%),1fr));gap:16px 28px"
 >
 	{#if cap.data}
 		{#if singleOnlineNode && singleOnlineNode.capacity && singleNodeRam && singleNodeRamFmt}
@@ -116,7 +116,7 @@
 					</span>
 				</div>
 				<Meter
-					label="RAM for machines on the host"
+					label="RAM for machines"
 					total={fallbackRam.poolMib}
 					valueText="{fallbackRamFmt.used} of {fallbackRamFmt.pool} used, {fallbackRamFmt.free} free"
 					segments={[
@@ -137,7 +137,7 @@
 					<span class="sm num">{fallbackDiskUsed} of {c.disk_total_gib} GB used</span>
 				</div>
 				<Meter
-					label="Disk on the host"
+					label="Disk capacity"
 					total={c.disk_total_gib}
 					valueText="{fallbackDiskUsed} of {c.disk_total_gib} GB used"
 					segments={[
@@ -157,7 +157,7 @@
 		{/each}
 	{:else}
 		<p class="sm" style="grid-column:1/-1">
-			<span class="err-text">Couldn’t load the host’s capacity.</span>
+			<span class="err-text">Couldn’t load compute capacity.</span>
 			<span class="muted">Machines are unaffected.</span>
 			<button type="button" class="link-btn" onclick={() => cap.refetch()}>Try again</button>
 		</p>

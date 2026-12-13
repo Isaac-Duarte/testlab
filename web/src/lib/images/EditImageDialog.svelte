@@ -4,6 +4,7 @@
 	import type { Image } from '#lib/api/types/Image.js';
 	import type { OsFamily } from '#lib/api/types/OsFamily.js';
 	import { updateImage } from '#lib/data/image-actions.js';
+	import { parseNodeLabels } from '#lib/domain/nodes.js';
 	import Dialog from '#lib/ui/Dialog.svelte';
 	import ErrorNote from '#lib/ui/ErrorNote.svelte';
 	import Segmented from '#lib/ui/Segmented.svelte';
@@ -17,6 +18,7 @@
 	let name = $state('');
 	let description = $state('');
 	let os = $state<OsFamily>('linux');
+	let labelsRaw = $state('');
 	let busy = $state(false);
 	let error = $state<unknown>(null);
 
@@ -30,6 +32,7 @@
 				name = img.name;
 				description = img.custom_iso?.description ?? img.custom?.description ?? '';
 				os = img.custom_iso?.os === 'windows' ? 'windows' : 'linux';
+				labelsRaw = img.required_node_labels.join(', ');
 				error = null;
 			});
 		}
@@ -41,7 +44,13 @@
 		busy = true;
 		error = null;
 		try {
-			await updateImage(img, name.trim(), description.trim(), isIso ? os : undefined);
+			await updateImage(
+				img,
+				name.trim(),
+				description.trim(),
+				isIso ? os : undefined,
+				parseNodeLabels(labelsRaw)
+			);
 			open = false;
 		} catch (e) {
 			error = e;
@@ -83,6 +92,22 @@
 			<label class="label" for="ei-desc">Description</label>
 			<textarea id="ei-desc" class="input" rows="3" maxlength="500" bind:value={description}
 			></textarea>
+		</div>
+		<div class="field">
+			<label class="label" for="ei-labels">
+				Required node labels <span class="opt">(optional)</span>
+			</label>
+			<input
+				id="ei-labels"
+				class="input mono"
+				bind:value={labelsRaw}
+				placeholder="gpu, nvme"
+				spellcheck="false"
+				autocomplete="off"
+			/>
+			<span class="help">
+				Comma-separated node labels required for machines created from this image.
+			</span>
 		</div>
 		{#if error}<ErrorNote {error} context="Couldn’t save" />{/if}
 	</form>

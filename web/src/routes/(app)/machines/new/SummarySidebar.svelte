@@ -2,8 +2,9 @@
 	// Right-hand live summary of the machine being configured, including host RAM and
 	// personal RAM quota meters.
 	import type { Image } from '#lib/api/types/Image.js';
+	import type { NodeInfo } from '#lib/api/types/NodeInfo.js';
 	import type { Resources } from '#lib/api/types/Resources.js';
-	import type { Cost, HostRam } from '#lib/domain/capacity.js';
+	import { meterKind, type Cost, type HostRam } from '#lib/domain/capacity.js';
 	import type { OsChoice } from '#lib/domain/catalog.js';
 	import { gb } from '#lib/domain/format.js';
 	import Meter from '#lib/ui/Meter.svelte';
@@ -20,6 +21,9 @@
 		diskGib,
 		softwareLabel,
 		nodeLabel,
+		previewNode = undefined,
+		targetNodeDisk = null,
+		visibilityLabel = 'Private',
 		ram,
 		capacityPending,
 		cost
@@ -34,12 +38,25 @@
 		diskGib: number;
 		softwareLabel: string;
 		nodeLabel: string;
+		previewNode?: NodeInfo;
+		targetNodeDisk?: { totalGib: number; freeGib: number } | null;
+		visibilityLabel?: string;
 		ram: HostRam | null;
 		capacityPending: boolean;
 		cost: Cost;
 	} = $props();
 
 	const isMac = $derived(os.os === 'mac_os');
+	const ramHeading = $derived(
+		previewNode
+			? `RAM on ${previewNode.name}`
+			: isMac
+				? 'RAM on the Mac node'
+				: 'RAM on compute node'
+	);
+	const diskUsedGib = $derived(
+		targetNodeDisk ? Math.max(0, targetNodeDisk.totalGib - targetNodeDisk.freeGib) : 0
+	);
 </script>
 
 <aside class="card pad side-col stack g-16" aria-label="Summary">
@@ -66,7 +83,10 @@
 			</span>
 		</div>
 		<div class="spec-row">
-			<span class="muted">Node</span><span class="ta-r">{nodeLabel}</span>
+			<span class="muted">Node</span><span class="ta-r wrap-any">{nodeLabel}</span>
+		</div>
+		<div class="spec-row">
+			<span class="muted">Visibility</span><span class="ta-r wrap-any">{visibilityLabel}</span>
 		</div>
 		<div class="spec-row">
 			<span class="muted">Software</span><span class="ta-r">{softwareLabel}</span>
@@ -84,15 +104,13 @@
 	<hr class="rule" />
 	<div class="stack g-8">
 		<div class="between-base">
-			<span class="semi">{isMac ? 'RAM on the Mac node' : 'RAM on the host'}</span>{#if ram}<span
-					class="sm num"
-				>
+			<span class="semi wrap-any">{ramHeading}</span>{#if ram}<span class="sm num">
 					{gb(ram.usedMib + cost.host.addMib).replace(' GB', '')} of {gb(ram.poolMib)}
 				</span>{/if}
 		</div>
 		{#if ram}
 			<Meter
-				label="{isMac ? 'Mac node' : 'Host'} RAM after this machine"
+				label="{ramHeading} after this machine"
 				total={ram.poolMib}
 				valueText="{gb(ram.usedMib)} in use, this adds {gb(cost.host.addMib)}"
 				segments={[
@@ -108,9 +126,27 @@
 		{:else if !cost.host.fits && cost.problems[0]}
 			<span class="xs err-text">{cost.problems[0].message}</span>
 		{:else if capacityPending}
-			<span class="xs muted">Checking the host…</span>
+			<span class="xs muted">Checking node capacity…</span>
 		{/if}
 	</div>
+	{#if targetNodeDisk && targetNodeDisk.totalGib > 0}
+		<div class="stack g-8">
+			<div class="between-base">
+				<span class="semi wrap-any">Disk on {previewNode?.name ?? 'node'}</span>
+				<span class="sm num">{targetNodeDisk.freeGib} GB free</span>
+			</div>
+			<Meter
+				size="thin"
+				label="Disk headroom on {previewNode?.name ?? 'node'}"
+				total={targetNodeDisk.totalGib}
+				valueText="{diskUsedGib} of {targetNodeDisk.totalGib} GB used ({targetNodeDisk.freeGib} GB free)"
+				segments={[{ value: diskUsedGib, kind: meterKind(diskUsedGib, targetNodeDisk.totalGib) }]}
+			/>
+			<span class="xs muted">
+				{diskUsedGib} of {targetNodeDisk.totalGib} GB used; thin-provisioned disks grow as written.
+			</span>
+		</div>
+	{/if}
 	<div class="stack g-8">
 		<div class="between-base">
 			<span class="semi">Your RAM quota</span>

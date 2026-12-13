@@ -374,6 +374,7 @@ async fn every_api_backed_labctl_command_works_with_scoped_bearer_tokens() {
                 custom: None,
                 custom_iso: None,
                 baked_packs: Vec::new(),
+                required_node_labels: Vec::new(),
             },
             source_url: None,
             built_from: None,
@@ -413,6 +414,7 @@ async fn every_api_backed_labctl_command_works_with_scoped_bearer_tokens() {
                     created_by_login: admin.login.clone(),
                 }),
                 baked_packs: Vec::new(),
+                required_node_labels: Vec::new(),
             },
             source_url: None,
             built_from: None,
@@ -461,6 +463,11 @@ async fn every_api_backed_labctl_command_works_with_scoped_bearer_tokens() {
         &admin_human,
         &CreatePackRequest {
             manifest: pack_manifest,
+            scope: None,
+            visibility: None,
+            allowed_roles: None,
+            allowed_group_ids: None,
+            shared_user_ids: None,
         },
     )
     .await
@@ -478,6 +485,11 @@ async fn every_api_backed_labctl_command_works_with_scoped_bearer_tokens() {
             secrets: BTreeMap::new(),
             os_overrides: PackOsOverrides::default(),
             help_overrides: BTreeMap::new(),
+            scope: None,
+            visibility: None,
+            allowed_roles: None,
+            allowed_group_ids: None,
+            shared_user_ids: None,
         },
     )
     .await
@@ -497,6 +509,11 @@ async fn every_api_backed_labctl_command_works_with_scoped_bearer_tokens() {
         &CreateRunbookRequest {
             manifest: rb_manifest,
             secrets: BTreeMap::new(),
+            scope: None,
+            visibility: None,
+            allowed_roles: None,
+            allowed_group_ids: None,
+            shared_user_ids: None,
         },
     )
     .await
@@ -545,6 +562,7 @@ async fn every_api_backed_labctl_command_works_with_scoped_bearer_tokens() {
 
     for (leaf, args) in [
         ("me", &["me"][..]),
+        ("groups", &["groups"][..]),
         ("capacity", &["capacity"][..]),
         ("nodes", &["nodes"][..]),
         ("node list", &["node", "list"][..]),

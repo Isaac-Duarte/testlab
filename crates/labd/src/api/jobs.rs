@@ -13,14 +13,28 @@ use uuid::Uuid;
 use crate::auth::{AuthMethod, CurrentUser};
 use crate::db::{self, Db};
 use crate::error::{ApiJson, ApiPath, ApiQuery, AppResult, internal};
-use crate::services::machines::{can_manage, load_visible};
+use crate::services::machines::{can_manage, can_view_machine, load_visible};
 use crate::state::AppState;
 
-/// May `user` see `job`? Admins: all. Members: jobs they started, and every job on a
-/// machine (everyone sees every machine and its activity, ADR-0002 #2), even one that has
-/// since been deleted.
+/// Synchronous coarse visibility check for a job (prefer [`can_view_job_async`] whenever `AppState`
+/// is available so private-machine visibility is enforced accurately).
 pub fn can_view_job(user: &CurrentUser, job: &Job) -> bool {
-    user.is_admin() || job.user_id == Some(user.0.id) || job.machine_id.is_some()
+    user.is_operator_or_admin() || job.user_id == Some(user.0.id) || job.machine_id.is_some()
+}
+
+/// Full visibility check for `job`: admins/operators see all, job creators see their own, and
+/// machine-scoped jobs require [`can_view_machine`] on the target machine.
+pub async fn can_view_job_async(st: &AppState, user: &CurrentUser, job: &Job) -> bool {
+    if user.is_operator_or_admin() || job.user_id == Some(user.0.id) {
+        return true;
+    }
+    let Some(mid) = job.machine_id else {
+        return false;
+    };
+    match db::get_machine(&st.db, mid).await {
+        Ok(Some(m)) => can_view_machine(user, &m),
+        _ => false,
+    }
 }
 
 /// Enforce API token prefix & imported-machine isolation for a job.
@@ -224,23 +238,41 @@ pub async fn list_jobs(
         return Ok(ApiJson(jobs));
     }
     if let AuthMethod::ApiToken(claims) = user.auth_method() {
-        let jobs = list_jobs_for_api_token(
+        let mut jobs = list_jobs_for_api_token(
             &st.db,
-            user.is_admin(),
+            user.is_operator_or_admin(),
             user.0.id,
             claims.machine_prefix.as_deref(),
             limit,
             offset,
         )
         .await?;
+        if !user.is_operator_or_admin() {
+            let mut filtered = Vec::with_capacity(jobs.len());
+            for j in jobs {
+                if can_view_job_async(&st, &user, &j).await {
+                    filtered.push(j);
+                }
+            }
+            jobs = filtered;
+        }
         return Ok(ApiJson(jobs));
     }
-    let jobs = if user.is_admin() {
+    let mut jobs = if user.is_operator_or_admin() {
         db::list_jobs_offset(&st.db, None, limit, offset).await?
     } else {
-        // Filtered in SQL before LIMIT/OFFSET, so members get up to `limit` visible jobs.
+        // Filtered in SQL before LIMIT/OFFSET, then scoped to visible machines.
         db::list_jobs_visible_offset(&st.db, user.0.id, None, limit, offset).await?
     };
+    if !user.is_operator_or_admin() {
+        let mut filtered = Vec::with_capacity(jobs.len());
+        for j in jobs {
+            if can_view_job_async(&st, &user, &j).await {
+                filtered.push(j);
+            }
+        }
+        jobs = filtered;
+    }
     Ok(ApiJson(jobs))
 }
 
@@ -301,7 +333,7 @@ pub async fn get_job(
     ApiPath(id): ApiPath<Uuid>,
 ) -> AppResult<ApiJson<Job>> {
     let job = match db::get_job(&st.db, id).await? {
-        Some(j) if can_view_job(&user, &j) => j,
+        Some(j) if can_view_job_async(&st, &user, &j).await => j,
         _ => return Err(LabError::not_found("That job").into()),
     };
     check_job_token_access(&st, &user, &job).await?;
@@ -320,7 +352,7 @@ pub async fn job_log(
     ApiQuery(q): ApiQuery<JobLogQuery>,
 ) -> AppResult<ApiJson<Vec<JobLogLine>>> {
     let job = match db::get_job(&st.db, id).await? {
-        Some(j) if can_view_job(&user, &j) => j,
+        Some(j) if can_view_job_async(&st, &user, &j).await => j,
         _ => return Err(LabError::not_found("That job").into()),
     };
     check_job_token_access(&st, &user, &job).await?;
@@ -337,14 +369,15 @@ pub async fn cancel_job(
     user: CurrentUser,
     ApiPath(id): ApiPath<Uuid>,
 ) -> AppResult<(StatusCode, ApiJson<Job>)> {
+    user.require_not_viewer()?;
     let job = match db::get_job(&st.db, id).await? {
-        Some(j) if can_view_job(&user, &j) => j,
+        Some(j) if can_view_job_async(&st, &user, &j).await => j,
         _ => return Err(LabError::not_found("That job").into()),
     };
-    // Node update jobs are strictly human-admin only (ADR-0006/0007 token isolation).
+    // Node update jobs are strictly human-operator/admin only (ADR-0006/0007 token isolation).
     if job.kind == JobKind::UpdateNode {
         user.require_human_session()?;
-        user.require_admin()?;
+        user.require_operator_or_admin()?;
     }
     // For API tokens, enforce machine prefix / non-imported isolation before cancelling
     // (even if the token owner is an admin).

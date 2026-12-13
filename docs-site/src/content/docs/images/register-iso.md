@@ -3,7 +3,7 @@ title: Add your own ISO
 description: Upload installer ISOs directly from the Web UI using resumable 64 MiB parts, or register a local file on a LocalFS controller.
 ---
 
-Windows ISOs cannot be downloaded automatically because Microsoft's download links expire. Admins upload ISOs directly through the Web UI (resumable 64 MiB uploads to Cloudflare R2 or `LocalFS`), or register a file already present on a `LocalFS` controller host. ISO upload and registration require a human Admin session (`403` for Bearer API tokens).
+Windows ISOs cannot be downloaded automatically because Microsoft's download links expire. **Admins** and **Operators** upload ISOs directly through the Web UI (resumable 64 MiB uploads to Cloudflare R2 or `LocalFS`), or register a file already present on a `LocalFS` controller host. ISO upload and registration require a human Admin or Operator session (`403` for Bearer API tokens).
 
 ## Download the ISO
 
@@ -21,7 +21,7 @@ On **Images**, press **Upload ISO…** next to the catalog item and pick the `.i
 
 ## Register a file already on a `LocalFS` controller host
 
-On bare-metal `LocalFS` deployments where the ISO is already on the controller host (readable by `labd`), open **Images** in the Web UI and register the host file path in place without copying (`POST /api/images/register`, human Admin session).
+On bare-metal `LocalFS` deployments (`storage_backend = "local_fs"`), open **Images** in the Web UI and register a **Controller local path** already readable by `labd` in place without copying (`POST /api/images/register`, human Admin or Operator session). On object-storage deployments (`R2` / S3), controller local-path registration is hidden and browser uploads stream directly to object storage.
 
 Testlab verifies SHA-256 and never moves, alters, or deletes registered host files.
 

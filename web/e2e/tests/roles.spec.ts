@@ -8,9 +8,11 @@ test('a member has no admin navigation', async ({ page }) => {
 	await expect(
 		nav.getByRole('navigation', { name: 'Main' }).getByRole('link', { name: /^Machines/ })
 	).toBeVisible();
+	await expect(
+		nav.getByRole('navigation', { name: 'Main' }).getByRole('link', { name: 'Software' })
+	).toBeVisible();
 	await expect(nav.getByText('Member', { exact: true })).toBeVisible();
 	await expect(nav.getByRole('link', { name: 'Nodes' })).toHaveCount(0);
-	await expect(nav.getByRole('link', { name: 'Software' })).toHaveCount(0);
 	await expect(nav.getByRole('link', { name: 'Team', exact: true })).toHaveCount(0);
 	await expect(nav.getByRole('link', { name: 'System', exact: true })).toHaveCount(0);
 });
@@ -26,13 +28,13 @@ test('an admin has admin navigation', async ({ page }) => {
 	await expect(nav.getByRole('link', { name: 'System', exact: true })).toBeVisible();
 });
 
-test('Images: actions are for admins only', async ({ page }) => {
+test('Images: actions are for admins and operators only', async ({ page }) => {
 	await loginAs(page, 'admin');
 	await page.goto('/images');
 	await expect(page.getByRole('tablist', { name: 'Image library sections' })).toBeVisible();
 	// The Windows systems still need their drivers disc: admins can add it (one button each).
 	await expect(page.getByRole('button', { name: 'Download', exact: true }).first()).toBeVisible();
-	await expect(page.getByRole('button', { name: 'Use a file on the host…' }).first()).toBeVisible();
+	await expect(page.getByRole('button', { name: 'Use controller file…' }).first()).toBeVisible();
 	await page.getByRole('tab', { name: /^Library files/ }).click();
 	await expect(page.getByRole('heading', { name: 'Files in the library' })).toBeVisible();
 	await expect(page.getByRole('button', { name: /^Delete Ubuntu Server/ })).toBeVisible();
@@ -40,30 +42,31 @@ test('Images: actions are for admins only', async ({ page }) => {
 	await loginAs(page, 'member');
 	await page.reload();
 	await expect(page.getByRole('heading', { name: 'Files in the library' })).toBeVisible();
-	await expect(page.getByText('Only admins can add, build or delete images.')).toBeVisible();
+	await expect(
+		page.getByText('Only admins and operators can add, build, or delete catalog images.')
+	).toBeVisible();
 	const main = page.getByRole('main');
 	await expect(main.getByRole('button', { name: /^Delete / })).toHaveCount(0);
 	await page.getByRole('tab', { name: /^OS setup/ }).click();
 	await expect(
 		main.getByRole('button', {
-			name: /Build base image|Download|Add the file|Use a file on the host/
+			name: /Build base image|Download|Add the file|Use controller file/
 		})
 	).toHaveCount(0);
 });
 
-test('Software management is for admins only', async ({ page }) => {
+test('Software is available to members and admins', async ({ page }) => {
 	await loginAs(page, 'admin');
-	await page.goto('/admin/software');
+	await page.goto('/software');
 	await expect(page.getByRole('heading', { level: 1, name: 'Software' })).toBeVisible();
 	await expect(page.getByRole('tab', { name: /^Packs/ })).toBeVisible();
 	await expect(page.getByRole('tab', { name: /^Runbooks/ })).toBeVisible();
 
 	await loginAs(page, 'member');
 	await page.reload();
-	await expect(
-		page.getByText('Admins only. Ask an admin to add software packs, profiles, or runbooks.')
-	).toBeVisible();
-	await expect(page.getByRole('tab', { name: /^Packs/ })).toHaveCount(0);
+	await expect(page.getByRole('heading', { level: 1, name: 'Software' })).toBeVisible();
+	await expect(page.getByRole('tab', { name: /^Packs/ })).toBeVisible();
+	await expect(page.getByRole('tab', { name: /^Runbooks/ })).toBeVisible();
 });
 
 test('Team: quotas are edited by admins only', async ({ page }) => {
@@ -86,35 +89,27 @@ test('Team: quotas are edited by admins only', async ({ page }) => {
 	await page.goto('/admin/system');
 	await expect(
 		page.getByText(
-			'Admins only. Ask an admin to view system health, retention, alerts, or the audit log.'
+			'Admins and operators only. Ask an admin to view system health, retention, or alerts.'
 		)
 	).toBeVisible();
 	await expect(page.getByRole('table', { name: 'Audit log' })).toHaveCount(0);
 });
 
-test("a member can't use someone else's unshared machine", async ({ page, seeded }) => {
+test("a member can't view or open someone else's private machine", async ({ page, seeded }) => {
 	await loginAs(page, 'member');
 	await page.goto(`/machines/${seeded.machines['olga-private']}`);
-	await expect(page.getByRole('heading', { level: 1, name: 'olga-private' })).toBeVisible();
-	await expect(
-		page.getByText('Not shared. Only Olga and admins can open or use it.')
-	).toBeVisible();
+	await expect(page.getByRole('heading', { level: 1, name: 'olga-private' })).toHaveCount(0);
+	await expect(page.getByRole('alert')).toContainText("You don't have access to this machine");
 	const main = page.getByRole('main');
 	for (const name of ['Start', 'Stop', 'Take snapshot', 'More actions', 'Delete machine…']) {
 		await expect(main.getByRole('button', { name, exact: true })).toHaveCount(0);
 	}
 	await expect(main.getByRole('link', { name: 'Open terminal' })).toHaveCount(0);
 
-	// Going straight to its console: labd refuses, and the page says why.
+	// Going straight to its console: labd refuses with 403 and does not leak private details.
 	await page.goto(`/machines/${seeded.machines['olga-private']}/console`);
 	const refusal = page.getByRole('alert');
-	await expect(refusal.getByRole('heading', { name: 'You can’t open olga-private' })).toBeVisible();
-	await expect(refusal).toContainText(
-		"Only olga@example.com (the owner) or an admin can open this machine's console; it isn't shared."
-	);
-	await expect(refusal).toContainText(
-		'Ask olga@example.com to share it, or create your own machine.'
-	);
+	await expect(refusal).toContainText("You don't have access to this machine");
 });
 
 test('a member can use a shared machine but not manage it', async ({ page, seeded }) => {

@@ -25,4 +25,8 @@ os?: OsFamily,
 /**
  * Optional description for a custom ISO (max 500 characters).
  */
-description?: string, };
+description?: string, 
+/**
+ * Optional compute node placement labels required by machines using this image.
+ */
+required_node_labels?: Array<string>, };

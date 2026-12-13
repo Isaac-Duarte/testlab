@@ -59,7 +59,7 @@ test('the three states: ready, installer but no base image, not automated', asyn
 	await expect(dialog).toContainText(
 		'Installs the desktop on the Ubuntu Server 24.04 image in a temporary machine'
 	);
-	await expect(dialog).toContainText('Uses 4 GB of host RAM while it runs.');
+	await expect(dialog).toContainText('Uses 4 GB of compute node RAM while it runs.');
 	await dialog.getByRole('button', { name: 'Not now' }).click();
 
 	// Not automated: listed with the reason, no actions.
@@ -134,11 +134,11 @@ test('use a file on the host: checks the path, then adds it; the base image can 
 	await loginAs(page, 'admin');
 	await page.goto('/images');
 	await step(page, 'Windows 11', VIRTIO)
-		.getByRole('button', { name: 'Use a file on the host…' })
+		.getByRole('button', { name: 'Use controller file…' })
 		.click();
 	const dialog = page.getByRole('dialog', { name: `Add the ${VIRTIO} file` });
 	await expect(dialog).toBeVisible();
-	const path = dialog.getByLabel('Path on the host');
+	const path = dialog.getByLabel('Controller local path');
 	await expect(path).toBeFocused();
 
 	// Checked as you go: a relative path, a folder.
@@ -174,7 +174,9 @@ test('use a file on the host: checks the path, then adds it; the base image can 
 	await expect(card(page, 'Windows 11').getByText('2 of 3 steps done.')).toBeVisible();
 	await page.getByRole('tab', { name: /^Library files/ }).click();
 	const files = page.getByRole('table', { name: 'Files in the library' });
-	await expect(files.getByRole('row').filter({ hasText: 'added from the host' })).toBeVisible();
+	await expect(
+		files.getByRole('row').filter({ hasText: 'registered on controller' })
+	).toBeVisible();
 	await page.getByRole('tab', { name: /^OS setup/ }).click();
 
 	// The base image is now the next thing to do. Its dialog says what a build takes;
@@ -186,7 +188,7 @@ test('use a file on the host: checks the path, then adds it; the base image can 
 	await build.click();
 	const confirm = page.getByRole('dialog', { name: 'Build the Windows 11 base image?' });
 	await expect(confirm).toContainText('about 15 min, longer on a busy host');
-	await expect(confirm).toContainText('Uses 8 GB of host RAM while it runs.');
+	await expect(confirm).toContainText('Uses 8 GB of compute node RAM while it runs.');
 	await confirm.getByRole('button', { name: 'Not now' }).click();
 	await expect(confirm).toBeHidden();
 	await expect(step(page, 'Windows 11', 'Base image')).toContainText('Not added yet');
@@ -214,7 +216,9 @@ test('delete an installer: asks first, then the step is open again', async ({ pa
 		step(page, 'Windows 11', 'Installer ISO').getByRole('button', { name: 'Upload ISO…' })
 	).toBeVisible();
 	await expect(
-		step(page, 'Windows 11', 'Installer ISO').getByRole('button', { name: 'Use host file…' })
+		step(page, 'Windows 11', 'Installer ISO').getByRole('button', {
+			name: 'Use controller file…'
+		})
 	).toBeVisible();
 	await expect(card(page, 'Windows 11').getByText('0 of 3 steps done.')).toBeVisible();
 });
@@ -224,7 +228,9 @@ test('a member sees the same states, read-only', async ({ page }) => {
 	await page.goto('/images');
 	const main = page.getByRole('main');
 	await expect(
-		main.getByRole('note').filter({ hasText: 'Only admins can add, build or delete images.' })
+		main
+			.getByRole('note')
+			.filter({ hasText: 'Only admins and operators can add, build, or delete catalog images.' })
 	).toBeVisible();
 	await expect(
 		card(page, 'Ubuntu Server 24.04').getByRole('link', { name: 'New Ubuntu Server 24.04 machine' })
@@ -234,7 +240,7 @@ test('a member sees the same states, read-only', async ({ page }) => {
 	await expect(card(page, 'Windows 11').getByText('Not set up yet. Ask an admin.')).toBeVisible();
 	await expect(
 		main.getByRole('button', {
-			name: /Build base image|Download|Add the file|Use a file on the host|Use host file|Upload ISO|Delete /
+			name: /Build base image|Download|Add the file|Use controller file|Use a file on the host|Use host file|Upload ISO|Delete /
 		})
 	).toHaveCount(0);
 	// No host paths or delete buttons for members in Library files.

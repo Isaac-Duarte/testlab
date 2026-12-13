@@ -3,7 +3,7 @@ title: Console
 description: A machine's screen in the browser, its sign-in details, and keyboard tips.
 ---
 
-Press **Open desktop** (or **Open terminal**) on a running machine. Its screen opens in the browser tab; nothing to install. You can open the console of your own machines, shared machines, and (admins) any machine.
+Press **Open desktop** (or **Open terminal**) on a running machine. Its screen opens in the browser tab; nothing to install. You can open an interactive console on your own machines, machines shared with **Control** access (including **Group** and **Everyone** for Members/Operators), and (Admins) any machine. **Viewer** accounts and **View**-only direct shares open in **View-only** mode with keyboard, mouse, and clipboard frames dropped server-side.
 
 Closing the tab or pressing **Back to machine** leaves the machine running. While a console is open, the machine page and machine card show an active viewer count badge. Use **Watch (read-only)** to follow along without taking control.
 
@@ -48,7 +48,7 @@ Press **Watch (read-only)** on a running machine to observe its screen without s
 
 - **Live session join:** if someone already has an interactive console open on the machine, Watch joins that active session read-only so the operator is not disconnected.
 - **Watching automation or MCP runs:** if no interactive console is open, Watch opens a fresh read-only VNC connection to the VM's framebuffer so automated sessions (such as an AI agent driving Windows or Linux via MCP) continue uninterrupted.
-- **Access rules:** Watch follows the same permissions as opening a console (owner, admins, and any member when the machine is shared). Private machines remain private.
+- **Access rules:** Watch follows the same visibility rules as viewing a machine (owner, Admins, Operators, group members, direct shares, and `Everyone`). For **Viewer** accounts and `View`-only direct shares, the server enforces read-only mode even on raw WebSocket frames. Private machines remain private.
 
 ## Session recording
 

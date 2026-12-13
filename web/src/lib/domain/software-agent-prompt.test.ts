@@ -6,7 +6,7 @@ import {
 	runbookManifestToToml,
 	sanitizePackManifest,
 	sanitizeRunbookManifest
-} from '../../routes/(app)/admin/software/pack-editor/toml-codec.js';
+} from '../../routes/(app)/software/pack-editor/toml-codec.js';
 import {
 	buildPackAgentPrompt,
 	buildRunbookAgentPrompt,

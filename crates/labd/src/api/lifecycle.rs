@@ -14,7 +14,7 @@ use crate::error::{ApiJson, ApiPath, AppResult};
 use crate::events::Event;
 use crate::lifecycle::{self, MAX_IDLE_HOURS};
 use crate::reconciler::was_adopted;
-use crate::services::machines::{audit, emit_machine, load_manageable};
+use crate::services::machines::{audit, decorate_for_user, emit_machine, load_manageable};
 use crate::state::AppState;
 
 /// What labd does on its own with expired and idle machines. Everyone can read it.
@@ -38,7 +38,8 @@ pub async fn update_lifecycle(
     user: CurrentUser,
     ApiJson(req): ApiJson<UpdateLifecycleRequest>,
 ) -> AppResult<ApiJson<LifecycleSettings>> {
-    user.require_admin()?;
+    user.require_human_session()?;
+    user.require_operator_or_admin()?;
     if let Some(h) = req.idle_stop_hours
         && h > MAX_IDLE_HOURS
     {
@@ -62,11 +63,11 @@ pub async fn update_lifecycle(
             "host.lifecycle",
             "host",
             None,
-            serde_json::json!({
+            user.audit_detail(serde_json::json!({
                 "expiry_enabled": { "before": before.expiry_enabled, "after": after.expiry_enabled },
                 "idle_stop_hours": { "before": before.idle_stop_hours, "after": after.idle_stop_hours },
                 "idle_action": { "before": before.idle_action, "after": after.idle_action },
-            }),
+            })),
         )
         .await?;
         // Every running machine's idle countdown changed: clients refetch.
@@ -75,8 +76,8 @@ pub async fn update_lifecycle(
     Ok(ApiJson(after))
 }
 
-fn decorated(st: &AppState, mut m: Machine) -> ApiJson<Machine> {
-    lifecycle::decorate(st, &mut m);
+fn decorated(st: &AppState, user: &CurrentUser, mut m: Machine) -> ApiJson<Machine> {
+    decorate_for_user(st, user, &mut m);
     ApiJson(m)
 }
 
@@ -125,7 +126,7 @@ pub async fn set_expiry(
         }),
     )
     .await?;
-    Ok(decorated(&st, emit_machine(&st, id).await?))
+    Ok(decorated(&st, &user, emit_machine(&st, id).await?))
 }
 
 /// Owner or admin: never stop this machine for being idle (for long-running tests), or
@@ -152,5 +153,5 @@ pub async fn set_keep_running(
         )
         .await?;
     }
-    Ok(decorated(&st, emit_machine(&st, id).await?))
+    Ok(decorated(&st, &user, emit_machine(&st, id).await?))
 }

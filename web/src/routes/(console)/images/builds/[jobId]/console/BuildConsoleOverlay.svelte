@@ -72,8 +72,8 @@
 {#if !isAdmin}
 	<div class="overlay-c">
 		<div class="panel wide" role="alert">
-			<h1 class="ptitle lg">Admin access required</h1>
-			<p class="phint">Only admins can watch image build screens.</p>
+			<h1 class="ptitle lg">Operator or admin access required</h1>
+			<p class="phint">Only admins and operators can watch image build screens.</p>
 			<div class="row action-row">
 				<a class="btn btn-pri" href="/images">Back to images</a>
 			</div>
@@ -165,7 +165,7 @@
 				<span class="step-line">
 					<span class="step-dot" class:step-ok={phase !== 'requesting'} aria-hidden="true">
 						{phase === 'requesting' ? '•' : '✓'}
-					</span>Reaching the host
+					</span>Reaching the build node
 				</span>
 				<span class="step-line">
 					<span class="step-dot" aria-hidden="true">•</span>Opening the display{protocol

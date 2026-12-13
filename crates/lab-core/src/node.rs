@@ -1043,6 +1043,10 @@ api_type! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         pub sha256: Option<String>,
+        /// Optional compute node placement labels required by machines using an uploaded custom ISO.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(as = "Option<Vec<String>>", optional)]
+        pub required_node_labels: Vec<String>,
     }
 
     /// Response returned when a resumable upload session is created.

@@ -46,7 +46,7 @@ test('admin creates a software pack profile in full-page workspace, member uses 
 	const pack = await seedLinuxPack(request);
 
 	await loginAs(page, 'admin');
-	await page.goto('/admin/software');
+	await page.goto('/software');
 	await expect(page.getByRole('heading', { level: 1, name: 'Software' })).toBeVisible();
 
 	// Open the Pack Workspace and create a new profile nested under the pack.
@@ -91,14 +91,14 @@ test('admin creates a software pack profile in full-page workspace, member uses 
 
 	// Admin deletes the profile from the Pack workspace, then deletes the pack.
 	await loginAs(page, 'admin');
-	await page.goto(`/admin/software/packs/${pack.id}`);
+	await page.goto(`/software/packs/${pack.id}`);
 	const profCard = page.getByRole('article').filter({ hasText: 'Lab tenant' });
 	await profCard.getByRole('button', { name: 'Delete' }).click();
 	const delProf = page.getByRole('alertdialog', { name: 'Delete profile “Lab tenant”?' });
 	await delProf.getByRole('button', { name: 'Delete profile' }).click();
 	await expect(toasts(page).getByText('Deleted profile “Lab tenant”')).toBeVisible();
 
-	await page.goto('/admin/software');
+	await page.goto('/software');
 	const packCard = page.getByRole('article').filter({ hasText: pack.name });
 	await packCard.getByRole('button', { name: 'Delete' }).click();
 	const delPack = page.getByRole('alertdialog', { name: `Delete pack “${pack.name}”?` });
@@ -107,14 +107,14 @@ test('admin creates a software pack profile in full-page workspace, member uses 
 });
 
 for (const width of WIDTHS) {
-	test(`admin software packs and TOML import workspace fit and pass axe at ${width}px`, async ({
+	test(`software packs and TOML import workspace fit and pass axe at ${width}px`, async ({
 		page,
 		request
 	}) => {
 		await seedLinuxPack(request);
 		await page.setViewportSize({ width, height: 900 });
 		await loginAs(page, 'admin');
-		await page.goto('/admin/software');
+		await page.goto('/software');
 		await expect(
 			page.getByRole('tabpanel', { name: 'Packs' }).getByText('Demo Agent')
 		).toBeVisible();

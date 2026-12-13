@@ -42,10 +42,10 @@ export const SCREENS: Screen[] = [
 		name: 'machines-team',
 		fixture: 'default',
 		who: 'member',
-		// Running, stopped, shared and someone else's unshared machine.
+		// Member's own machines plus Olga's shared machine (private machines hidden).
 		open: async (page) => {
 			await page.goto('/?view=team');
-			await expect(page.getByRole('article')).toHaveCount(5);
+			await expect(page.getByRole('article')).toHaveCount(3);
 		}
 	},
 	{
@@ -101,15 +101,13 @@ export const SCREENS: Screen[] = [
 		}
 	},
 	{
-		name: 'admin-software',
+		name: 'software',
 		fixture: 'default',
 		who: 'admin',
 		open: async (page) => {
-			await page.goto('/admin/software');
+			await page.goto('/software');
 			await h1(page, 'Software');
-			await expect(
-				page.getByRole('tablist', { name: 'Software management sections' })
-			).toBeVisible();
+			await expect(page.getByRole('tablist', { name: 'Software sections' })).toBeVisible();
 		}
 	},
 	{
@@ -219,7 +217,7 @@ export const SCREENS: Screen[] = [
 		who: LONG.owner,
 		open: async (page) => {
 			await page.goto('/?view=team');
-			await expect(page.getByRole('article')).toHaveCount(3);
+			await expect(page.getByRole('article')).toHaveCount(2);
 		}
 	},
 	{

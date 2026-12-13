@@ -73,9 +73,9 @@
 	import WarmCacheTray from './WarmCacheTray.svelte';
 
 	const session = getSession();
-	const nodes = nodesQuery(() => session.isAdmin);
-	const updateOverview = nodeUpdatePolicyQuery(() => session.isAdmin);
-	const joinTokens = joinTokensQuery(() => session.isAdmin);
+	const nodes = nodesQuery(() => session.canManageInfra);
+	const updateOverview = nodeUpdatePolicyQuery(() => session.canManageInfra);
+	const joinTokens = joinTokensQuery(() => session.canManageInfra);
 	const machines = machinesQuery();
 	const images = imagesQuery();
 
@@ -441,7 +441,7 @@
 			<h1>Compute nodes</h1>
 			<p class="lead">Connected KVM and Tart workers, capacity, updates, and join tokens.</p>
 		</div>
-		{#if session.isAdmin && tab === 'nodes' && (!addOpen || !guideOpen)}
+		{#if session.canManageInfra && tab === 'nodes' && (!addOpen || !guideOpen)}
 			<div class="row g-8">
 				{#if !guideOpen}
 					<button type="button" class="btn btn-sec" onclick={() => void openSetupGuide()}>
@@ -457,9 +457,9 @@
 		{/if}
 	</div>
 
-	{#if !session.isAdmin}
+	{#if !session.canManageInfra}
 		<div class="note info">
-			<span>Admins only. Ask an admin to manage compute nodes.</span>
+			<span>Admins and operators only. Ask an admin to manage compute nodes.</span>
 		</div>
 	{:else}
 		<div class="nodes-tabs">

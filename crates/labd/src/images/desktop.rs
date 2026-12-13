@@ -442,6 +442,7 @@ mod tests {
                 custom: None,
                 custom_iso: None,
                 baked_packs: vec![],
+                required_node_labels: vec![],
             },
             source_url: None,
             built_from: None,

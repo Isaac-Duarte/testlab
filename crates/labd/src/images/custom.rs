@@ -235,6 +235,8 @@ pub async fn start(
     st.jobs.ensure_idle(m.id)?;
     let name = validate_name(&req.name)?;
     let description = validate_description(&req.description)?;
+    let required_node_labels = lab_core::validate_node_labels(&req.required_node_labels)
+        .map_err(|e| e.on_field("required_node_labels"))?;
     if store::custom_name_taken(&st.db, ImageKind::Golden, &name, None).await? {
         return Err(LabError::invalid(
             format!("There's already a base image called \"{name}\""),
@@ -324,6 +326,7 @@ pub async fn start(
         }),
         custom_iso: None,
         baked_packs: Vec::new(),
+        required_node_labels,
     };
     store::insert_image(
         &st.db,
@@ -1505,6 +1508,12 @@ mod tests {
             iso_boot: false,
             attached_media: Vec::new(),
             hardware: None,
+            visibility: lab_core::MachineVisibility::Private,
+            group_id: None,
+            group_name: None,
+            tags: Vec::new(),
+            shares: Vec::new(),
+            can_control: true,
         };
         db::insert_machine(&app.state.db, &machine).await.unwrap();
 
@@ -1516,6 +1525,7 @@ mod tests {
                 name: "Hashed Custom".to_owned(),
                 description: "verifies sha256 persistence".to_owned(),
                 mode: lab_core::MakeImageMode::Auto,
+                required_node_labels: Vec::new(),
             },
         )
         .await
@@ -1602,6 +1612,12 @@ mod tests {
             iso_boot: false,
             attached_media: Vec::new(),
             hardware: None,
+            visibility: lab_core::MachineVisibility::Private,
+            group_id: None,
+            group_name: None,
+            tags: Vec::new(),
+            shares: Vec::new(),
+            can_control: true,
         };
         db::insert_machine(&app.state.db, &machine).await.unwrap();
 
@@ -1625,6 +1641,7 @@ mod tests {
                 custom: None,
                 custom_iso: None,
                 baked_packs: vec![],
+                required_node_labels: vec![],
             },
             source_url: None,
             built_from: None,
@@ -1776,6 +1793,12 @@ mod tests {
             iso_boot: false,
             attached_media: Vec::new(),
             hardware: None,
+            visibility: lab_core::MachineVisibility::Private,
+            group_id: None,
+            group_name: None,
+            tags: Vec::new(),
+            shares: Vec::new(),
+            can_control: true,
         };
         db::insert_machine(&app.state.db, &machine).await.unwrap();
 
@@ -1787,6 +1810,7 @@ mod tests {
                 name: "Cancelled Custom".to_owned(),
                 description: "verifies prompt cancellation".to_owned(),
                 mode: lab_core::MakeImageMode::Auto,
+                required_node_labels: Vec::new(),
             },
         )
         .await

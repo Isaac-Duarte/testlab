@@ -13,6 +13,7 @@
 	import { toasts } from '#lib/data/toasts.svelte.js';
 	import { resolveInviteUrl } from '#lib/domain/auth.js';
 	import { dateTime, utcTitle } from '#lib/domain/format.js';
+	import { ALL_ROLES, roleLabel } from '#lib/domain/roles.js';
 	import CopyButton from '#lib/ui/CopyButton.svelte';
 	import ErrorNote from '#lib/ui/ErrorNote.svelte';
 	import Icon from '#lib/ui/Icon.svelte';
@@ -157,8 +158,9 @@
 						bind:value={role}
 						disabled={purpose === 'password_reset'}
 					>
-						<option value="member">Member</option>
-						<option value="admin">Admin</option>
+						{#each ALL_ROLES as r (r)}
+							<option value={r}>{roleLabel(r)}</option>
+						{/each}
 					</select>
 				</div>
 				<div class="field">
@@ -230,7 +232,7 @@
 							</span>
 							{#if inv.purpose === 'invite'}
 								<span class="chip {inv.role === 'admin' ? 'accent' : ''}">
-									{inv.role === 'admin' ? 'Admin' : 'Member'}
+									{roleLabel(inv.role)}
 								</span>
 							{/if}
 						</div>
@@ -272,7 +274,7 @@
 	}
 	.form-grid {
 		display: grid;
-		grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+		grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr));
 		gap: 12px;
 	}
 	.link-pre {

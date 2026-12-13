@@ -441,6 +441,7 @@ struct MoveMachineArgs {
     machine: String,
     target_node_id: String,
     keep_running: Option<bool>,
+    force_break_isolated: Option<bool>,
     #[serde(default = "default_true")]
     wait: bool,
     timeout_secs: Option<u64>,
@@ -471,6 +472,7 @@ pub(super) async fn move_machine<T: ApiTransport + ?Sized>(
     let req = MoveMachineRequest {
         target_node_id: target_node_id.to_owned(),
         keep_running: args.keep_running,
+        force_break_isolated: args.force_break_isolated,
     };
     let job = match client.move_machine(m.id, &req).await {
         Ok(v) => v,

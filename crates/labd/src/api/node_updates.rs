@@ -93,7 +93,7 @@ pub async fn update_node_update_policy(
     ApiJson(req): ApiJson<UpdateNodeUpdatePolicyRequest>,
 ) -> AppResult<ApiJson<NodeUpdatePolicy>> {
     user.require_human_session()?;
-    user.require_admin()?;
+    user.require_operator_or_admin()?;
 
     let mut policy = db::get_node_update_policy(&st.db).await?;
     if let Some(mode) = req.mode {
@@ -158,7 +158,7 @@ pub async fn trigger_node_update(
     ApiJson(req): ApiJson<TriggerNodeUpdateRequest>,
 ) -> AppResult<(StatusCode, ApiJson<Job>)> {
     user.require_human_session()?;
-    user.require_admin()?;
+    user.require_operator_or_admin()?;
 
     let job = node_updates::trigger_node_update(
         &st,
@@ -192,7 +192,7 @@ pub async fn start_node_rollout(
     ApiJson(req): ApiJson<StartNodeRolloutRequest>,
 ) -> AppResult<(StatusCode, ApiJson<NodeRolloutStatus>)> {
     user.require_human_session()?;
-    user.require_admin()?;
+    user.require_operator_or_admin()?;
 
     let rollout =
         node_updates::start_rollout(&st, Some(&user), req, NodeRolloutTrigger::Manual).await?;
@@ -215,7 +215,7 @@ pub async fn pause_node_rollout(
     user: CurrentUser,
 ) -> AppResult<ApiJson<NodeRolloutStatus>> {
     user.require_human_session()?;
-    user.require_admin()?;
+    user.require_operator_or_admin()?;
 
     let rollout = node_updates::pause_rollout(&st, &user).await?;
     Ok(ApiJson(rollout))
@@ -237,7 +237,7 @@ pub async fn resume_node_rollout(
     user: CurrentUser,
 ) -> AppResult<ApiJson<NodeRolloutStatus>> {
     user.require_human_session()?;
-    user.require_admin()?;
+    user.require_operator_or_admin()?;
 
     let rollout = node_updates::resume_rollout(&st, &user).await?;
     Ok(ApiJson(rollout))
@@ -259,7 +259,7 @@ pub async fn cancel_node_rollout(
     user: CurrentUser,
 ) -> AppResult<ApiJson<NodeRolloutStatus>> {
     user.require_human_session()?;
-    user.require_admin()?;
+    user.require_operator_or_admin()?;
 
     let rollout = node_updates::cancel_rollout(&st, &user).await?;
     Ok(ApiJson(rollout))
@@ -298,7 +298,7 @@ pub async fn upload_node_release(
     body: Body,
 ) -> AppResult<(StatusCode, ApiJson<NodeReleaseAsset>)> {
     user.require_human_session()?;
-    user.require_admin()?;
+    user.require_operator_or_admin()?;
 
     let boundary = extract_multipart_boundary(&headers)?;
     let parsed = parse_release_multipart(&boundary, body).await?;
@@ -353,7 +353,7 @@ pub async fn delete_node_release(
     ApiPath((raw_version, raw_triple)): ApiPath<(String, String)>,
 ) -> AppResult<StatusCode> {
     user.require_human_session()?;
-    user.require_admin()?;
+    user.require_operator_or_admin()?;
 
     let version = validate_release_version(&raw_version)?.to_string();
     let triple = validate_target_triple(&raw_triple)?;

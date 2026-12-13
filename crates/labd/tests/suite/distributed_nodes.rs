@@ -849,6 +849,7 @@ async fn disconnect_recovery_make_image_preserves_safety_snapshot_and_image_row(
                 custom: None,
                 custom_iso: None,
                 baked_packs: Vec::new(),
+                required_node_labels: Vec::new(),
             },
             source_url: None,
             built_from: None,

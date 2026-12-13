@@ -22,8 +22,9 @@
 	const m = $derived(machine.data);
 	const terminal = $derived(m ? opensTerminal(m) : false);
 	const what = $derived(terminal ? 'terminal' : 'desktop');
-	// Starting it from here: whoever may use it (owner, admin, or anyone when it's shared).
+	// Starting/controlling it from here: owner, admin, or control-access share (never Viewer).
 	const canAct = $derived(!!m && !!me.data && canUse(me.data, m));
+	const forcedReadOnly = $derived(!!m && !!me.data && !canUse(me.data, m));
 
 	let host = $state<HTMLDivElement>();
 	let starting = $state(false);
@@ -31,9 +32,10 @@
 
 	const controller = createConsoleController({
 		getHost: () => host,
-		getMachine: () => m,
+		getMachine: () => (me.data ? m : undefined),
 		getUrl: () => page.url,
-		navigate: (url) => goto(url)
+		navigate: (url) => goto(url),
+		forceReadOnly: () => forcedReadOnly
 	});
 	const session = $derived(controller.session);
 
@@ -122,7 +124,7 @@
 		{phase}
 		live={!!session?.live}
 		fit={session?.fit ?? true}
-		readOnly={session?.readOnly ?? false}
+		readOnly={forcedReadOnly || (session?.readOnly ?? false)}
 		recording={session?.record ?? false}
 		{statusText}
 		{fullscreen}

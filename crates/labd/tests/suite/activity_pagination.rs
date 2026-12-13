@@ -184,7 +184,23 @@ async fn machine_jobs_pagination_pages_bounds_and_tiebreak() {
         assert!(v["message"].is_string(), "{bad}: {v}");
     }
 
-    // 8. Non-admin member can view machine jobs.
+    // 8. Private machine's jobs are hidden from non-members (403); once shared, Bob can view them.
+    let (s, _) = get(
+        &app,
+        &format!("/api/machines/{m1_id}/jobs?limit=5&offset=0"),
+        BOB,
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _) = call(
+        &app,
+        "PATCH",
+        &format!("/api/machines/{m1_id}"),
+        Some(ALICE),
+        Some(json!({ "shared": true })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
     let (s, v) = get(
         &app,
         &format!("/api/machines/{m1_id}/jobs?limit=5&offset=0"),
@@ -358,7 +374,17 @@ async fn archived_machine_activity_pagination_works() {
     .await;
     assert_eq!(j.state, JobState::Succeeded, "{j:?}");
 
-    // Both jobs and audit paginated endpoints still work on archived machines.
+    // Both jobs and audit paginated endpoints still work on archived machines (for owner/admin,
+    // and for Bob once shared).
+    let (s, _) = call(
+        &app,
+        "PATCH",
+        &format!("/api/machines/{id}"),
+        Some(ALICE),
+        Some(json!({ "shared": true })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
     let (s, v) = get(
         &app,
         &format!("/api/machines/{id}/jobs?limit=10&offset=0"),

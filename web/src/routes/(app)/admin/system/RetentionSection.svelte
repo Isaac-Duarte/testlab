@@ -12,10 +12,10 @@
 	import Skeleton from '#lib/ui/Skeleton.svelte';
 
 	const session = getSession();
-	const q = retentionQuery(() => session.isAdmin);
-	const teamQ = teamSettingsQuery();
+	const q = retentionQuery(() => session.canManageInfra);
+	const teamQ = teamSettingsQuery(() => session.isAdmin);
 	const s = $derived(q.data);
-	const auditRetention = $derived(teamQ.data?.audit_retention_days);
+	const auditRetention = $derived(session.isAdmin ? teamQ.data?.audit_retention_days : undefined);
 
 	let editing = $state(false);
 	let auditDays = $state(365);
@@ -32,7 +32,9 @@
 	}
 
 	const problem = $derived(
-		!Number.isInteger(auditDays) || auditDays < 30 || auditDays > 3650
+		session.isAdmin &&
+			auditRetention !== undefined &&
+			(!Number.isInteger(auditDays) || auditDays < 30 || auditDays > 3650)
 			? 'Keep the audit log from 30 to 3650 days.'
 			: !validDays(jobDays) ||
 				  !validDays(recordingDays) ||
@@ -72,7 +74,7 @@
 		const r = await attempt(async () => {
 			const ret = await retentionApi.update(payload);
 			let updatedTeam = teamQ.data;
-			if (prevAuditDays !== undefined && nextAuditDays !== prevAuditDays) {
+			if (session.isAdmin && prevAuditDays !== undefined && nextAuditDays !== prevAuditDays) {
 				updatedTeam = await api.updateTeamSettings({ audit_retention_days: nextAuditDays });
 			}
 			return { ret, updatedTeam };

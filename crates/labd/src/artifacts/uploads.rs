@@ -43,6 +43,7 @@ pub struct PendingUploadMeta {
     pub profile_id: Option<Uuid>,
     pub os: Option<OsFamily>,
     pub file_name: Option<String>,
+    pub required_node_labels: Vec<String>,
 }
 
 /// Summary of a finalized node upload (`FlattenAndUpload` / `ExportAndUpload`), stored briefly so

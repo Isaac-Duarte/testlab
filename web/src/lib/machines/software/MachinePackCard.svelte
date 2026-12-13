@@ -15,6 +15,7 @@
 		runMachinePackAction,
 		tickGuidedPackStep
 	} from '#lib/data/pack-actions.js';
+	import { getSession } from '#lib/data/queries.svelte.js';
 	import { ago, dateTime, utcTitle } from '#lib/domain/format.js';
 	import { fileSize } from '#lib/domain/images.js';
 	import { healthCheckItemLook, isPackInstalledState, packHealthLook } from '#lib/domain/packs.js';
@@ -48,6 +49,8 @@
 		onaction: (pack: MachinePackDetail, action: PackActionDef) => void;
 	} = $props();
 
+	const session = getSession();
+	const effectiveCanAct = $derived(canAct && session.canWriteMachines);
 	const look = $derived(packHealthLook(pack));
 	const checks = $derived(pack.health?.checks ?? []);
 	const isInstalled = $derived(isPackInstalledState(pack.state));
@@ -142,7 +145,7 @@
 			</div>
 		</div>
 
-		{#if canAct && pack.mode === 'automatic'}
+		{#if effectiveCanAct && pack.mode === 'automatic'}
 			<div class="row g-6">
 				<button
 					type="button"
@@ -182,9 +185,9 @@
 		{/if}
 	</div>
 
-	{#if (day2Actions.length > 0 && canAct) || checks.length > 0}
+	{#if (day2Actions.length > 0 && effectiveCanAct) || checks.length > 0}
 		<div class="row g-8">
-			{#if day2Actions.length > 0 && canAct}
+			{#if day2Actions.length > 0 && effectiveCanAct}
 				<span class="xs muted">Actions:</span>
 				{#each day2Actions as act (act.slug)}
 					{@const isOpen = activeTrayKey === trayKeyFor(act)}
@@ -312,7 +315,7 @@
 				<span class="label">
 					Guided checklist ({pack.steps.filter((s) => s.done).length} of {pack.steps.length})
 				</span>
-				{#if canAct && pack.steps.some((s) => !s.done)}
+				{#if effectiveCanAct && pack.steps.some((s) => !s.done)}
 					<button
 						type="button"
 						class="btn btn-sec btn-sm"
@@ -330,7 +333,7 @@
 							<input
 								type="checkbox"
 								checked={step.done}
-								disabled={!canAct}
+								disabled={!effectiveCanAct}
 								onchange={(e) =>
 									void tickGuidedPackStep(
 										m,

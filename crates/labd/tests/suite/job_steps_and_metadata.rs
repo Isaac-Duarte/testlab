@@ -78,8 +78,10 @@ async fn create_takes_the_clean_snapshot_server_side_with_steps() {
             .contains("Right after setup")
     );
 
-    // The log tells the story, readable by anyone.
-    let log = log_of(&app, &job, CAROL).await;
+    // The log tells the story, readable by owner/admin (and hidden from unauthorized members).
+    let (s, _) = get(&app, &format!("/api/jobs/{}/log", job.id), CAROL).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let log = log_of(&app, &job, BOB).await;
     for want in [
         "Waiting to create fresh",
         "Copying the image",
@@ -511,7 +513,7 @@ async fn snapshot_metadata_and_audit_names() {
     )
     .await
     .unwrap();
-    let (_, list) = get(&app, &base, CAROL).await;
+    let (_, list) = get(&app, &base, BOB).await;
     let by = |n: &str| {
         list.as_array()
             .unwrap()
@@ -684,14 +686,14 @@ async fn job_log_access_and_cap() {
             .await
             .unwrap();
     }
-    let (_, all) = get(&app, &format!("/api/jobs/{id}/log?limit=1000"), CAROL).await;
+    let (_, all) = get(&app, &format!("/api/jobs/{id}/log?limit=1000"), BOB).await;
     let all = all.as_array().unwrap();
     assert_eq!(all.len() as i64, db::JOB_LOG_CAP);
     assert_eq!(
         all.last().unwrap()["message"],
         format!("line {}", db::JOB_LOG_CAP + 19)
     );
-    let (_, default) = get(&app, &format!("/api/jobs/{id}/log"), CAROL).await;
+    let (_, default) = get(&app, &format!("/api/jobs/{id}/log"), BOB).await;
     assert_eq!(default.as_array().unwrap().len(), 200);
 }
 

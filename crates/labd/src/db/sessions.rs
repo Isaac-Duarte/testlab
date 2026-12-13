@@ -85,6 +85,7 @@ impl TryFrom<UserAuthRow> for UserAuthRecord {
                 },
                 created_at: r.created_at,
                 disabled: r.disabled_at.is_some(),
+                groups: Vec::new(),
             },
             password_hash: r.password_hash,
             totp_secret_sealed: r.totp_secret_sealed,
@@ -168,7 +169,7 @@ pub async fn count_active_admins(db: &Db) -> LabResult<i64> {
 
 /// Fetch a user and all local-auth credential/status columns by UUID.
 pub async fn get_user_auth_record(db: &Db, id: Uuid) -> LabResult<Option<UserAuthRecord>> {
-    sqlx::query_as::<_, UserAuthRow>(
+    let mut rec = sqlx::query_as::<_, UserAuthRow>(
         "SELECT id, login, display_name, role, quota_max_vcpus, quota_max_memory_mib,
                 quota_max_disk_gib, quota_max_running, password_hash, totp_secret_sealed,
                 totp_last_step, disabled_at, created_at
@@ -179,7 +180,11 @@ pub async fn get_user_auth_record(db: &Db, id: Uuid) -> LabResult<Option<UserAut
     .await
     .db()?
     .map(UserAuthRecord::try_from)
-    .transpose()
+    .transpose()?;
+    if let Some(ref mut r) = rec {
+        r.user.groups = super::groups::list_user_group_memberships(db, r.user.id).await?;
+    }
+    Ok(rec)
 }
 
 /// Fetch a user and all local-auth credential/status columns by lowercased email/login.
@@ -188,7 +193,7 @@ pub async fn get_user_auth_record_by_login(
     login: &str,
 ) -> LabResult<Option<UserAuthRecord>> {
     let login = login.trim().to_lowercase();
-    sqlx::query_as::<_, UserAuthRow>(
+    let mut rec = sqlx::query_as::<_, UserAuthRow>(
         "SELECT id, login, display_name, role, quota_max_vcpus, quota_max_memory_mib,
                 quota_max_disk_gib, quota_max_running, password_hash, totp_secret_sealed,
                 totp_last_step, disabled_at, created_at
@@ -199,7 +204,11 @@ pub async fn get_user_auth_record_by_login(
     .await
     .db()?
     .map(UserAuthRecord::try_from)
-    .transpose()
+    .transpose()?;
+    if let Some(ref mut r) = rec {
+        r.user.groups = super::groups::list_user_group_memberships(db, r.user.id).await?;
+    }
+    Ok(rec)
 }
 
 /// Returns `true` if the user has a non-null `disabled_at` timestamp, or if the user UUID does

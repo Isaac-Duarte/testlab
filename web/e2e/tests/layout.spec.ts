@@ -7,7 +7,7 @@ for (const width of WIDTHS) {
 	}) => {
 		await page.setViewportSize({ width, height: 900 });
 		await loginAs(page, 'admin');
-		await page.goto('/admin/software');
+		await page.goto('/software');
 		await expect(page.getByRole('heading', { level: 1, name: 'Software' })).toBeVisible();
 		await expectNoOverflow(page);
 

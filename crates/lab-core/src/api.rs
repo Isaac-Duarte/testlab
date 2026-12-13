@@ -96,6 +96,22 @@ api_type! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         pub attach_virtio_win: Option<bool>,
+        /// Required compute node placement labels that the scheduled node must match.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(as = "Option<Vec<String>>", optional)]
+        pub node_labels: Vec<String>,
+        /// Optional lowercase tags attached to the new machine (max 16).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(as = "Option<Vec<String>>", optional)]
+        pub tags: Vec<String>,
+        /// Optional project/team group to associate with this machine (required when `visibility == group`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub group_id: Option<Uuid>,
+        /// Initial visibility scope (`private` by default, `group`, or `everyone`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub visibility: Option<crate::MachineVisibility>,
     }
 
     /// `POST /api/machines/{id}/media`: insert or swap a ready ISO image into a machine's
@@ -167,10 +183,50 @@ api_type! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         pub notes: Option<String>,
-        /// Share with the whole team: every member can open and use it. Owner/admin only.
+        /// Backwards-compatible alias for visibility (`true` maps to `everyone` when `visibility` is omitted).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         pub shared: Option<bool>,
+        /// Updated visibility scope (`private`, `group`, or `everyone`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub visibility: Option<crate::MachineVisibility>,
+        /// Assign this machine to a group (required when setting `visibility = group`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub group_id: Option<Uuid>,
+        /// When `true`, clear the machine's group assignment.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub clear_group: Option<bool>,
+        /// Replace the machine's tag list (max 16 normalized lowercase tags).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub tags: Option<Vec<String>>,
+        /// Replace direct per-user collaborator shares on this machine.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub shares: Option<Vec<crate::MachineShareInput>>,
+    }
+
+    /// `POST /api/machines/{id}/transfer` (admin human session only): transfer machine ownership.
+    #[derive(Eq)]
+    #[serde(deny_unknown_fields)]
+    pub struct TransferMachineRequest {
+        /// New owner's user ID.
+        pub owner_id: Uuid,
+        /// Optional new group assignment for the machine.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub group_id: Option<Uuid>,
+        /// When `true`, clear the machine's group assignment during transfer.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub clear_group: Option<bool>,
+        /// When `true`, bypass the target owner's quota check (admin override).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub override_quota: Option<bool>,
     }
 
     /// `POST /api/machines/{id}/resize`; omitted fields keep the machine's current value.
@@ -366,13 +422,21 @@ api_type! {
     #[derive(Default, IntoParams)]
     #[into_params(parameter_in = Query)]
     pub struct ListMachinesQuery {
-        /// Ignored: every member sees every machine. Accepted for backwards compatibility.
+        /// Ignored: visibility rules determine which machines are returned. Accepted for backwards compatibility.
         #[serde(default)]
         pub all: bool,
         /// Optional compute node id filter (`GET /api/machines?node_id=...`).
         #[serde(default)]
         #[ts(optional)]
         pub node_id: Option<String>,
+        /// Optional group id filter (`GET /api/machines?group_id=...`).
+        #[serde(default)]
+        #[ts(optional)]
+        pub group_id: Option<Uuid>,
+        /// Optional machine tag filter (`GET /api/machines?tag=...`).
+        #[serde(default)]
+        #[ts(optional)]
+        pub tag: Option<String>,
     }
 
     /// `PATCH /api/host` (admins); omitted fields are unchanged.

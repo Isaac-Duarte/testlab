@@ -14,6 +14,7 @@ import type { NodeUpdateState } from '#lib/api/types/NodeUpdateState.js';
 import type { NodeVersionStatus } from '#lib/api/types/NodeVersionStatus.js';
 import type { OsFamily } from '#lib/api/types/OsFamily.js';
 import type { Shape, StatusLook } from './status.js';
+import { nodeRam, pendingMibForNode } from './capacity.js';
 
 const ACTIVE_UPDATE_STATES = new Set<NodeUpdateState>([
 	'queued',
@@ -234,8 +235,12 @@ export interface NodeCompatibility {
 	reason: string;
 }
 
-/** Evaluate every registered node for creating a new machine of `os`. */
-export function evaluateNodesForOs(nodes: NodeInfo[], os: OsFamily): NodeCompatibility[] {
+/** Evaluate every registered node for creating a new machine of `os` (and optional placement labels). */
+export function evaluateNodesForOs(
+	nodes: NodeInfo[],
+	os: OsFamily,
+	requiredLabels: readonly string[] = []
+): NodeCompatibility[] {
 	return nodes.map((node) => {
 		if (!node.supported_os.includes(os)) {
 			return { node, compatible: false, reason: `Doesn’t run ${osLabelShort(os)}` };
@@ -252,6 +257,16 @@ export function evaluateNodesForOs(nodes: NodeInfo[], os: OsFamily): NodeCompati
 		if (node.version_status === 'incompatible') {
 			return { node, compatible: false, reason: 'Incompatible version' };
 		}
+		if (requiredLabels.length > 0) {
+			const missing = requiredLabels.filter((lbl) => !node.labels.includes(lbl));
+			if (missing.length > 0) {
+				return {
+					node,
+					compatible: false,
+					reason: `Missing ${missing.length === 1 ? 'label' : 'labels'}: ${missing.join(', ')}`
+				};
+			}
+		}
 		const cap = node.capacity;
 		if (cap && cap.max_vms > 0 && cap.running_vms >= cap.max_vms) {
 			return {
@@ -262,6 +277,33 @@ export function evaluateNodesForOs(nodes: NodeInfo[], os: OsFamily): NodeCompati
 		}
 		return { node, compatible: true, reason: '' };
 	});
+}
+
+/** Pick the compatible online node with the most free RAM for automatic placement previews. */
+export function pickBestFitNode(
+	options: readonly NodeCompatibility[],
+	machines: readonly Machine[] = []
+): NodeInfo | undefined {
+	const eligible = options.filter((o) => o.compatible).map((o) => o.node);
+	if (eligible.length === 0) return undefined;
+	return [...eligible].sort((a, b) => {
+		const aFree = a.capacity ? nodeRam(a.capacity, pendingMibForNode(machines, a.id)).freeMib : -1;
+		const bFree = b.capacity ? nodeRam(b.capacity, pendingMibForNode(machines, b.id)).freeMib : -1;
+		if (bFree !== aFree) return bFree - aFree;
+		return a.name.localeCompare(b.name);
+	})[0];
+}
+
+/** Return sorted unique placement labels configured across all registered compute nodes. */
+export function allNodeLabels(nodes: readonly NodeInfo[]): string[] {
+	const seen = new Set<string>();
+	for (const n of nodes) {
+		for (const lbl of n.labels) {
+			const trimmed = lbl.trim();
+			if (trimmed) seen.add(trimmed);
+		}
+	}
+	return [...seen].sort((a, b) => a.localeCompare(b));
 }
 
 export function osLabelShort(os: OsFamily): string {

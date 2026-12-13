@@ -52,4 +52,8 @@ os: OsPackSpecs,
 /**
  * Optional Day-2 custom actions.
  */
-actions?: Array<PackActionDef>, };
+actions?: Array<PackActionDef>, 
+/**
+ * Optional compute node placement labels required by machines installing this pack.
+ */
+required_node_labels?: Array<string>, };

@@ -194,7 +194,7 @@ pub async fn update_node(
     ApiJson(req): ApiJson<UpdateNodeRequest>,
 ) -> AppResult<ApiJson<NodeInfo>> {
     user.require_human_session()?;
-    user.require_admin()?;
+    user.require_operator_or_admin()?;
 
     let existing = db::get_node(&st.db, &id)
         .await?
@@ -349,7 +349,7 @@ pub async fn delete_node(
     ApiQuery(q): ApiQuery<DeleteNodeQuery>,
 ) -> AppResult<StatusCode> {
     user.require_human_session()?;
-    user.require_admin()?;
+    user.require_operator_or_admin()?;
 
     let existing = db::get_node(&st.db, &id)
         .await?
@@ -410,7 +410,7 @@ pub async fn revoke_node(
     ApiPath(id): ApiPath<String>,
 ) -> AppResult<ApiJson<NodeInfo>> {
     user.require_human_session()?;
-    user.require_admin()?;
+    user.require_operator_or_admin()?;
 
     let existing = db::get_node(&st.db, &id)
         .await?
@@ -464,7 +464,7 @@ pub async fn drain_node_vms(
     ApiJson(req): ApiJson<DrainNodeVmsRequest>,
 ) -> AppResult<(StatusCode, ApiJson<DrainNodeVmsResponse>)> {
     user.require_human_session()?;
-    user.require_admin()?;
+    user.require_operator_or_admin()?;
 
     let handle = st
         .nodes
@@ -557,7 +557,7 @@ pub async fn warm_node_cache(
     ApiJson(req): ApiJson<WarmCacheRequest>,
 ) -> AppResult<ApiJson<WarmCacheResponse>> {
     user.require_human_session()?;
-    user.require_admin()?;
+    user.require_operator_or_admin()?;
 
     let handle = st
         .nodes
@@ -658,7 +658,7 @@ pub async fn create_join_token(
     ApiJson(req): ApiJson<CreateJoinTokenRequest>,
 ) -> AppResult<(StatusCode, ApiJson<CreateJoinTokenResponse>)> {
     user.require_human_session()?;
-    user.require_admin()?;
+    user.require_operator_or_admin()?;
 
     let ttl_minutes = req.ttl_minutes.unwrap_or(DEFAULT_JOIN_TOKEN_TTL_MINUTES);
     if !(1..=MAX_JOIN_TOKEN_TTL_MINUTES).contains(&ttl_minutes) {
@@ -732,7 +732,7 @@ pub async fn list_join_tokens(
     user: CurrentUser,
 ) -> AppResult<ApiJson<Vec<NodeJoinTokenInfo>>> {
     user.require_human_session()?;
-    user.require_admin()?;
+    user.require_operator_or_admin()?;
     let rows = db::list_join_tokens_with_creator(&st.db).await?;
     let list = rows
         .into_iter()
@@ -759,7 +759,7 @@ pub async fn delete_join_token(
     ApiPath(id): ApiPath<Uuid>,
 ) -> AppResult<StatusCode> {
     user.require_human_session()?;
-    user.require_admin()?;
+    user.require_operator_or_admin()?;
     let deleted = db::delete_join_token(&st.db, id).await?;
     if !deleted {
         return Err(LabError::not_found("Unused join token").into());

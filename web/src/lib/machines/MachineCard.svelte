@@ -20,6 +20,7 @@
 	import { expiryChip, idleWarning, stoppedText } from '#lib/domain/lifecycle.js';
 	import { isNodeOffline } from '#lib/domain/nodes.js';
 	import { summarizeMachinePacks } from '#lib/domain/packs.js';
+	import { machineVisibilityLabel } from '#lib/domain/roles.js';
 	import { machineStatus, TRANSIENT_STATES } from '#lib/domain/status.js';
 	import type { MenuItem } from '#lib/ui/menu.js';
 	import Dialog from '#lib/ui/Dialog.svelte';
@@ -40,6 +41,7 @@
 		m,
 		job,
 		canAct,
+		canWatch = canAct,
 		canManage = canAct,
 		ownerName,
 		showOwner,
@@ -48,9 +50,11 @@
 	}: {
 		m: Machine;
 		job: Job | undefined;
-		/** May use it: open, start, stop, restart (owner, admin, or shared with the team). */
+		/** May control it: interactive console, start, stop, restart, snapshot. */
 		canAct: boolean;
-		/** May reset it to clean, archive, restore or delete it (owner or admin). */
+		/** May view its console read-only (Viewer or view-only share). */
+		canWatch?: boolean;
+		/** May reset it to clean, archive, restore, share, or delete it (owner or admin). */
 		canManage?: boolean;
 		ownerName: string;
 		showOwner: boolean;
@@ -159,7 +163,7 @@
 		{kind}
 		{pct}
 		machineId={m.id}
-		live={!m.imported && canAct && m.state === 'running' && !busy && !nodeOffline}
+		live={!m.imported && (canAct || canWatch) && m.state === 'running' && !busy && !nodeOffline}
 	/>
 
 	<div class="head-row">
@@ -187,12 +191,36 @@
 		{/if}
 		{#if fresh}<span class="chip accent">New</span>{/if}
 		{#if m.imported}<span class="chip">Imported</span>{/if}
-		{#if m.shared}<span class="chip">Shared</span>{/if}
+		{#if m.visibility === 'everyone' || m.shared}
+			<span class="chip" title="Visible to everyone in the lab">Shared</span>
+		{:else if m.visibility === 'group'}
+			<span class="chip" title={machineVisibilityLabel(m.visibility, m.group_name)}>
+				{m.group_name ?? 'Group'}
+			</span>
+		{:else if m.shares.length > 0}
+			<span
+				class="chip"
+				title="Directly shared with {m.shares.length} {m.shares.length === 1 ? 'person' : 'people'}"
+			>
+				Shared ({m.shares.length})
+			</span>
+		{/if}
 		<NetBadge {m} />
 		{#if viewers}<span class="chip accent"><Icon name="eye" size={12} />{viewers}</span>{/if}
 		{#if expiry}<span class="chip warn">{expiry}</span>{/if}
 		{#if idleSoon}<span class="chip warn">{idleSoon}</span>{/if}
 	</div>
+
+	{#if m.tags.length > 0}
+		<div class="row g-4" style="flex-wrap:wrap" aria-label="Tags">
+			{#each m.tags.slice(0, 3) as tag (tag)}
+				<span class="chip mono xs">#{tag}</span>
+			{/each}
+			{#if m.tags.length > 3}
+				<span class="chip xs muted">+{m.tags.length - 3}</span>
+			{/if}
+		</div>
+	{/if}
 
 	{#if busy}
 		<div class="stack g-6">
@@ -247,6 +275,7 @@
 		tone={look.tone}
 		{terminal}
 		{canAct}
+		{canWatch}
 		{canManage}
 		{nodeOffline}
 		{ownerName}

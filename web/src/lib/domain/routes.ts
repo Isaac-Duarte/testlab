@@ -3,12 +3,12 @@
 
 /** Lower-case path (no trailing slash) → real route. */
 const ALIASES: Record<string, string> = {
-	'/agents': '/admin/software',
-	'/agent-profiles': '/admin/software',
-	'/agent': '/admin/software',
-	'/profiles': '/admin/software',
-	'/software': '/admin/software',
-	'/packs': '/admin/software',
+	'/agents': '/software',
+	'/agent-profiles': '/software',
+	'/agent': '/software',
+	'/profiles': '/software',
+	'/packs': '/software',
+	'/admin/software': '/software',
 	'/nodes': '/admin/nodes',
 	'/machines': '/',
 	'/machine': '/',
@@ -43,6 +43,8 @@ export function aliasFor(pathname: string, search = '', hash = ''): string | nul
 	const one = /^\/machine\/([^/]+)(\/console)?$/i.exec(pathname.replace(/\/+$/, ''));
 	if (one?.[1] && one[1].toLowerCase() !== 'new')
 		return `/machines/${one[1]}${one[2] ?? ''}${search}${hash}`;
+	const adminSw = /^\/admin\/software(\/.*)$/i.exec(pathname.replace(/\/+$/, ''));
+	if (adminSw?.[1]) return `/software${adminSw[1]}${search}${hash}`;
 	const to = ALIASES[path];
 	return to ? `${to}${search}${hash}` : null;
 }

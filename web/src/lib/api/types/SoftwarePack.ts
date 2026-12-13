@@ -2,6 +2,9 @@
 import type { PackArtifactInfo } from "./PackArtifactInfo.js";
 import type { PackManifest } from "./PackManifest.js";
 import type { PackSource } from "./PackSource.js";
+import type { ResourceScope } from "./ResourceScope.js";
+import type { ResourceVisibility } from "./ResourceVisibility.js";
+import type { Role } from "./Role.js";
 
 /**
  * Full Software Pack record returned by `GET /api/packs/{id}`.
@@ -22,4 +25,40 @@ profile_count: number,
 /**
  * Number of machines with this pack recorded.
  */
-machine_count: number, created_at: string, updated_at: string, };
+machine_count: number, 
+/**
+ * Ownership scope (`global` or `user`).
+ */
+scope: ResourceScope, 
+/**
+ * Owning user ID when `scope == user` (omitted for global packs).
+ */
+owner_id?: string, 
+/**
+ * Display name or login of the owning user when `scope == user`.
+ */
+owner_name?: string, 
+/**
+ * Audience visibility (`private`, `scoped`, or `everyone`).
+ */
+visibility: ResourceVisibility, 
+/**
+ * Allowed user roles when `visibility == scoped`.
+ */
+allowed_roles: Array<Role>, 
+/**
+ * Allowed group IDs when `visibility == scoped`.
+ */
+allowed_group_ids: Array<string>, 
+/**
+ * Directly shared user IDs when `visibility == scoped`.
+ */
+shared_user_ids: Array<string>, 
+/**
+ * Whether the requesting caller can edit or delete this pack.
+ */
+can_edit: boolean, 
+/**
+ * Compute node placement labels required by machines installing this pack.
+ */
+required_node_labels: Array<string>, created_at: string, updated_at: string, };

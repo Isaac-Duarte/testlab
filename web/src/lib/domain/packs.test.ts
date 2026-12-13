@@ -3,8 +3,10 @@ import type { MachinePackSummary } from '#lib/api/types/MachinePackSummary.js';
 import type { PackProfile } from '#lib/api/types/PackProfile.js';
 import type { Snapshot } from '#lib/api/types/Snapshot.js';
 import {
+	availableNodeLabels,
 	beforePackSnapshots,
 	defaultProfileIdForPack,
+	matchesResourceScopeFilter,
 	packHealthLook,
 	removedPacksOnRevert,
 	summarizeMachinePacks
@@ -112,6 +114,12 @@ describe('defaultProfileIdForPack', () => {
 		os_overrides: {},
 		artifacts: [],
 		machine_count: 0,
+		scope: 'global',
+		visibility: 'everyone',
+		allowed_roles: [],
+		allowed_group_ids: [],
+		shared_user_ids: [],
+		can_edit: true,
 		created_at: '',
 		updated_at: ''
 	});
@@ -123,5 +131,36 @@ describe('defaultProfileIdForPack', () => {
 			defaultProfileIdForPack({ id: 'pk-2', requires_profile: false }, profiles)
 		).toBeUndefined();
 		expect(defaultProfileIdForPack({ id: 'pk-2', requires_profile: true }, profiles)).toBe('pr-2');
+	});
+});
+
+describe('matchesResourceScopeFilter & availableNodeLabels', () => {
+	it('partitions global, mine, and shared user resources cleanly', () => {
+		const globalItem = { scope: 'global' as const };
+		const myItem = { scope: 'user' as const, owner_id: 'u-me' };
+		const sharedItem = { scope: 'user' as const, owner_id: 'u-other' };
+
+		expect(matchesResourceScopeFilter(globalItem, 'all', 'u-me')).toBe(true);
+		expect(matchesResourceScopeFilter(globalItem, 'global', 'u-me')).toBe(true);
+		expect(matchesResourceScopeFilter(globalItem, 'mine', 'u-me')).toBe(false);
+		expect(matchesResourceScopeFilter(globalItem, 'shared', 'u-me')).toBe(false);
+
+		expect(matchesResourceScopeFilter(myItem, 'global', 'u-me')).toBe(false);
+		expect(matchesResourceScopeFilter(myItem, 'mine', 'u-me')).toBe(true);
+		expect(matchesResourceScopeFilter(myItem, 'shared', 'u-me')).toBe(false);
+
+		expect(matchesResourceScopeFilter(sharedItem, 'global', 'u-me')).toBe(false);
+		expect(matchesResourceScopeFilter(sharedItem, 'mine', 'u-me')).toBe(false);
+		expect(matchesResourceScopeFilter(sharedItem, 'shared', 'u-me')).toBe(true);
+	});
+
+	it('deduplicates and sorts compute node placement labels', () => {
+		expect(
+			availableNodeLabels([
+				{ labels: ['gpu', 'linux-fast', ''] },
+				{ labels: ['arm64', 'gpu', '  dmz  '] }
+			])
+		).toEqual(['arm64', 'dmz', 'gpu', 'linux-fast']);
+		expect(availableNodeLabels(undefined)).toEqual([]);
 	});
 });

@@ -1,7 +1,9 @@
 <script lang="ts">
 	// Step 4 of the new-machine wizard: name the machine(s), optionally pick a batch count,
 	// and review every choice before submitting.
+	import type { Group } from '#lib/api/types/Group.js';
 	import type { Image } from '#lib/api/types/Image.js';
+	import type { MachineVisibility } from '#lib/api/types/MachineVisibility.js';
 	import type { Resources } from '#lib/api/types/Resources.js';
 	import type { Cost } from '#lib/domain/capacity.js';
 	import { readyIn, type OsChoice } from '#lib/domain/catalog.js';
@@ -22,6 +24,14 @@
 		batchMax,
 		n,
 		countProblem,
+		tagsRaw = $bindable(''),
+		parsedTags = [],
+		tagsProblem = '',
+		visibility = $bindable<MachineVisibility>('private'),
+		groupId = $bindable(''),
+		availableGroups = [],
+		visibilityProblem = '',
+		effectiveNodeLabels = [],
 		os,
 		base,
 		isIsoBoot = false,
@@ -52,6 +62,14 @@
 		batchMax: number;
 		n: number;
 		countProblem: string;
+		tagsRaw?: string;
+		parsedTags?: string[];
+		tagsProblem?: string;
+		visibility?: MachineVisibility;
+		groupId?: string;
+		availableGroups?: Group[];
+		visibilityProblem?: string;
+		effectiveNodeLabels?: string[];
 		os: OsChoice;
 		base: Image | undefined;
 		isIsoBoot?: boolean;
@@ -102,7 +120,10 @@
 		},
 		{
 			k: 'Compute node',
-			v: nodeLabel,
+			v:
+				effectiveNodeLabels.length > 0
+					? `${nodeLabel} · labels: ${effectiveNodeLabels.join(', ')}`
+					: nodeLabel,
 			step: 2
 		},
 		{
@@ -187,6 +208,59 @@
 	</div>
 </div>
 
+<div class="meta-grid">
+	<div class="field">
+		<label class="label" for="mvis">Visibility</label>
+		<select id="mvis" class="input" bind:value={visibility} aria-describedby="mvis-help">
+			<option value="private">Private (only you)</option>
+			{#if availableGroups.length > 0}
+				<option value="group">Group</option>
+			{/if}
+			<option value="everyone">Everyone</option>
+		</select>
+		{#if visibility === 'group'}
+			<select
+				id="mgroup"
+				class="input mgroup-select {visibilityProblem ? 'bad' : ''}"
+				bind:value={groupId}
+				aria-label="Project group"
+				aria-invalid={!!visibilityProblem || undefined}
+			>
+				{#each availableGroups as g (g.id)}
+					<option value={g.id}>{g.name}</option>
+				{/each}
+			</select>
+		{/if}
+		<span id="mvis-help" class="help {visibilityProblem ? 'err' : ''}">
+			{visibilityProblem ||
+				(visibility === 'private'
+					? 'Only you and admins can see or control this machine. Share later from its page.'
+					: visibility === 'group'
+						? 'Visible to every member of the selected group.'
+						: 'Visible to everyone signed in to this lab.')}
+		</span>
+	</div>
+
+	<div class="field">
+		<label class="label" for="mtags">Tags <span class="opt">(optional)</span></label>
+		<input
+			id="mtags"
+			class="input mono {tagsProblem ? 'bad' : ''}"
+			bind:value={tagsRaw}
+			placeholder="qa, release-2.4, edr"
+			spellcheck="false"
+			aria-invalid={!!tagsProblem || undefined}
+			aria-describedby="mtags-help"
+		/>
+		<span id="mtags-help" class="help {tagsProblem ? 'err' : ''}">
+			{tagsProblem ||
+				(parsedTags.length > 0
+					? `${parsedTags.length} ${parsedTags.length === 1 ? 'tag' : 'tags'}: ${parsedTags.join(', ')}`
+					: 'Comma-separated lowercase tags for filtering (up to 16).')}
+		</span>
+	</div>
+</div>
+
 <dl class="review-list">
 	{#each rows as r, i (r.k)}
 		<div class="review-row" class:row-sep={i > 0}>
@@ -261,6 +335,15 @@
 	}
 	.count-field {
 		flex: 0 0 120px;
+	}
+	.meta-grid {
+		display: grid;
+		grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr));
+		gap: 12px 16px;
+		align-items: start;
+	}
+	.mgroup-select {
+		margin-top: 6px;
 	}
 	.review-list {
 		margin: 0;

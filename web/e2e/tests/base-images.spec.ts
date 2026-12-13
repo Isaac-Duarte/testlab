@@ -128,10 +128,10 @@ test('managed Windows and Linux machines of yours offer Make base image; importe
 	await expect(page.getByRole('menuitem', { name: /Make base image/ })).toHaveCount(0);
 	await page.keyboard.press('Escape');
 
-	// Someone else's machine: not even the menu item (olga can't manage it).
+	// Someone else's private machine: access is denied (olga can't view or manage it).
 	await loginAs(page, 'olga');
 	await page.goto(`/machines/${ids.machines['max-win']}`);
-	await expect(page.getByText(/Not shared\. Only Max and admins/)).toBeVisible();
+	await expect(page.getByRole('alert')).toContainText("You don't have access to this machine");
 	await expect(page.getByRole('button', { name: 'More actions' })).toHaveCount(0);
 });
 

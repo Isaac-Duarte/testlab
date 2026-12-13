@@ -8,9 +8,9 @@ use lab_core::{
     CreatePackProfileRequest, CreatePackRequest, GuidedPackCompleteRequest, GuidedStepTickRequest,
     HealthState, InstallPackRequest, Job, JobKind, LabError, LabResult, MachinePackDetail,
     MachinePackInstallSpec, MachineState, OsFamily, PackArtifactInfo, PackManifest, PackMode,
-    PackProfile, PackSource, PackSyncResponse, RevealPackSecretResponse, RunPackActionRequest,
-    SoftwarePack, SoftwarePackSummary, UpdatePackProfileRequest, UpdatePackRequest,
-    validate_bound_params, validate_os_overrides,
+    PackProfile, PackSource, PackSyncResponse, ResourceScope, ResourceVisibility,
+    RevealPackSecretResponse, Role, RunPackActionRequest, SoftwarePack, SoftwarePackSummary,
+    UpdatePackProfileRequest, UpdatePackRequest, validate_bound_params, validate_os_overrides,
 };
 use tokio::fs::File;
 use uuid::Uuid;
@@ -25,7 +25,10 @@ use crate::packs::jobs::{
 };
 use crate::packs::logs::{collect_pack_logs, steps as log_steps};
 use crate::packs::store::{
-    self, UpsertMachinePack, effective_mode_and_steps, sanitize_pack_for_caller,
+    self, ResourceAccessSpec, UpsertMachinePack, can_manage_resource, can_see_pack_scripts,
+    can_see_profile_secrets_and_hidden_params, can_view_pack, can_view_pack_summary,
+    can_view_profile, effective_mode_and_steps, prepare_pack_summary_for_caller,
+    require_not_viewer, resolve_create_access, resolve_update_access, sanitize_pack_for_caller,
     sanitize_profile_for_caller,
 };
 use crate::packs::{os_label, pack_logs_zip, parse_os, sync_packs_dir};
@@ -34,11 +37,74 @@ use crate::services::machines::{
 };
 use crate::state::AppState;
 
-/// Require an admin human session (hard-blocks non-admins AND all Bearer API tokens).
-fn require_admin_human(user: &CurrentUser) -> LabResult<()> {
+/// Optional scope and visibility fields extracted from TOML import requests (`PackImportQuery` /
+/// `ImportTomlRequest`).
+#[derive(Debug, Clone, Default)]
+pub struct ImportAccessOptions {
+    pub scope: Option<ResourceScope>,
+    pub visibility: Option<ResourceVisibility>,
+    pub allowed_roles: Option<Vec<Role>>,
+    pub allowed_group_ids: Option<Vec<Uuid>>,
+    pub shared_user_ids: Option<Vec<Uuid>>,
+}
+
+/// Require an Operator or Admin human session (blocks Members, Viewers, and all Bearer tokens).
+fn require_operator_or_admin_human(user: &CurrentUser, action: &str) -> LabResult<()> {
     user.require_human_session()?;
-    user.require_admin()?;
+    if !user.0.role.is_operator_or_admin() {
+        return Err(LabError::forbidden(
+            format!("Only admins and operators can {action}"),
+            None,
+        ));
+    }
     Ok(())
+}
+
+fn pack_access_spec(pack: &SoftwarePack) -> ResourceAccessSpec {
+    ResourceAccessSpec {
+        scope: pack.scope,
+        owner_id: pack.owner_id,
+        visibility: pack.visibility,
+        allowed_roles: pack.allowed_roles.clone(),
+        allowed_group_ids: pack.allowed_group_ids.clone(),
+        shared_user_ids: pack.shared_user_ids.clone(),
+    }
+}
+
+fn profile_access_spec(profile: &PackProfile) -> ResourceAccessSpec {
+    ResourceAccessSpec {
+        scope: profile.scope,
+        owner_id: profile.owner_id,
+        visibility: profile.visibility,
+        allowed_roles: profile.allowed_roles.clone(),
+        allowed_group_ids: profile.allowed_group_ids.clone(),
+        shared_user_ids: profile.shared_user_ids.clone(),
+    }
+}
+
+async fn require_visible_pack(
+    st: &AppState,
+    user: &CurrentUser,
+    id: Uuid,
+) -> LabResult<SoftwarePack> {
+    let pack = store::require_pack(&st.db, id).await?;
+    if !can_view_pack(&pack, user) {
+        return Err(LabError::not_found(format!("Software pack {id}")));
+    }
+    Ok(pack)
+}
+
+async fn require_visible_profile_with_pack(
+    st: &AppState,
+    user: &CurrentUser,
+    id: Uuid,
+) -> LabResult<(PackProfile, SoftwarePack)> {
+    let prof = store::require_profile(&st.db, id).await?;
+    let pack = store::require_pack(&st.db, prof.pack_id).await?;
+    if !can_view_pack(&pack, user) || !can_view_profile(&prof, user) {
+        return Err(LabError::not_found(format!("Pack profile {id}")));
+    }
+    Ok((prof, pack))
 }
 
 async fn audit_pack(
@@ -64,12 +130,17 @@ async fn audit_pack(
 // Software Packs CRUD + TOML import/export + GitOps sync
 // ===========================================================================
 
-pub async fn list_packs(st: &AppState) -> LabResult<Vec<SoftwarePackSummary>> {
-    store::list_pack_summaries(&st.db).await
+pub async fn list_packs(st: &AppState, user: &CurrentUser) -> LabResult<Vec<SoftwarePackSummary>> {
+    let summaries = store::list_pack_summaries(&st.db).await?;
+    Ok(summaries
+        .into_iter()
+        .filter(|p| can_view_pack_summary(p, user))
+        .map(|p| prepare_pack_summary_for_caller(p, user))
+        .collect())
 }
 
 pub async fn get_pack(st: &AppState, user: &CurrentUser, id: Uuid) -> LabResult<SoftwarePack> {
-    let pack = store::require_pack(&st.db, id).await?;
+    let pack = require_visible_pack(st, user, id).await?;
     Ok(sanitize_pack_for_caller(pack, user))
 }
 
@@ -112,32 +183,61 @@ pub async fn create_pack(
     user: &CurrentUser,
     req: &CreatePackRequest,
 ) -> LabResult<SoftwarePack> {
-    require_admin_human(user)?;
+    let access = resolve_create_access(
+        user,
+        req.scope,
+        req.visibility,
+        req.allowed_roles.as_deref(),
+        req.allowed_group_ids.as_deref(),
+        req.shared_user_ids.as_deref(),
+    )?;
     req.manifest.validate()?;
     validate_manifest_artifact_urls(&req.manifest, st.config.allow_private_downloads_enabled())?;
-    let pack = store::insert_pack(&st.db, &req.manifest, PackSource::Ui).await?;
+    let pack =
+        store::insert_pack_with_access(&st.db, &req.manifest, PackSource::Ui, &access).await?;
     audit_pack(
         st,
         user,
         "pack.create",
         "software_pack",
         pack.id,
-        serde_json::json!({ "slug": pack.slug, "name": pack.name, "version": pack.version }),
+        serde_json::json!({
+            "slug": pack.slug,
+            "name": pack.name,
+            "version": pack.version,
+            "scope": pack.scope,
+            "owner_id": pack.owner_id,
+            "visibility": pack.visibility,
+            "allowed_roles": pack.allowed_roles,
+            "allowed_group_ids": pack.allowed_group_ids,
+            "shared_user_ids": pack.shared_user_ids,
+        }),
     )
     .await?;
-    Ok(pack)
+    Ok(sanitize_pack_for_caller(pack, user))
 }
 
 pub async fn import_pack_toml(
     st: &AppState,
     user: &CurrentUser,
     raw_toml: &str,
+    opts: &ImportAccessOptions,
 ) -> LabResult<SoftwarePack> {
-    require_admin_human(user)?;
+    let access = resolve_create_access(
+        user,
+        opts.scope,
+        opts.visibility,
+        opts.allowed_roles.as_deref(),
+        opts.allowed_group_ids.as_deref(),
+        opts.shared_user_ids.as_deref(),
+    )?;
     let manifest = PackManifest::from_toml(raw_toml)?;
     manifest.validate()?;
     validate_manifest_artifact_urls(&manifest, st.config.allow_private_downloads_enabled())?;
-    let pack = if let Some(existing) = store::get_pack_by_slug(&st.db, &manifest.slug).await? {
+    let pack = if let Some(existing) =
+        store::get_pack_by_slug_in_scope(&st.db, &manifest.slug, access.scope, access.owner_id)
+            .await?
+    {
         if existing.source == PackSource::Gitops {
             return Err(LabError::conflict(
                 format!(
@@ -147,9 +247,26 @@ pub async fn import_pack_toml(
                 Some("Edit the .pack.toml file in packs_dir and run POST /api/packs/sync."),
             ));
         }
-        store::update_pack(&st.db, existing.id, &manifest).await?
+        if !can_manage_resource(existing.scope, existing.owner_id, user) {
+            return Err(LabError::forbidden(
+                format!(
+                    "You do not have permission to update pack '{}'",
+                    existing.slug
+                ),
+                None,
+            ));
+        }
+        let existing_access = pack_access_spec(&existing);
+        let merged = resolve_update_access(
+            &existing_access,
+            opts.visibility,
+            opts.allowed_roles.as_deref(),
+            opts.allowed_group_ids.as_deref(),
+            opts.shared_user_ids.as_deref(),
+        )?;
+        store::update_pack_with_access(&st.db, existing.id, &manifest, &merged).await?
     } else {
-        store::insert_pack(&st.db, &manifest, PackSource::Imported).await?
+        store::insert_pack_with_access(&st.db, &manifest, PackSource::Imported, &access).await?
     };
     audit_pack(
         st,
@@ -157,10 +274,20 @@ pub async fn import_pack_toml(
         "pack.import",
         "software_pack",
         pack.id,
-        serde_json::json!({ "slug": pack.slug, "name": pack.name, "version": pack.version }),
+        serde_json::json!({
+            "slug": pack.slug,
+            "name": pack.name,
+            "version": pack.version,
+            "scope": pack.scope,
+            "owner_id": pack.owner_id,
+            "visibility": pack.visibility,
+            "allowed_roles": pack.allowed_roles,
+            "allowed_group_ids": pack.allowed_group_ids,
+            "shared_user_ids": pack.shared_user_ids,
+        }),
     )
     .await?;
-    Ok(pack)
+    Ok(sanitize_pack_for_caller(pack, user))
 }
 
 pub async fn export_pack_toml(
@@ -168,8 +295,14 @@ pub async fn export_pack_toml(
     user: &CurrentUser,
     id: Uuid,
 ) -> LabResult<(String, String)> {
-    require_admin_human(user)?;
-    let pack = store::require_pack(&st.db, id).await?;
+    user.require_human_session()?;
+    let pack = require_visible_pack(st, user, id).await?;
+    if !can_see_pack_scripts(&pack, user) {
+        return Err(LabError::forbidden(
+            "You do not have permission to export this software pack",
+            None,
+        ));
+    }
     let toml = pack.manifest.to_toml()?;
     Ok((format!("{}.pack.toml", pack.slug), toml))
 }
@@ -180,48 +313,100 @@ pub async fn update_pack(
     id: Uuid,
     req: &UpdatePackRequest,
 ) -> LabResult<SoftwarePack> {
-    require_admin_human(user)?;
-    let existing = store::require_pack(&st.db, id).await?;
-    if existing.source == PackSource::Gitops {
-        return Err(LabError::conflict(
+    user.require_human_session()?;
+    require_not_viewer(user, "update software packs")?;
+    let existing = require_visible_pack(st, user, id).await?;
+    if !can_manage_resource(existing.scope, existing.owner_id, user) {
+        return Err(LabError::forbidden(
             format!(
-                "Pack '{}' is managed via packs_dir (gitops) and is read-only",
+                "You do not have permission to edit pack '{}'",
                 existing.slug
             ),
-            Some("Edit the .pack.toml file in packs_dir and run POST /api/packs/sync."),
+            None,
         ));
     }
-    let mut manifest = req.manifest.clone().unwrap_or(existing.manifest);
-    if let Some(name) = &req.name {
-        manifest.name.clone_from(name);
-    }
-    if let Some(desc) = &req.description {
-        manifest.description.clone_from(desc);
-    }
-    if let Some(ver) = &req.version {
-        manifest.version.clone_from(ver);
-    }
-    if let Some(cat) = &req.category {
-        manifest.category.clone_from(cat);
-    }
-    manifest.validate()?;
-    validate_manifest_artifact_urls(&manifest, st.config.allow_private_downloads_enabled())?;
-    let updated = store::update_pack(&st.db, id, &manifest).await?;
+    let existing_access = pack_access_spec(&existing);
+    let updated_access = resolve_update_access(
+        &existing_access,
+        req.visibility,
+        req.allowed_roles.as_deref(),
+        req.allowed_group_ids.as_deref(),
+        req.shared_user_ids.as_deref(),
+    )?;
+
+    let edits_content = req.manifest.is_some()
+        || req.name.is_some()
+        || req.description.is_some()
+        || req.version.is_some()
+        || req.category.is_some();
+
+    let updated = if existing.source == PackSource::Gitops {
+        if edits_content {
+            return Err(LabError::conflict(
+                format!(
+                    "Pack '{}' is managed via packs_dir (gitops) and its manifest is read-only",
+                    existing.slug
+                ),
+                Some(
+                    "Edit the .pack.toml file in packs_dir and run POST /api/packs/sync (visibility and sharing settings may still be updated via API).",
+                ),
+            ));
+        }
+        store::update_pack_access(&st.db, id, &updated_access).await?
+    } else {
+        let mut manifest = req.manifest.clone().unwrap_or(existing.manifest);
+        if let Some(name) = &req.name {
+            manifest.name.clone_from(name);
+        }
+        if let Some(desc) = &req.description {
+            manifest.description.clone_from(desc);
+        }
+        if let Some(ver) = &req.version {
+            manifest.version.clone_from(ver);
+        }
+        if let Some(cat) = &req.category {
+            manifest.category.clone_from(cat);
+        }
+        manifest.validate()?;
+        validate_manifest_artifact_urls(&manifest, st.config.allow_private_downloads_enabled())?;
+        store::update_pack_with_access(&st.db, id, &manifest, &updated_access).await?
+    };
+
     audit_pack(
         st,
         user,
         "pack.update",
         "software_pack",
         updated.id,
-        serde_json::json!({ "slug": updated.slug, "name": updated.name, "version": updated.version }),
+        serde_json::json!({
+            "slug": updated.slug,
+            "name": updated.name,
+            "version": updated.version,
+            "scope": updated.scope,
+            "owner_id": updated.owner_id,
+            "visibility": updated.visibility,
+            "allowed_roles": updated.allowed_roles,
+            "allowed_group_ids": updated.allowed_group_ids,
+            "shared_user_ids": updated.shared_user_ids,
+        }),
     )
     .await?;
-    Ok(updated)
+    Ok(sanitize_pack_for_caller(updated, user))
 }
 
 pub async fn delete_pack(st: &AppState, user: &CurrentUser, id: Uuid) -> LabResult<()> {
-    require_admin_human(user)?;
-    let existing = store::require_pack(&st.db, id).await?;
+    user.require_human_session()?;
+    require_not_viewer(user, "delete software packs")?;
+    let existing = require_visible_pack(st, user, id).await?;
+    if !can_manage_resource(existing.scope, existing.owner_id, user) {
+        return Err(LabError::forbidden(
+            format!(
+                "You do not have permission to delete pack '{}'",
+                existing.slug
+            ),
+            None,
+        ));
+    }
     if existing.source == PackSource::Gitops {
         return Err(LabError::conflict(
             format!(
@@ -241,13 +426,18 @@ pub async fn delete_pack(st: &AppState, user: &CurrentUser, id: Uuid) -> LabResu
         "pack.delete",
         "software_pack",
         id,
-        serde_json::json!({ "slug": existing.slug, "name": existing.name }),
+        serde_json::json!({
+            "slug": existing.slug,
+            "name": existing.name,
+            "scope": existing.scope,
+            "owner_id": existing.owner_id,
+        }),
     )
     .await
 }
 
 pub async fn sync_packs(st: &AppState, user: &CurrentUser) -> LabResult<PackSyncResponse> {
-    require_admin_human(user)?;
+    require_operator_or_admin_human(user, "sync GitOps packs")?;
     let Some(dir) = &st.config.packs_dir else {
         return Err(LabError::invalid(
             "packs_dir is not configured on this server",
@@ -304,9 +494,19 @@ pub async fn upload_pack_artifact(
     file_name: &str,
     body: Body,
 ) -> LabResult<PackArtifactInfo> {
-    require_admin_human(user)?;
+    user.require_human_session()?;
+    require_not_viewer(user, "upload pack artifacts")?;
     let os = parse_os(os_raw)?;
-    let pack = store::require_pack(&st.db, pack_id).await?;
+    let pack = require_visible_pack(st, user, pack_id).await?;
+    if !can_manage_resource(pack.scope, pack.owner_id, user) {
+        return Err(LabError::forbidden(
+            format!(
+                "You do not have permission to upload artifacts for pack '{}'",
+                pack.slug
+            ),
+            None,
+        ));
+    }
     let spec = pack
         .manifest
         .os
@@ -352,9 +552,19 @@ pub async fn download_pack_artifact(
     os_raw: &str,
     override_url: Option<&str>,
 ) -> LabResult<PackArtifactInfo> {
-    require_admin_human(user)?;
+    user.require_human_session()?;
+    require_not_viewer(user, "download pack artifacts")?;
     let os = parse_os(os_raw)?;
-    let pack = store::require_pack(&st.db, pack_id).await?;
+    let pack = require_visible_pack(st, user, pack_id).await?;
+    if !can_manage_resource(pack.scope, pack.owner_id, user) {
+        return Err(LabError::forbidden(
+            format!(
+                "You do not have permission to download artifacts for pack '{}'",
+                pack.slug
+            ),
+            None,
+        ));
+    }
     let spec = pack
         .manifest
         .os
@@ -429,26 +639,27 @@ pub async fn list_profiles(
     pack_id: Option<Uuid>,
 ) -> LabResult<Vec<PackProfile>> {
     let profiles = store::list_profiles(&st.db, pack_id).await?;
-    let mut pack_cache = std::collections::HashMap::new();
+    let mut pack_cache: std::collections::HashMap<Uuid, Option<SoftwarePack>> =
+        std::collections::HashMap::new();
     let mut out = Vec::with_capacity(profiles.len());
     for prof in profiles {
-        if !pack_cache.contains_key(&prof.pack_id)
-            && let Some(p) = store::get_pack(&st.db, prof.pack_id).await?
-        {
-            pack_cache.insert(prof.pack_id, p.manifest);
+        if let std::collections::hash_map::Entry::Vacant(e) = pack_cache.entry(prof.pack_id) {
+            let p = store::get_pack(&st.db, prof.pack_id).await?;
+            e.insert(p);
         }
-        if let Some(manifest) = pack_cache.get(&prof.pack_id) {
-            out.push(sanitize_profile_for_caller(prof, manifest, user));
-        } else {
-            out.push(prof);
+        let Some(Some(pack)) = pack_cache.get(&prof.pack_id) else {
+            continue;
+        };
+        if !can_view_pack(pack, user) || !can_view_profile(&prof, user) {
+            continue;
         }
+        out.push(sanitize_profile_for_caller(prof, &pack.manifest, user));
     }
     Ok(out)
 }
 
 pub async fn get_profile(st: &AppState, user: &CurrentUser, id: Uuid) -> LabResult<PackProfile> {
-    let prof = store::require_profile(&st.db, id).await?;
-    let pack = store::require_pack(&st.db, prof.pack_id).await?;
+    let (prof, pack) = require_visible_profile_with_pack(st, user, id).await?;
     Ok(sanitize_profile_for_caller(prof, &pack.manifest, user))
 }
 
@@ -457,9 +668,23 @@ pub async fn create_profile(
     user: &CurrentUser,
     req: &CreatePackProfileRequest,
 ) -> LabResult<PackProfile> {
-    require_admin_human(user)?;
+    let access = resolve_create_access(
+        user,
+        req.scope,
+        req.visibility,
+        req.allowed_roles.as_deref(),
+        req.allowed_group_ids.as_deref(),
+        req.shared_user_ids.as_deref(),
+    )?;
     let name = validate_profile_name(&req.name)?;
-    let pack = store::require_pack(&st.db, req.pack_id).await?;
+    let pack = require_visible_pack(st, user, req.pack_id).await?;
+    if pack.scope == ResourceScope::User && access.scope == ResourceScope::Global {
+        return Err(LabError::invalid(
+            "cannot create a global profile on a user-scoped pack",
+            Some("Set scope to 'user' when creating a profile for a personal pack."),
+        )
+        .on_field("scope"));
+    }
     validate_os_overrides(&req.os_overrides)?;
     validate_profile_override_urls(
         &req.os_overrides,
@@ -473,7 +698,7 @@ pub async fn create_profile(
         None,
         true,
     )?;
-    let profile = store::insert_profile(
+    let profile = store::insert_profile_with_access(
         &st.db,
         &st.secrets,
         req.pack_id,
@@ -482,6 +707,7 @@ pub async fn create_profile(
         &req.secrets,
         &req.help_overrides,
         &req.os_overrides,
+        &access,
     )
     .await?;
     audit_pack(
@@ -495,10 +721,16 @@ pub async fn create_profile(
             "pack_id": profile.pack_id,
             "pack_slug": profile.pack_slug,
             "secret_keys_set": profile.secret_keys_set,
+            "scope": profile.scope,
+            "owner_id": profile.owner_id,
+            "visibility": profile.visibility,
+            "allowed_roles": profile.allowed_roles,
+            "allowed_group_ids": profile.allowed_group_ids,
+            "shared_user_ids": profile.shared_user_ids,
         }),
     )
     .await?;
-    Ok(profile)
+    Ok(sanitize_profile_for_caller(profile, &pack.manifest, user))
 }
 
 pub async fn update_profile(
@@ -507,9 +739,33 @@ pub async fn update_profile(
     id: Uuid,
     req: &UpdatePackProfileRequest,
 ) -> LabResult<PackProfile> {
-    require_admin_human(user)?;
-    let existing = store::require_profile(&st.db, id).await?;
-    let pack = store::require_pack(&st.db, existing.pack_id).await?;
+    user.require_human_session()?;
+    require_not_viewer(user, "update pack profiles")?;
+    let (existing, pack) = require_visible_profile_with_pack(st, user, id).await?;
+    if !can_manage_resource(existing.scope, existing.owner_id, user) {
+        return Err(LabError::forbidden(
+            format!(
+                "You do not have permission to edit profile '{}'",
+                existing.name
+            ),
+            None,
+        ));
+    }
+    let touches_secrets = req.secrets.is_some() || !req.clear_secrets.is_empty();
+    if touches_secrets && !can_see_profile_secrets_and_hidden_params(&existing, user) {
+        return Err(LabError::forbidden(
+            "Only the profile owner may modify secrets on a personal profile",
+            None,
+        ));
+    }
+    let existing_access = profile_access_spec(&existing);
+    let updated_access = resolve_update_access(
+        &existing_access,
+        req.visibility,
+        req.allowed_roles.as_deref(),
+        req.allowed_group_ids.as_deref(),
+        req.shared_user_ids.as_deref(),
+    )?;
 
     let name = match &req.name {
         Some(n) => validate_profile_name(n)?,
@@ -546,7 +802,7 @@ pub async fn update_profile(
         true,
     )?;
 
-    let updated = store::update_profile(
+    let updated = store::update_profile_with_access(
         &st.db,
         &st.secrets,
         id,
@@ -556,6 +812,7 @@ pub async fn update_profile(
         &req.clear_secrets,
         &help_overrides,
         &os_overrides,
+        &updated_access,
     )
     .await?;
     audit_pack(
@@ -568,15 +825,31 @@ pub async fn update_profile(
             "name": updated.name,
             "pack_id": updated.pack_id,
             "secret_keys_set": updated.secret_keys_set,
+            "scope": updated.scope,
+            "owner_id": updated.owner_id,
+            "visibility": updated.visibility,
+            "allowed_roles": updated.allowed_roles,
+            "allowed_group_ids": updated.allowed_group_ids,
+            "shared_user_ids": updated.shared_user_ids,
         }),
     )
     .await?;
-    Ok(updated)
+    Ok(sanitize_profile_for_caller(updated, &pack.manifest, user))
 }
 
 pub async fn delete_profile(st: &AppState, user: &CurrentUser, id: Uuid) -> LabResult<()> {
-    require_admin_human(user)?;
-    let existing = store::require_profile(&st.db, id).await?;
+    user.require_human_session()?;
+    require_not_viewer(user, "delete pack profiles")?;
+    let (existing, _pack) = require_visible_profile_with_pack(st, user, id).await?;
+    if !can_manage_resource(existing.scope, existing.owner_id, user) {
+        return Err(LabError::forbidden(
+            format!(
+                "You do not have permission to delete profile '{}'",
+                existing.name
+            ),
+            None,
+        ));
+    }
     let shas = store::delete_profile(&st.db, id).await?;
     for sha in shas {
         crate::api::artifacts::gc_pack_artifact_in_store(st, &sha).await;
@@ -587,20 +860,33 @@ pub async fn delete_profile(st: &AppState, user: &CurrentUser, id: Uuid) -> LabR
         "pack_profile.delete",
         "pack_profile",
         id,
-        serde_json::json!({ "name": existing.name, "pack_slug": existing.pack_slug }),
+        serde_json::json!({
+            "name": existing.name,
+            "pack_slug": existing.pack_slug,
+            "scope": existing.scope,
+            "owner_id": existing.owner_id,
+        }),
     )
     .await
 }
 
-/// Admin human session ONLY: reveal one sealed secret on a profile (audit-logged).
+/// Human session only: reveal one sealed secret on a profile (audit-logged).
+///
+/// Global profiles require Admin or Operator; personal user profiles require the owning user.
 pub async fn reveal_profile_secret(
     st: &AppState,
     user: &CurrentUser,
     profile_id: Uuid,
     param_key: &str,
 ) -> LabResult<RevealPackSecretResponse> {
-    require_admin_human(user)?;
-    let profile = store::require_profile(&st.db, profile_id).await?;
+    user.require_human_session()?;
+    let (profile, _pack) = require_visible_profile_with_pack(st, user, profile_id).await?;
+    if !can_see_profile_secrets_and_hidden_params(&profile, user) {
+        return Err(LabError::forbidden(
+            "You do not have permission to reveal secrets on this pack profile",
+            None,
+        ));
+    }
     let value = store::open_profile_secret(&st.db, &st.secrets, profile_id, param_key).await?;
     audit_pack(
         st,
@@ -612,6 +898,8 @@ pub async fn reveal_profile_secret(
             "profile_name": profile.name,
             "pack_slug": profile.pack_slug,
             "param_key": param_key,
+            "scope": profile.scope,
+            "owner_id": profile.owner_id,
         }),
     )
     .await?;
@@ -629,10 +917,19 @@ pub async fn upload_profile_artifact(
     file_name: &str,
     body: Body,
 ) -> LabResult<PackArtifactInfo> {
-    require_admin_human(user)?;
+    user.require_human_session()?;
+    require_not_viewer(user, "upload profile artifacts")?;
     let os = parse_os(os_raw)?;
-    let profile = store::require_profile(&st.db, profile_id).await?;
-    let pack = store::require_pack(&st.db, profile.pack_id).await?;
+    let (profile, pack) = require_visible_profile_with_pack(st, user, profile_id).await?;
+    if !can_manage_resource(profile.scope, profile.owner_id, user) {
+        return Err(LabError::forbidden(
+            format!(
+                "You do not have permission to upload artifacts for profile '{}'",
+                profile.name
+            ),
+            None,
+        ));
+    }
     let spec = pack
         .manifest
         .os
@@ -678,10 +975,19 @@ pub async fn download_profile_artifact(
     os_raw: &str,
     override_url: Option<&str>,
 ) -> LabResult<PackArtifactInfo> {
-    require_admin_human(user)?;
+    user.require_human_session()?;
+    require_not_viewer(user, "download profile artifacts")?;
     let os = parse_os(os_raw)?;
-    let profile = store::require_profile(&st.db, profile_id).await?;
-    let pack = store::require_pack(&st.db, profile.pack_id).await?;
+    let (profile, pack) = require_visible_profile_with_pack(st, user, profile_id).await?;
+    if !can_manage_resource(profile.scope, profile.owner_id, user) {
+        return Err(LabError::forbidden(
+            format!(
+                "You do not have permission to download artifacts for profile '{}'",
+                profile.name
+            ),
+            None,
+        ));
+    }
     let spec = pack
         .manifest
         .os
@@ -759,6 +1065,27 @@ pub async fn check_create_packs(
     os: OsFamily,
     specs: &[MachinePackInstallSpec],
 ) -> LabResult<Vec<ValidatedCreatePack>> {
+    check_create_packs_inner(st, None, os, specs).await
+}
+
+/// Validate `CreateMachineRequest.packs` upfront while enforcing caller visibility on every
+/// requested pack and profile.
+pub async fn check_create_packs_for_user(
+    st: &AppState,
+    user: &CurrentUser,
+    os: OsFamily,
+    specs: &[MachinePackInstallSpec],
+) -> LabResult<Vec<ValidatedCreatePack>> {
+    require_not_viewer(user, "install packs on machines")?;
+    check_create_packs_inner(st, Some(user), os, specs).await
+}
+
+async fn check_create_packs_inner(
+    st: &AppState,
+    user: Option<&CurrentUser>,
+    os: OsFamily,
+    specs: &[MachinePackInstallSpec],
+) -> LabResult<Vec<ValidatedCreatePack>> {
     let mut seen = HashSet::with_capacity(specs.len());
     let mut validated = Vec::with_capacity(specs.len());
     for (idx, spec) in specs.iter().enumerate() {
@@ -769,10 +1096,18 @@ pub async fn check_create_packs(
             )
             .on_field(&format!("packs[{idx}].pack_id")));
         }
-        let pack = store::require_pack(&st.db, spec.pack_id).await?;
+        let pack = match user {
+            Some(u) => require_visible_pack(st, u, spec.pack_id).await?,
+            None => store::require_pack(&st.db, spec.pack_id).await?,
+        };
         let profile = match spec.profile_id {
             Some(pid) => {
                 let p = store::require_profile(&st.db, pid).await?;
+                if let Some(u) = user
+                    && !can_view_profile(&p, u)
+                {
+                    return Err(LabError::not_found(format!("Pack profile {pid}")));
+                }
                 if p.pack_id != pack.id {
                     return Err(LabError::invalid(
                         format!(
@@ -876,14 +1211,18 @@ pub async fn start_install_pack(
     pack_id: Uuid,
     req: &InstallPackRequest,
 ) -> LabResult<Job> {
+    require_not_viewer(user, "install packs")?;
     let m = load_usable(st, user, machine_id).await?;
     require_managed(&m, "installing packs")?;
     require_running(&m)?;
     require_hitl_unpaused(st, m.id).await?;
-    let pack = store::require_pack(&st.db, pack_id).await?;
+    let pack = require_visible_pack(st, user, pack_id).await?;
     let profile = match req.profile_id {
         Some(pid) => {
             let p = store::require_profile(&st.db, pid).await?;
+            if !can_view_profile(&p, user) {
+                return Err(LabError::not_found(format!("Pack profile {pid}")));
+            }
             if p.pack_id != pack.id {
                 return Err(LabError::invalid(
                     format!(
@@ -974,11 +1313,12 @@ pub async fn start_uninstall_pack(
     machine_id: Uuid,
     pack_id: Uuid,
 ) -> LabResult<Job> {
+    require_not_viewer(user, "uninstall packs")?;
     let m = load_usable(st, user, machine_id).await?;
     require_managed(&m, "uninstalling packs")?;
     require_running(&m)?;
     require_hitl_unpaused(st, m.id).await?;
-    let pack = store::require_pack(&st.db, pack_id).await?;
+    let pack = require_visible_pack(st, user, pack_id).await?;
     if pack
         .manifest
         .os
@@ -1022,11 +1362,12 @@ pub async fn start_check_pack(
     machine_id: Uuid,
     pack_id: Uuid,
 ) -> LabResult<Job> {
+    require_not_viewer(user, "run pack health checks")?;
     let m = load_usable(st, user, machine_id).await?;
     require_managed(&m, "checking pack health")?;
     require_running(&m)?;
     require_hitl_unpaused(st, m.id).await?;
-    let pack = store::require_pack(&st.db, pack_id).await?;
+    let pack = require_visible_pack(st, user, pack_id).await?;
     if pack
         .manifest
         .os
@@ -1070,11 +1411,12 @@ pub async fn start_collect_pack_logs(
     machine_id: Uuid,
     pack_id: Uuid,
 ) -> LabResult<Job> {
+    require_not_viewer(user, "collect pack logs")?;
     let m = load_usable(st, user, machine_id).await?;
     require_managed(&m, "collecting pack logs")?;
     require_running(&m)?;
     require_hitl_unpaused(st, m.id).await?;
-    let pack = store::require_pack(&st.db, pack_id).await?;
+    let pack = require_visible_pack(st, user, pack_id).await?;
     let provider = node_for_machine(st, &m).await?.provider();
     let existing = store::get_machine_pack(&st.db, machine_id, pack_id).await?;
     let (params, options_env) = match &existing {
@@ -1129,11 +1471,12 @@ pub async fn start_pack_action(
     action_slug: &str,
     req: &RunPackActionRequest,
 ) -> LabResult<Job> {
+    require_not_viewer(user, "run pack actions")?;
     let m = load_usable(st, user, machine_id).await?;
     require_managed(&m, "running pack actions")?;
     require_running(&m)?;
     require_hitl_unpaused(st, m.id).await?;
-    let pack = store::require_pack(&st.db, pack_id).await?;
+    let pack = require_visible_pack(st, user, pack_id).await?;
     let action = pack
         .manifest
         .actions
@@ -1219,13 +1562,17 @@ pub async fn guided_step(
     pack_id: Uuid,
     req: &GuidedStepTickRequest,
 ) -> LabResult<MachinePackDetail> {
+    require_not_viewer(user, "update guided pack steps")?;
     let m = load_usable(st, user, machine_id).await?;
     require_managed(&m, "updating guided pack steps")?;
     require_hitl_unpaused(st, m.id).await?;
-    let pack = store::require_pack(&st.db, pack_id).await?;
+    let pack = require_visible_pack(st, user, pack_id).await?;
     let profile = match req.profile_id {
         Some(pid) => {
             let p = store::require_profile(&st.db, pid).await?;
+            if !can_view_profile(&p, user) {
+                return Err(LabError::not_found(format!("Pack profile {pid}")));
+            }
             if p.pack_id != pack.id {
                 return Err(LabError::invalid(
                     format!(
@@ -1384,13 +1731,17 @@ pub async fn guided_complete(
     pack_id: Uuid,
     req: &GuidedPackCompleteRequest,
 ) -> LabResult<MachinePackDetail> {
+    require_not_viewer(user, "complete guided packs")?;
     let m = load_usable(st, user, machine_id).await?;
     require_managed(&m, "completing guided packs")?;
     require_hitl_unpaused(st, m.id).await?;
-    let pack = store::require_pack(&st.db, pack_id).await?;
+    let pack = require_visible_pack(st, user, pack_id).await?;
     let profile = match req.profile_id {
         Some(pid) => {
             let p = store::require_profile(&st.db, pid).await?;
+            if !can_view_profile(&p, user) {
+                return Err(LabError::not_found(format!("Pack profile {pid}")));
+            }
             if p.pack_id != pack.id {
                 return Err(LabError::invalid(
                     format!(

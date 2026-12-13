@@ -51,7 +51,7 @@
 		{
 			label: 'Start',
 			kind: 'pri',
-			what: 'Starts a stopped machine, or resumes a hibernated one. Needs free RAM on the host and in your quota.',
+			what: 'Starts a stopped machine, or resumes a hibernated one. Needs free RAM on its compute node and in your quota.',
 			safe: 'Safe',
 			s: 'ok'
 		},
@@ -325,7 +325,7 @@
 				<SettingText
 					key="team_contact"
 					fallback=""
-					canEdit={session.isAdmin}
+					canEdit={session.canManageInfra}
 					label="Team contact"
 					placeholder="Ask in **#testlab** on Slack, or email lab-admins@example.com."
 				/>

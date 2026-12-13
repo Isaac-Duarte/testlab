@@ -6,14 +6,16 @@
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { Tabs } from 'bits-ui';
-	import { getSession, invitesQuery, usersQuery } from '#lib/data/queries.svelte.js';
+	import { getSession, groupsQuery, invitesQuery, usersQuery } from '#lib/data/queries.svelte.js';
 	import TeamDefaults from '#lib/host/TeamDefaults.svelte';
+	import GroupsSection from './GroupsSection.svelte';
 	import InvitesSection from './InvitesSection.svelte';
 	import PeopleSection from './PeopleSection.svelte';
 
 	const session = getSession();
-	const users = usersQuery();
+	const users = usersQuery(() => session.isAdmin);
 	const invites = invitesQuery(() => session.isAdmin);
+	const groups = groupsQuery(() => session.isAdmin);
 
 	const LEGACY_SYSTEM_TABS: Record<string, string> = {
 		host: '/admin/system',
@@ -30,8 +32,8 @@
 		}
 	});
 
-	type TeamTab = 'people' | 'defaults';
-	const TABS: readonly TeamTab[] = ['people', 'defaults'];
+	type TeamTab = 'people' | 'groups' | 'defaults';
+	const TABS: readonly TeamTab[] = ['people', 'groups', 'defaults'];
 
 	const activeTab = $derived.by<TeamTab>(() => {
 		const raw = page.url.searchParams.get('tab') as TeamTab | null;
@@ -48,6 +50,7 @@
 	}
 
 	const peopleCount = $derived((users.data ?? []).length);
+	const groupCount = $derived((groups.data ?? []).length);
 	const activeInviteCount = $derived(
 		(invites.data ?? []).filter((inv) => !inv.used_at && Date.parse(inv.expires_at) > Date.now())
 			.length
@@ -60,7 +63,9 @@
 	<div class="ph">
 		<div>
 			<h1>Team</h1>
-			<p class="lead">People, roles, quotas, invites, and default limits for new members.</p>
+			<p class="lead">
+				People, roles, groups, quotas, invites, and default limits for new members.
+			</p>
 		</div>
 	</div>
 
@@ -78,6 +83,12 @@
 							<span class="count">{peopleCount}</span>
 						{/if}
 					</Tabs.Trigger>
+					<Tabs.Trigger class="tab" value="groups">
+						Groups
+						{#if groupCount > 0}
+							<span class="count">{groupCount}</span>
+						{/if}
+					</Tabs.Trigger>
 					<Tabs.Trigger class="tab" value="defaults">Default quotas</Tabs.Trigger>
 				</Tabs.List>
 
@@ -87,6 +98,12 @@
 					</div>
 					<div class="reveal-rise" style="--i:1">
 						<InvitesSection />
+					</div>
+				</Tabs.Content>
+
+				<Tabs.Content value="groups" class="tab-panel">
+					<div class="reveal-rise" style="--i:0">
+						<GroupsSection />
 					</div>
 				</Tabs.Content>
 

@@ -69,6 +69,7 @@ function img(p: Partial<Image> = {}): Image {
 		error: null,
 		created_at: `2026-12-08T10:00:0${n % 10}Z`,
 		baked_packs: [],
+		required_node_labels: [],
 		...p
 	};
 }

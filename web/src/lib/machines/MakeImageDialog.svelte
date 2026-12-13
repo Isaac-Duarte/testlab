@@ -8,6 +8,7 @@
 	import { catalogQuery } from '#lib/data/queries.svelte.js';
 	import { estimateText } from '#lib/domain/catalog.js';
 	import { defaultMakeImageSecs } from '#lib/domain/images.js';
+	import { parseNodeLabels } from '#lib/domain/nodes.js';
 	import Dialog from '#lib/ui/Dialog.svelte';
 	import ErrorNote from '#lib/ui/ErrorNote.svelte';
 	import Icon from '#lib/ui/Icon.svelte';
@@ -35,12 +36,13 @@
 	let mode = $state<PickerMode>('generalize');
 	let name = $state('');
 	let description = $state('');
+	let labelsRaw = $state('');
 	let busy = $state(false);
 	let error = $state<unknown>(null);
 
 	const takes = $derived(
 		mode === 'raw'
-			? 'about 1–3 min, longer on a busy host'
+			? 'about 1–3 min, longer on a busy node'
 			: estimateText(
 					cat.data?.os.find((o) => o.id === m.os_variant)?.make_image,
 					defaultMakeImageSecs(m.os)
@@ -63,6 +65,7 @@
 				error = null;
 				name = `${m.name} image`.slice(0, 64);
 				description = '';
+				labelsRaw = '';
 				mode = defaultMode;
 			});
 		}
@@ -74,7 +77,7 @@
 		busy = true;
 		error = null;
 		try {
-			await makeImage(m, name.trim(), description.trim(), mode);
+			await makeImage(m, name.trim(), description.trim(), mode, parseNodeLabels(labelsRaw));
 			open = false;
 		} catch (e) {
 			error = e;
@@ -121,6 +124,23 @@
 					autocomplete="off"
 				/>
 			</div>
+		</div>
+
+		<div class="field">
+			<label class="label" for="mi-labels">
+				Required node labels <span class="muted">(optional)</span>
+			</label>
+			<input
+				id="mi-labels"
+				class="input mono"
+				bind:value={labelsRaw}
+				placeholder="gpu, nvme"
+				spellcheck="false"
+				autocomplete="off"
+			/>
+			<span class="help">
+				Comma-separated node labels required when creating machines from this base image.
+			</span>
 		</div>
 
 		{#if canGeneralize}
@@ -190,7 +210,7 @@
 		<p class="muted" style="margin:0">
 			Takes {takes}. {m.name} can’t be used meanwhile{running
 				? ' and open consoles disconnect'
-				: ''}. The image takes up to {m.resources.disk_gib} GB on the host (usually much less){running
+				: ''}. The image takes up to {m.resources.disk_gib} GB in image storage (usually much less){running
 				? `, plus ${Math.ceil(m.resources.memory_mib / 1024)} GB while the job runs`
 				: ''}. Everyone can create machines from it. <LearnMore
 				page="fromMachine"

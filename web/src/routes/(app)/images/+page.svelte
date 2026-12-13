@@ -82,11 +82,13 @@
 	const customIsos = $derived(imgs.data?.filter((i) => !!i.custom_iso) ?? []);
 	const customs = $derived(imgs.data?.filter((i) => !!i.custom) ?? []);
 	const customUploads = $derived(isoUploads.customEntries);
-	/** Its creator or an admin may rename or delete a custom image or custom ISO. */
+	const isObjectStore = $derived(cap.data?.storage_backend === 'object_store');
+	const canManageImages = $derived(session.canManageInfra);
+	/** Its creator (if not a viewer) or an admin/operator may rename or delete a custom image or custom ISO. */
 	const mayChange = (i: Image) =>
-		session.isAdmin ||
-		i.custom?.created_by === session.me.id ||
-		i.custom_iso?.created_by === session.me.id;
+		canManageImages ||
+		(!session.isViewer &&
+			(i.custom?.created_by === session.me.id || i.custom_iso?.created_by === session.me.id));
 	let toEdit = $state<Image | null>(null);
 	let editOpen = $state(false);
 	const loadError = $derived(cat.error ?? imgs.error);
@@ -182,7 +184,7 @@
 	});
 
 	const cols = $derived(
-		session.isAdmin
+		canManageImages
 			? 'grid-template-columns:minmax(240px,2fr) minmax(160px,1.2fr) 90px minmax(130px,1fr) 52px'
 			: 'grid-template-columns:minmax(240px,2fr) minmax(160px,1.2fr) 90px minmax(130px,1fr)'
 	);
@@ -201,11 +203,15 @@
 		</div>
 	</div>
 
-	{#if !session.isAdmin}
+	{#if !canManageImages}
 		<div class="note info" role="note">
 			<Icon name="info" /><span>
-				Only admins can add, build or delete images. Base images you make from your machines (Make
-				base image… on the machine’s page) are yours to rename or delete.
+				{#if session.isViewer}
+					Your Viewer account has read-only access to the image library.
+				{:else}
+					Only admins and operators can add, build, or delete catalog images. Base images you make
+					from your machines (Make base image… on the machine’s page) are yours to rename or delete.
+				{/if}
 			</span>
 		</div>
 	{:else if nothingReady}
@@ -268,7 +274,9 @@
 						{#each filteredAutomated as s, idx (s.os.id)}
 							<OsSetupCard
 								setup={s}
-								isAdmin={session.isAdmin}
+								isAdmin={canManageImages}
+								canCreateMachine={session.canWriteMachines}
+								{isObjectStore}
 								hostname={cap.data?.hostname}
 								primary={s.os.id === primaryOs}
 								index={idx}
@@ -299,9 +307,10 @@
 
 				<!-- TAB 2: CUSTOM ISOS -->
 				<Tabs.Content value="isos" class="tab-panel stack g-16">
-					{#if session.isAdmin && isoComposerOpen}
+					{#if canManageImages && isoComposerOpen}
 						<CustomIsoComposer
 							hostname={cap.data?.hostname}
+							{isObjectStore}
 							onclose={() => (isoComposerOpen = false)}
 						/>
 					{/if}
@@ -314,7 +323,7 @@
 									Upload any bootable Linux or Windows ISO to install interactively in the console.
 								</p>
 							</div>
-							{#if session.isAdmin && !isoComposerOpen}
+							{#if canManageImages && !isoComposerOpen}
 								<button
 									type="button"
 									class="btn btn-pri btn-sm"
@@ -415,9 +424,18 @@
 													{osFamilyLabel(ci.os)} · Added by {session.nameOf(
 														ci.created_by,
 														ci.created_by_login
-													)}, {dateTime(i.created_at)}{i.managed ? '' : ' · Added from host'}.
+													)}, {dateTime(i.created_at)}{i.managed
+														? ''
+														: ' · Registered on controller'}.
 												</span>
-												{#if session.isAdmin && !i.managed && i.path}
+												{#if i.required_node_labels.length > 0}
+													<div class="row g-6" style="flex-wrap:wrap;margin-top:2px">
+														{#each i.required_node_labels as lbl (lbl)}
+															<span class="chip mono xs">{lbl}</span>
+														{/each}
+													</div>
+												{/if}
+												{#if canManageImages && !i.managed && i.path}
 													<span class="xs muted mono wrap-any">{i.path}</span>
 												{/if}
 												{#if i.state === 'pending' && j}
@@ -429,7 +447,7 @@
 													<span class="xs muted wrap-any">{j.message}</span>
 												{:else if i.state === 'failed' && i.error}
 													<span class="xs err-text wrap-any">{sentence(i.error)}</span>
-												{:else if i.state === 'ready'}
+												{:else if i.state === 'ready' && session.canWriteMachines}
 													<a
 														class="btn btn-sec btn-sm self-start"
 														style="margin-top:4px"
@@ -513,6 +531,13 @@
 													? ', raw disk copy'
 													: ''}{bakedPacksNote(i)}.
 											</span>
+											{#if i.required_node_labels.length > 0}
+												<div class="row g-6" style="flex-wrap:wrap;margin-top:2px">
+													{#each i.required_node_labels as lbl (lbl)}
+														<span class="chip mono xs">{lbl}</span>
+													{/each}
+												</div>
+											{/if}
 											{#if i.state === 'pending'}
 												{#if j}
 													<Progress
@@ -537,7 +562,7 @@
 												<span class="xs err-text" style="overflow-wrap:anywhere">
 													{sentence(i.error)}
 												</span>
-											{:else if i.state === 'ready'}
+											{:else if i.state === 'ready' && session.canWriteMachines}
 												<a
 													class="sm"
 													href="/machines/new?base={i.id}"
@@ -581,36 +606,50 @@
 					</section>
 				</Tabs.Content>
 
-				<!-- TAB 3: LIBRARY FILES & DISK -->
+				<!-- TAB 4: LIBRARY FILES & STORAGE -->
 				<Tabs.Content value="files" class="tab-panel stack g-16">
 					<section
 						class="card stack reveal-rise"
 						style="--i:0;padding:16px 20px;gap:8px"
-						aria-label="Disk on the host"
+						aria-label={isObjectStore ? 'Shared object storage' : 'Controller local storage'}
 					>
-						{#if cap.data}
+						{#if !cap.data}
+							<span class="sm muted">Checking image storage…</span>
+						{:else if isObjectStore}
+							<div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap">
+								<span style="font-weight:600">Shared object storage</span>
+								<span class="sm num">
+									{totalBytes ? fileSize(totalBytes) : '0 B'} across {(imgs.data ?? []).length}
+									{(imgs.data ?? []).length === 1 ? 'file' : 'files'}
+								</span>
+							</div>
+							<span class="xs muted">
+								Base images, custom ISOs, and archives are stored in shared object storage and
+								cached locally by each compute node on demand.
+							</span>
+						{:else}
 							{@const used = cap.data.disk_total_gib - cap.data.disk_free_gib}
 							<div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap">
-								<span style="font-weight:600">Disk on {cap.data.hostname}</span><span
-									class="sm num"
-								>
+								<span style="font-weight:600">
+									Controller local storage ({cap.data.hostname})
+								</span><span class="sm num">
 									{used} of {cap.data.disk_total_gib} GB used
 								</span>
 							</div>
 							<Meter
-								label="Disk on the host"
+								label="Controller local storage"
 								total={cap.data.disk_total_gib}
 								valueText="{used} of {cap.data.disk_total_gib} GB used"
 								segments={[{ value: used, kind: meterKind(used, cap.data.disk_total_gib) }]}
 							/>
 							<span class="xs muted">
-								{cap.data.disk_free_gib} GB free for images, machines and snapshots. The files below take
-								{totalBytes ? fileSize(totalBytes) : 'nothing yet'}{library.some((i) => !i.managed)
-									? ' (files added from the host aren’t moved)'
+								{cap.data.disk_free_gib} GB free on the controller filesystem. The library files below
+								take {totalBytes ? fileSize(totalBytes) : 'nothing yet'}{library.some(
+									(i) => !i.managed
+								)
+									? ' (files registered by local path aren’t moved)'
 									: ''}.
 							</span>
-						{:else}
-							<span class="sm muted">Checking the host’s disk…</span>
 						{/if}
 					</section>
 
@@ -636,7 +675,7 @@
 									>
 										Size
 									</span><span role="columnheader">Used by</span>
-									{#if session.isAdmin}<span role="columnheader">
+									{#if canManageImages}<span role="columnheader">
 											<span class="sr-only">Delete</span>
 										</span>{/if}
 								</div>
@@ -648,9 +687,16 @@
 											<span class="xs muted">
 												{kindLabel(i)} for {catalogName(i.catalog_id)}{i.managed
 													? ''
-													: ', added from the host'}
+													: ', registered on controller'}
 											</span>
-											{#if session.isAdmin && i.path}<span
+											{#if i.required_node_labels.length > 0}
+												<div class="row g-6" style="flex-wrap:wrap;margin-top:2px">
+													{#each i.required_node_labels as lbl (lbl)}
+														<span class="chip mono xs">{lbl}</span>
+													{/each}
+												</div>
+											{/if}
+											{#if canManageImages && i.path}<span
 													class="xs muted mono"
 													style="overflow-wrap:anywhere"
 												>
@@ -676,7 +722,7 @@
 										</div>
 										<div role="cell" class="r num sm">{fileSize(i.size_bytes) || '–'}</div>
 										<div role="cell" class="sm">{usedByLine(i)}</div>
-										{#if session.isAdmin}
+										{#if canManageImages}
 											<div role="cell" class="r">
 												<button
 													type="button"

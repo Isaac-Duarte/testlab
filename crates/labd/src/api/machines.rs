@@ -9,7 +9,7 @@ use lab_core::{
     AttachMediaRequest, AttachedMedia, CloneMachineRequest, CreateMachineRequest,
     CreateMachineResponse, CreateMachinesRequest, CreateMachinesResponse, DeleteMachineRequest,
     EjectMediaRequest, Job, ListMachinesQuery, Machine, ResizeMachineRequest, StopRequest,
-    UpdateMachineRequest,
+    TransferMachineRequest, UpdateMachineRequest,
 };
 use uuid::Uuid;
 
@@ -18,7 +18,7 @@ use crate::error::{ApiJson, ApiPath, ApiQuery, AppResult, OptionalApiJson};
 use crate::services::machines as svc;
 use crate::state::AppState;
 
-/// Every machine: everyone sees the whole team's machines (ADR-0002 #2).
+/// List machines visible to the caller, filtered by visibility, token prefix, node, group, and tag.
 #[utoipa::path(get, path = "/api/machines", tag = "machines", params(ListMachinesQuery),
     responses((status = 200, body = Vec<Machine>), (status = 401, body = lab_core::ApiError)))]
 pub async fn list_machines(
@@ -27,8 +27,8 @@ pub async fn list_machines(
     ApiQuery(q): ApiQuery<ListMachinesQuery>,
 ) -> AppResult<ApiJson<Vec<Machine>>> {
     let mut ms = svc::list_machines(&st).await?;
-    // Hide imported machines (and out-of-prefix machines) from Bearer API tokens, matching `load_visible`.
-    ms.retain(|m| user.check_machine_prefix(m).is_ok());
+    // Enforce visibility, API token prefix, and imported-VM isolation.
+    ms.retain(|m| user.check_machine_prefix(m).is_ok() && svc::can_view_machine(&user, m));
     if let Some(node_id) = q
         .node_id
         .as_deref()
@@ -36,6 +36,16 @@ pub async fn list_machines(
         .filter(|s| !s.is_empty())
     {
         ms.retain(|m| m.node_id == node_id);
+    }
+    if let Some(group_id) = q.group_id {
+        ms.retain(|m| m.group_id == Some(group_id));
+    }
+    if let Some(tag) = q.tag.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let needle = tag.to_ascii_lowercase();
+        ms.retain(|m| m.tags.iter().any(|t| t.eq_ignore_ascii_case(&needle)));
+    }
+    for m in &mut ms {
+        m.can_control = svc::can_control_machine(&user, m);
     }
     Ok(ApiJson(ms))
 }
@@ -264,6 +274,26 @@ pub async fn eject_media(
     OptionalApiJson(req): OptionalApiJson<EjectMediaRequest>,
 ) -> AppResult<ApiJson<Machine>> {
     Ok(ApiJson(svc::eject_media(&st, &user, id, Some(req)).await?))
+}
+
+/// Admin human-only: transfer ownership of a machine to another active non-viewer user.
+#[utoipa::path(post, path = "/api/machines/{id}/transfer", tag = "machines",
+    params(("id" = Uuid, Path, description = "Machine id")),
+    request_body = TransferMachineRequest,
+    responses(
+        (status = 200, body = Machine),
+        (status = 400, body = lab_core::ApiError, description = "Invalid target owner or group"),
+        (status = 403, body = lab_core::ApiError, description = "Admin human session required"),
+        (status = 404, body = lab_core::ApiError, description = "Machine or target owner not found"),
+        (status = 409, body = lab_core::ApiError, description = "Duplicate name or target quota exceeded"),
+    ))]
+pub async fn transfer_machine(
+    State(st): State<AppState>,
+    user: CurrentUser,
+    ApiPath(id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<TransferMachineRequest>,
+) -> AppResult<ApiJson<Machine>> {
+    Ok(ApiJson(svc::transfer_machine(&st, &user, id, &req).await?))
 }
 
 /// Delete a machine and its disks. `confirm_name` must equal the machine's name.

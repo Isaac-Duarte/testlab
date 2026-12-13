@@ -1,24 +1,60 @@
 import { describe, expect, it } from 'vitest';
 import { machine, user } from '#lib/test-fixtures.js';
-import { canManage, canUse } from './sharing.js';
+import { canManage, canUse, canViewConsole } from './sharing.js';
 
-describe('sharing rules (match labd can_use / can_manage)', () => {
+describe('sharing rules (match labd 4-tier RBAC can_use / can_view / can_manage)', () => {
 	const people = {
-		owner: user({ id: 'u1' }),
-		member: user({ id: 'u2' }),
+		owner: user({ id: 'u1', role: 'member' }),
+		member: user({ id: 'u2', role: 'member' }),
+		operator: user({ id: 'u4', role: 'operator' }),
+		viewer: user({ id: 'u5', role: 'viewer' }),
 		admin: user({ id: 'u3', role: 'admin' })
 	};
-	const cases = [
-		{ who: 'owner', shared: false, use: true, manage: true },
-		{ who: 'owner', shared: true, use: true, manage: true },
-		{ who: 'member', shared: false, use: false, manage: false },
-		{ who: 'member', shared: true, use: true, manage: false },
-		{ who: 'admin', shared: false, use: true, manage: true },
-		{ who: 'admin', shared: true, use: true, manage: true }
-	] as const;
-	it.each(cases)('$who, shared=$shared', ({ who, shared, use, manage }) => {
-		const m = machine({ owner_id: 'u1', shared });
-		expect(canUse(people[who], m)).toBe(use);
-		expect(canManage(people[who], m)).toBe(manage);
+
+	it('respects private, everyone, direct share, and 4-tier roles', () => {
+		const priv = machine({
+			owner_id: 'u1',
+			shared: false,
+			visibility: 'private',
+			can_control: false
+		});
+		expect(canUse(people.owner, priv)).toBe(true);
+		expect(canManage(people.owner, priv)).toBe(true);
+		expect(canUse(people.admin, priv)).toBe(true);
+		expect(canManage(people.admin, priv)).toBe(true);
+		expect(canUse(people.member, priv)).toBe(false);
+		expect(canViewConsole(people.member, priv)).toBe(false);
+		expect(canUse(people.viewer, priv)).toBe(false);
+
+		const pub = machine({
+			owner_id: 'u1',
+			shared: true,
+			visibility: 'everyone',
+			can_control: true
+		});
+		expect(canUse(people.member, pub)).toBe(true);
+		expect(canManage(people.member, pub)).toBe(false);
+		expect(canUse(people.viewer, pub)).toBe(false);
+		expect(canViewConsole(people.viewer, pub)).toBe(true);
+		expect(canManage(people.viewer, pub)).toBe(false);
+		expect(canUse(people.operator, pub)).toBe(true);
+		expect(canManage(people.operator, pub)).toBe(false);
+
+		const viewShare = machine({
+			owner_id: 'u1',
+			shared: false,
+			visibility: 'private',
+			can_control: false,
+			shares: [
+				{
+					user_id: 'u2',
+					user_login: 'm@example.com',
+					user_display_name: 'Member',
+					access: 'view'
+				}
+			]
+		});
+		expect(canUse(people.member, viewShare)).toBe(false);
+		expect(canViewConsole(people.member, viewShare)).toBe(true);
 	});
 });

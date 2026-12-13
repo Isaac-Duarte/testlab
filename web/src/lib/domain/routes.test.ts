@@ -3,8 +3,10 @@ import { aliasFor } from './routes.js';
 
 describe('aliasFor', () => {
 	it('sends guessed paths to the real route', () => {
-		expect(aliasFor('/agent-profiles')).toBe('/admin/software');
-		expect(aliasFor('/Agent-Profiles/')).toBe('/admin/software');
+		expect(aliasFor('/agent-profiles')).toBe('/software');
+		expect(aliasFor('/Agent-Profiles/')).toBe('/software');
+		expect(aliasFor('/admin/software')).toBe('/software');
+		expect(aliasFor('/admin/software/packs/new')).toBe('/software/packs/new');
 		expect(aliasFor('/nodes')).toBe('/admin/nodes');
 		expect(aliasFor('/team')).toBe('/admin/team');
 		expect(aliasFor('/system')).toBe('/admin/system');

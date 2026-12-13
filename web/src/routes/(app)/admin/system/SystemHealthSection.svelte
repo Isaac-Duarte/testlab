@@ -8,7 +8,6 @@
 		machinesQuery,
 		systemHealthQuery
 	} from '#lib/data/queries.svelte.js';
-	import { updateHostMemoryReserve } from '#lib/data/team-actions.js';
 	import { isActive, meterKind } from '#lib/domain/capacity.js';
 	import { formatDurationShort, gb, plural, utcTitle } from '#lib/domain/format.js';
 	import { componentStatusLook } from '#lib/domain/nodes.js';
@@ -20,7 +19,7 @@
 	import StatusShape from '#lib/ui/StatusShape.svelte';
 
 	const session = getSession();
-	const sysHealth = systemHealthQuery(() => session.isAdmin);
+	const sysHealth = systemHealthQuery(() => session.canManageInfra);
 	const cap = capacityQuery();
 	const machines = machinesQuery();
 
@@ -44,28 +43,7 @@
 	const activeMib = $derived(activeMachines.reduce((s, m) => s + m.resources.memory_mib, 0));
 	const activeVcpus = $derived(activeMachines.reduce((s, m) => s + m.resources.vcpus, 0));
 	const diskUsed = $derived(c ? Math.max(0, c.disk_total_gib - c.disk_free_gib) : 0);
-
-	// RAM held back for non-lab services on local/controller capacity.
-	let reserveEditing = $state(false);
-	let reserveGb = $state(0);
-	let reserveSaving = $state(false);
-	const reserveProblem = $derived(
-		!c
-			? ''
-			: !(reserveGb >= 0)
-				? 'Enter a number of GB.'
-				: reserveGb * 1024 > c.memory_total_mib
-					? `Total capacity is ${gb(c.memory_total_mib)}.`
-					: ''
-	);
-
-	async function saveReserve() {
-		if (reserveProblem) return;
-		reserveSaving = true;
-		const r = await updateHostMemoryReserve(reserveGb, () => void saveReserve());
-		reserveSaving = false;
-		if (r) reserveEditing = false;
-	}
+	const isObjectStore = $derived(c?.storage_backend === 'object_store');
 </script>
 
 <section class="card pad stack g-14 reveal-rise" style="--i:0" aria-labelledby="sys-health-t">
@@ -171,64 +149,9 @@
 						{gb(Math.max(0, c.memory_available_mib - c.memory_reserved_mib))} free
 					</span>
 				</div>
-				{#if reserveEditing}
-					<form
-						class="row sm g-8 reserve-form"
-						onsubmit={(e) => {
-							e.preventDefault();
-							void saveReserve();
-						}}
-					>
-						<div class="field g-4">
-							<label class="label" for="reserve">RAM reserved for system services (GB)</label>
-							<input
-								id="reserve"
-								class="input num sm reserve-input"
-								type="number"
-								min="0"
-								step="1"
-								bind:value={reserveGb}
-								aria-invalid={!!reserveProblem}
-								aria-describedby="reserve-help"
-							/>
-						</div>
-						<button
-							type="submit"
-							class="btn btn-pri btn-sm"
-							disabled={reserveSaving ||
-								!!reserveProblem ||
-								Math.round(reserveGb * 1024) === c.memory_reserved_mib}
-						>
-							{reserveSaving ? 'Saving…' : 'Save'}
-						</button>
-						<button
-							type="button"
-							class="btn btn-gh btn-sm"
-							onclick={() => (reserveEditing = false)}
-						>
-							Cancel
-						</button>
-						<span id="reserve-help" class="xs reserve-help {reserveProblem ? 'err-text' : 'muted'}">
-							{reserveProblem || 'Excluded from VM scheduling. Running machines aren’t affected.'}
-						</span>
-					</form>
-				{:else}
-					<div class="row sm g-8">
-						<span class="muted">
-							{gb(c.memory_reserved_mib)} reserved for non-VM services.
-						</span>
-						<button
-							type="button"
-							class="btn btn-gh btn-sm"
-							onclick={() => (
-								(reserveGb = Math.round(c.memory_reserved_mib / 1024)),
-								(reserveEditing = true)
-							)}
-						>
-							Change
-						</button>
-					</div>
-				{/if}
+				<span class="xs muted">
+					Per-node RAM reserves are configured per compute node on <a href="/admin/nodes">Nodes</a>.
+				</span>
 			</div>
 
 			<div class="stack meter-col">
@@ -252,22 +175,33 @@
 
 			<div class="stack meter-col">
 				<div class="between-sm">
-					<span class="semi">Disk</span>
-					<span class="sm num">{diskUsed} of {c.disk_total_gib} GB</span>
+					<span class="semi">{isObjectStore ? 'Artifact storage' : 'Disk'}</span>
+					<span class="sm num">
+						{isObjectStore ? 'Shared object storage' : `${diskUsed} of ${c.disk_total_gib} GB`}
+					</span>
 				</div>
-				<Meter
-					label="Disk capacity"
-					total={c.disk_total_gib}
-					valueText="{diskUsed} of {c.disk_total_gib} GB used"
-					segments={[{ value: diskUsed, kind: meterKind(diskUsed, c.disk_total_gib) }]}
-				/>
-				<span class="xs muted">
-					{c.disk_free_gib} GB free for machines, snapshots, and base images.
-				</span>
+				{#if isObjectStore}
+					<span class="xs muted">
+						Images and archives live in shared object storage; per-node local disk headroom is shown
+						on <a href="/admin/nodes">Nodes</a>.
+					</span>
+				{:else}
+					<Meter
+						label="Disk capacity"
+						total={c.disk_total_gib}
+						valueText="{diskUsed} of {c.disk_total_gib} GB used"
+						segments={[{ value: diskUsed, kind: meterKind(diskUsed, c.disk_total_gib) }]}
+					/>
+					<span class="xs muted">
+						{c.disk_free_gib} GB free for machines, snapshots, and base images.
+					</span>
+				{/if}
 			</div>
 		</div>
 
-		<StorageSection storage={c.storage ?? []} />
+		{#if !isObjectStore || (c.storage?.length ?? 0) > 0}
+			<StorageSection storage={c.storage ?? []} />
+		{/if}
 	{:else if cap.isPending}
 		<div class="cap-grid" aria-busy="true">
 			{#each [1, 2, 3] as i (i)}
@@ -313,14 +247,5 @@
 	}
 	.skel-col {
 		gap: 9px;
-	}
-	.reserve-form {
-		align-items: flex-end;
-	}
-	.reserve-input {
-		max-width: 120px;
-	}
-	.reserve-help {
-		flex-basis: 100%;
 	}
 </style>

@@ -39,8 +39,12 @@ export const packsApi = {
 	updatePack: (id: string, req: UpdatePackRequest) =>
 		request<SoftwarePack, UpdatePackRequest>('PATCH', `/packs/${enc(id)}`, req),
 	deletePack: (id: string) => request<void>('DELETE', `/packs/${enc(id)}`),
-	importPackToml: (toml: string) =>
-		request<SoftwarePack, ImportTomlRequest>('POST', '/packs/import', { toml }),
+	importPackToml: (req: string | ImportTomlRequest) =>
+		request<SoftwarePack, ImportTomlRequest>(
+			'POST',
+			'/packs/import',
+			typeof req === 'string' ? { toml: req } : req
+		),
 	exportPackToml: (id: string, signal?: AbortSignal) =>
 		requestText(`/packs/${enc(id)}/export`, signal),
 	syncPacks: () => request<PackSyncResponse>('POST', '/packs/sync'),
@@ -133,8 +137,12 @@ export const packsApi = {
 	updateRunbook: (id: string, req: UpdateRunbookRequest) =>
 		request<RunbookScript, UpdateRunbookRequest>('PATCH', `/runbooks/${enc(id)}`, req),
 	deleteRunbook: (id: string) => request<void>('DELETE', `/runbooks/${enc(id)}`),
-	importRunbookToml: (toml: string) =>
-		request<RunbookScript, ImportTomlRequest>('POST', '/runbooks/import', { toml }),
+	importRunbookToml: (req: string | ImportTomlRequest) =>
+		request<RunbookScript, ImportTomlRequest>(
+			'POST',
+			'/runbooks/import',
+			typeof req === 'string' ? { toml: req } : req
+		),
 	exportRunbookToml: (id: string, signal?: AbortSignal) =>
 		requestText(`/runbooks/${enc(id)}/export`, signal),
 	runRunbook: (machineId: string, slug: string, req: RunRunbookRequest = { params: {} }) =>

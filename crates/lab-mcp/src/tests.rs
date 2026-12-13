@@ -3042,3 +3042,214 @@ async fn list_nodes_and_get_job_expose_read_only_node_update_fields() {
     assert_eq!(parsed_job["kind"], "update_node");
     assert!(parsed_job.get("user_id").is_none());
 }
+
+#[tokio::test]
+async fn create_list_and_move_support_labels_tags_groups_visibility_and_isolated_override() {
+    use std::sync::{Arc, Mutex};
+
+    // Schema assertions for all newly added parameters.
+    let defs = crate::schema::tool_definitions();
+    let find_props = |name: &str| {
+        defs.iter().find(|d| d.name == name).unwrap().input_schema["properties"]
+            .as_object()
+            .unwrap()
+            .clone()
+    };
+    for name in ["create_machine", "create_machines"] {
+        let p = find_props(name);
+        for field in ["node_labels", "tags", "group_id", "visibility"] {
+            assert!(p.contains_key(field), "{name} schema missing {field}");
+        }
+    }
+    let list_p = find_props("list_machines");
+    assert!(list_p.contains_key("group_id"));
+    assert!(list_p.contains_key("tag"));
+    assert!(find_props("move_machine").contains_key("force_break_isolated"));
+
+    let gid = Uuid::new_v4();
+    let mid = Uuid::new_v4();
+    let jid = Uuid::new_v4();
+    let mut m1 = sample_machine(mid, "qa-box");
+    m1.group_id = Some(gid);
+    m1.tags = vec!["qa".into(), "env-staging".into()];
+    let m2 = sample_machine(Uuid::new_v4(), "other-box");
+
+    let captured_create: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+    let captured_batch: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+    let captured_move: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+    let captured_list_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let c_create = Arc::clone(&captured_create);
+    let c_batch = Arc::clone(&captured_batch);
+    let c_move = Arc::clone(&captured_move);
+    let c_paths = Arc::clone(&captured_list_paths);
+    let m1_for_create = m1.clone();
+    let m_list = vec![m1, m2];
+
+    let catalog = json!({
+        "os": [{
+            "id": "ubuntu-24.04-server",
+            "os": "linux",
+            "name": "Ubuntu 24.04 Server",
+            "description": "",
+            "available": true,
+            "minutes": 2,
+            "min": { "vcpus": 1, "memory_mib": 1024, "disk_gib": 16 }
+        }],
+        "presets": [{
+            "id": "small",
+            "os": "linux",
+            "vcpus": 2,
+            "memory_mib": 2048,
+            "disk_gib": 20
+        }],
+        "media": []
+    });
+
+    let transport = MockTransport::new(
+        Box::new(move |method, path, body| {
+            if method == HttpMethod::Get && path == "/api/catalog" {
+                return Ok(catalog.clone());
+            }
+            if method == HttpMethod::Get && path.starts_with("/api/machines") {
+                c_paths.lock().unwrap().push(path.to_owned());
+                return Ok(serde_json::to_value(&m_list).unwrap());
+            }
+            if method == HttpMethod::Post && path == "/api/machines" {
+                *c_create.lock().unwrap() = body.cloned();
+                return Ok(json!({
+                    "machine": m1_for_create,
+                    "job": {
+                        "id": jid,
+                        "kind": "create_machine",
+                        "state": "queued",
+                        "machine_id": mid,
+                        "message": "Queued",
+                        "created_at": "2026-01-01T00:00:00Z",
+                        "updated_at": "2026-01-01T00:00:00Z"
+                    }
+                }));
+            }
+            if method == HttpMethod::Post && path == "/api/machines/batch" {
+                *c_batch.lock().unwrap() = body.cloned();
+                return Ok(json!({
+                    "machines": [{
+                        "machine": m1_for_create,
+                        "job": {
+                            "id": jid,
+                            "kind": "create_machine",
+                            "state": "queued",
+                            "machine_id": mid,
+                            "message": "Queued",
+                            "created_at": "2026-01-01T00:00:00Z",
+                            "updated_at": "2026-01-01T00:00:00Z"
+                        }
+                    }]
+                }));
+            }
+            if method == HttpMethod::Post && path == format!("/api/machines/{mid}/move") {
+                *c_move.lock().unwrap() = body.cloned();
+                return Ok(json!({
+                    "id": jid,
+                    "kind": "restore_machine",
+                    "state": "queued",
+                    "machine_id": mid,
+                    "message": "Moving",
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "updated_at": "2026-01-01T00:00:00Z"
+                }));
+            }
+            panic!("unexpected request: {method:?} {path}");
+        }),
+        Box::new(|_| unreachable!()),
+    );
+
+    let cfg = McpConfig::default();
+
+    // 1. create_machine with node_labels, tags, group_id, visibility
+    let res = call_tool(
+        &transport,
+        &cfg,
+        "create_machine",
+        json!({
+            "name": "qa-box",
+            "os_variant": "ubuntu-24.04-server",
+            "node_labels": ["gpu", "region=us-east"],
+            "tags": ["QA", "env-staging"],
+            "group_id": gid.to_string(),
+            "visibility": "group",
+            "wait": false
+        }),
+    )
+    .await;
+    assert!(!res.is_error, "{res:?}");
+    let req = captured_create.lock().unwrap().take().unwrap();
+    assert_eq!(req["node_labels"], json!(["gpu", "region=us-east"]));
+    assert_eq!(req["tags"], json!(["qa", "env-staging"]));
+    assert_eq!(req["group_id"], gid.to_string());
+    assert_eq!(req["visibility"], "group");
+
+    // 2. create_machines forwards the same fields
+    let res = call_tool(
+        &transport,
+        &cfg,
+        "create_machines",
+        json!({
+            "name": "qa-batch",
+            "count": 2,
+            "os_variant": "ubuntu-24.04-server",
+            "node_labels": ["nvme"],
+            "tags": ["batch"],
+            "visibility": "private",
+            "wait": false
+        }),
+    )
+    .await;
+    assert!(!res.is_error, "{res:?}");
+    let breq = captured_batch.lock().unwrap().take().unwrap();
+    assert_eq!(breq["machine"]["node_labels"], json!(["nvme"]));
+    assert_eq!(breq["machine"]["tags"], json!(["batch"]));
+    assert_eq!(breq["machine"]["visibility"], "private");
+
+    // 3. list_machines filters by group_id and tag (passing query params & filtering results)
+    let list_res = call_tool(
+        &transport,
+        &cfg,
+        "list_machines",
+        json!({ "group_id": gid.to_string(), "tag": "ENV-STAGING" }),
+    )
+    .await;
+    assert!(!list_res.is_error, "{list_res:?}");
+    let ContentBlock::Text { text } = &list_res.content[0] else {
+        panic!("expected text");
+    };
+    let parsed: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(parsed["count"], 1);
+    assert_eq!(parsed["machines"][0]["name"], "qa-box");
+    let list_path = captured_list_paths.lock().unwrap().last().unwrap().clone();
+    assert!(
+        list_path.contains(&format!("group_id={gid}")),
+        "{list_path}"
+    );
+    assert!(list_path.contains("tag=ENV-STAGING"), "{list_path}");
+
+    // 4. move_machine passes force_break_isolated
+    let move_res = call_tool(
+        &transport,
+        &cfg,
+        "move_machine",
+        json!({
+            "machine": "qa-box",
+            "target_node_id": "kvm-02",
+            "keep_running": true,
+            "force_break_isolated": true,
+            "wait": false
+        }),
+    )
+    .await;
+    assert!(!move_res.is_error, "{move_res:?}");
+    let mreq = captured_move.lock().unwrap().take().unwrap();
+    assert_eq!(mreq["target_node_id"], "kvm-02");
+    assert_eq!(mreq["keep_running"], true);
+    assert_eq!(mreq["force_break_isolated"], true);
+}

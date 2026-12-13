@@ -8,6 +8,7 @@
 	import type { Session } from '#lib/data/queries.svelte.js';
 	import { theme } from '#lib/data/theme.svelte.js';
 	import { initials } from '#lib/domain/format.js';
+	import { roleLabel } from '#lib/domain/roles.js';
 	import Icon from '#lib/ui/Icon.svelte';
 	import StatusShape from '#lib/ui/StatusShape.svelte';
 	import type { IconName } from '#lib/ui/icons.js';
@@ -29,16 +30,24 @@
 	const main: { href: string; icon: IconName; label: string; tour?: string }[] = [
 		{ href: '/', icon: 'machines', label: 'Machines', tour: 'machines' },
 		{ href: '/images', icon: 'images', label: 'Images', tour: 'images' },
+		{ href: '/software', icon: 'software', label: 'Software' },
 		{ href: '/tokens', icon: 'key', label: 'API tokens' },
 		{ href: '/settings/security', icon: 'shield', label: 'Security' },
 		{ href: '/help', icon: 'help', label: 'Help', tour: 'help' }
 	];
-	const admin: { href: string; icon: IconName; label: string }[] = [
-		{ href: '/admin/nodes', icon: 'nodes', label: 'Nodes' },
-		{ href: '/admin/software', icon: 'software', label: 'Software' },
-		{ href: '/admin/team', icon: 'team', label: 'Team' },
-		{ href: '/admin/system', icon: 'system', label: 'System' }
-	];
+	const adminLinks = $derived.by(() => {
+		const items: { href: string; icon: IconName; label: string }[] = [];
+		if (session.canManageInfra) {
+			items.push({ href: '/admin/nodes', icon: 'nodes', label: 'Nodes' });
+		}
+		if (session.isAdmin) {
+			items.push({ href: '/admin/team', icon: 'team', label: 'Team' });
+		}
+		if (session.canManageInfra) {
+			items.push({ href: '/admin/system', icon: 'system', label: 'System' });
+		}
+		return items;
+	});
 	const activeJobs = $derived(jobs.active.length);
 	const activeUploads = $derived(isoUploads.activeCount);
 	const activeTotal = $derived(activeJobs + activeUploads);
@@ -67,10 +76,10 @@
 				</a>
 			{/each}
 		</nav>
-		{#if session.isAdmin}
-			<div class="nav-label" id="admin-nav">Admin</div>
+		{#if adminLinks.length > 0}
+			<div class="nav-label" id="admin-nav">{session.isAdmin ? 'Admin' : 'Operations'}</div>
 			<nav class="nav" aria-labelledby="admin-nav">
-				{#each admin as l (l.href)}
+				{#each adminLinks as l (l.href)}
 					<a href={l.href} aria-current={current(l.href) ? 'page' : undefined}>
 						<Icon name={l.icon} size={18} /><span>{l.label}</span>
 					</a>
@@ -146,7 +155,7 @@
 					>
 						{session.me.display_name}
 					</span>
-					<span class="xs muted">{session.isAdmin ? 'Admin' : 'Member'}</span>
+					<span class="xs muted">{roleLabel(session.role)}</span>
 				</span>
 				<button
 					type="button"

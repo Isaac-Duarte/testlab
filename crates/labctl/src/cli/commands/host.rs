@@ -93,6 +93,12 @@ pub(crate) async fn nodes(ctx: &mut Context<'_>) -> Result<(), ClientError> {
     Ok(())
 }
 
+pub(crate) async fn groups(ctx: &mut Context<'_>) -> Result<(), ClientError> {
+    let gs = ctx.client.api().groups().await?;
+    ctx.emit(&gs, render::groups(&gs));
+    Ok(())
+}
+
 pub(crate) async fn catalog(ctx: &mut Context<'_>) -> Result<(), ClientError> {
     let c = ctx.client.api().catalog().await?;
     ctx.emit(&c, render::catalog(&c));

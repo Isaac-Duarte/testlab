@@ -1481,6 +1481,12 @@ async fn pack_and_runbook_ops_reject_imported_and_hitl_paused_machines() {
             iso_boot: false,
             attached_media: Vec::new(),
             hardware: None,
+            visibility: lab_core::MachineVisibility::Everyone,
+            group_id: None,
+            group_name: None,
+            tags: Vec::new(),
+            shares: Vec::new(),
+            can_control: true,
         },
     )
     .await

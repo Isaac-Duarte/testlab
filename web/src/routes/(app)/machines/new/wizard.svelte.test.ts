@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CatalogResponse } from '#lib/api/types/CatalogResponse.js';
+import type { Group } from '#lib/api/types/Group.js';
 import type { HostCapacity } from '#lib/api/types/HostCapacity.js';
 import type { Image } from '#lib/api/types/Image.js';
 import type { Machine } from '#lib/api/types/Machine.js';
@@ -8,7 +9,16 @@ import type { PackProfile } from '#lib/api/types/PackProfile.js';
 import type { SoftwarePackSummary } from '#lib/api/types/SoftwarePackSummary.js';
 import { jobs } from '#lib/data/jobs.svelte.js';
 import type { Session } from '#lib/data/queries.svelte.js';
-import { capacity, GIB, job, machine, node, nodeCapacity, user } from '#lib/test-fixtures.js';
+import {
+	capacity,
+	GIB,
+	group,
+	job,
+	machine,
+	node,
+	nodeCapacity,
+	user
+} from '#lib/test-fixtures.js';
 
 const gotoMock = vi.fn<(...args: unknown[]) => Promise<void>>(() => Promise.resolve());
 const createMachineMock = vi.fn<(...args: unknown[]) => Promise<unknown>>();
@@ -24,7 +34,8 @@ const mockState = {
 	imgsError: false,
 	netOpts: undefined as NetworkOptions | undefined,
 	packs: [] as SoftwarePackSummary[],
-	packProfiles: [] as PackProfile[]
+	packProfiles: [] as PackProfile[],
+	groups: [] as Group[]
 };
 
 vi.mock('$app/navigation', () => ({
@@ -82,6 +93,11 @@ vi.mock('#lib/data/queries.svelte.js', () => ({
 	packProfilesQuery: () => ({
 		get data() {
 			return mockState.packProfiles;
+		}
+	}),
+	groupsQuery: () => ({
+		get data() {
+			return mockState.groups;
 		}
 	})
 }));
@@ -224,6 +240,13 @@ function makePack(
 		requires_profile: false,
 		profile_count: 0,
 		machine_count: 0,
+		scope: 'global',
+		visibility: 'everyone',
+		allowed_roles: [],
+		allowed_group_ids: [],
+		shared_user_ids: [],
+		can_edit: true,
+		required_node_labels: [],
 		created_at: '2026-12-01T00:00:00Z',
 		updated_at: '2026-12-01T00:00:00Z',
 		...overrides
@@ -242,6 +265,12 @@ function makeProfile(id: string, pack_id: string, name: string): PackProfile {
 		os_overrides: {},
 		artifacts: [],
 		machine_count: 0,
+		scope: 'global',
+		visibility: 'everyone',
+		allowed_roles: [],
+		allowed_group_ids: [],
+		shared_user_ids: [],
+		can_edit: true,
 		created_at: '2026-12-01T00:00:00Z',
 		updated_at: '2026-12-01T00:00:00Z'
 	};
@@ -281,6 +310,7 @@ function makeCustomImage(overrides: Partial<Image> = {}): Image {
 				ready_for_clones: true
 			}
 		],
+		required_node_labels: [],
 		...overrides
 	};
 }
@@ -288,12 +318,18 @@ function makeCustomImage(overrides: Partial<Image> = {}): Image {
 function makeSession(me = user()): Session {
 	return {
 		me,
+		role: me.role,
 		isAdmin: me.role === 'admin',
+		isOperator: me.role === 'operator',
+		canManageInfra: me.role === 'admin' || me.role === 'operator',
+		isViewer: me.role === 'viewer',
+		canWriteMachines: me.role !== 'viewer',
 		nameOf: (_id, fallback) => fallback ?? me.display_name,
 		nameOfLogin: (login) => login,
 		mine: (list) => (list ?? []).filter((m) => m.owner_id === me.id),
-		canUse: () => true,
-		canManage: () => true
+		canUse: () => me.role !== 'viewer',
+		canViewConsole: () => true,
+		canManage: () => me.role !== 'viewer'
 	};
 }
 
@@ -332,6 +368,7 @@ beforeEach(() => {
 		makePack({ id: 'pk-mac', name: 'Homebrew Pack', supported_os: ['mac_os'] })
 	];
 	mockState.packProfiles = [makeProfile('pr-prod', 'pk-agent', 'Prod tenant')];
+	mockState.groups = [group({ id: 'grp-qa', name: 'QA Team', slug: 'qa-team' })];
 	jobs.byId = {};
 	jobs.log = {};
 });
@@ -653,7 +690,8 @@ describe('MachineWizard domain state & validation', () => {
 					created_by: 'u1',
 					created_by_login: 'dana@example.com'
 				},
-				baked_packs: []
+				baked_packs: [],
+				required_node_labels: []
 			},
 			{
 				id: 'iso-win-custom',
@@ -676,7 +714,8 @@ describe('MachineWizard domain state & validation', () => {
 					created_by: 'u1',
 					created_by_login: 'dana@example.com'
 				},
-				baked_packs: []
+				baked_packs: [],
+				required_node_labels: []
 			},
 			{
 				id: 'iso-virtio',
@@ -693,7 +732,8 @@ describe('MachineWizard domain state & validation', () => {
 				job_id: null,
 				error: null,
 				created_at: '2026-12-01T00:00:00Z',
-				baked_packs: []
+				baked_packs: [],
+				required_node_labels: []
 			}
 		];
 
@@ -737,6 +777,78 @@ describe('MachineWizard domain state & validation', () => {
 				take_clean_snapshot: false
 			}),
 			false
+		);
+	});
+
+	it('resolves best-fit node headroom, filters by node_labels, and submits tags & group visibility', async () => {
+		const kvmGpu = node({
+			id: 'kvm-gpu',
+			name: 'kvm-gpu-01',
+			provider: 'libvirt',
+			arch: 'x86_64',
+			supported_os: ['linux', 'windows'],
+			labels: ['gpu', 'nvme'],
+			capacity: nodeCapacity({
+				memory_total_mib: 64 * GIB,
+				memory_available_mib: 40 * GIB,
+				memory_reserved_mib: 8 * GIB,
+				disk_total_gib: 1000,
+				disk_free_gib: 620,
+				max_vms: 0,
+				running_vms: 1
+			})
+		});
+		const kvmStd = node({
+			id: 'kvm-std',
+			name: 'kvm-std-01',
+			provider: 'libvirt',
+			arch: 'x86_64',
+			supported_os: ['linux', 'windows'],
+			labels: ['nvme'],
+			capacity: nodeCapacity({
+				memory_total_mib: 128 * GIB,
+				memory_available_mib: 96 * GIB,
+				memory_reserved_mib: 8 * GIB,
+				disk_total_gib: 2000,
+				disk_free_gib: 1400,
+				max_vms: 0,
+				running_vms: 0
+			})
+		});
+		mockState.cap = capacity({ nodes: [kvmGpu, kvmStd] });
+		createMachineMock.mockResolvedValue({
+			machine: machine({ id: 'm-gpu', name: 'gpu-runner' }),
+			job: job({ id: 'j-gpu', kind: 'create_machine', state: 'running' })
+		});
+
+		const w = new MachineWizard();
+		w.osId = 'ubuntu-24.04-server';
+		w.preset = 'small';
+		// Without labels, kvm-std-01 has more free RAM and wins best-fit preview.
+		expect(w.bestFitNode?.id).toBe('kvm-std');
+		expect(w.targetNodeDisk).toEqual({ totalGib: 2000, freeGib: 1400 });
+
+		// Requiring 'gpu' narrows placement to kvm-gpu-01.
+		w.toggleNodeLabel('gpu');
+		expect(w.bestFitNode?.id).toBe('kvm-gpu');
+		expect(w.nodeOptions.find((o) => o.node.id === 'kvm-std')?.compatible).toBe(false);
+
+		w.nameTouched = true;
+		w.name = 'gpu-runner';
+		w.tagsRaw = 'QA, release-2.4';
+		w.visibility = 'group';
+		w.groupId = 'grp-qa';
+		await w.submit();
+
+		expect(createMachineMock).toHaveBeenCalledWith(
+			expect.objectContaining({
+				name: 'gpu-runner',
+				node_labels: ['gpu'],
+				tags: ['qa', 'release-2.4'],
+				visibility: 'group',
+				group_id: 'grp-qa'
+			}),
+			true
 		);
 	});
 });

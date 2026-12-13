@@ -17,7 +17,7 @@
 
 	const jobId = $derived(page.params.jobId ?? '');
 	const me = meQuery();
-	const isAdmin = $derived(me.data?.role === 'admin');
+	const isAdmin = $derived(me.data?.role === 'admin' || me.data?.role === 'operator');
 	const cat = catalogQuery();
 	const imgs = imagesQuery();
 

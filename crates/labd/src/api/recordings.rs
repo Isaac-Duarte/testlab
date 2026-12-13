@@ -170,14 +170,8 @@ pub async fn stream_recording(
         .ok_or_else(|| LabError::not_found("That machine"))?;
     if !can_open_console(&user, &m) {
         return Err(LabError::forbidden(
-            format!(
-                "Only {} (the owner) or an admin can view recordings of {}; it isn't shared",
-                m.owner_login, m.name
-            ),
-            Some(&format!(
-                "Ask {} to share it, or create your own machine.",
-                m.owner_login
-            )),
+            "You don't have access to this machine's recordings",
+            Some("Ask the machine owner or an admin for access."),
         )
         .into());
     }

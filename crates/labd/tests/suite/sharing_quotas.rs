@@ -55,42 +55,64 @@ async fn allowed(app: &TestApp, uri: &str, user: &str, body: Value) {
 }
 
 #[tokio::test]
-async fn everyone_sees_every_machine() {
+async fn private_machines_hidden_until_shared() {
     let app = test_app().await;
     users(&app).await;
     let carols = create_ready(&app, CAROL, "carol-box").await;
     let cid = carols["id"].as_str().unwrap();
     create_ready(&app, BOB, "bob-box").await;
 
-    // Not shared, still visible to Bob: in the list, the detail, its snapshots and jobs.
+    // Private by default: Bob sees only his own machine, not Carol's private machine or its jobs.
     for uri in ["/api/machines", "/api/machines?all=true"] {
         let (_, list) = get(&app, uri, BOB).await;
-        let mut names: Vec<_> = list
+        let names: Vec<_> = list
             .as_array()
             .unwrap()
             .iter()
             .map(|m| m["name"].as_str().unwrap().to_owned())
             .collect();
-        names.sort();
-        assert_eq!(names, vec!["bob-box", "carol-box"], "{uri}");
+        assert_eq!(names, vec!["bob-box"], "{uri}");
     }
-    let (s, m) = get(&app, &format!("/api/machines/{cid}"), BOB).await;
-    assert_eq!(s, StatusCode::OK);
-    assert_eq!(m["shared"], false);
+    let (s, _) = get(&app, &format!("/api/machines/{cid}"), BOB).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
     let (s, _) = get(&app, &format!("/api/machines/{cid}/snapshots"), BOB).await;
-    assert_eq!(s, StatusCode::OK);
-    let (s, jobs) = get(&app, &format!("/api/jobs?machine_id={cid}"), BOB).await;
-    assert_eq!(s, StatusCode::OK);
-    assert_eq!(jobs.as_array().unwrap().len(), 1);
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _) = get(&app, &format!("/api/jobs?machine_id={cid}"), BOB).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (_, carol_jobs) = get(&app, &format!("/api/jobs?machine_id={cid}"), CAROL).await;
+    let job_id = carol_jobs[0]["id"].as_str().unwrap();
     let (_, all_jobs) = get(&app, "/api/jobs", BOB).await;
     assert!(
-        all_jobs
+        !all_jobs
             .as_array()
             .unwrap()
             .iter()
             .any(|j| j["machine_id"] == cid)
     );
-    let job_id = jobs[0]["id"].as_str().unwrap();
+    let (s, _) = get(&app, &format!("/api/jobs/{job_id}"), BOB).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, _) = get(&app, &format!("/api/jobs/{job_id}/log"), BOB).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
+    // Once Carol shares her machine with Everyone, Bob can see it, its snapshots, and its jobs.
+    share(&app, cid, CAROL, true).await;
+    let (_, list) = get(&app, "/api/machines", BOB).await;
+    let mut names: Vec<_> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["name"].as_str().unwrap().to_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, vec!["bob-box", "carol-box"]);
+    let (s, m) = get(&app, &format!("/api/machines/{cid}"), BOB).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(m["shared"], true);
+    let (s, _) = get(&app, &format!("/api/machines/{cid}/snapshots"), BOB).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, jobs) = get(&app, &format!("/api/jobs?machine_id={cid}"), BOB).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(jobs.as_array().unwrap().len(), 1);
     let (s, _) = get(&app, &format!("/api/jobs/{job_id}"), BOB).await;
     assert_eq!(s, StatusCode::OK);
     let (s, _) = get(&app, &format!("/api/jobs/{job_id}/log"), BOB).await;
@@ -125,10 +147,15 @@ async fn sharing_permission_matrix() {
             let may_manage = actor != CAROL;
             let ctx = format!("{tag}, shared={shared}");
 
-            // Seeing: always.
+            // Seeing: owner/admin always; other members only when shared.
+            let expected_get = if may_use {
+                StatusCode::OK
+            } else {
+                StatusCode::FORBIDDEN
+            };
             for uri in [base.clone(), format!("{base}/snapshots")] {
                 let (s, _) = get(&app, &uri, actor).await;
-                assert_eq!(s, StatusCode::OK, "{ctx}: GET {uri}");
+                assert_eq!(s, expected_get, "{ctx}: GET {uri}");
             }
 
             // Using: console, restart, stop, start, take a snapshot.
@@ -149,15 +176,9 @@ async fn sharing_permission_matrix() {
                 )
                 .await;
             } else {
-                let v = forbidden(&app, "POST", &console_uri, actor, size).await;
-                assert!(v["hint"].as_str().unwrap().contains(BOB), "{ctx}: {v}");
+                forbidden(&app, "POST", &console_uri, actor, size).await;
                 for action in ["reboot", "stop", "start"] {
-                    let v = forbidden(&app, "POST", &format!("{base}/{action}"), actor, json!({}))
-                        .await;
-                    assert!(
-                        v["hint"].as_str().unwrap().contains("to share it"),
-                        "{ctx} {action}: {v}"
-                    );
+                    forbidden(&app, "POST", &format!("{base}/{action}"), actor, json!({})).await;
                 }
                 forbidden(
                     &app,
@@ -230,11 +251,13 @@ async fn sharing_permission_matrix() {
                 .await;
                 let v =
                     forbidden(&app, "DELETE", &base, actor, json!({"confirm_name": name})).await;
-                assert!(v["message"].as_str().unwrap().contains(BOB), "{ctx}: {v}");
+                if shared {
+                    assert!(v["message"].as_str().unwrap().contains(BOB), "{ctx}: {v}");
+                }
             }
         }
         // Sharing didn't change underneath, and the admin and owner can delete it.
-        let (_, after) = get(&app, &base, CAROL).await;
+        let (_, after) = get(&app, &base, BOB).await;
         assert_eq!(after["shared"], shared);
         let deleter = if shared { BOB } else { ALICE };
         allowed_delete(&app, &base, deleter, name).await;

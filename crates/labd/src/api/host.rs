@@ -1,10 +1,11 @@
 //! The host: capacity for the meter and admission control, and the admin-set RAM reserve.
 
 use axum::extract::State;
-use lab_core::{HostCapacity, LabError, LabResult, UpdateHostRequest};
+use lab_core::{HostCapacity, LabError, LabResult, StorageBackendKind, UpdateHostRequest};
 
 use crate::auth::CurrentUser;
 use crate::capacity::gib;
+use crate::config::ArtifactBackend;
 use crate::db;
 use crate::error::{ApiJson, AppResult};
 use crate::state::AppState;
@@ -33,6 +34,10 @@ pub async fn capacity_for(st: &AppState, admin: bool) -> LabResult<HostCapacity>
         .await
         .map_err(crate::error::internal)?;
     cap.nodes = crate::api::nodes::current_nodes(st);
+    cap.storage_backend = match st.artifacts.backend() {
+        ArtifactBackend::R2 => StorageBackendKind::ObjectStore,
+        ArtifactBackend::LocalFs => StorageBackendKind::LocalFs,
+    };
     Ok(cap)
 }
 
@@ -45,10 +50,12 @@ pub async fn capacity(
     State(st): State<AppState>,
     user: CurrentUser,
 ) -> AppResult<ApiJson<HostCapacity>> {
-    Ok(ApiJson(capacity_for(&st, user.is_admin()).await?))
+    Ok(ApiJson(
+        capacity_for(&st, user.is_operator_or_admin()).await?,
+    ))
 }
 
-/// Admins: change how much RAM is always left free for non-lab services. Kept in the
+/// Operators and admins: change how much RAM is always left free for non-lab services. Kept in the
 /// database (survives restarts) and wins over `memory_reserve_mib` in labd's config.
 #[utoipa::path(patch, path = "/api/host", tag = "host",
     request_body = UpdateHostRequest,
@@ -59,7 +66,8 @@ pub async fn update_host(
     user: CurrentUser,
     ApiJson(req): ApiJson<UpdateHostRequest>,
 ) -> AppResult<ApiJson<HostCapacity>> {
-    user.require_admin()?;
+    user.require_human_session()?;
+    user.require_operator_or_admin()?;
     if let Some(mib) = req.memory_reserve_mib {
         let cap = st.probe.capacity().await?;
         if mib > cap.memory_total_mib {
@@ -80,9 +88,9 @@ pub async fn update_host(
             "host.update",
             "host",
             None,
-            serde_json::json!({
+            user.audit_detail(serde_json::json!({
                 "memory_reserve_mib": { "before": before, "after": mib },
-            }),
+            })),
         )
         .await?;
     }

@@ -37,7 +37,7 @@ test('sharing and unsharing shows up in the member’s list and on the open page
 	await whose.getByRole('button', { name: /^Team/ }).click();
 	const list = page.getByRole('main');
 	await expect(list.getByRole('link', { name: 'olga-shared' })).toBeVisible();
-	await expect(list.getByRole('link', { name: 'olga-private' })).toBeVisible();
+	await expect(list.getByRole('link', { name: 'olga-private' })).toHaveCount(0);
 
 	// Olga shares olga-private from her own browser.
 	const olga = await pageAs('olga');
@@ -57,7 +57,7 @@ test('sharing and unsharing shows up in the member’s list and on the open page
 	await expect(page.getByRole('heading', { level: 1, name: 'olga-private' })).toBeVisible();
 	await expect(page.getByRole('button', { name: 'Stop', exact: true })).toBeVisible();
 
-	// Olga stops sharing it while the member has it open: the page takes the controls away.
+	// Olga stops sharing it: private machines are hidden from other members again.
 	await olga.getByRole('button', { name: 'More actions' }).click();
 	await olga.getByRole('menuitem', { name: /Stop sharing/ }).click();
 	await expect(
@@ -65,8 +65,7 @@ test('sharing and unsharing shows up in the member’s list and on the open page
 			.getByRole('region', { name: 'Notifications' })
 			.getByText('olga-private is no longer shared')
 	).toBeVisible();
-	await expect(page.getByText('Not shared. Only Olga and admins can open or use it.')).toBeVisible({
-		timeout: 10_000
-	});
+	await page.reload();
+	await expect(page.getByRole('alert')).toContainText("You don't have access to this machine");
 	await expect(page.getByRole('button', { name: 'Stop', exact: true })).toHaveCount(0);
 });

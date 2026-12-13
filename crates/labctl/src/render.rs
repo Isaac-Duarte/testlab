@@ -3,11 +3,11 @@
 use std::fmt::Write as _;
 
 use lab_core::{
-    ApiError, AttachedMedia, BaseImageBootMode, CatalogResponse, ConsoleRecording, HostCapacity,
-    Image, ImageState, Job, Machine, MachineMetricsHistory, MachinePackDetail, NodeInfo,
-    NodeMetricsHistory, NodeUpdateMaintenanceWindow, NodeUpdateOverride, NodeUpdateOverview,
-    NodeUpdateState, NodeVersionStatus, PackProfile, RunbookScript, Snapshot, SoftwarePack,
-    SoftwarePackSummary, User,
+    ApiError, AttachedMedia, BaseImageBootMode, CatalogResponse, ConsoleRecording, Group,
+    HostCapacity, Image, ImageState, Job, Machine, MachineMetricsHistory, MachinePackDetail,
+    MachineVisibility, NodeInfo, NodeMetricsHistory, NodeUpdateMaintenanceWindow,
+    NodeUpdateOverride, NodeUpdateOverview, NodeUpdateState, NodeVersionStatus, PackProfile,
+    ResourceScope, RunbookScript, Snapshot, SoftwarePack, SoftwarePackSummary, User,
 };
 use serde::Serialize;
 use time::OffsetDateTime;
@@ -134,6 +134,27 @@ fn or_dash(s: Option<&str>) -> String {
     s.filter(|s| !s.is_empty()).unwrap_or("-").to_owned()
 }
 
+fn visibility_label(m: &Machine) -> String {
+    match m.visibility {
+        MachineVisibility::Private => "private".into(),
+        MachineVisibility::Group => match m.group_name.as_deref().filter(|s| !s.is_empty()) {
+            Some(g) => format!("group ({g})"),
+            None => "group".into(),
+        },
+        MachineVisibility::Everyone => "everyone".into(),
+    }
+}
+
+fn scope_label(scope: ResourceScope, owner_name: Option<&str>) -> String {
+    match scope {
+        ResourceScope::Global => "global".into(),
+        ResourceScope::User => match owner_name.filter(|s| !s.is_empty()) {
+            Some(owner) => format!("user ({owner})"),
+            None => "user".into(),
+        },
+    }
+}
+
 pub fn machines(ms: &[Machine]) -> String {
     if ms.is_empty() {
         return "No machines yet. Create one in the portal.\n".into();
@@ -141,6 +162,11 @@ pub fn machines(ms: &[Machine]) -> String {
     let rows: Vec<Vec<String>> = ms
         .iter()
         .map(|m| {
+            let tags = if m.tags.is_empty() {
+                "-".into()
+            } else {
+                m.tags.join(",")
+            };
             vec![
                 m.name.clone(),
                 label(&m.state),
@@ -150,13 +176,25 @@ pub fn machines(ms: &[Machine]) -> String {
                 format!("{} GiB", m.resources.disk_gib),
                 or_dash(m.ip_address.as_deref()),
                 net_short(&m.network_condition),
+                visibility_label(m),
+                tags,
                 short_id(&m.id),
             ]
         })
         .collect();
     table(
         &[
-            "NAME", "STATE", "OS", "CPUS", "RAM", "DISK", "IP", "NET", "ID",
+            "NAME",
+            "STATE",
+            "OS",
+            "CPUS",
+            "RAM",
+            "DISK",
+            "IP",
+            "NET",
+            "VISIBILITY",
+            "TAGS",
+            "ID",
         ],
         &rows,
     )
@@ -295,6 +333,10 @@ pub fn machine(m: &Machine, snaps: &[Snapshot]) -> String {
         ),
         ("Idle stop", idle_stop(m)),
     ]);
+    let _ = writeln!(out, "Visibility: {}", visibility_label(m));
+    if !m.tags.is_empty() {
+        let _ = writeln!(out, "Tags: {}", m.tags.join(", "));
+    }
     if let Some(hw) = &m.hardware {
         let mut parts = vec![format!("disk {}", label(&hw.disk_bus))];
         if let Some(sb) = hw.secure_boot {
@@ -482,7 +524,7 @@ pub fn jobs(js: &[Job]) -> String {
 }
 
 pub fn user(u: &User) -> String {
-    kv(&[
+    let mut pairs = vec![
         ("Login", u.login.clone()),
         ("Name", u.display_name.clone()),
         ("Role", label(&u.role)),
@@ -497,7 +539,60 @@ pub fn user(u: &User) -> String {
             ),
         ),
         ("Member since", when(&u.created_at)),
-    ])
+    ];
+    if !u.groups.is_empty() {
+        let gs = u
+            .groups
+            .iter()
+            .map(|g| format!("{} ({})", g.group_name, label(&g.group_role)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        pairs.push(("Groups", gs));
+    }
+    kv(&pairs)
+}
+
+/// Project/team groups (`labctl groups`).
+pub fn groups(gs: &[Group]) -> String {
+    if gs.is_empty() {
+        return "No groups yet.\n".into();
+    }
+    let rows: Vec<Vec<String>> = gs
+        .iter()
+        .map(|g| {
+            let quota = match &g.quota {
+                Some(q) => {
+                    let mut parts = Vec::new();
+                    if let Some(r) = q.max_running {
+                        parts.push(format!("{r} running"));
+                    }
+                    if let Some(c) = q.max_vcpus {
+                        parts.push(format!("{c} vCPU"));
+                    }
+                    if let Some(m) = q.max_memory_mib {
+                        parts.push(format!("{} RAM", mib(m)));
+                    }
+                    if let Some(d) = q.max_disk_gib {
+                        parts.push(format!("{d} GiB disk"));
+                    }
+                    if parts.is_empty() {
+                        "-".into()
+                    } else {
+                        parts.join(", ")
+                    }
+                }
+                None => "-".into(),
+            };
+            vec![
+                g.name.clone(),
+                g.slug.clone(),
+                g.member_count.to_string(),
+                quota,
+                g.id.to_string(),
+            ]
+        })
+        .collect();
+    table(&["NAME", "SLUG", "MEMBERS", "QUOTA", "ID"], &rows)
 }
 
 pub fn capacity(c: &HostCapacity) -> String {
@@ -1190,8 +1285,7 @@ fn non_empty(s: &str) -> Option<&str> {
 /// `labctl pack list`.
 pub fn packs(ps: &[SoftwarePackSummary]) -> String {
     if ps.is_empty() {
-        return "No software packs yet. An admin imports or creates one on the Software Packs page.\n"
-            .into();
+        return "No software packs yet. Create or import one on the Software page.\n".into();
     }
     let rows: Vec<Vec<String>> = ps
         .iter()
@@ -1206,6 +1300,8 @@ pub fn packs(ps: &[SoftwarePackSummary]) -> String {
                 short_id(&p.id),
                 p.slug.clone(),
                 p.name.clone(),
+                scope_label(p.scope, p.owner_name.as_deref()),
+                label(&p.visibility),
                 or_dash(non_empty(&p.category)),
                 oses,
                 label(&p.source),
@@ -1216,7 +1312,16 @@ pub fn packs(ps: &[SoftwarePackSummary]) -> String {
         .collect();
     table(
         &[
-            "ID", "SLUG", "NAME", "CATEGORY", "OS", "SOURCE", "PROFILES", "MACHINES",
+            "ID",
+            "SLUG",
+            "NAME",
+            "SCOPE",
+            "VISIBILITY",
+            "CATEGORY",
+            "OS",
+            "SOURCE",
+            "PROFILES",
+            "MACHINES",
         ],
         &rows,
     )
@@ -1236,10 +1341,12 @@ pub fn pack_detail(p: &SoftwarePack) -> String {
         .map(|a| a.slug.as_str())
         .collect::<Vec<_>>()
         .join(", ");
-    kv(&[
+    let mut pairs = vec![
         ("ID", p.id.to_string()),
         ("Slug", p.slug.clone()),
         ("Name", p.name.clone()),
+        ("Scope", scope_label(p.scope, p.owner_name.as_deref())),
+        ("Visibility", label(&p.visibility)),
         ("Version", or_dash(non_empty(&p.version))),
         ("Category", or_dash(non_empty(&p.category))),
         ("Source", label(&p.source)),
@@ -1255,7 +1362,11 @@ pub fn pack_detail(p: &SoftwarePack) -> String {
         ("Profiles", p.profile_count.to_string()),
         ("Machines", p.machine_count.to_string()),
         ("Description", or_dash(non_empty(&p.description))),
-    ])
+    ];
+    if !p.required_node_labels.is_empty() {
+        pairs.push(("Node labels", p.required_node_labels.join(", ")));
+    }
+    kv(&pairs)
 }
 
 /// `labctl pack-profile list`.
@@ -1377,7 +1488,7 @@ pub fn machine_pack_detail(m: &Machine, p: &MachinePackDetail) -> String {
 /// `labctl runbook list`.
 pub fn runbooks(rbs: &[RunbookScript]) -> String {
     if rbs.is_empty() {
-        return "No runbooks yet. An admin creates or imports one on the Runbooks page.\n".into();
+        return "No runbooks yet. Create or import one on the Software page.\n".into();
     }
     let rows: Vec<Vec<String>> = rbs
         .iter()
@@ -1391,13 +1502,27 @@ pub fn runbooks(rbs: &[RunbookScript]) -> String {
                 short_id(&r.id),
                 r.slug.clone(),
                 r.name.clone(),
+                scope_label(r.scope, r.owner_name.as_deref()),
+                label(&r.visibility),
                 or_dash(non_empty(&r.category)),
                 oses,
                 label(&r.source),
             ]
         })
         .collect();
-    table(&["ID", "SLUG", "NAME", "CATEGORY", "OS", "SOURCE"], &rows)
+    table(
+        &[
+            "ID",
+            "SLUG",
+            "NAME",
+            "SCOPE",
+            "VISIBILITY",
+            "CATEGORY",
+            "OS",
+            "SOURCE",
+        ],
+        &rows,
+    )
 }
 
 #[cfg(test)]
@@ -1432,9 +1557,9 @@ mod tests {
         assert_eq!(
             machines(&[web, win]),
             "\
-NAME   STATE    OS                    CPUS  RAM    DISK    IP              NET      ID
-web-1  running  ubuntu-24.04-desktop  2     2 GiB  24 GiB  192.168.122.15  -        3f2a1b4c
-win11  stopped  win11-24h2            2     8 GiB  80 GiB  -               offline  9c0d2e11
+NAME   STATE    OS                    CPUS  RAM    DISK    IP              NET      VISIBILITY  TAGS  ID
+web-1  running  ubuntu-24.04-desktop  2     2 GiB  24 GiB  192.168.122.15  -        private     -     3f2a1b4c
+win11  stopped  win11-24h2            2     8 GiB  80 GiB  -               offline  private     -     9c0d2e11
 "
         );
         assert_eq!(
@@ -1524,6 +1649,7 @@ ID        KIND            STATE    PROGRESS  UPDATED            MESSAGE
             },
             created_at: OffsetDateTime::UNIX_EPOCH,
             disabled: false,
+            groups: Vec::new(),
         };
         assert_eq!(
             user(&u),
@@ -1545,6 +1671,7 @@ Member since: 1970-01-01 00:00Z
             cpu_threads: 48,
             storage: vec![],
             nodes: vec![],
+            storage_backend: lab_core::StorageBackendKind::LocalFs,
         };
         let text = capacity(&c);
         assert!(text.starts_with("Memory:      40 GiB available of 64 GiB (16 GiB kept back for other services, so 24 GiB for new machines)\n"), "{text}");
@@ -1651,6 +1778,7 @@ Member since: 1970-01-01 00:00Z
             cpu_threads: 48,
             storage: vec![],
             nodes: vec![online],
+            storage_backend: lab_core::StorageBackendKind::LocalFs,
         };
         let cap_out = capacity(&c);
         assert!(cap_out.contains("\nNodes:\nNAME"), "{cap_out}");
@@ -1751,6 +1879,7 @@ Member since: 1970-01-01 00:00Z
                     created_by_login: "alice@example.com".into(),
                 }),
                 baked_packs: vec![],
+                required_node_labels: vec![],
             },
             Image {
                 id: raw_id,
@@ -1780,6 +1909,7 @@ Member since: 1970-01-01 00:00Z
                 }),
                 custom_iso: None,
                 baked_packs: vec![],
+                required_node_labels: vec![],
             },
         ];
         let img_table = images(&imgs);
@@ -2104,5 +2234,70 @@ Member since: 1970-01-01 00:00Z
         assert!(pop_out.contains("rolled back"), "{pop_out}");
         assert!(pop_out.contains("cccccccc"), "{pop_out}");
         assert!(pop_out.contains("tart check failed"), "{pop_out}");
+    }
+
+    #[test]
+    fn groups_roles_and_scoped_software_render_cleanly() {
+        use lab_core::{GroupQuota, OsFamily, PackSource, ResourceVisibility, Role};
+
+        for (role, want) in [
+            (Role::Admin, "admin"),
+            (Role::Operator, "operator"),
+            (Role::Member, "member"),
+            (Role::Viewer, "viewer"),
+        ] {
+            assert_eq!(label(&role), want);
+        }
+
+        assert_eq!(groups(&[]), "No groups yet.\n");
+        let gid = Uuid::nil();
+        let g_out = groups(&[Group {
+            id: gid,
+            slug: "qa-team".into(),
+            name: "QA Team".into(),
+            description: String::new(),
+            member_count: 4,
+            machine_count: 2,
+            quota: Some(GroupQuota {
+                max_vcpus: Some(32),
+                max_memory_mib: Some(65536),
+                max_disk_gib: None,
+                max_running: Some(6),
+            }),
+            created_at: OffsetDateTime::UNIX_EPOCH,
+            updated_at: OffsetDateTime::UNIX_EPOCH,
+        }]);
+        assert!(g_out.contains("QA Team"), "{g_out}");
+        assert!(g_out.contains("qa-team"), "{g_out}");
+        assert!(g_out.contains("6 running, 32 vCPU, 64 GiB RAM"), "{g_out}");
+
+        let p_out = packs(&[SoftwarePackSummary {
+            id: gid,
+            slug: "my-tool".into(),
+            name: "My Tool".into(),
+            version: "1.0.0".into(),
+            category: "dev".into(),
+            description: String::new(),
+            source: PackSource::Ui,
+            supported_os: vec![OsFamily::Linux],
+            requires_profile: false,
+            profile_count: 1,
+            machine_count: 2,
+            scope: ResourceScope::User,
+            owner_id: Some(gid),
+            owner_name: Some("Alice".into()),
+            visibility: ResourceVisibility::Scoped,
+            allowed_roles: vec![Role::Member],
+            allowed_group_ids: vec![],
+            shared_user_ids: vec![],
+            can_edit: true,
+            required_node_labels: vec!["gpu".into()],
+            created_at: OffsetDateTime::UNIX_EPOCH,
+            updated_at: OffsetDateTime::UNIX_EPOCH,
+        }]);
+        assert!(p_out.contains("SCOPE"), "{p_out}");
+        assert!(p_out.contains("VISIBILITY"), "{p_out}");
+        assert!(p_out.contains("user (Alice)"), "{p_out}");
+        assert!(p_out.contains("scoped"), "{p_out}");
     }
 }

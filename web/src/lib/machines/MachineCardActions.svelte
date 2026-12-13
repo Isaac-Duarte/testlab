@@ -17,6 +17,7 @@
 		tone,
 		terminal,
 		canAct,
+		canWatch = canAct,
 		canManage,
 		nodeOffline = false,
 		ownerName,
@@ -32,6 +33,7 @@
 		tone: Tone;
 		terminal: boolean;
 		canAct: boolean;
+		canWatch?: boolean;
 		canManage: boolean;
 		nodeOffline?: boolean;
 		ownerName: string;
@@ -60,8 +62,19 @@
 		{/if}
 		<a class="btn btn-gh btn-sm" {href}>Details</a>
 	{:else if !canAct}
-		<a class="btn btn-gh btn-sm" {href}>View details</a>
-		<span class="xs muted">Not shared. Only {firstName(ownerName)} and admins can open it.</span>
+		{#if canWatch && tone === 'run' && !busy && !nodeOffline}
+			<a class="btn btn-sec btn-sm" href="{href}/console?watch=1">
+				<Icon name="eye" />Watch (read-only)
+			</a>
+			<a class="btn btn-gh btn-sm" {href}>Details</a>
+		{:else}
+			<a class="btn btn-gh btn-sm" {href}>View details</a>
+			<span class="xs muted">
+				{canWatch
+					? 'View-only access.'
+					: `Not shared. Only ${firstName(ownerName)} and admins can open it.`}
+			</span>
+		{/if}
 	{:else if busy}
 		<a class="btn btn-sec btn-sm" {href}>Watch progress</a>
 	{:else if tone === 'run'}

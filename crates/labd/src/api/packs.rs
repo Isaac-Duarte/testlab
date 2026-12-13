@@ -8,9 +8,9 @@ use axum::response::IntoResponse;
 use lab_core::{
     CreatePackProfileRequest, CreatePackRequest, DownloadPackArtifactRequest,
     GuidedPackCompleteRequest, GuidedStepTickRequest, ImportTomlRequest, InstallPackRequest, Job,
-    LabError, LabResult, MachinePackDetail, PackArtifactInfo, PackProfile, PackSyncResponse,
-    RevealPackSecretResponse, RunPackActionRequest, SoftwarePack, SoftwarePackSummary,
-    UpdatePackProfileRequest, UpdatePackRequest, UploadPackArtifactQuery,
+    LabError, LabResult, MachinePackDetail, PackArtifactInfo, PackImportQuery, PackProfile,
+    PackSyncResponse, RevealPackSecretResponse, RunPackActionRequest, SoftwarePack,
+    SoftwarePackSummary, UpdatePackProfileRequest, UpdatePackRequest, UploadPackArtifactQuery,
 };
 use serde::Deserialize;
 use utoipa::IntoParams;
@@ -21,9 +21,13 @@ use crate::error::{ApiJson, ApiPath, ApiQuery, AppResult, OptionalApiJson, parse
 use crate::services::packs as svc;
 use crate::state::AppState;
 
-/// Extract TOML manifest text from either raw TOML (`text/plain`, `application/toml`) or JSON
-/// (`{"toml": "..."}`).
-pub(crate) fn extract_toml_body(headers: &HeaderMap, body: &Bytes) -> LabResult<String> {
+/// Extract TOML manifest text plus optional scope/visibility sharing metadata from either raw TOML
+/// (`text/plain`, `application/toml`, with query params) or JSON (`ImportTomlRequest`).
+pub(crate) fn extract_toml_import(
+    headers: &HeaderMap,
+    body: &Bytes,
+    query: &PackImportQuery,
+) -> LabResult<(String, svc::ImportAccessOptions)> {
     let ct = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -31,7 +35,14 @@ pub(crate) fn extract_toml_body(headers: &HeaderMap, body: &Bytes) -> LabResult<
         .to_ascii_lowercase();
     if ct.contains("application/json") {
         let parsed: ImportTomlRequest = parse_body_no_echo(body)?;
-        return Ok(parsed.toml);
+        let opts = svc::ImportAccessOptions {
+            scope: parsed.scope.or(query.scope),
+            visibility: parsed.visibility.or(query.visibility),
+            allowed_roles: parsed.allowed_roles,
+            allowed_group_ids: parsed.allowed_group_ids,
+            shared_user_ids: parsed.shared_user_ids,
+        };
+        return Ok((parsed.toml, opts));
     }
     let text = std::str::from_utf8(body).map_err(|_| {
         LabError::invalid(
@@ -42,9 +53,21 @@ pub(crate) fn extract_toml_body(headers: &HeaderMap, body: &Bytes) -> LabResult<
     if text.trim_start().starts_with('{')
         && let Ok(parsed) = serde_json::from_str::<ImportTomlRequest>(text)
     {
-        return Ok(parsed.toml);
+        let opts = svc::ImportAccessOptions {
+            scope: parsed.scope.or(query.scope),
+            visibility: parsed.visibility.or(query.visibility),
+            allowed_roles: parsed.allowed_roles,
+            allowed_group_ids: parsed.allowed_group_ids,
+            shared_user_ids: parsed.shared_user_ids,
+        };
+        return Ok((parsed.toml, opts));
     }
-    Ok(text.to_owned())
+    let opts = svc::ImportAccessOptions {
+        scope: query.scope,
+        visibility: query.visibility,
+        ..svc::ImportAccessOptions::default()
+    };
+    Ok((text.to_owned(), opts))
 }
 
 /// Optional query filter for `GET /api/pack-profiles`.
@@ -60,17 +83,17 @@ pub struct ListPackProfilesQuery {
 // Packs
 // ===========================================================================
 
-/// List all configured software packs (sanitized summaries).
+/// List all software packs visible to the caller (sanitized summaries).
 #[utoipa::path(get, path = "/api/packs", tag = "packs",
     responses((status = 200, body = Vec<SoftwarePackSummary>)))]
 pub async fn list_packs(
     State(st): State<AppState>,
-    _user: CurrentUser,
+    user: CurrentUser,
 ) -> AppResult<ApiJson<Vec<SoftwarePackSummary>>> {
-    Ok(ApiJson(svc::list_packs(&st).await?))
+    Ok(ApiJson(svc::list_packs(&st, &user).await?))
 }
 
-/// Inspect one software pack (script bodies stripped for members and API tokens).
+/// Inspect one software pack (script bodies stripped unless owner, admin, or global operator human session).
 #[utoipa::path(get, path = "/api/packs/{id}", tag = "packs",
     params(("id" = Uuid, Path, description = "Software pack ID")),
     responses((status = 200, body = SoftwarePack), (status = 404, body = lab_core::ApiError)))]
@@ -82,7 +105,7 @@ pub async fn get_pack(
     Ok(ApiJson(svc::get_pack(&st, &user, id).await?))
 }
 
-/// Create a software pack (admin human session only).
+/// Create a global (admin/operator) or personal user software pack (human session only).
 #[utoipa::path(post, path = "/api/packs", tag = "packs",
     request_body = CreatePackRequest,
     responses((status = 201, body = SoftwarePack), (status = 400, body = lab_core::ApiError),
@@ -98,7 +121,7 @@ pub async fn create_pack(
     Ok((StatusCode::CREATED, ApiJson(pack)))
 }
 
-/// Update a software pack (admin human session only; `GitOps` packs are read-only).
+/// Update a software pack (owner, admin, or global operator human session; `GitOps` manifests are read-only).
 #[utoipa::path(patch, path = "/api/packs/{id}", tag = "packs",
     params(("id" = Uuid, Path, description = "Software pack ID")),
     request_body = UpdatePackRequest,
@@ -115,7 +138,7 @@ pub async fn update_pack(
     Ok(ApiJson(svc::update_pack(&st, &user, id, &req).await?))
 }
 
-/// Delete a software pack (admin human session only).
+/// Delete a software pack (owner, admin, or global operator human session).
 #[utoipa::path(delete, path = "/api/packs/{id}", tag = "packs",
     params(("id" = Uuid, Path, description = "Software pack ID")),
     responses((status = 204), (status = 403, body = lab_core::ApiError),
@@ -130,23 +153,27 @@ pub async fn delete_pack(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Import a `.pack.toml` manifest (admin human session only).
+/// Import a `.pack.toml` manifest (human session: global for admin/operator, personal for members).
 #[utoipa::path(post, path = "/api/packs/import", tag = "packs",
+    params(PackImportQuery),
     request_body(content = String, content_type = "application/toml"),
     responses((status = 200, body = SoftwarePack), (status = 400, body = lab_core::ApiError),
         (status = 403, body = lab_core::ApiError)))]
 pub async fn import_pack(
     State(st): State<AppState>,
     user: CurrentUser,
+    ApiQuery(q): ApiQuery<PackImportQuery>,
     headers: HeaderMap,
     body: Bytes,
 ) -> AppResult<ApiJson<SoftwarePack>> {
     user.require_human_session()?;
-    let raw = extract_toml_body(&headers, &body)?;
-    Ok(ApiJson(svc::import_pack_toml(&st, &user, &raw).await?))
+    let (raw, opts) = extract_toml_import(&headers, &body, &q)?;
+    Ok(ApiJson(
+        svc::import_pack_toml(&st, &user, &raw, &opts).await?,
+    ))
 }
 
-/// Export a software pack as canonical `.pack.toml` (admin human session only).
+/// Export a software pack as canonical `.pack.toml` (owner, admin, or global operator human session).
 #[utoipa::path(get, path = "/api/packs/{id}/export", tag = "packs",
     params(("id" = Uuid, Path, description = "Software pack ID")),
     responses((status = 200, content_type = "application/toml", body = String),
@@ -173,7 +200,7 @@ pub async fn export_pack(
     ))
 }
 
-/// Sync `.pack.toml` and `.runbook.toml` manifests from configured `packs_dir` (admin human session only).
+/// Sync `.pack.toml` and `.runbook.toml` manifests from configured `packs_dir` (admin/operator human session only).
 #[utoipa::path(post, path = "/api/packs/sync", tag = "packs",
     responses((status = 200, body = PackSyncResponse), (status = 400, body = lab_core::ApiError),
         (status = 403, body = lab_core::ApiError)))]
@@ -185,7 +212,7 @@ pub async fn sync_packs(
     Ok(ApiJson(svc::sync_packs(&st, &user).await?))
 }
 
-/// Upload a pack-level installer artifact (< 64 MiB direct PUT; admin human session only).
+/// Upload a pack-level installer artifact (< 64 MiB direct PUT; pack owner, admin, or global operator human session).
 #[utoipa::path(put, path = "/api/packs/{id}/artifacts/{os}", tag = "packs",
     params(
         ("id" = Uuid, Path, description = "Software pack ID"),
@@ -208,7 +235,7 @@ pub async fn upload_pack_artifact(
     ))
 }
 
-/// Download and cache a pack-level installer artifact from its configured URL (admin human session only).
+/// Download and cache a pack-level installer artifact from its configured URL (pack owner, admin, or global operator human session).
 #[utoipa::path(post, path = "/api/packs/{id}/artifacts/{os}/download", tag = "packs",
     params(
         ("id" = Uuid, Path, description = "Software pack ID"),
@@ -257,7 +284,7 @@ pub async fn get_profile(
     Ok(ApiJson(svc::get_profile(&st, &user, id).await?))
 }
 
-/// Create a pack profile with AEAD-sealed secrets (admin human session only).
+/// Create a global or personal pack profile with AEAD-sealed secrets (human session only).
 #[utoipa::path(post, path = "/api/pack-profiles", tag = "packs",
     request_body = CreatePackProfileRequest,
     responses((status = 201, body = PackProfile), (status = 400, body = lab_core::ApiError),
@@ -273,7 +300,7 @@ pub async fn create_profile(
     Ok((StatusCode::CREATED, ApiJson(profile)))
 }
 
-/// Update a pack profile (admin human session only).
+/// Update a pack profile (owner, admin, or global operator human session).
 #[utoipa::path(patch, path = "/api/pack-profiles/{id}", tag = "packs",
     params(("id" = Uuid, Path, description = "Pack profile ID")),
     request_body = UpdatePackProfileRequest,
@@ -290,7 +317,7 @@ pub async fn update_profile(
     Ok(ApiJson(svc::update_profile(&st, &user, id, &req).await?))
 }
 
-/// Delete a pack profile (admin human session only).
+/// Delete a pack profile (owner, admin, or global operator human session).
 #[utoipa::path(delete, path = "/api/pack-profiles/{id}", tag = "packs",
     params(("id" = Uuid, Path, description = "Pack profile ID")),
     responses((status = 204), (status = 403, body = lab_core::ApiError)))]
@@ -304,7 +331,7 @@ pub async fn delete_profile(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Reveal one sealed secret parameter on a pack profile (admin human session only; audited).
+/// Reveal one sealed secret parameter on a pack profile (profile owner or global admin/operator human session; audited).
 #[utoipa::path(post, path = "/api/pack-profiles/{id}/secrets/{key}/reveal", tag = "packs",
     params(
         ("id" = Uuid, Path, description = "Pack profile ID"),
@@ -323,7 +350,7 @@ pub async fn reveal_secret(
     ))
 }
 
-/// Upload a profile-level artifact override (< 64 MiB direct PUT; admin human session only).
+/// Upload a profile-level artifact override (< 64 MiB direct PUT; profile owner, admin, or global operator human session).
 #[utoipa::path(put, path = "/api/pack-profiles/{id}/artifacts/{os}", tag = "packs",
     params(
         ("id" = Uuid, Path, description = "Pack profile ID"),
@@ -346,7 +373,7 @@ pub async fn upload_profile_artifact(
     ))
 }
 
-/// Download and cache a profile-level artifact override (admin human session only).
+/// Download and cache a profile-level artifact override (profile owner, admin, or global operator human session).
 #[utoipa::path(post, path = "/api/pack-profiles/{id}/artifacts/{os}/download", tag = "packs",
     params(
         ("id" = Uuid, Path, description = "Pack profile ID"),

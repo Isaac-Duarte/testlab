@@ -44,6 +44,30 @@ const fn default_macos_unified_log_max_bytes() -> u64 {
 }
 
 api_type! {
+    /// Ownership scope for a software pack, pack profile, or runbook script.
+    #[derive(Copy, Eq, Hash, Default)]
+    #[serde(rename_all = "snake_case")]
+    pub enum ResourceScope {
+        /// Shared cluster-level catalog resource managed by admins and operators.
+        #[default]
+        Global,
+        /// Personal resource owned by an individual user (optionally shared with others).
+        User,
+    }
+
+    /// Audience visibility for a software pack, pack profile, or runbook script.
+    #[derive(Copy, Eq, Hash, Default)]
+    #[serde(rename_all = "snake_case")]
+    pub enum ResourceVisibility {
+        /// Visible and usable only by its owner (and admins, plus operators for global items).
+        Private,
+        /// Shared with selected roles, groups, and/or individual users.
+        Scoped,
+        /// Visible and usable by every signed-in user (viewers remain read-only).
+        #[default]
+        Everyone,
+    }
+
     /// How a software pack or runbook script entered Testlab.
     #[derive(Copy, Eq, Hash, Default)]
     #[serde(rename_all = "snake_case")]
@@ -567,6 +591,9 @@ api_type! {
         /// Optional Day-2 custom actions.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub actions: Vec<PackActionDef>,
+        /// Optional compute node placement labels required by machines installing this pack.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub required_node_labels: Vec<String>,
     }
 
     /// Canonical TOML v1 manifest for a standalone Runbook Script (`.runbook.toml`, zero secrets).
@@ -862,6 +889,68 @@ impl StructuredHealthResult {
             ));
         }
         Ok(())
+    }
+}
+
+impl ResourceScope {
+    /// Stable snake-case wire and database identifier.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Global => "global",
+            Self::User => "user",
+        }
+    }
+}
+
+impl std::fmt::Display for ResourceScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for ResourceScope {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim() {
+            "global" => Ok(Self::Global),
+            "user" => Ok(Self::User),
+            other => Err(format!(
+                "unknown resource scope '{other}' (expected global or user)"
+            )),
+        }
+    }
+}
+
+impl ResourceVisibility {
+    /// Stable snake-case wire and database identifier.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Private => "private",
+            Self::Scoped => "scoped",
+            Self::Everyone => "everyone",
+        }
+    }
+}
+
+impl std::fmt::Display for ResourceVisibility {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for ResourceVisibility {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim() {
+            "private" => Ok(Self::Private),
+            "scoped" => Ok(Self::Scoped),
+            "everyone" => Ok(Self::Everyone),
+            other => Err(format!(
+                "unknown resource visibility '{other}' (expected private, scoped, or everyone)"
+            )),
+        }
     }
 }
 

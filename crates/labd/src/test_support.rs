@@ -130,6 +130,7 @@ pub fn roomy_host() -> HostCapacity {
         cpu_threads: 32,
         storage: vec![],
         nodes: vec![],
+        storage_backend: lab_core::StorageBackendKind::LocalFs,
     }
 }
 
@@ -525,6 +526,12 @@ pub fn sample_machine(owner_id: Uuid, owner_login: &str, node_id: &str, name: &s
         iso_boot: false,
         attached_media: Vec::new(),
         hardware: None,
+        visibility: lab_core::MachineVisibility::Private,
+        group_id: None,
+        group_name: None,
+        tags: Vec::new(),
+        shares: Vec::new(),
+        can_control: true,
     }
 }
 

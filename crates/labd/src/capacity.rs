@@ -38,6 +38,7 @@ impl HostProbe for SystemProbe {
             cpu_threads,
             storage: vec![],
             nodes: vec![],
+            storage_backend: lab_core::StorageBackendKind::LocalFs,
         })
     }
 }

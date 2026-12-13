@@ -13,4 +13,8 @@ name: string, description: string,
 /**
  * Preparation mode (`auto`, `generalize`, or `raw`). Defaults to `auto`.
  */
-mode?: MakeImageMode, };
+mode?: MakeImageMode, 
+/**
+ * Optional compute node placement labels required by machines cloned from this image.
+ */
+required_node_labels?: Array<string>, };

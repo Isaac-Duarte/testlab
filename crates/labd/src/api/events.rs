@@ -1,7 +1,7 @@
 //! `GET /api/events`: Server-Sent Events. Each message's data is an [`Event`] JSON object
 //! with a `type` field (`job`, `machine`, `machine_deleted`, `resync`) and a `data` body.
 //! Everyone sees every machine (ADR-0002 #2); members only get job events for jobs they
-//! can see (see [`can_view_job`]).
+//! can see (see [`crate::api::jobs::can_view_job_async`]).
 
 use std::convert::Infallible;
 use std::pin::Pin;
@@ -16,10 +16,11 @@ use tokio::sync::OwnedSemaphorePermit;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 
-use super::jobs::{can_view_job, check_job_token_access};
+use super::jobs::{can_view_job_async, check_job_token_access};
 use crate::auth::{AuthMethod, CurrentUser};
 use crate::events::{DeletedMachineMeta, Event};
 use crate::hardening::service_unavailable_json;
+use crate::services::machines::{can_view_machine, decorate_for_user};
 use crate::state::AppState;
 
 /// Wrapper holding a concurrency semaphore permit for the exact lifetime of an SSE stream.
@@ -37,23 +38,34 @@ impl<S: Stream> Stream for PermitStream<S> {
 }
 
 fn can_view_deleted_machine(user: &CurrentUser, meta: Option<&DeletedMachineMeta>) -> bool {
-    let AuthMethod::ApiToken(claims) = user.auth_method() else {
-        return true;
-    };
     let Some(meta) = meta else {
-        // Without deleted-machine metadata we cannot verify non-imported or prefix ownership;
-        // fail closed for API tokens.
-        return false;
+        // Without deleted-machine metadata we cannot verify visibility or token prefix;
+        // fail closed unless operator/admin with a human session.
+        return user.is_operator_or_admin()
+            && !matches!(user.auth_method(), AuthMethod::ApiToken(_));
     };
-    if meta.imported {
-        return false;
+    if let AuthMethod::ApiToken(claims) = user.auth_method() {
+        if meta.imported {
+            return false;
+        }
+        if let Some(prefix) = &claims.machine_prefix
+            && !meta.name.starts_with(prefix)
+        {
+            return false;
+        }
     }
-    if let Some(prefix) = &claims.machine_prefix
-        && !meta.name.starts_with(prefix)
+    if user.is_operator_or_admin() || meta.owner_id == user.0.id {
+        return true;
+    }
+    if meta.visibility == lab_core::MachineVisibility::Everyone {
+        return true;
+    }
+    if meta.visibility == lab_core::MachineVisibility::Group
+        && meta.group_id.is_some_and(|gid| user.in_group(gid))
     {
-        return false;
+        return true;
     }
-    true
+    meta.shared_user_ids.contains(&user.0.id)
 }
 
 /// Stream live machine and job updates over Server-Sent Events (filtered by caller permissions and token prefix).
@@ -86,10 +98,12 @@ pub async fn events(State(st): State<AppState>, user: CurrentUser) -> Response {
                     // Respect API token machine_prefix / non-imported isolation.
                     Ok(env) => match env.event {
                         Event::Machine(mut m) => {
-                            if user.check_machine_prefix(&m).is_err() {
+                            if user.check_machine_prefix(&m).is_err()
+                                || !can_view_machine(&user, &m)
+                            {
                                 return None;
                             }
-                            crate::lifecycle::decorate(&st, &mut m);
+                            decorate_for_user(&st, &user, &mut m);
                             Some(Event::Machine(m))
                         }
                         Event::MachineDeleted { id } => {
@@ -100,7 +114,7 @@ pub async fn events(State(st): State<AppState>, user: CurrentUser) -> Response {
                             }
                         }
                         Event::Job(j) => {
-                            if !can_view_job(&user, &j) {
+                            if !can_view_job_async(&st, &user, &j).await {
                                 return None;
                             }
                             if check_job_token_access(&st, &user, &j).await.is_err() {

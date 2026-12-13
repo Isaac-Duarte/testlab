@@ -983,6 +983,28 @@ impl JobManager {
                 None => "Failed".to_owned(),
             },
         };
+        // Record how long this run took for duration estimates.
+        let timed = crate::lock_unpoison(&timing).take();
+        if let (JobState::Succeeded, Some((kind, key))) = (&done.state, timed)
+            && let Err(e) = crate::estimates::record(&self.db, kind, &key, ran_for.as_secs()).await
+        {
+            tracing::warn!(job = %done.id, error = %e, "couldn't record the job's duration");
+        }
+        // Any job on a machine counts as activity and restarts its idle clock. Run this before
+        // persisting the terminal job state so callers polling `GET /api/jobs/{id}` (including
+        // E2E fixture seeding) never race with a trailing `last_activity_at` update after the job
+        // is already reported finished.
+        if let Some(mid) = done.machine_id {
+            match db::touch_machine(&self.db, mid, done.updated_at).await {
+                Ok(true) => {
+                    if let Ok(Some(m)) = db::get_machine(&self.db, mid).await {
+                        self.events.send(Event::Machine(m));
+                    }
+                }
+                Ok(false) => {}
+                Err(e) => tracing::warn!(error = %e, "couldn't record activity"),
+            }
+        }
         // The final state must land, or the row stays "running" until a restart: a busy
         // database is waited out (a few more busy timeouts) rather than given up on.
         for attempt in 1.. {
@@ -996,25 +1018,6 @@ impl JobManager {
                     tracing::error!(job = %done.id, error = %e, "couldn't persist finished job");
                     break;
                 }
-            }
-        }
-        // Record how long this run took for duration estimates.
-        let timed = crate::lock_unpoison(&timing).take();
-        if let (JobState::Succeeded, Some((kind, key))) = (&done.state, timed)
-            && let Err(e) = crate::estimates::record(&self.db, kind, &key, ran_for.as_secs()).await
-        {
-            tracing::warn!(job = %done.id, error = %e, "couldn't record the job's duration");
-        }
-        // Any job on a machine counts as activity and restarts its idle clock.
-        if let Some(mid) = done.machine_id {
-            match db::touch_machine(&self.db, mid, done.updated_at).await {
-                Ok(true) => {
-                    if let Ok(Some(m)) = db::get_machine(&self.db, mid).await {
-                        self.events.send(Event::Machine(m));
-                    }
-                }
-                Ok(false) => {}
-                Err(e) => tracing::warn!(error = %e, "couldn't record activity"),
             }
         }
         if done.state == JobState::Failed

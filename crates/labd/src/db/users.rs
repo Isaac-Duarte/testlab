@@ -38,29 +38,38 @@ impl TryFrom<UserRow> for User {
             },
             created_at: r.created_at,
             disabled: r.disabled_at.is_some(),
+            groups: Vec::new(),
         })
     }
 }
 
 pub async fn get_user(db: &Db, id: Uuid) -> LabResult<Option<User>> {
-    sqlx::query_as::<_, UserRow>("SELECT * FROM users WHERE id = $1")
+    let mut user = sqlx::query_as::<_, UserRow>("SELECT * FROM users WHERE id = $1")
         .bind(id)
         .fetch_optional(db)
         .await
         .db()?
         .map(User::try_from)
-        .transpose()
+        .transpose()?;
+    if let Some(ref mut u) = user {
+        u.groups = super::groups::list_user_group_memberships(db, u.id).await?;
+    }
+    Ok(user)
 }
 
 pub async fn get_user_by_login(db: &Db, login: &str) -> LabResult<Option<User>> {
     let login = login.trim().to_lowercase();
-    sqlx::query_as::<_, UserRow>("SELECT * FROM users WHERE login = $1")
+    let mut user = sqlx::query_as::<_, UserRow>("SELECT * FROM users WHERE login = $1")
         .bind(login)
         .fetch_optional(db)
         .await
         .db()?
         .map(User::try_from)
-        .transpose()
+        .transpose()?;
+    if let Some(ref mut u) = user {
+        u.groups = super::groups::list_user_group_memberships(db, u.id).await?;
+    }
+    Ok(user)
 }
 
 /// Find-or-create the user for a login email; `.1` is `true` if this call created it.
@@ -135,13 +144,23 @@ pub async fn upsert_user(db: &Db, login: &str, display_name: &str) -> LabResult<
 }
 
 pub async fn list_users(db: &Db) -> LabResult<Vec<User>> {
-    sqlx::query_as::<_, UserRow>("SELECT * FROM users ORDER BY created_at")
-        .fetch_all(db)
-        .await
-        .db()?
-        .into_iter()
-        .map(User::try_from)
-        .collect()
+    let mut users: Vec<User> =
+        sqlx::query_as::<_, UserRow>("SELECT * FROM users ORDER BY created_at")
+            .fetch_all(db)
+            .await
+            .db()?
+            .into_iter()
+            .map(User::try_from)
+            .collect::<LabResult<Vec<_>>>()?;
+    if !users.is_empty() {
+        let mut by_user = super::groups::list_all_user_group_memberships(db).await?;
+        for u in &mut users {
+            if let Some(groups) = by_user.remove(&u.id) {
+                u.groups = groups;
+            }
+        }
+    }
+    Ok(users)
 }
 
 /// Atomically update a user's role and quota inside a transaction guarded by

@@ -6,6 +6,8 @@ import { toUiError } from '#lib/api/errors.js';
 import { machinesApi } from '#lib/api/machines.js';
 import type { CloneMachineRequest } from '#lib/api/types/CloneMachineRequest.js';
 import type { MoveMachineRequest } from '#lib/api/types/MoveMachineRequest.js';
+import type { TransferMachineRequest } from '#lib/api/types/TransferMachineRequest.js';
+import type { UpdateMachineRequest } from '#lib/api/types/UpdateMachineRequest.js';
 import type { CreateMachineRequest } from '#lib/api/types/CreateMachineRequest.js';
 import type { CreateMachineResponse } from '#lib/api/types/CreateMachineResponse.js';
 import type { CreateMachinesRequest } from '#lib/api/types/CreateMachinesRequest.js';
@@ -147,12 +149,16 @@ export async function makeImage(
 	m: M,
 	name: string,
 	description: string,
-	mode?: MakeImageMode
+	mode?: MakeImageMode,
+	requiredNodeLabels?: string[]
 ): Promise<Job> {
 	const res = await api.makeImage(m.id, {
 		name,
 		description,
-		...(mode ? { mode } : {})
+		...(mode ? { mode } : {}),
+		...(requiredNodeLabels && requiredNodeLabels.length > 0
+			? { required_node_labels: requiredNodeLabels }
+			: {})
 	});
 	void queryClient.invalidateQueries({ queryKey: keys.images });
 	jobs.track(res.job, {
@@ -226,7 +232,8 @@ export async function archiveMachine(m: M): Promise<Job | undefined> {
 		jobs.track(job, {
 			running: `Archiving ${m.name}`,
 			done: `${m.name} is archived`,
-			doneBody: 'Freed from the host and your disk quota. Listed under Archived on Machines.',
+			doneBody:
+				'Freed from its compute node and your disk quota. Listed under Archived on Machines.',
 			failed,
 			retry: () => void archiveMachine(m)
 		});
@@ -268,6 +275,21 @@ export async function moveMachine(
 		failed: `Couldn’t move ${m.name} to ${targetNodeName}`
 	});
 	return job;
+}
+
+/** Transfer machine ownership (admin human session). Throws so the dialog can show errors inline. */
+export async function transferMachine(
+	m: M,
+	req: TransferMachineRequest,
+	newOwnerName: string
+): Promise<Machine> {
+	const updated = await machinesApi.transfer(m.id, req);
+	queryClient.setQueryData(keys.machine(m.id), updated);
+	queryClient.setQueryData<Machine[]>(keys.machines, (list) => upsertById(list, updated));
+	void queryClient.invalidateQueries({ queryKey: keys.users });
+	void queryClient.invalidateQueries({ queryKey: ['audit'] });
+	toasts.success(`Transferred ${m.name} to ${newOwnerName}`);
+	return updated;
 }
 
 /** Change a machine's CPU, RAM, and/or (grow-only) disk size. */
@@ -430,6 +452,19 @@ export async function renameMachine(m: M, name: string): Promise<Machine> {
 	queryClient.setQueryData(keys.machine(m.id), r);
 	queryClient.setQueryData<Machine[]>(keys.machines, (list) => upsertById(list, r));
 	toasts.success(`Renamed to ${r.name}`);
+	return r;
+}
+
+/** Update a machine's visibility, group, direct shares, or tags (owner or admin). */
+export async function updateMachineSettings(
+	m: M,
+	req: UpdateMachineRequest,
+	successMessage = 'Saved'
+): Promise<Machine> {
+	const r = await api.updateMachine(m.id, req);
+	queryClient.setQueryData(keys.machine(m.id), r);
+	queryClient.setQueryData<Machine[]>(keys.machines, (list) => upsertById(list, r));
+	toasts.success(successMessage);
 	return r;
 }
 

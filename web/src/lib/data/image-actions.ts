@@ -54,12 +54,13 @@ export async function registerImage(catalogId: string, name: string, path: strin
 	return job;
 }
 
-/** Use a custom ISO file already on the host. Verified in place; never moved or deleted. */
+/** Use a custom ISO file already on the controller. Verified in place; never moved or deleted. */
 export async function registerCustomIso(opts: {
 	name: string;
 	os: OsFamily;
 	description: string;
 	path: string;
+	required_node_labels?: string[];
 }): Promise<Job> {
 	const name = opts.name.trim();
 	const description = opts.description.trim();
@@ -67,7 +68,10 @@ export async function registerCustomIso(opts: {
 		path: opts.path.trim(),
 		name,
 		os: opts.os,
-		...(description ? { description } : {})
+		...(description ? { description } : {}),
+		...(opts.required_node_labels && opts.required_node_labels.length > 0
+			? { required_node_labels: opts.required_node_labels }
+			: {})
 	});
 	refreshLibrary();
 	jobs.track(job, {
@@ -108,14 +112,20 @@ export async function deleteImage(img: Pick<Image, 'id' | 'name'>): Promise<void
 	toasts.success(`${img.name} was removed from the library`);
 }
 
-/** Rename a custom base image or custom ISO, or update its description / OS family. */
+/** Rename a custom base image or custom ISO, or update its description / OS family / node labels. */
 export async function updateImage(
 	img: Pick<Image, 'id'>,
 	name: string,
 	description: string,
-	os?: OsFamily
+	os?: OsFamily,
+	requiredNodeLabels?: string[]
 ): Promise<void> {
-	await api.updateImage(img.id, { name, description, ...(os ? { os } : {}) });
+	await api.updateImage(img.id, {
+		name,
+		description,
+		...(os ? { os } : {}),
+		...(requiredNodeLabels !== undefined ? { required_node_labels: requiredNodeLabels } : {})
+	});
 	refreshLibrary();
 	toasts.success('Saved');
 }

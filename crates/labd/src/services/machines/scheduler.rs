@@ -102,7 +102,19 @@ pub struct PlacementRequest<'a> {
     pub image_cache_keys: Vec<String>,
     /// Approximate GiB needed on cache miss to pull the base golden image onto a KVM node.
     pub uncached_image_gib: u64,
+    /// Required node placement labels (from request, image, and packs) that candidate nodes must all carry.
+    pub required_node_labels: Vec<String>,
     pub count: u32,
+}
+
+/// Return required labels that `node_labels` does not satisfy (case-insensitive match).
+#[must_use]
+pub fn missing_node_labels(node_labels: &[String], required: &[String]) -> Vec<String> {
+    required
+        .iter()
+        .filter(|req| !node_labels.iter().any(|l| l.eq_ignore_ascii_case(req)))
+        .cloned()
+        .collect()
 }
 
 /// Runtime capacity & accounting state for one candidate node during placement or admission.
@@ -383,6 +395,7 @@ fn validate_explicit_node(
     handle: &NodeHandle,
     os: OsFamily,
     net: &NetworkCondition,
+    required_node_labels: &[String],
     pin_reason: Option<&str>,
 ) -> LabResult<()> {
     let name = handle.display_name();
@@ -436,6 +449,20 @@ fn validate_explicit_node(
             format!("{os:?} machines on compute node '{name}'"),
             "Pick a compute node that supports this operating system, or omit node_id to schedule automatically.",
         ));
+    }
+    if !required_node_labels.is_empty() {
+        let missing = missing_node_labels(&handle.labels(), required_node_labels);
+        if !missing.is_empty() {
+            return Err(LabError::conflict(
+                format!(
+                    "Compute node '{name}' is missing required label(s): {}",
+                    missing.join(", ")
+                ),
+                Some(
+                    "Pick a node carrying those labels, or add them to this node on Admin -> Nodes.",
+                ),
+            ));
+        }
     }
     crate::netcond::check_available_for_node(handle, net)?;
     Ok(())
@@ -493,6 +520,7 @@ pub async fn select_nodes(st: &AppState, req: &PlacementRequest<'_>) -> LabResul
             &handle,
             req.os,
             req.network_condition,
+            &req.required_node_labels,
             pin_reason.as_deref(),
         )?;
         vec![handle]
@@ -553,7 +581,26 @@ pub async fn select_nodes(st: &AppState, req: &PlacementRequest<'_>) -> LabResul
                 )
             }));
         }
-        net_ok
+        if req.required_node_labels.is_empty() {
+            net_ok
+        } else {
+            let labeled: Vec<_> = net_ok
+                .into_iter()
+                .filter(|h| missing_node_labels(&h.labels(), &req.required_node_labels).is_empty())
+                .collect();
+            if labeled.is_empty() {
+                return Err(LabError::conflict(
+                    format!(
+                        "No online schedulable compute node has required label(s): {}",
+                        req.required_node_labels.join(", ")
+                    ),
+                    Some(
+                        "Add the required label(s) to an eligible node on Admin -> Nodes, or adjust the node label selector.",
+                    ),
+                ));
+            }
+            labeled
+        }
     };
 
     // 3. Load budgets for each candidate node.

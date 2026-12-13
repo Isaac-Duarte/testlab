@@ -47,7 +47,7 @@ pub async fn start_iso_upload(
     ApiJson(req): ApiJson<StartUploadRequest>,
 ) -> AppResult<(StatusCode, ApiJson<StartUploadResponse>)> {
     user.require_human_session()?;
-    user.require_admin()?;
+    user.require_operator_or_admin()?;
     if req.purpose != UploadPurpose::Iso {
         return Err(
             LabError::invalid("purpose must be \"iso\" for /api/images/uploads", None).into(),
@@ -64,6 +64,8 @@ pub async fn start_iso_upload(
         LabError::unsupported("managing images (this labd runs without an image library)")
     })?;
     let expected_sha256 = req.sha256.as_deref().map(normalize_sha256).transpose()?;
+    let required_node_labels = lab_core::validate_node_labels(&req.required_node_labels)
+        .map_err(|e| e.on_field("required_node_labels"))?;
 
     let catalog_id = req
         .catalog_id
@@ -103,6 +105,7 @@ pub async fn start_iso_upload(
         PendingUploadMeta {
             catalog_id: Some(cid.clone()),
             file_name: req.file_name,
+            required_node_labels,
             ..PendingUploadMeta::default()
         }
     } else {
@@ -154,6 +157,7 @@ pub async fn start_iso_upload(
             description: Some(description),
             os: Some(os),
             file_name: req.file_name,
+            required_node_labels,
             ..PendingUploadMeta::default()
         }
     };
@@ -205,7 +209,7 @@ pub async fn sign_iso_upload_parts(
     ApiJson(req): ApiJson<SignPartsRequest>,
 ) -> AppResult<ApiJson<SignPartsResponse>> {
     user.require_human_session()?;
-    user.require_admin()?;
+    user.require_operator_or_admin()?;
     let session = load_owned_session(
         &st,
         id,
@@ -235,7 +239,7 @@ pub async fn patch_iso_upload_chunk(
 ) -> Response {
     if let Err(e) = user
         .require_human_session()
-        .and_then(|()| user.require_admin())
+        .and_then(|()| user.require_operator_or_admin())
     {
         return AppError::from(e).into_response();
     }
@@ -277,7 +281,7 @@ pub async fn head_iso_upload(
 ) -> Response {
     if let Err(e) = user
         .require_human_session()
-        .and_then(|()| user.require_admin())
+        .and_then(|()| user.require_operator_or_admin())
     {
         return AppError::from(e).into_response();
     }
@@ -311,7 +315,7 @@ pub async fn complete_iso_upload(
     ApiJson(req): ApiJson<CompleteUploadRequest>,
 ) -> AppResult<ApiJson<Image>> {
     user.require_human_session()?;
-    user.require_admin()?;
+    user.require_operator_or_admin()?;
     let session = load_owned_session(
         &st,
         id,
@@ -411,6 +415,7 @@ pub async fn complete_iso_upload(
             custom: None,
             custom_iso,
             baked_packs: Vec::new(),
+            required_node_labels: meta.required_node_labels,
         },
         source_url: None,
         built_from: None,

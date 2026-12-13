@@ -868,6 +868,10 @@ async fn client_guest_ops_and_extended_methods() {
             attach_virtio_win: None,
             network_condition: None,
             node_id: None,
+            node_labels: Vec::new(),
+            tags: Vec::new(),
+            group_id: None,
+            visibility: None,
         })
         .await
         .unwrap();
@@ -1395,6 +1399,7 @@ async fn create_with_image_name_prefix_ambiguity_and_missing() {
                 }),
                 custom_iso: None,
                 baked_packs: Vec::new(),
+                required_node_labels: Vec::new(),
             },
             source_url: None,
             built_from: None,
@@ -1727,6 +1732,7 @@ async fn nodes_command_and_capacity_with_nodes() {
         cpu_threads: 32,
         storage: vec![],
         nodes: vec![online],
+        storage_backend: lab_core::StorageBackendKind::LocalFs,
     };
 
     let router = axum::Router::new()

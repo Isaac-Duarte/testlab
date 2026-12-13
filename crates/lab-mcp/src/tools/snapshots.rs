@@ -260,6 +260,7 @@ pub(super) async fn make_base_image<T: ApiTransport + ?Sized>(
         name: args.name,
         description: args.description,
         mode: args.mode,
+        required_node_labels: Vec::new(),
     };
     let resp = match client.make_image(m.id, &req).await {
         Ok(v) => v,

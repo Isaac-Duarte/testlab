@@ -5,18 +5,18 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
 use lab_core::{
-    CreateRunbookRequest, Job, RunRunbookRequest, RunbookRunResult, RunbookScript,
+    CreateRunbookRequest, Job, PackImportQuery, RunRunbookRequest, RunbookRunResult, RunbookScript,
     UpdateRunbookRequest,
 };
 use uuid::Uuid;
 
-use super::packs::extract_toml_body;
+use super::packs::extract_toml_import;
 use crate::auth::CurrentUser;
-use crate::error::{ApiJson, ApiPath, AppResult, OptionalApiJson, parse_body_no_echo};
+use crate::error::{ApiJson, ApiPath, ApiQuery, AppResult, OptionalApiJson, parse_body_no_echo};
 use crate::services::runbooks as svc;
 use crate::state::AppState;
 
-/// List all runbook scripts (script bodies stripped for members and API tokens).
+/// List all runbook scripts visible to the caller (script bodies stripped unless owner, admin, or global operator human session).
 #[utoipa::path(get, path = "/api/runbooks", tag = "runbooks",
     responses((status = 200, body = Vec<RunbookScript>)))]
 pub async fn list_runbooks(
@@ -26,7 +26,7 @@ pub async fn list_runbooks(
     Ok(ApiJson(svc::list_runbooks(&st, &user).await?))
 }
 
-/// Inspect one runbook script (script bodies stripped for members and API tokens).
+/// Inspect one runbook script (script bodies stripped unless owner, admin, or global operator human session).
 #[utoipa::path(get, path = "/api/runbooks/{id}", tag = "runbooks",
     params(("id" = Uuid, Path, description = "Runbook script ID")),
     responses((status = 200, body = RunbookScript), (status = 404, body = lab_core::ApiError)))]
@@ -38,7 +38,7 @@ pub async fn get_runbook(
     Ok(ApiJson(svc::get_runbook(&st, &user, id).await?))
 }
 
-/// Create a standalone runbook script (admin human session only).
+/// Create a global (admin/operator) or personal user runbook script (human session only).
 #[utoipa::path(post, path = "/api/runbooks", tag = "runbooks",
     request_body = CreateRunbookRequest,
     responses((status = 201, body = RunbookScript), (status = 400, body = lab_core::ApiError),
@@ -54,7 +54,7 @@ pub async fn create_runbook(
     Ok((StatusCode::CREATED, ApiJson(rb)))
 }
 
-/// Update a runbook script and/or rotate its sealed secrets (admin human session only).
+/// Update a runbook script and/or rotate its sealed secrets (owner, admin, or global operator human session).
 #[utoipa::path(patch, path = "/api/runbooks/{id}", tag = "runbooks",
     params(("id" = Uuid, Path, description = "Runbook script ID")),
     request_body = UpdateRunbookRequest,
@@ -71,7 +71,7 @@ pub async fn update_runbook(
     Ok(ApiJson(svc::update_runbook(&st, &user, id, &req).await?))
 }
 
-/// Delete a runbook script (admin human session only).
+/// Delete a runbook script (owner, admin, or global operator human session).
 #[utoipa::path(delete, path = "/api/runbooks/{id}", tag = "runbooks",
     params(("id" = Uuid, Path, description = "Runbook script ID")),
     responses((status = 204), (status = 403, body = lab_core::ApiError)))]
@@ -85,23 +85,27 @@ pub async fn delete_runbook(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Import a `.runbook.toml` manifest (admin human session only).
+/// Import a `.runbook.toml` manifest (human session: global for admin/operator, personal for members).
 #[utoipa::path(post, path = "/api/runbooks/import", tag = "runbooks",
+    params(PackImportQuery),
     request_body(content = String, content_type = "application/toml"),
     responses((status = 200, body = RunbookScript), (status = 400, body = lab_core::ApiError),
         (status = 403, body = lab_core::ApiError)))]
 pub async fn import_runbook(
     State(st): State<AppState>,
     user: CurrentUser,
+    ApiQuery(q): ApiQuery<PackImportQuery>,
     headers: HeaderMap,
     body: Bytes,
 ) -> AppResult<ApiJson<RunbookScript>> {
     user.require_human_session()?;
-    let raw = extract_toml_body(&headers, &body)?;
-    Ok(ApiJson(svc::import_runbook_toml(&st, &user, &raw).await?))
+    let (raw, opts) = extract_toml_import(&headers, &body, &q)?;
+    Ok(ApiJson(
+        svc::import_runbook_toml(&st, &user, &raw, &opts).await?,
+    ))
 }
 
-/// Export a runbook script as canonical `.runbook.toml` (admin human session only).
+/// Export a runbook script as canonical `.runbook.toml` (owner, admin, or global operator human session).
 #[utoipa::path(get, path = "/api/runbooks/{id}/export", tag = "runbooks",
     params(("id" = Uuid, Path, description = "Runbook script ID")),
     responses((status = 200, content_type = "application/toml", body = String),

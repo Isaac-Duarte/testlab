@@ -48,5 +48,5 @@ Start with `labctl doctor` on the controller, `lab-node doctor` on compute worke
 | Symptom | Fix |
 | --- | --- |
 | Pack install failed on Windows (exit `1603` / `1618`) | Press **Collect logs** on the **Software** tab to inspect scrubbed logs (`1618` = another installer running; retry once finished). Revert to `before-<pack_slug>` to retry cleanly. |
-| "secret … can't be decrypted" | The `SecretBox` key changed; re-enter sealed values on **Admin → Software → Profiles**. See [Backups](/docs/admin/backups/). |
+| "secret … can't be decrypted" | The `SecretBox` key changed; re-enter sealed values on **Software → Profiles**. See [Backups](/docs/admin/backups/). |
 | Pack shows **Installed · starts on next boot** | Installed with a `defer_start` option (ready for [Make base image](/docs/images/from-machine/#software-packs-in-an-image)). Restart the machine to start the service normally. |

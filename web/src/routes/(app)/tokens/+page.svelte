@@ -7,7 +7,7 @@
 	import type { TokenScope } from '#lib/api/types/TokenScope.js';
 	import { attempt, refresh } from '#lib/data/actions.js';
 	import { clock } from '#lib/data/clock.svelte.js';
-	import { tokensQuery } from '#lib/data/queries.svelte.js';
+	import { getSession, tokensQuery } from '#lib/data/queries.svelte.js';
 	import { keys } from '#lib/data/query.js';
 	import { toasts } from '#lib/data/toasts.svelte.js';
 	import { ago, dateOnly, utcTitle } from '#lib/domain/format.js';
@@ -31,6 +31,7 @@
 	import StatusShape from '#lib/ui/StatusShape.svelte';
 	import ClientSetupTray from './ClientSetupTray.svelte';
 
+	const session = getSession();
 	const tokens = tokensQuery();
 
 	const emptyDraft = (): TokenDraft => ({
@@ -309,9 +310,11 @@
 					<legend class="label">Scopes</legend>
 					<div class="scope-grid">
 						{#each TOKEN_SCOPES as s (s.scope)}
+							{@const scopeBlocked = session.isViewer && s.scope !== 'lab:read'}
 							<label class="check boxed">
 								<input
 									type="checkbox"
+									disabled={scopeBlocked}
 									checked={draft.scopes.includes(s.scope)}
 									onchange={() => toggleScope(s.scope)}
 								/>
@@ -322,6 +325,9 @@
 							</label>
 						{/each}
 					</div>
+					{#if session.isViewer}
+						<span class="help">Viewer accounts can only create read-only (`lab:read`) tokens.</span>
+					{/if}
 					{#if touched && errors.scopes}
 						<span class="help err">{errors.scopes}</span>
 					{/if}

@@ -5,6 +5,7 @@
 	import { registerCustomIso } from '#lib/data/image-actions.js';
 	import { isoUploads } from '#lib/data/iso-uploads.svelte.js';
 	import { checkHostPath, fileSize, suggestIsoName } from '#lib/domain/images.js';
+	import { parseNodeLabels } from '#lib/domain/nodes.js';
 	import ErrorNote from '#lib/ui/ErrorNote.svelte';
 	import Icon from '#lib/ui/Icon.svelte';
 	import Segmented from '#lib/ui/Segmented.svelte';
@@ -13,7 +14,7 @@
 
 	const SOURCE_OPTIONS: { value: SourceMode; label: string }[] = [
 		{ value: 'upload', label: 'Upload from browser' },
-		{ value: 'host', label: 'Use file on host' }
+		{ value: 'host', label: 'Controller local path' }
 	];
 
 	const OS_OPTIONS: { value: OsFamily; label: string }[] = [
@@ -23,9 +24,11 @@
 
 	let {
 		hostname,
+		isObjectStore = false,
 		onclose
 	}: {
 		hostname?: string;
+		isObjectStore?: boolean;
 		onclose: () => void;
 	} = $props();
 
@@ -34,6 +37,7 @@
 	let nameTouched = $state(false);
 	let os = $state<OsFamily>('linux');
 	let description = $state('');
+	let labelsRaw = $state('');
 	let file = $state.raw<File | null>(null);
 	let dragging = $state(false);
 	let hostPath = $state('');
@@ -42,6 +46,12 @@
 	let error = $state<unknown>(null);
 	let nameInput = $state.raw<HTMLInputElement>();
 	let pathInput = $state.raw<HTMLInputElement>();
+
+	$effect(() => {
+		if (isObjectStore && source !== 'upload') {
+			source = 'upload';
+		}
+	});
 
 	const trimmedName = $derived(name.trim());
 	const pathProblem = $derived(source === 'host' ? checkHostPath(hostPath) : undefined);
@@ -99,7 +109,8 @@
 					name: trimmedName,
 					os,
 					description: description.trim(),
-					path: hostPath.trim()
+					path: hostPath.trim(),
+					required_node_labels: parseNodeLabels(labelsRaw)
 				});
 				onclose();
 			} catch (err) {
@@ -129,7 +140,7 @@
 			<p class="sm muted" style="margin-top:2px">
 				{source === 'upload'
 					? 'Streams in resumable 64 MiB parts with SHA-256 verification. Keep this tab open while uploading.'
-					: `Verifies an ISO already on the host${hostname ? ` (${hostname})` : ''} in place without moving or deleting it.`}
+					: `Verifies an ISO already on the controller${hostname ? ` (${hostname})` : ''} in place without moving or deleting it.`}
 			</p>
 		</div>
 		<button
@@ -144,18 +155,20 @@
 	</div>
 
 	<form class="stack g-14" onsubmit={submit} novalidate>
-		<div class="row g-12">
-			<Segmented
-				bind:value={source}
-				options={SOURCE_OPTIONS}
-				label="ISO source"
-				wrap
-				onchange={() => {
-					error = null;
-					pathTouched = false;
-				}}
-			/>
-		</div>
+		{#if !isObjectStore}
+			<div class="row g-12">
+				<Segmented
+					bind:value={source}
+					options={SOURCE_OPTIONS}
+					label="ISO source"
+					wrap
+					onchange={() => {
+						error = null;
+						pathTouched = false;
+					}}
+				/>
+			</div>
+		{/if}
 
 		{#if source === 'upload'}
 			<div class="field">
@@ -196,7 +209,7 @@
 			</div>
 		{:else}
 			<div class="field">
-				<label class="label" for="custom-iso-path">Path on the host</label>
+				<label class="label" for="custom-iso-path">Controller local path</label>
 				<input
 					bind:this={pathInput}
 					id="custom-iso-path"
@@ -217,7 +230,7 @@
 					{#if pathTouched && pathProblem}
 						<Icon name="warning" size={14} />{pathProblem}
 					{:else}
-						Full path on the Testlab host, not your computer.
+						Absolute path on the controller filesystem, not your computer.
 					{/if}
 				</span>
 			</div>
@@ -261,6 +274,25 @@
 					placeholder="Edition, architecture, or notes"
 				/>
 			</div>
+
+			{#if source === 'host'}
+				<div class="field min-0 span-full">
+					<label class="label" for="iso-labels">
+						Required node labels <span class="opt">(optional)</span>
+					</label>
+					<input
+						id="iso-labels"
+						class="input mono"
+						type="text"
+						bind:value={labelsRaw}
+						placeholder="gpu, nvme"
+						spellcheck="false"
+					/>
+					<span class="help">
+						Comma-separated compute node labels required when booting machines from this ISO.
+					</span>
+				</div>
+			{/if}
 		</div>
 
 		{#if error}

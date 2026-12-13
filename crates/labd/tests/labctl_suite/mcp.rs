@@ -87,6 +87,7 @@ async fn labd_with_library_as_alice() -> (TestApp, String, tempfile::TempDir) {
                 custom: None,
                 custom_iso: None,
                 baked_packs: Vec::new(),
+                required_node_labels: Vec::new(),
             },
             source_url: None,
             built_from: None,
@@ -864,6 +865,10 @@ async fn prefix_isolation_and_imported_machine_refusal() {
             attach_virtio_win: None,
             network_condition: None,
             node_id: None,
+            node_labels: Vec::new(),
+            tags: Vec::new(),
+            group_id: None,
+            visibility: None,
         })
         .await
         .unwrap();

@@ -175,10 +175,14 @@
 						}
 					}
 				]),
-		{
-			label: recording ? 'Stop recording' : 'Record session',
-			run: ontoggleRecord
-		},
+		...(canAct
+			? [
+					{
+						label: recording ? 'Stop recording' : 'Record session',
+						run: ontoggleRecord
+					}
+				]
+			: []),
 		{
 			label: !fit ? 'Fit to window' : 'Actual size',
 			disabled: !live,
@@ -199,7 +203,7 @@
 	<span aria-hidden="true" class="sep wide"></span>
 	<span class="who">
 		<span class="mono machine-name">{machineName ?? '…'}</span>
-		{#if readOnly}<span class="pill ro">Read-only</span>{/if}
+		{#if readOnly}<span class="pill ro">View only</span>{/if}
 		{#if recording && live}<span class="pill rec">
 				<span class="rec-dot" aria-hidden="true"></span>Recording
 			</span>{/if}
@@ -241,15 +245,17 @@
 				</Popover.Portal>
 			</Popover.Root>
 		{/if}
-		<button
-			type="button"
-			class="btn btn-gh btn-sm"
-			class:rec-active={recording}
-			aria-pressed={recording}
-			onclick={ontoggleRecord}
-		>
-			<Icon name="record" size={14} />{recording ? 'Stop recording' : 'Record'}
-		</button>
+		{#if canAct}
+			<button
+				type="button"
+				class="btn btn-gh btn-sm"
+				class:rec-active={recording}
+				aria-pressed={recording}
+				onclick={ontoggleRecord}
+			>
+				<Icon name="record" size={14} />{recording ? 'Stop recording' : 'Record'}
+			</button>
+		{/if}
 		<button type="button" class="btn btn-gh btn-sm" disabled={!live} onclick={ontoggleFit}>
 			<Icon name="fit" size={15} />{!fit ? 'Fit to window' : 'Actual size'}
 		</button>

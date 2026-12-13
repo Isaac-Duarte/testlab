@@ -89,7 +89,7 @@ pub async fn list_webhooks(
     State(st): State<AppState>,
     user: CurrentUser,
 ) -> AppResult<ApiJson<Vec<WebhookEndpoint>>> {
-    user.require_admin()?;
+    user.require_operator_or_admin()?;
     user.require_human_session()?;
     let rows = db::webhooks::list_webhooks(&st.db).await?;
     let endpoints: Vec<WebhookEndpoint> = rows
@@ -116,7 +116,7 @@ pub async fn create_webhook(
     user: CurrentUser,
     body: Bytes,
 ) -> AppResult<(StatusCode, ApiJson<WebhookEndpoint>)> {
-    user.require_admin()?;
+    user.require_operator_or_admin()?;
     user.require_human_session()?;
     let req: CreateWebhookRequest = parse_body_no_echo(&body)?;
 
@@ -187,7 +187,7 @@ pub async fn get_webhook(
     user: CurrentUser,
     ApiPath(id): ApiPath<Uuid>,
 ) -> AppResult<ApiJson<WebhookEndpoint>> {
-    user.require_admin()?;
+    user.require_operator_or_admin()?;
     user.require_human_session()?;
     let row = db::webhooks::get_webhook(&st.db, id)
         .await?
@@ -215,7 +215,7 @@ pub async fn update_webhook(
     ApiPath(id): ApiPath<Uuid>,
     body: Bytes,
 ) -> AppResult<ApiJson<WebhookEndpoint>> {
-    user.require_admin()?;
+    user.require_operator_or_admin()?;
     user.require_human_session()?;
     let req: UpdateWebhookRequest = parse_body_no_echo(&body)?;
 
@@ -306,7 +306,7 @@ pub async fn delete_webhook(
     user: CurrentUser,
     ApiPath(id): ApiPath<Uuid>,
 ) -> AppResult<StatusCode> {
-    user.require_admin()?;
+    user.require_operator_or_admin()?;
     user.require_human_session()?;
 
     let existing = db::webhooks::get_webhook(&st.db, id)
@@ -351,7 +351,7 @@ pub async fn test_webhook(
     user: CurrentUser,
     ApiPath(id): ApiPath<Uuid>,
 ) -> AppResult<ApiJson<WebhookTestResponse>> {
-    user.require_admin()?;
+    user.require_operator_or_admin()?;
     user.require_human_session()?;
 
     let row = db::webhooks::get_webhook(&st.db, id)
@@ -399,7 +399,7 @@ pub async fn list_webhook_deliveries(
     ApiPath(id): ApiPath<Uuid>,
     ApiQuery(q): ApiQuery<WebhookDeliveriesQuery>,
 ) -> AppResult<ApiJson<Vec<WebhookDelivery>>> {
-    user.require_admin()?;
+    user.require_operator_or_admin()?;
     user.require_human_session()?;
 
     if db::webhooks::get_webhook(&st.db, id).await?.is_none() {

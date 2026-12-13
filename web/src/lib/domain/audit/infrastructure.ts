@@ -91,6 +91,62 @@ export function describeInfrastructureAudit({
 				tone: 'admin'
 			};
 		}
+		case 'group.create':
+			return {
+				what: 'Created group',
+				on: str(d.name) || str(d.slug) || name,
+				details: str(d.slug),
+				group: 'admin',
+				tone: 'admin'
+			};
+		case 'group.update': {
+			const after =
+				d.after && typeof d.after === 'object' ? (d.after as Record<string, unknown>) : null;
+			return {
+				what: 'Updated group',
+				on: str(after?.name) || str(after?.slug) || name,
+				details: str(after?.slug),
+				group: 'admin',
+				tone: 'admin'
+			};
+		}
+		case 'group.delete':
+			return {
+				what: 'Deleted group',
+				on: str(d.name) || str(d.slug) || name,
+				details: str(d.slug),
+				group: 'admin',
+				tone: 'admin'
+			};
+		case 'group.member_add':
+			return {
+				what: 'Added group member',
+				on: str(d.group_slug) || name,
+				details: [str(d.user_login), str(d.group_role)].filter(Boolean).join(', '),
+				group: 'admin',
+				tone: 'admin'
+			};
+		case 'group.member_update':
+			return {
+				what: 'Changed group member role',
+				on: str(d.group_slug) || name,
+				details: [
+					str(d.user_login),
+					str(d.before) && str(d.after) ? `${str(d.before)} to ${str(d.after)}` : str(d.after)
+				]
+					.filter(Boolean)
+					.join(', '),
+				group: 'admin',
+				tone: 'admin'
+			};
+		case 'group.member_remove':
+			return {
+				what: 'Removed group member',
+				on: str(d.group_slug) || name,
+				details: str(d.user_login),
+				group: 'admin',
+				tone: 'admin'
+			};
 		case 'setting.update':
 			return {
 				what: 'Changed help text',

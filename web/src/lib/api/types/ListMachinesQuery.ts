@@ -5,10 +5,18 @@
  */
 export type ListMachinesQuery = { 
 /**
- * Ignored: every member sees every machine. Accepted for backwards compatibility.
+ * Ignored: visibility rules determine which machines are returned. Accepted for backwards compatibility.
  */
 all: boolean, 
 /**
  * Optional compute node id filter (`GET /api/machines?node_id=...`).
  */
-node_id?: string, };
+node_id?: string, 
+/**
+ * Optional group id filter (`GET /api/machines?group_id=...`).
+ */
+group_id?: string, 
+/**
+ * Optional machine tag filter (`GET /api/machines?tag=...`).
+ */
+tag?: string, };

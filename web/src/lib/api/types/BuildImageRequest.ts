@@ -7,4 +7,8 @@ export type BuildImageRequest = { catalog_id: string,
 /**
  * Debugging: leave the build VM (stopped) if the build fails, instead of deleting it.
  */
-keep_vm_on_failure: boolean, };
+keep_vm_on_failure: boolean, 
+/**
+ * Optional compute node placement labels required for the build and resulting image.
+ */
+required_node_labels?: Array<string>, };

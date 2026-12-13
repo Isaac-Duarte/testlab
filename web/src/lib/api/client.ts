@@ -57,6 +57,7 @@ import type { UpdateTeamSettingsRequest } from './types/UpdateTeamSettingsReques
 import type { UpdateMachineRequest } from './types/UpdateMachineRequest.js';
 import type { UpdateUserRequest } from './types/UpdateUserRequest.js';
 import type { User } from './types/User.js';
+import type { UserSummary } from './types/UserSummary.js';
 import type { SetTourRequest } from './types/SetTourRequest.js';
 import type { TourState } from './types/TourState.js';
 
@@ -208,6 +209,7 @@ export const api = {
 		request<CreateTokenResponse, CreateTokenRequest>('POST', '/tokens', req),
 	revokeToken: (id: string) => request<void>('DELETE', `/tokens/${enc(id)}`),
 	users: (signal?: AbortSignal) => get<User[]>('/users', signal),
+	userDirectory: (signal?: AbortSignal) => get<UserSummary[]>('/users/directory', signal),
 	updateUser: (id: string, req: UpdateUserRequest) =>
 		request<User, UpdateUserRequest>('PATCH', `/users/${enc(id)}`, req),
 	audit: (q: AuditQuery = {}, signal?: AbortSignal) =>
@@ -229,9 +231,17 @@ export const api = {
 	putSetting: (key: string, value: string) =>
 		request<Setting, PutSettingRequest>('PUT', `/settings/${enc(key)}`, { value }),
 
-	/** Every machine: everyone sees the whole team's. `all` is ignored by labd. */
+	/** Machines visible to the caller, with optional node, group, and tag filters. */
 	machines: (q: ListMachinesQuery = { all: false }, signal?: AbortSignal) =>
-		get<Machine[]>(`/machines${queryString(q.all ? { all: true } : {})}`, signal),
+		get<Machine[]>(
+			`/machines${queryString({
+				...(q.all ? { all: true } : {}),
+				...(q.node_id ? { node_id: q.node_id } : {}),
+				...(q.group_id ? { group_id: q.group_id } : {}),
+				...(q.tag ? { tag: q.tag } : {})
+			})}`,
+			signal
+		),
 	machine: (id: string, signal?: AbortSignal) => get<Machine>(`/machines/${enc(id)}`, signal),
 	createMachine: (req: CreateMachineRequest) =>
 		request<CreateMachineResponse, CreateMachineRequest>('POST', '/machines', req),

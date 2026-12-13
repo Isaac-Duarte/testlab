@@ -11,9 +11,9 @@ Testlab decouples the central controller (`labd`) from compute hosts (`lab-node`
 
 Adding a new Linux KVM or Apple Silicon macOS node requires zero `labd.toml` edits and zero `labd` restarts:
 
-### 1. Mint a one-time join token (human admin only)
+### 1. Mint a one-time join token (Admin or Operator human session)
 
-Open **Admin → Nodes → Add Node** in the Web UI (optionally pinning a provider: `libvirt` or `tart`). Node join-token creation requires a human Admin session (`403` for Bearer API tokens).
+Open **Admin → Nodes → Add Node** in the Web UI (optionally pinning a provider: `libvirt` or `tart`). Node join-token creation requires a human Admin or Operator session (`403` for Bearer API tokens).
 
 `labd` creates a single-use 256-bit `labjoin_...` token (default 15-minute TTL, SHA-256 stored in `node_join_tokens`).
 
@@ -48,11 +48,13 @@ printf '%s\n' 'labjoin_...' | lab-node join https://testlab.example.com --token-
 
 ## Day-2 fleet operations
 
-Manage nodes from **Admin → Nodes** (node mutations require a human Admin session; `labctl nodes`, `labctl node inspect <id>`, `labctl node updates`, and `labctl capacity` provide read-only fleet inspection):
+Manage nodes from **Admin → Nodes** (node mutations require a human Admin or Operator session; `labctl nodes`, `labctl node inspect <id>`, `labctl node metrics <id>`, `labctl node updates`, and `labctl capacity` provide read-only fleet inspection):
 
 - **Drain / Undrain:** Draining stops new machine placements, base-image builds, and archive restores on that node while keeping existing VMs controllable. Use **Drain VMs** to hibernate or stop running VMs before host maintenance.
-- **Edit limits, labels & update policy:** Adjust `memory_reserve_mib`, `max_vms`, display name, placement labels, or per-node `update_policy` (`inherit`, `auto`, `manual`, or `pinned` with an optional hold reason) without restarting `labd`.
-- **Warm cache:** Pre-stage a golden base image onto a KVM node ahead of time (**Admin → Nodes → Warm image cache…**).
+- **Edit limits, placement labels & update policy:** Adjust per-node `memory_reserve_mib`, `max_vms`, display name, **placement labels** (matched against machine `--node-label` requests plus image and pack `required_node_labels` during scheduling), or per-node `update_policy` (`inherit`, `auto`, `manual`, or `pinned` with an optional hold reason) without restarting `labd`.
+- **Warm & evict cache:** Pre-stage a golden base image onto a KVM node ahead of time (**Admin → Nodes → Warm image cache…**), or evict unused cached images to reclaim node disk.
+- **Remote diagnostics:** Run `lab-node doctor` remotely from **Admin → Nodes → Diagnostics**.
+- **Move machines across nodes:** Relocate a KVM machine to another compatible online node from its **Overview** tab (**Move to another node…**), `labctl move <machine> --node <target-id>`, or MCP `move_machine`. If the machine uses a node-local **isolated** network shared with sibling VMs on the source node, Testlab warns and refuses with `409 Conflict` unless you explicitly confirm breaking the isolated L2 group (`--force-break-isolated` / confirmation checkbox) or move peers together.
 - **Revoke / Remove / Leave:** Revoking a node drops its live WebSocket immediately. Run `sudo lab-node leave` on a decommissioned host to uninstall the service without touching existing VMs.
 
 ## Controller-managed worker updates

@@ -300,6 +300,12 @@ async fn submit_clone(
         iso_boot: false,
         attached_media: Vec::new(),
         hardware: source.hardware.clone(),
+        visibility: lab_core::MachineVisibility::Private,
+        group_id: None,
+        group_name: None,
+        tags: Vec::new(),
+        shares: Vec::new(),
+        can_control: true,
     };
     db::insert_machine_on_node(&st.db, &child, source_node_id).await?;
     if let Err(e) =
@@ -893,6 +899,12 @@ mod tests {
             iso_boot: false,
             attached_media: Vec::new(),
             hardware: None,
+            visibility: lab_core::MachineVisibility::Private,
+            group_id: None,
+            group_name: None,
+            tags: Vec::new(),
+            shares: Vec::new(),
+            can_control: true,
         };
         db::insert_machine_on_node(&db, &m, "local").await.unwrap();
         (st, current, m, wrapped, (dir, test_db))

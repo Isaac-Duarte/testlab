@@ -63,16 +63,16 @@
 			{#if sourcePage}
 				Download it from <a href={sourcePage} target="_blank" rel="noopener">
 					{new URL(sourcePage).host}<span class="sr-only"> (opens in a new tab)</span>
-				</a>, copy it to the Testlab host{hostname ? ` (${hostname})` : ''}, then enter its full
+				</a>, copy it to the controller{hostname ? ` (${hostname})` : ''}, then enter its full local
 				path.
 			{:else}
-				Copy the file to the Testlab host{hostname ? ` (${hostname})` : ''}, then enter its full
+				Copy the file to the controller{hostname ? ` (${hostname})` : ''}, then enter its full local
 				path.
 			{/if}
 			The file is verified and read in place; it’s never moved, changed or deleted.
 		</p>
 		<div class="field">
-			<label class="label" for={fieldId}>Path on the host</label>
+			<label class="label" for={fieldId}>Controller local path</label>
 			<input
 				bind:this={input}
 				id={fieldId}
@@ -85,8 +85,8 @@
 				aria-describedby="{fieldId}-help"
 			/>
 			<span id="{fieldId}-help" class="help {touched && problem ? 'err' : ''}" aria-live="polite">
-				{#if touched && problem}<Icon name="warning" size={14} />{problem}{:else}A path on the
-					Testlab host, not your computer.{/if}
+				{#if touched && problem}<Icon name="warning" size={14} />{problem}{:else}An absolute path on
+					the controller filesystem, not your computer.{/if}
 			</span>
 		</div>
 		{#if error}<ErrorNote {error} context="Couldn’t add that file" />{/if}

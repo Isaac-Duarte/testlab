@@ -8,6 +8,8 @@
 	import { installMachinePack } from '#lib/data/pack-actions.js';
 	import { getSession, packQuery } from '#lib/data/queries.svelte.js';
 	import { defaultProfileIdForPack, profilesForPack } from '#lib/domain/packs.js';
+	import { resourceScopeLabel, resourceVisibilityLabel } from '#lib/domain/roles.js';
+	import Icon from '#lib/ui/Icon.svelte';
 	import Markdown from '#lib/ui/Markdown.svelte';
 	import SearchBox from '#lib/ui/SearchBox.svelte';
 	import { asText } from './param-helpers.js';
@@ -23,7 +25,7 @@
 	}: {
 		m: Machine;
 		compatiblePacks: SoftwarePackSummary[];
-		installedPackIds: ReadonlySet<string>;
+		installedPackIds: readonly string[];
 		allProfiles: PackProfile[] | undefined;
 		preselectPackId?: string;
 		preselectProfileId?: string;
@@ -60,10 +62,19 @@
 			(o) => !o.os_only || o.os_only.length === 0 || o.os_only.includes(m.os)
 		)
 	);
-	const isReinstall = $derived(packSummary ? installedPackIds.has(packSummary.id) : false);
+	const isReinstall = $derived(packSummary ? installedPackIds.includes(packSummary.id) : false);
 	const needsProfileSetup = $derived(
 		Boolean(packSummary?.requires_profile && profiles.length === 0)
 	);
+
+	function ownerNameFor(item: {
+		scope: 'global' | 'user';
+		owner_id?: string;
+		owner_name?: string;
+	}) {
+		if (item.scope !== 'user') return undefined;
+		return item.owner_name ?? (item.owner_id ? session.nameOf(item.owner_id) : undefined);
+	}
 
 	$effect(() => {
 		const prePack = preselectPackId;
@@ -121,7 +132,7 @@
 	<div class="tile-grid" role="radiogroup" aria-label="Available software packs">
 		{#each visiblePacks as p (p.id)}
 			{@const checked = p.id === packId}
-			{@const installed = installedPackIds.has(p.id)}
+			{@const installed = installedPackIds.includes(p.id)}
 			{@const missingProf = p.requires_profile && profilesForPack(allProfiles, p.id).length === 0}
 			<button
 				type="button"
@@ -132,7 +143,7 @@
 			>
 				<div class="row g-10" style="align-items:flex-start;flex-wrap:nowrap">
 					<span class="radio"><span></span></span>
-					<div class="stack g-2 min-0 grow">
+					<div class="stack g-4 min-0 grow">
 						<span class="sm semi wrap-any">{p.name}</span>
 						<span class="xs muted">
 							v{p.version}
@@ -146,6 +157,15 @@
 								· {p.profile_count} {p.profile_count === 1 ? 'profile' : 'profiles'}
 							{/if}
 						</span>
+						<div class="row g-4">
+							<span class="chip">{resourceScopeLabel(p.scope, ownerNameFor(p))}</span>
+							<span class="chip">{resourceVisibilityLabel(p.visibility)}</span>
+							{#each p.required_node_labels as lbl (lbl)}
+								<span class="chip mono" title="Required compute node label">
+									<Icon name="nodes" size={11} />{lbl}
+								</span>
+							{/each}
+						</div>
 					</div>
 				</div>
 			</button>
@@ -156,10 +176,10 @@
 		<div class="note warn">
 			<span class="sm">
 				This pack requires a profile before it can be installed.
-				{#if session.isAdmin}
-					<a href="/admin/software/packs/{packSummary.id}/profiles/new">Create profile</a>.
+				{#if session.canWriteMachines}
+					<a href="/software/packs/{packSummary.id}/profiles/new">Create profile</a>.
 				{:else}
-					Ask an admin to add a profile under Software.
+					Ask an admin or team member to add a profile under Software.
 				{/if}
 			</span>
 		</div>
@@ -173,7 +193,11 @@
 							<option value="">No profile (defaults)</option>
 						{/if}
 						{#each profiles as prof (prof.id)}
-							<option value={prof.id}>{prof.name}</option>
+							<option value={prof.id}>
+								{prof.name}{prof.scope === 'user'
+									? ` (${resourceScopeLabel(prof.scope, ownerNameFor(prof))})`
+									: ''}
+							</option>
 						{/each}
 					</select>
 				</div>

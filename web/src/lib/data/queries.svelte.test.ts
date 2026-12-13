@@ -27,6 +27,13 @@ function makePack(id: string, name: string): SoftwarePack {
 		artifacts: [],
 		profile_count: 0,
 		machine_count: 0,
+		scope: 'global',
+		visibility: 'everyone',
+		allowed_roles: [],
+		allowed_group_ids: [],
+		shared_user_ids: [],
+		can_edit: true,
+		required_node_labels: [],
 		created_at: '2026-12-09T10:00:00Z',
 		updated_at: '2026-12-09T10:00:00Z'
 	};

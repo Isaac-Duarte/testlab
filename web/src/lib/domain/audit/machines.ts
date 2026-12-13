@@ -160,14 +160,30 @@ export function describeMachineAudit({
 			else if (d.name !== undefined && d.name !== null && str(d.name) !== name)
 				parts.push(`renamed to ${str(d.name)}`);
 			if (d.notes !== undefined && d.notes !== null) parts.push('notes changed');
-			if (d.shared !== undefined && d.shared !== null)
+			if (d.visibility !== undefined && d.visibility !== null)
+				parts.push(`visibility ${str(d.visibility)}`);
+			else if (d.shared !== undefined && d.shared !== null)
 				parts.push(d.shared ? 'shared' : 'no longer shared');
+			if (Array.isArray(d.tags)) parts.push('tags updated');
+			if (Array.isArray(d.shares)) parts.push('direct shares updated');
 			return {
 				what: 'Changed machine details',
 				on: name,
 				details: parts.join(', '),
 				group: 'machines',
 				tone: 'neutral'
+			};
+		}
+		case 'machine.transfer': {
+			const from = str(d.from_owner_login);
+			const to = str(d.to_owner_login);
+			const route = from && to ? `${from} to ${to}` : to ? `to ${to}` : '';
+			return {
+				what: 'Transferred machine ownership',
+				on: name,
+				details: [route, d.override_quota ? 'quota overridden' : ''].filter(Boolean).join(', '),
+				group: 'admin',
+				tone: 'admin'
 			};
 		}
 		case 'machine.resize': {

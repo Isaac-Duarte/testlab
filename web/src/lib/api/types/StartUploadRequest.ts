@@ -46,4 +46,8 @@ size_bytes: number,
 /**
  * Expected lowercase hex SHA-256 digest, when already computed before upload start.
  */
-sha256?: string, };
+sha256?: string, 
+/**
+ * Optional compute node placement labels required by machines using an uploaded custom ISO.
+ */
+required_node_labels?: Array<string>, };

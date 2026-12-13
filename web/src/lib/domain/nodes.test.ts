@@ -132,7 +132,8 @@ describe('node placement compatibility & labels', () => {
 			job_id: null,
 			error: null,
 			created_at: '2026-12-01T00:00:00Z',
-			baked_packs: []
+			baked_packs: [],
+			required_node_labels: []
 		};
 		expect(resolveCachedImageName(sha, [img])).toEqual({
 			raw: sha,

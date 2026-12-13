@@ -1,7 +1,7 @@
 <script lang="ts">
 	import type { Machine } from '#lib/api/types/Machine.js';
 	import { api } from '#lib/api/client.js';
-	import { attempt, setShared } from '#lib/data/actions.js';
+	import { attempt } from '#lib/data/actions.js';
 	import { clock } from '#lib/data/clock.svelte.js';
 	import {
 		capacityQuery,
@@ -27,7 +27,7 @@
 	import { isNodeOffline } from '#lib/domain/nodes.js';
 	import { packsForOs, summarizeMachinePacks } from '#lib/domain/packs.js';
 	import { resizeBlocker } from '#lib/domain/resize.js';
-	import { SHARE_HELP } from '#lib/domain/sharing.js';
+	import { machineVisibilityLabel } from '#lib/domain/roles.js';
 	import { machineStatus } from '#lib/domain/status.js';
 	import { jobs } from '#lib/data/jobs.svelte.js';
 	import Icon from '#lib/ui/Icon.svelte';
@@ -38,6 +38,7 @@
 	import GuestLogin from './GuestLogin.svelte';
 	import LifecycleControls from './LifecycleControls.svelte';
 	import MachineAgentTray from './MachineAgentTray.svelte';
+	import MachineSharingPanel from './MachineSharingPanel.svelte';
 	import MediaControl from './MediaControl.svelte';
 	import NetworkControl from './NetworkControl.svelte';
 	import { createLiveScreenshot } from './screenshot.svelte.js';
@@ -45,20 +46,24 @@
 	let {
 		m,
 		canUse,
+		canWatch = canUse,
 		canManage,
 		snapshotCount,
 		ondelete,
 		onarchive,
 		onresize,
+		ontransfer,
 		onsoftware
 	}: {
 		m: Machine;
 		canUse: boolean;
+		canWatch?: boolean;
 		canManage: boolean;
 		snapshotCount: number | undefined;
 		ondelete: () => void;
 		onarchive?: () => void;
 		onresize?: () => void;
+		ontransfer?: () => void;
 		onsoftware: () => void;
 	} = $props();
 	const session = getSession();
@@ -83,12 +88,16 @@
 			.map((p) => Math.min(100, ((p.memory_used_mib ?? 0) / p.memory_total_mib) * 100))
 	);
 
-	const livePreview = $derived(m.state === 'running' && canUse && !m.imported && !nodeOffline);
+	const livePreview = $derived(
+		m.state === 'running' && (canUse || canWatch) && !m.imported && !nodeOffline
+	);
 	const screenshot = createLiveScreenshot({
 		machineId: () => m.id,
 		enabled: () => livePreview,
 		intervalMs: 15_000
 	});
+
+	const nodeLabel = $derived(m.node_name || m.node_id || 'compute node');
 
 	const specs = $derived([
 		['System', osLabel(m)],
@@ -103,9 +112,9 @@
 		[
 			'Disk',
 			m.stats?.disk_used_bytes !== undefined
-				? `${diskSize(m.stats.disk_used_bytes)} used on the host, up to ${m.resources.disk_gib} GB`
+				? `${diskSize(m.stats.disk_used_bytes)} used on ${nodeLabel}, up to ${m.resources.disk_gib} GB`
 				: m.disk_used_gib !== null
-					? `${m.disk_used_gib} GB used on the host, up to ${m.resources.disk_gib} GB`
+					? `${m.disk_used_gib} GB used on ${nodeLabel}, up to ${m.resources.disk_gib} GB`
 					: `Up to ${m.resources.disk_gib} GB`
 		],
 		[
@@ -114,13 +123,14 @@
 			m.ip_address ? 'mono' : ''
 		],
 		['Owner', `${session.nameOf(m.owner_id, m.owner_login)}${isOwner ? ' (you)' : ''}`],
+		['Visibility', machineVisibilityLabel(m.visibility, m.group_name)],
 		['Created', dateTime(m.created_at), '', utcTitle(m.created_at)],
 		[
 			'Came from',
 			m.forked_from_machine_name || m.forked_from_machine_id
 				? `Forked from ${m.forked_from_machine_name ?? m.forked_from_machine_id}${m.forked_from_snapshot ? ` (@ ${m.forked_from_snapshot})` : ''}`
 				: m.imported
-					? 'Found on the host (made outside Testlab)'
+					? `Found on ${nodeLabel} (made outside Testlab)`
 					: m.iso_boot
 						? 'Booted from ISO'
 						: 'Created in Testlab'
@@ -138,8 +148,7 @@
 			'',
 			m.idle_stop_at ? utcTitle(m.idle_stop_at) : undefined
 		],
-		['Shared', m.shared ? 'Yes: anyone can open and use it' : 'No: only the owner and admins'],
-		...(session.isAdmin ? [['Name on the host', m.backend_ref, 'mono']] : [])
+		...(session.canManageInfra ? [['Domain name', m.backend_ref, 'mono']] : [])
 	] as [string, string, string?, string?][]);
 
 	let draft = $state<string | null>(null);
@@ -161,15 +170,6 @@
 	function saveNotes() {
 		if (draft !== null) void submitNotes(draft);
 	}
-	let sharingBusy = $state(false);
-	async function toggleShared(e: Event & { currentTarget: HTMLInputElement }) {
-		const el = e.currentTarget;
-		const next = el.checked;
-		sharingBusy = true;
-		const ok = await setShared(m, next);
-		sharingBusy = false;
-		if (!ok) el.checked = m.shared;
-	}
 </script>
 
 <div class="split">
@@ -179,11 +179,15 @@
 			style="--i:0;padding:14px;display:flex;flex-direction:column;gap:10px"
 			aria-label="Screen"
 		>
-			{#if m.state === 'running' && canUse && !nodeOffline}
+			{#if m.state === 'running' && (canUse || canWatch) && !nodeOffline}
 				<a
 					class="screen screen-link"
-					href="/machines/{m.id}/console"
-					aria-label={terminal ? `Open terminal for ${m.name}` : `Open desktop for ${m.name}`}
+					href={canUse ? `/machines/${m.id}/console` : `/machines/${m.id}/console?watch=1`}
+					aria-label={canUse
+						? terminal
+							? `Open terminal for ${m.name}`
+							: `Open desktop for ${m.name}`
+						: `Watch ${m.name} (read-only)`}
 				>
 					{#if screenshot.url}
 						<img src={screenshot.url} alt="Live screen preview of {m.name}" class="screen-img" />
@@ -192,8 +196,8 @@
 						<span class="screen-text" aria-hidden="true">{terminal ? '>_' : ''}</span>
 					{/if}
 					<span class="screen-hover" aria-hidden="true">
-						<Icon name={terminal ? 'terminal' : 'desktop'} size={15} />
-						{terminal ? 'Open terminal' : 'Open desktop'}
+						<Icon name={canUse ? (terminal ? 'terminal' : 'desktop') : 'eye'} size={15} />
+						{canUse ? (terminal ? 'Open terminal' : 'Open desktop') : 'Watch (read-only)'}
 					</span>
 				</a>
 			{:else}
@@ -228,9 +232,13 @@
 							</button>
 						{/if}
 					</span>
-					{#if canUse}<a href="/machines/{m.id}/console">
+					{#if canUse}
+						<a href="/machines/{m.id}/console">
 							{terminal ? 'Open terminal' : 'Open desktop'}
-						</a>{/if}
+						</a>
+					{:else if canWatch}
+						<a href="/machines/{m.id}/console?watch=1">Watch (read-only)</a>
+					{/if}
 				{:else if m.state === 'hibernated'}
 					<span>Hibernated. Resume to restore the session.</span>
 				{:else}
@@ -351,7 +359,7 @@
 					<h2 id="del-t" class="sec-title">Delete this machine</h2>
 					{#if m.imported}
 						<p class="sm muted" style="margin-top:2px">
-							Imported machines can’t be deleted from Testlab. An admin can remove it on the host.
+							Imported machines can’t be deleted from Testlab. An admin can remove it on {nodeLabel}.
 						</p>
 					{:else}
 						<p class="sm muted" style="margin-top:2px">
@@ -489,22 +497,8 @@
 				</div>
 			{/each}
 		</dl>
-		{#if canManage}
-			<label class="check" style="padding-top:12px;border-top:1px solid var(--border)">
-				<input
-					type="checkbox"
-					checked={m.shared}
-					disabled={sharingBusy}
-					onchange={(e) => void toggleShared(e)}
-				/>
-				<span>
-					<span class="label">Share</span><span class="help" style="display:block;margin-top:2px">
-						{SHARE_HELP}
-					</span>
-				</span>
-			</label>
-			{#if !m.imported}<LifecycleControls {m} settings={lifecycle.data} />{/if}
-		{/if}
+		<MachineSharingPanel {m} {canManage} {ontransfer} />
+		{#if canManage && !m.imported}<LifecycleControls {m} settings={lifecycle.data} />{/if}
 		<MachineAgentTray {m} {snapshotCount} />
 	</section>
 </div>

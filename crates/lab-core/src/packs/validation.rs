@@ -970,6 +970,8 @@ impl PackManifest {
 
         validate_param_list(&self.params, "params", true)?;
         validate_install_options(&self.install_options)?;
+        crate::validate_node_labels(&self.required_node_labels)
+            .map_err(|e| e.on_field("required_node_labels"))?;
 
         for (os, prefix, spec) in self.os.entries() {
             if let Some(spec) = spec {

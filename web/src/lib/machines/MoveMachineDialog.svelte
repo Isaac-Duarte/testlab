@@ -3,7 +3,7 @@
 	import { untrack } from 'svelte';
 	import type { Machine } from '#lib/api/types/Machine.js';
 	import { moveMachine } from '#lib/data/actions.js';
-	import { capacityQuery } from '#lib/data/queries.svelte.js';
+	import { capacityQuery, machinesQuery } from '#lib/data/queries.svelte.js';
 	import { formatCpuPct, gb } from '#lib/domain/format.js';
 	import { eligibleMoveTargets } from '#lib/domain/nodes.js';
 	import Dialog from '#lib/ui/Dialog.svelte';
@@ -19,10 +19,28 @@
 	} = $props();
 
 	const cap = capacityQuery();
+	const allMachines = machinesQuery();
 	const targets = $derived(eligibleMoveTargets(cap.data?.nodes ?? [], m));
+
+	const isolatedGroup = $derived(
+		m.network_condition.mode === 'isolated' ? m.network_condition.group : null
+	);
+	const isolatedSiblings = $derived.by(() => {
+		if (!isolatedGroup) return [];
+		return (allMachines.data ?? []).filter(
+			(other) =>
+				other.id !== m.id &&
+				other.node_id === m.node_id &&
+				other.state !== 'archived' &&
+				other.network_condition.mode === 'isolated' &&
+				other.network_condition.group === isolatedGroup
+		);
+	});
+	const hasIsolatedRisk = $derived(isolatedSiblings.length > 0);
 
 	let targetNodeId = $state('');
 	let keepRunning = $state(false);
+	let forceBreakIsolated = $state(false);
 	let busy = $state(false);
 	let error = $state<unknown>(null);
 
@@ -34,14 +52,16 @@
 			targetNodeId = list[0]?.id ?? '';
 		}
 		keepRunning = untrack(() => m.state === 'running');
+		forceBreakIsolated = false;
 		error = null;
 	});
 
 	const selectedNode = $derived(targets.find((n) => n.id === targetNodeId));
+	const canSubmit = $derived(!busy && !!selectedNode && (!hasIsolatedRisk || forceBreakIsolated));
 
 	async function submit(e?: SubmitEvent) {
 		e?.preventDefault();
-		if (busy || !selectedNode) return;
+		if (!canSubmit || !selectedNode) return;
 		busy = true;
 		error = null;
 		try {
@@ -49,7 +69,8 @@
 				m,
 				{
 					target_node_id: selectedNode.id,
-					keep_running: keepRunning
+					keep_running: keepRunning,
+					...(hasIsolatedRisk ? { force_break_isolated: forceBreakIsolated } : {})
 				},
 				selectedNode.name
 			);
@@ -126,6 +147,32 @@
 					</span>
 				</span>
 			</label>
+
+			{#if hasIsolatedRisk && isolatedGroup}
+				<div class="note warn" role="alert">
+					<Icon name="warning" />
+					<span>
+						<b class="semi">Isolated network split:</b>
+						{m.name} shares the local isolated network “{isolatedGroup}” with
+						{isolatedSiblings.length === 1
+							? isolatedSiblings[0]!.name
+							: `${isolatedSiblings.length} machines (${isolatedSiblings
+									.slice(0, 3)
+									.map((x) => x.name)
+									.join(', ')}${isolatedSiblings.length > 3 ? '…' : ''})`} on {m.node_name ||
+							m.node_id}. Moving it to another node disconnects it from those siblings.
+					</span>
+				</div>
+				<label class="check boxed">
+					<input type="checkbox" bind:checked={forceBreakIsolated} />
+					<span>
+						<span class="label">Move anyway and disconnect from isolated siblings</span>
+						<span class="help" style="display:block;margin-top:2px">
+							The isolated network “{isolatedGroup}” is local to each compute node.
+						</span>
+					</span>
+				</label>
+			{/if}
 		{/if}
 
 		{#if error}
@@ -136,12 +183,7 @@
 		<button type="button" class="btn btn-gh" disabled={busy} onclick={() => (open = false)}>
 			Cancel
 		</button>
-		<button
-			type="button"
-			class="btn btn-pri"
-			disabled={busy || !selectedNode}
-			onclick={() => void submit()}
-		>
+		<button type="button" class="btn btn-pri" disabled={!canSubmit} onclick={() => void submit()}>
 			<Icon name="nodes" />{busy ? 'Starting move…' : 'Move machine'}
 		</button>
 	{/snippet}

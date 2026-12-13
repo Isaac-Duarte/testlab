@@ -5,11 +5,11 @@ use std::collections::BTreeMap;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::OsFamily;
+use crate::{OsFamily, Role};
 
 use super::{
-    ArtifactSource, HealthState, PackManifest, PackMode, PackSource, RunbookManifest,
-    StructuredHealthResult,
+    ArtifactSource, HealthState, PackManifest, PackMode, PackSource, ResourceScope,
+    ResourceVisibility, RunbookManifest, StructuredHealthResult,
 };
 
 api_type! {
@@ -60,6 +60,35 @@ api_type! {
         /// Number of machines with this pack recorded.
         #[serde(default)]
         pub machine_count: u32,
+        /// Ownership scope (`global` or `user`).
+        #[serde(default)]
+        pub scope: ResourceScope,
+        /// Owning user ID when `scope == user` (omitted for global packs).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub owner_id: Option<Uuid>,
+        /// Display name or login of the owning user when `scope == user`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub owner_name: Option<String>,
+        /// Audience visibility (`private`, `scoped`, or `everyone`).
+        #[serde(default)]
+        pub visibility: ResourceVisibility,
+        /// Allowed user roles when `visibility == scoped`.
+        #[serde(default)]
+        pub allowed_roles: Vec<Role>,
+        /// Allowed group IDs when `visibility == scoped`.
+        #[serde(default)]
+        pub allowed_group_ids: Vec<Uuid>,
+        /// Directly shared user IDs when `visibility == scoped`.
+        #[serde(default)]
+        pub shared_user_ids: Vec<Uuid>,
+        /// Whether the requesting caller can edit or delete this pack.
+        #[serde(default)]
+        pub can_edit: bool,
+        /// Compute node placement labels required by machines installing this pack.
+        #[serde(default)]
+        pub required_node_labels: Vec<String>,
         #[ts(type = "string")]
         #[serde(with = "time::serde::rfc3339")]
         pub created_at: OffsetDateTime,
@@ -88,6 +117,35 @@ api_type! {
         pub profile_count: u32,
         #[serde(default)]
         pub machine_count: u32,
+        /// Ownership scope (`global` or `user`).
+        #[serde(default)]
+        pub scope: ResourceScope,
+        /// Owning user ID when `scope == user` (omitted for global packs).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub owner_id: Option<Uuid>,
+        /// Display name or login of the owning user when `scope == user`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub owner_name: Option<String>,
+        /// Audience visibility (`private`, `scoped`, or `everyone`).
+        #[serde(default)]
+        pub visibility: ResourceVisibility,
+        /// Allowed user roles when `visibility == scoped`.
+        #[serde(default)]
+        pub allowed_roles: Vec<Role>,
+        /// Allowed group IDs when `visibility == scoped`.
+        #[serde(default)]
+        pub allowed_group_ids: Vec<Uuid>,
+        /// Directly shared user IDs when `visibility == scoped`.
+        #[serde(default)]
+        pub shared_user_ids: Vec<Uuid>,
+        /// Whether the requesting caller can edit or delete this pack.
+        #[serde(default)]
+        pub can_edit: bool,
+        /// Compute node placement labels required by machines installing this pack.
+        #[serde(default)]
+        pub required_node_labels: Vec<String>,
         #[ts(type = "string")]
         #[serde(with = "time::serde::rfc3339")]
         pub created_at: OffsetDateTime,
@@ -96,13 +154,33 @@ api_type! {
         pub updated_at: OffsetDateTime,
     }
 
-    /// `POST /api/packs` (admin human session only).
+    /// `POST /api/packs`: create a global (admin/operator) or personal user software pack.
     #[serde(deny_unknown_fields)]
     pub struct CreatePackRequest {
         pub manifest: PackManifest,
+        /// Ownership scope (`global` for admin/operator, `user` for personal packs).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub scope: Option<ResourceScope>,
+        /// Audience visibility (`everyone` default for global, `private` default for user).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub visibility: Option<ResourceVisibility>,
+        /// Allowed roles when `visibility == scoped`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub allowed_roles: Option<Vec<Role>>,
+        /// Allowed group IDs when `visibility == scoped`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub allowed_group_ids: Option<Vec<Uuid>>,
+        /// Directly shared user IDs when `visibility == scoped`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub shared_user_ids: Option<Vec<Uuid>>,
     }
 
-    /// `PATCH /api/packs/{id}` (admin human session only); omitted fields are unchanged.
+    /// `PATCH /api/packs/{id}`; omitted fields are unchanged.
     #[derive(Default)]
     #[serde(deny_unknown_fields)]
     pub struct UpdatePackRequest {
@@ -121,6 +199,18 @@ api_type! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         pub category: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub visibility: Option<ResourceVisibility>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub allowed_roles: Option<Vec<Role>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub allowed_group_ids: Option<Vec<Uuid>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub shared_user_ids: Option<Vec<Uuid>>,
     }
 
     /// Per-OS overrides stored on a [`PackProfile`].
@@ -188,6 +278,32 @@ api_type! {
         /// Number of machines currently referencing this profile.
         #[serde(default)]
         pub machine_count: u32,
+        /// Ownership scope (`global` or `user`).
+        #[serde(default)]
+        pub scope: ResourceScope,
+        /// Owning user ID when `scope == user` (omitted for global profiles).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub owner_id: Option<Uuid>,
+        /// Display name or login of the owning user when `scope == user`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub owner_name: Option<String>,
+        /// Audience visibility (`private`, `scoped`, or `everyone`).
+        #[serde(default)]
+        pub visibility: ResourceVisibility,
+        /// Allowed user roles when `visibility == scoped`.
+        #[serde(default)]
+        pub allowed_roles: Vec<Role>,
+        /// Allowed group IDs when `visibility == scoped`.
+        #[serde(default)]
+        pub allowed_group_ids: Vec<Uuid>,
+        /// Directly shared user IDs when `visibility == scoped`.
+        #[serde(default)]
+        pub shared_user_ids: Vec<Uuid>,
+        /// Whether the requesting caller can edit or delete this profile.
+        #[serde(default)]
+        pub can_edit: bool,
         #[ts(type = "string")]
         #[serde(with = "time::serde::rfc3339")]
         pub created_at: OffsetDateTime,
@@ -198,7 +314,7 @@ api_type! {
 }
 
 api_type_no_debug! {
-    /// `POST /api/pack-profiles` (admin human session only).
+    /// `POST /api/pack-profiles`: create a global (admin/operator) or personal user pack profile.
     #[serde(deny_unknown_fields)]
     pub struct CreatePackProfileRequest {
         pub pack_id: Uuid,
@@ -217,9 +333,29 @@ api_type_no_debug! {
         /// Optional per-OS mode/artifact/guided overrides.
         #[serde(default)]
         pub os_overrides: PackOsOverrides,
+        /// Ownership scope (`global` for admin/operator, `user` for personal profiles).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub scope: Option<ResourceScope>,
+        /// Audience visibility (`everyone` default for global, `private` default for user).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub visibility: Option<ResourceVisibility>,
+        /// Allowed roles when `visibility == scoped`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub allowed_roles: Option<Vec<Role>>,
+        /// Allowed group IDs when `visibility == scoped`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub allowed_group_ids: Option<Vec<Uuid>>,
+        /// Directly shared user IDs when `visibility == scoped`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub shared_user_ids: Option<Vec<Uuid>>,
     }
 
-    /// `PATCH /api/pack-profiles/{id}` (admin human session only); omitted fields are unchanged.
+    /// `PATCH /api/pack-profiles/{id}`; omitted fields are unchanged.
     #[derive(Default)]
     #[serde(deny_unknown_fields)]
     pub struct UpdatePackProfileRequest {
@@ -244,6 +380,18 @@ api_type_no_debug! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         pub os_overrides: Option<PackOsOverrides>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub visibility: Option<ResourceVisibility>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub allowed_roles: Option<Vec<Role>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub allowed_group_ids: Option<Vec<Uuid>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub shared_user_ids: Option<Vec<Uuid>>,
     }
 
     /// Response of `POST /api/pack-profiles/{id}/secrets/{key}/reveal` (admin human session only; audited).
@@ -275,6 +423,11 @@ impl std::fmt::Debug for CreatePackProfileRequest {
             .field("secrets", &RedactedSecretMap(&self.secrets))
             .field("help_overrides", &self.help_overrides)
             .field("os_overrides", &self.os_overrides)
+            .field("scope", &self.scope)
+            .field("visibility", &self.visibility)
+            .field("allowed_roles", &self.allowed_roles)
+            .field("allowed_group_ids", &self.allowed_group_ids)
+            .field("shared_user_ids", &self.shared_user_ids)
             .finish()
     }
 }
@@ -288,6 +441,10 @@ impl std::fmt::Debug for UpdatePackProfileRequest {
             .field("clear_secrets", &self.clear_secrets)
             .field("help_overrides", &self.help_overrides)
             .field("os_overrides", &self.os_overrides)
+            .field("visibility", &self.visibility)
+            .field("allowed_roles", &self.allowed_roles)
+            .field("allowed_group_ids", &self.allowed_group_ids)
+            .field("shared_user_ids", &self.shared_user_ids)
             .finish()
     }
 }
@@ -505,11 +662,91 @@ api_type! {
         pub description: String,
         pub category: String,
         pub source: PackSource,
-        /// Validated manifest (script bodies stripped for non-admin callers).
+        /// Validated manifest (script bodies stripped for non-editing callers).
         pub manifest: RunbookManifest,
         /// Secret parameter keys currently configured in `runbook_secrets`.
         #[serde(default)]
         pub secret_keys_set: Vec<String>,
+        /// Ownership scope (`global` or `user`).
+        #[serde(default)]
+        pub scope: ResourceScope,
+        /// Owning user ID when `scope == user` (omitted for global runbooks).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub owner_id: Option<Uuid>,
+        /// Display name or login of the owning user when `scope == user`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub owner_name: Option<String>,
+        /// Audience visibility (`private`, `scoped`, or `everyone`).
+        #[serde(default)]
+        pub visibility: ResourceVisibility,
+        /// Allowed user roles when `visibility == scoped`.
+        #[serde(default)]
+        pub allowed_roles: Vec<Role>,
+        /// Allowed group IDs when `visibility == scoped`.
+        #[serde(default)]
+        pub allowed_group_ids: Vec<Uuid>,
+        /// Directly shared user IDs when `visibility == scoped`.
+        #[serde(default)]
+        pub shared_user_ids: Vec<Uuid>,
+        /// Whether the requesting caller can edit or delete this runbook.
+        #[serde(default)]
+        pub can_edit: bool,
+        #[ts(type = "string")]
+        #[serde(with = "time::serde::rfc3339")]
+        pub created_at: OffsetDateTime,
+        #[ts(type = "string")]
+        #[serde(with = "time::serde::rfc3339")]
+        pub updated_at: OffsetDateTime,
+    }
+
+    /// Compact summary representation of a standalone Runbook Script.
+    #[derive(Eq)]
+    pub struct RunbookSummary {
+        pub id: Uuid,
+        pub slug: String,
+        pub name: String,
+        pub description: String,
+        pub category: String,
+        pub source: PackSource,
+        /// OS families supported by this runbook.
+        #[serde(default)]
+        pub supported_os: Vec<OsFamily>,
+        #[serde(default)]
+        pub safety_snapshot: bool,
+        #[serde(default)]
+        pub confirm: bool,
+        #[serde(default)]
+        pub collect_bundle: bool,
+        #[serde(default)]
+        pub secret_keys_set: Vec<String>,
+        /// Ownership scope (`global` or `user`).
+        #[serde(default)]
+        pub scope: ResourceScope,
+        /// Owning user ID when `scope == user` (omitted for global runbooks).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub owner_id: Option<Uuid>,
+        /// Display name or login of the owning user when `scope == user`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub owner_name: Option<String>,
+        /// Audience visibility (`private`, `scoped`, or `everyone`).
+        #[serde(default)]
+        pub visibility: ResourceVisibility,
+        /// Allowed user roles when `visibility == scoped`.
+        #[serde(default)]
+        pub allowed_roles: Vec<Role>,
+        /// Allowed group IDs when `visibility == scoped`.
+        #[serde(default)]
+        pub allowed_group_ids: Vec<Uuid>,
+        /// Directly shared user IDs when `visibility == scoped`.
+        #[serde(default)]
+        pub shared_user_ids: Vec<Uuid>,
+        /// Whether the requesting caller can edit or delete this runbook.
+        #[serde(default)]
+        pub can_edit: bool,
         #[ts(type = "string")]
         #[serde(with = "time::serde::rfc3339")]
         pub created_at: OffsetDateTime,
@@ -520,16 +757,36 @@ api_type! {
 }
 
 api_type_no_debug! {
-    /// `POST /api/runbooks` (admin human session only).
+    /// `POST /api/runbooks`: create a global (admin/operator) or personal user runbook script.
     #[serde(deny_unknown_fields)]
     pub struct CreateRunbookRequest {
         pub manifest: RunbookManifest,
         /// Plaintext secret values keyed by `ParamDef::key` (sealed individually with AEAD).
         #[serde(default)]
         pub secrets: BTreeMap<String, String>,
+        /// Ownership scope (`global` for admin/operator, `user` for personal runbooks).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub scope: Option<ResourceScope>,
+        /// Audience visibility (`everyone` default for global, `private` default for user).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub visibility: Option<ResourceVisibility>,
+        /// Allowed roles when `visibility == scoped`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub allowed_roles: Option<Vec<Role>>,
+        /// Allowed group IDs when `visibility == scoped`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub allowed_group_ids: Option<Vec<Uuid>>,
+        /// Directly shared user IDs when `visibility == scoped`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub shared_user_ids: Option<Vec<Uuid>>,
     }
 
-    /// `PATCH /api/runbooks/{id}` (admin human session only); omitted fields are unchanged.
+    /// `PATCH /api/runbooks/{id}`; omitted fields are unchanged.
     #[derive(Default)]
     #[serde(deny_unknown_fields)]
     pub struct UpdateRunbookRequest {
@@ -544,6 +801,18 @@ api_type_no_debug! {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         #[ts(as = "Option<Vec<String>>", optional)]
         pub clear_secrets: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub visibility: Option<ResourceVisibility>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub allowed_roles: Option<Vec<Role>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub allowed_group_ids: Option<Vec<Uuid>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub shared_user_ids: Option<Vec<Uuid>>,
     }
 }
 
@@ -552,6 +821,11 @@ impl std::fmt::Debug for CreateRunbookRequest {
         f.debug_struct("CreateRunbookRequest")
             .field("manifest", &self.manifest)
             .field("secrets", &RedactedSecretMap(&self.secrets))
+            .field("scope", &self.scope)
+            .field("visibility", &self.visibility)
+            .field("allowed_roles", &self.allowed_roles)
+            .field("allowed_group_ids", &self.allowed_group_ids)
+            .field("shared_user_ids", &self.shared_user_ids)
             .finish()
     }
 }
@@ -562,6 +836,10 @@ impl std::fmt::Debug for UpdateRunbookRequest {
             .field("manifest", &self.manifest)
             .field("secrets", &self.secrets.as_ref().map(RedactedSecretMap))
             .field("clear_secrets", &self.clear_secrets)
+            .field("visibility", &self.visibility)
+            .field("allowed_roles", &self.allowed_roles)
+            .field("allowed_group_ids", &self.allowed_group_ids)
+            .field("shared_user_ids", &self.shared_user_ids)
             .finish()
     }
 }
@@ -623,12 +901,46 @@ api_type! {
         pub url: Option<String>,
     }
 
+    /// Query parameters for raw TOML `POST /api/packs/import` and `POST /api/runbooks/import`.
+    #[derive(Default, utoipa::IntoParams)]
+    #[into_params(parameter_in = Query)]
+    pub struct PackImportQuery {
+        /// Ownership scope (`global` for admin/operator, `user` for personal imports).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub scope: Option<ResourceScope>,
+        /// Audience visibility (`everyone` default for global, `private` default for user).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub visibility: Option<ResourceVisibility>,
+    }
+
     /// JSON wrapper accepted by `POST /api/packs/import` and `POST /api/runbooks/import`
     /// (in addition to raw TOML bodies).
     #[serde(deny_unknown_fields)]
     pub struct ImportTomlRequest {
         /// Raw `.pack.toml` or `.runbook.toml` manifest document.
         pub toml: String,
+        /// Optional ownership scope (`global` for admin/operator, `user` for personal imports).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub scope: Option<ResourceScope>,
+        /// Optional audience visibility (`private`, `scoped`, or `everyone`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub visibility: Option<ResourceVisibility>,
+        /// Optional allowed roles when `visibility == scoped`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub allowed_roles: Option<Vec<Role>>,
+        /// Optional allowed group IDs when `visibility == scoped`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub allowed_group_ids: Option<Vec<Uuid>>,
+        /// Optional directly shared user IDs when `visibility == scoped`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub shared_user_ids: Option<Vec<Uuid>>,
     }
 
     /// Response of `POST /api/packs/sync` (admin human session only).

@@ -9,6 +9,7 @@ import type { OsFamily } from '#lib/api/types/OsFamily.js';
 import type { PackManifest } from '#lib/api/types/PackManifest.js';
 import type { PackMode } from '#lib/api/types/PackMode.js';
 import type { PackProfile } from '#lib/api/types/PackProfile.js';
+import type { ResourceScope } from '#lib/api/types/ResourceScope.js';
 import type { RunbookManifest } from '#lib/api/types/RunbookManifest.js';
 import type { Snapshot } from '#lib/api/types/Snapshot.js';
 import type { SoftwarePackSummary } from '#lib/api/types/SoftwarePackSummary.js';
@@ -298,8 +299,43 @@ export function emptyPackManifest(): PackManifest {
 			linux: { mode: 'off', shell: 'bash' },
 			mac_os: { mode: 'off', shell: 'bash' }
 		},
-		actions: []
+		actions: [],
+		required_node_labels: []
 	};
+}
+
+export type ResourceScopeFilter = 'all' | 'global' | 'mine' | 'shared';
+
+/** Filter a global/user software resource against the All / Global / Mine / Shared with me tabs. */
+export function matchesResourceScopeFilter(
+	item: { scope: ResourceScope; owner_id?: string },
+	filter: ResourceScopeFilter,
+	myUserId: string
+): boolean {
+	switch (filter) {
+		case 'all':
+			return true;
+		case 'global':
+			return item.scope === 'global';
+		case 'mine':
+			return item.scope === 'user' && item.owner_id === myUserId;
+		case 'shared':
+			return item.scope === 'user' && item.owner_id !== myUserId;
+	}
+}
+
+/** Deduplicated, sorted node placement labels reported across compute nodes. */
+export function availableNodeLabels(
+	nodes: readonly { labels?: readonly string[] }[] | undefined
+): string[] {
+	const seen = new Set<string>();
+	for (const node of nodes ?? []) {
+		for (const raw of node.labels ?? []) {
+			const trimmed = raw.trim();
+			if (trimmed) seen.add(trimmed);
+		}
+	}
+	return [...seen].sort((a, b) => a.localeCompare(b));
 }
 
 /** Starter RunbookManifest for creating a new runbook in the Admin → Software editor. */

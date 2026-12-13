@@ -455,6 +455,12 @@ async fn import(
         iso_boot: false,
         attached_media: Vec::new(),
         hardware: None,
+        visibility: lab_core::MachineVisibility::Private,
+        group_id: None,
+        group_name: None,
+        tags: Vec::new(),
+        shares: Vec::new(),
+        can_control: true,
     };
     machine.ip_address = ip_of(provider, &machine, &d.state).await;
     db::insert_machine_on_node(&st.db, &machine, node_id).await?;

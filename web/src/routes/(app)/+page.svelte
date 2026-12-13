@@ -4,7 +4,12 @@
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { jobs } from '#lib/data/jobs.svelte.js';
-	import { getSession, machinesQuery } from '#lib/data/queries.svelte.js';
+	import {
+		capacityQuery,
+		getSession,
+		groupsQuery,
+		machinesQuery
+	} from '#lib/data/queries.svelte.js';
 	import { splitArchived } from '#lib/domain/archive.js';
 	import { osLabel } from '#lib/domain/catalog.js';
 	import { firstName, plural } from '#lib/domain/format.js';
@@ -20,6 +25,8 @@
 
 	const session = getSession();
 	const machines = machinesQuery();
+	const cap = capacityQuery();
+	const groups = groupsQuery();
 
 	const split = $derived(splitArchived(machines.data ?? []));
 	const all = $derived(split.onHost);
@@ -31,31 +38,89 @@
 	// The view lives in the URL so sidebar links, Back/Forward, and shared links stay in sync.
 	const view = $derived.by<View>(() => {
 		const fromUrl = page.url.searchParams.get('view');
-		return fromUrl === 'team' || fromUrl === 'archived' ? fromUrl : 'mine';
+		if (fromUrl === 'team' || fromUrl === 'archived') return fromUrl;
+		// Viewers own no machines; default them to the shared/visible fleet view.
+		if (session.isViewer && !fromUrl) return 'team';
+		return 'mine';
 	});
 	let q = $state('');
+	let nodeFilter = $state('');
+	let groupFilter = $state('');
+	let tagFilter = $state('');
 
 	function setView(next: View) {
 		if (next === view) return;
 		const u = new URL(page.url.href);
-		if (next === 'mine') u.searchParams.delete('view');
+		if (next === 'mine' && !session.isViewer) u.searchParams.delete('view');
 		else u.searchParams.set('view', next);
 		void goto(u, { replace: true, reset: false });
+	}
+
+	const filterNodes = $derived.by(() => {
+		const out: { id: string; name: string }[] = [];
+		const add = (id: string, name: string) => {
+			if (!id || out.some((x) => x.id === id)) return;
+			out.push({ id, name: name || id });
+		};
+		for (const n of cap.data?.nodes ?? []) add(n.id, n.name);
+		for (const m of machines.data ?? []) add(m.node_id, m.node_name || m.node_id);
+		return out.sort((a, b) => a.name.localeCompare(b.name));
+	});
+
+	const filterGroups = $derived.by(() => {
+		const out: { id: string; name: string }[] = [];
+		const add = (id: string, name: string) => {
+			if (!id || out.some((x) => x.id === id)) return;
+			out.push({ id, name: name || id });
+		};
+		for (const g of groups.data ?? []) add(g.id, g.name);
+		for (const m of machines.data ?? []) {
+			if (m.group_id) add(m.group_id, m.group_name ?? m.group_id);
+		}
+		return out.sort((a, b) => a.name.localeCompare(b.name));
+	});
+
+	const filterTags = $derived.by(() => {
+		const out: string[] = [];
+		for (const m of machines.data ?? []) {
+			for (const t of m.tags) {
+				if (t && !out.includes(t)) out.push(t);
+			}
+		}
+		return out.sort((a, b) => a.localeCompare(b));
+	});
+
+	const hasActiveFilters = $derived(!!(q.trim() || nodeFilter || groupFilter || tagFilter));
+
+	function clearFilters() {
+		q = '';
+		nodeFilter = '';
+		groupFilter = '';
+		tagFilter = '';
 	}
 
 	const list = $derived(view === 'mine' ? mine : view === 'team' ? all : archivedAll);
 	const shown = $derived.by(() => {
 		const needle = q.trim().toLowerCase();
 		const sorted = [...list].sort((a, b) => b.created_at.localeCompare(a.created_at));
-		if (!needle) return sorted;
-		return sorted.filter((m) =>
-			[m.name, osLabel(m), session.nameOf(m.owner_id, m.owner_login), m.owner_login].some((s) =>
-				s.toLowerCase().includes(needle)
-			)
-		);
+		return sorted.filter((m) => {
+			if (nodeFilter && m.node_id !== nodeFilter) return false;
+			if (groupFilter && m.group_id !== groupFilter) return false;
+			if (tagFilter && !m.tags.includes(tagFilter)) return false;
+			if (!needle) return true;
+			return [
+				m.name,
+				osLabel(m),
+				session.nameOf(m.owner_id, m.owner_login),
+				m.owner_login,
+				m.node_name,
+				m.group_name ?? '',
+				...m.tags
+			].some((s) => s.toLowerCase().includes(needle));
+		});
 	});
 	const emptyMine = $derived(
-		machines.isSuccess && view === 'mine' && mine.length === 0 && !q.trim()
+		machines.isSuccess && view === 'mine' && mine.length === 0 && !hasActiveFilters
 	);
 	const freshId = $derived(page.url.searchParams.get('new'));
 	// Machines just created together in a batch from the wizard.
@@ -74,11 +139,11 @@
 		<div>
 			<h1>Machines</h1>
 			<p class="lead">
-				Test VMs on the shared host, opened in the browser. Take a snapshot before you break
+				Test VMs on your compute nodes, opened in the browser. Take a snapshot before you break
 				something.
 			</p>
 		</div>
-		{#if !emptyMine}
+		{#if !emptyMine && session.canWriteMachines}
 			<a class="btn btn-pri btn-lg" href="/machines/new" data-tour="new-machine">
 				<Icon name="plus" size={18} stroke={2.2} />New machine
 			</a>
@@ -93,10 +158,8 @@
 			ondismiss={dismissBatch}
 		/>{/if}
 
-	<div
-		style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap"
-	>
-		<div class="row" style="gap:12px">
+	<div class="filter-bar">
+		<div class="row filter-controls">
 			<Segmented
 				label="Whose machines"
 				bind:value={() => view, setView}
@@ -109,16 +172,48 @@
 			<SearchBox
 				bind:value={q}
 				label="Search machines"
-				placeholder="Name, system or owner"
-				width="280px"
+				placeholder="Name, OS, tag, or owner"
+				width="190px"
 			/>
+			{#if filterNodes.length > 1}
+				<select
+					class="input sm filter-select"
+					aria-label="Filter by compute node"
+					bind:value={nodeFilter}
+				>
+					<option value="">All nodes</option>
+					{#each filterNodes as n (n.id)}
+						<option value={n.id}>{n.name}</option>
+					{/each}
+				</select>
+			{/if}
+			{#if filterGroups.length > 0}
+				<select
+					class="input sm filter-select"
+					aria-label="Filter by group"
+					bind:value={groupFilter}
+				>
+					<option value="">All groups</option>
+					{#each filterGroups as g (g.id)}
+						<option value={g.id}>{g.name}</option>
+					{/each}
+				</select>
+			{/if}
+			{#if filterTags.length > 0}
+				<select class="input sm filter-select" aria-label="Filter by tag" bind:value={tagFilter}>
+					<option value="">All tags</option>
+					{#each filterTags as t (t)}
+						<option value={t}>#{t}</option>
+					{/each}
+				</select>
+			{/if}
 		</div>
 		{#if machines.isSuccess && !emptyMine}
 			<span class="sm muted" role="status">
 				{view === 'mine'
 					? 'Your machines'
 					: view === 'team'
-						? 'Everyone’s machines'
+						? 'Visible machines'
 						: 'Archived machines'}, {shown.length} shown
 			</span>
 		{/if}
@@ -162,18 +257,20 @@
 			class="card"
 			style="padding:28px;display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap"
 		>
-			{#if q.trim()}
-				<span style="font-size:16px">No machines match “{q.trim()}”.</span>
-				<button type="button" class="btn btn-sec" onclick={() => (q = '')}>
-					Clear search ({list.length})
+			{#if hasActiveFilters}
+				<span style="font-size:16px">No machines match the current filters.</span>
+				<button type="button" class="btn btn-sec" onclick={clearFilters}>
+					Clear filters ({list.length})
 				</button>
 			{:else if view === 'archived'}
 				<span style="font-size:16px">
-					No archived machines. Archive an idle machine from its page to free host space.
+					No archived machines. Archive an idle machine from its page to free node space.
 				</span>
 			{:else}
 				<span style="font-size:16px">No machines yet.</span>
-				<a class="btn btn-sec" href="/machines/new">New machine</a>
+				{#if session.canWriteMachines}
+					<a class="btn btn-sec" href="/machines/new">New machine</a>
+				{/if}
 			{/if}
 		</div>
 	{:else}
@@ -183,6 +280,7 @@
 					{m}
 					job={jobs.activeFor(m.id)}
 					canAct={session.canUse(m)}
+					canWatch={session.canViewConsole(m)}
 					canManage={session.canManage(m)}
 					ownerName={session.nameOf(m.owner_id, m.owner_login)}
 					showOwner={view !== 'mine'}
@@ -206,6 +304,22 @@
 </div>
 
 <style>
+	.filter-bar {
+		display: flex;
+		justify-content: space-between;
+		align-items: center;
+		gap: 12px;
+		flex-wrap: wrap;
+	}
+	.filter-controls {
+		gap: 8px;
+		flex-wrap: wrap;
+	}
+	.filter-select {
+		width: auto;
+		min-width: 100px;
+		max-width: 148px;
+	}
 	.grid {
 		display: grid;
 		grid-template-columns: repeat(auto-fill, minmax(min(268px, 100%), 1fr));

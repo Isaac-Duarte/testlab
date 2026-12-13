@@ -28,7 +28,8 @@ pub(crate) use jobs::{run_delete, run_hibernate, run_stop};
 pub(crate) use lifecycle::sync_guest_clock;
 pub use lifecycle::{
     BATCH_MAX, BATCH_MIN, create_machine, create_machines, delete_machine, get_machine,
-    hibernate_machine, list_machines, reboot_machine, start_machine, stop_machine, update_machine,
+    hibernate_machine, list_machines, reboot_machine, start_machine, stop_machine,
+    transfer_machine, update_machine,
 };
 pub use media::{attach_media, eject_media, list_media};
 pub use resize::resize_machine;
@@ -36,7 +37,10 @@ pub use scheduler::{PlacedNode, PlacementRequest, admit_node, select_nodes};
 
 use std::sync::Arc;
 
-use lab_core::{Job, JobKind, LabError, LabResult, Machine, MachineState, Provider, ProviderKind};
+use lab_core::{
+    Job, JobKind, LabError, LabResult, Machine, MachineShareAccess, MachineState,
+    MachineVisibility, Provider, ProviderKind,
+};
 use uuid::Uuid;
 
 use crate::auth::CurrentUser;
@@ -50,23 +54,91 @@ pub const FORCE_STOP_HINT: &str = "Use Force stop.";
 
 // ---------- access helpers ----------
 
-/// Whether `user` may use `m` (start, stop, restart, console, take snapshots).
-pub fn can_use(user: &CurrentUser, m: &Machine) -> bool {
-    user.is_admin() || m.owner_id == user.0.id || m.shared
+/// Whether `user` may see `m` in fleet listings, machine details, metrics, recordings, SSE, or a
+/// read-only console.
+///
+/// * `Admin` and `Operator`: view all machines.
+/// * `Member` / `Viewer`: view own machines, `Everyone` machines, `Group` machines when in
+///   `m.group_id`, and machines directly shared with them (`View` or `Control`).
+pub fn can_view_machine(user: &CurrentUser, m: &Machine) -> bool {
+    if user.is_operator_or_admin() || m.owner_id == user.0.id {
+        return true;
+    }
+    if m.visibility == MachineVisibility::Everyone {
+        return true;
+    }
+    if m.visibility == MachineVisibility::Group && m.group_id.is_some_and(|gid| user.in_group(gid))
+    {
+        return true;
+    }
+    m.shares.iter().any(|s| s.user_id == user.0.id)
 }
 
-/// Whether `user` may manage `m` (delete, revert/delete snapshot, rename, notes, sharing).
+/// Whether `user` may interactively control `m` (start, stop, restart, interactive console input,
+/// snapshots, guest actions, software installs).
+///
+/// * `Viewer`: NEVER allowed.
+/// * `Admin`: always allowed.
+/// * `Operator` / `Member`: own machines, `Everyone`, `Group` (when in group), or direct
+///   `Control` share.
+pub fn can_control_machine(user: &CurrentUser, m: &Machine) -> bool {
+    if user.is_viewer() {
+        return false;
+    }
+    if user.is_admin() || m.owner_id == user.0.id {
+        return true;
+    }
+    if m.visibility == MachineVisibility::Everyone {
+        return true;
+    }
+    if m.visibility == MachineVisibility::Group && m.group_id.is_some_and(|gid| user.in_group(gid))
+    {
+        return true;
+    }
+    m.shares
+        .iter()
+        .any(|s| s.user_id == user.0.id && s.access == MachineShareAccess::Control)
+}
+
+/// Whether `user` may perform fleet-infrastructure operations (stop, hibernate, cross-node move) on
+/// `m`: any user with [`can_control_machine`], plus `Operator` and `Admin` for fleet maintenance.
+pub fn can_infra_operate_machine(user: &CurrentUser, m: &Machine) -> bool {
+    user.is_operator_or_admin() || can_control_machine(user, m)
+}
+
+/// Populate derived lifecycle fields and per-caller `can_control` on `m`.
+pub fn decorate_for_user(st: &AppState, user: &CurrentUser, m: &mut Machine) {
+    crate::lifecycle::decorate(st, m);
+    m.can_control = can_control_machine(user, m);
+}
+
+/// Whether `user` may use `m` (start, stop, restart, interactive console, take snapshots).
+pub fn can_use(user: &CurrentUser, m: &Machine) -> bool {
+    can_control_machine(user, m)
+}
+
+/// Whether `user` may manage `m` (delete, revert/delete snapshot, rename, notes, sharing, move).
 pub fn can_manage(user: &CurrentUser, m: &Machine) -> bool {
+    if user.is_viewer() {
+        return false;
+    }
     user.is_admin() || m.owner_id == user.0.id
 }
 
-/// Load a machine visible to any signed-in user; returns `NotFound` if absent.
-/// Enforces server-side `machine_prefix` and non-imported restrictions for API tokens.
+/// Load a machine visible to `user`; returns `NotFound` if absent or `Forbidden` if the caller
+/// has no visibility permission (without leaking private metadata). Enforces server-side
+/// `machine_prefix` and non-imported restrictions for API tokens.
 pub async fn load_visible(st: &AppState, user: &CurrentUser, id: Uuid) -> LabResult<Machine> {
     let m = db::get_machine(&st.db, id)
         .await?
         .ok_or_else(|| LabError::not_found("That machine"))?;
     user.check_machine_prefix(&m)?;
+    if !can_view_machine(user, &m) {
+        return Err(LabError::forbidden(
+            "You don't have access to this machine",
+            Some("Ask the owner or an admin to share it with you."),
+        ));
+    }
     Ok(m)
 }
 
@@ -81,20 +153,43 @@ pub fn not_archived(m: &Machine) -> LabResult<()> {
     Ok(())
 }
 
-/// Load a machine if `user` may use it (see [`can_use`]) and it is not archived.
-/// Also enforces server-side `machine_prefix` and non-imported restrictions for API tokens.
+/// Load a machine if `user` may interactively control it (see [`can_control_machine`]) and it is
+/// not archived. Also enforces server-side `machine_prefix` and non-imported restrictions for API
+/// tokens.
 pub async fn load_usable(st: &AppState, user: &CurrentUser, id: Uuid) -> LabResult<Machine> {
     let m = load_visible(st, user, id).await?;
-    user.check_machine_prefix(&m)?;
+    user.require_not_viewer()?;
     not_archived(&m)?;
-    if !can_use(user, &m) {
+    if !can_control_machine(user, &m) {
         return Err(LabError::forbidden(
             format!(
-                "Only {} (the owner) or an admin can use {}; it isn't shared",
-                m.owner_login, m.name
+                "You only have view access to {}; only {} (the owner), collaborators with control access, or an admin can control it",
+                m.name, m.owner_login
             ),
             Some(&format!(
-                "Ask {} to share it, or create your own machine.",
+                "Ask {} to grant control access, or create your own machine.",
+                m.owner_login
+            )),
+        ));
+    }
+    Ok(m)
+}
+
+/// Load a machine for fleet-infrastructure operations (`stop`, `hibernate`, `move`), allowing
+/// `Operator` and `Admin` in addition to users with control access.
+pub async fn load_infra_operable(
+    st: &AppState,
+    user: &CurrentUser,
+    id: Uuid,
+) -> LabResult<Machine> {
+    let m = load_visible(st, user, id).await?;
+    user.require_not_viewer()?;
+    not_archived(&m)?;
+    if !can_infra_operate_machine(user, &m) {
+        return Err(LabError::forbidden(
+            format!("You don't have permission to control {}", m.name),
+            Some(&format!(
+                "Ask {}, an operator, or an admin for access.",
                 m.owner_login
             )),
         ));
@@ -111,11 +206,11 @@ pub async fn load_manageable(
     what: &str,
 ) -> LabResult<Machine> {
     let m = load_visible(st, user, id).await?;
-    user.check_machine_prefix(&m)?;
+    user.require_not_viewer()?;
     if !can_manage(user, &m) {
-        let hint = if m.shared {
+        let hint = if can_control_machine(user, &m) {
             format!(
-                "{} is shared, so you can start, stop and open it and take snapshots. Deleting it, going back to a snapshot and changing its sharing stay with {} and admins.",
+                "{} is shared with you, so you can start, stop and open it and take snapshots. Deleting it, going back to a snapshot and changing its sharing stay with {} and admins.",
                 m.name, m.owner_login
             )
         } else {

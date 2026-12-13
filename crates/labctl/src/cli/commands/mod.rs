@@ -133,10 +133,16 @@ pub(crate) async fn dispatch_api(
         Command::Me => host::me(ctx).await?,
         Command::Capacity => host::capacity(ctx).await?,
         Command::Nodes => host::nodes(ctx).await?,
+        Command::Groups => host::groups(ctx).await?,
         Command::Node { command } => nodes::run(ctx, command).await?,
         Command::Catalog => host::catalog(ctx).await?,
         Command::Jobs { machine } => host::jobs(ctx, machine).await?,
-        Command::Machines { all, node } => machines::list(ctx, all, node).await?,
+        Command::Machines {
+            all,
+            node,
+            group,
+            tag,
+        } => machines::list(ctx, all, node, group, tag).await?,
         Command::Machine { machine } => machines::show(ctx, &machine).await?,
         Command::Create {
             name,
@@ -158,6 +164,10 @@ pub(crate) async fn dispatch_api(
             expires,
             net,
             node,
+            node_labels,
+            tags,
+            group,
+            visibility,
             count,
             wait,
         } => {
@@ -183,6 +193,10 @@ pub(crate) async fn dispatch_api(
                     expires,
                     net,
                     node,
+                    node_labels,
+                    tags,
+                    group,
+                    visibility,
                     count,
                     wait,
                 },
@@ -222,8 +236,19 @@ pub(crate) async fn dispatch_api(
             machine,
             node,
             keep_running,
+            force_break_isolated,
             no_wait,
-        } => machines::move_machine(ctx, &machine, &node, keep_running, no_wait).await?,
+        } => {
+            machines::move_machine(
+                ctx,
+                &machine,
+                &node,
+                keep_running,
+                force_break_isolated,
+                no_wait,
+            )
+            .await?;
+        }
         Command::Clone {
             source,
             name,

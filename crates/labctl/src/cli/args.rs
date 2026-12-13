@@ -6,6 +6,7 @@
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
+use uuid::Uuid;
 
 const AUTH_HELP: &str = "\
 Authentication:
@@ -73,6 +74,10 @@ pub enum CliExecShell {
 }
 
 #[derive(Debug, Subcommand)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "top-level clap Subcommand enum is parsed once at CLI startup"
+)]
 pub enum Command {
     /// Check that this controller host is ready for Testlab (storage, Cloudflare Access, Docker,
     /// `labd` health...), with a "Fix:" line for anything that isn't. For hypervisor checks on
@@ -92,14 +97,20 @@ pub enum Command {
     },
     /// Who labd thinks you are, and your quota.
     Me,
-    /// List the team's machines (everyone sees every machine).
+    /// List machines visible to you (private machines, group machines, and shared machines).
     Machines {
-        /// No effect any more: every machine is listed. Kept so scripts keep working.
+        /// No effect any more: every visible machine is listed. Kept so scripts keep working.
         #[arg(long, hide = true)]
         all: bool,
         /// Filter to machines placed on this compute node id.
         #[arg(long)]
         node: Option<String>,
+        /// Filter to machines belonging to this group UUID (see `labctl groups`).
+        #[arg(long = "group", value_name = "GROUP_ID")]
+        group: Option<Uuid>,
+        /// Filter to machines carrying this tag (case-insensitive).
+        #[arg(long = "tag", value_name = "TAG")]
+        tag: Option<String>,
     },
     /// Show one machine and its snapshots.
     Machine {
@@ -174,6 +185,18 @@ pub enum Command {
         /// Pin creation to a specific compute node id (default: automatic placement).
         #[arg(long)]
         node: Option<String>,
+        /// Require compute nodes carrying this label (repeatable, e.g. `--node-label gpu`).
+        #[arg(long = "node-label", value_name = "LABEL")]
+        node_labels: Vec<String>,
+        /// Attach a tag to the machine (repeatable, lowercase `[a-z0-9._-]`, e.g. `--tag qa-env`).
+        #[arg(long = "tag", value_name = "TAG")]
+        tags: Vec<String>,
+        /// Associate the machine with a project/team group UUID (see `labctl groups`).
+        #[arg(long = "group", value_name = "GROUP_ID")]
+        group: Option<Uuid>,
+        /// Initial visibility: `private` (default), `group` (requires `--group`), or `everyone`.
+        #[arg(long, value_parser = ["private", "group", "everyone"])]
+        visibility: Option<String>,
         /// How many to create (2-10).
         #[arg(long)]
         count: Option<u32>,
@@ -379,6 +402,9 @@ pub enum Command {
         /// Keep the machine running on the target node after transfer (defaults to preserving prior run state).
         #[arg(long)]
         keep_running: bool,
+        /// Confirm moving a machine out of a node-local isolated network even when sibling VMs stay on the source node.
+        #[arg(long)]
+        force_break_isolated: bool,
         /// Queue the move job and exit immediately instead of waiting for completion.
         #[arg(long)]
         no_wait: bool,
@@ -416,6 +442,8 @@ pub enum Command {
     Capacity,
     /// Compute nodes: status, RAM, disk, and VM slots (alias for `labctl node list`).
     Nodes,
+    /// List project/team groups (id, slug, member count, and optional quotas).
+    Groups,
     /// Inspect distributed compute nodes (`list`, `inspect`, `metrics`, `updates`).
     Node {
         #[command(subcommand)]

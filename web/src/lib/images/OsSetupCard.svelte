@@ -33,12 +33,16 @@
 	let {
 		setup,
 		isAdmin,
+		canCreateMachine = true,
+		isObjectStore = false,
 		hostname,
 		primary: isPrimaryCard = false,
 		index = 0
 	}: {
 		setup: OsSetup;
 		isAdmin: boolean;
+		canCreateMachine?: boolean;
+		isObjectStore?: boolean;
 		hostname?: string;
 		/** This card holds the page's one primary button. */ primary?: boolean;
 		/** Stagger index for reveal-rise entrance animation. */ index?: number;
@@ -114,8 +118,13 @@
 			if (built(it)) return `Unattended install, ${buildTakes}.`;
 			if (it.kind === 'golden')
 				return 'Official cloud image, downloaded and verified. A few minutes.';
-			if (it.downloadable) return 'Download it, or use a copy already on the host.';
-			return 'Download it manually (the link expires), copy it to the host and add it here.';
+			if (it.downloadable)
+				return isObjectStore
+					? 'Download it directly, or upload it from your browser.'
+					: 'Download it, upload it from your browser, or use a local file on the controller.';
+			return isObjectStore
+				? 'Download it manually (the link expires), then upload it from your browser.'
+				: 'Download it manually (the link expires), then upload it here or register a controller file.';
 		}
 		if (!img) return '';
 		if (it.state === 'ready' && it.kind === 'golden' && it.catalogId !== os.id) {
@@ -188,9 +197,11 @@
 		{#if setup.ready}
 			<div class="row">
 				<StatusBadge look={{ tone: 'run', shape: 'circle', label: 'Ready to use' }} />
-				<a class="btn btn-sec btn-sm" href="/machines/new?os={encodeURIComponent(os.id)}">
-					New {os.name} machine
-				</a>
+				{#if canCreateMachine}
+					<a class="btn btn-sec btn-sm" href="/machines/new?os={encodeURIComponent(os.id)}">
+						New {os.name} machine
+					</a>
+				{/if}
 			</div>
 		{/if}
 	</div>
@@ -271,13 +282,15 @@
 											>
 												<Icon name="upload" size={14} />Upload ISO…
 											</button>
-											<button
-												type="button"
-												class="btn btn-gh btn-sm"
-												onclick={() => openRegister(it)}
-											>
-												Use a file on the host…
-											</button>
+											{#if !isObjectStore}
+												<button
+													type="button"
+													class="btn btn-gh btn-sm"
+													onclick={() => openRegister(it)}
+												>
+													Use controller file…
+												</button>
+											{/if}
 										{/if}
 									{:else}
 										<button
@@ -287,13 +300,17 @@
 										>
 											<Icon name="upload" size={14} />Upload ISO…
 										</button>
-										<button
-											type="button"
-											class="btn btn-gh btn-sm"
-											onclick={() => openRegister(it)}
-										>
-											{it.state === 'failed' ? 'Add a different host file…' : 'Use host file…'}
-										</button>
+										{#if !isObjectStore}
+											<button
+												type="button"
+												class="btn btn-gh btn-sm"
+												onclick={() => openRegister(it)}
+											>
+												{it.state === 'failed'
+													? 'Add a different controller file…'
+													: 'Use controller file…'}
+											</button>
+										{/if}
 									{/if}
 								{/if}
 							</div>
@@ -378,7 +395,7 @@
 			{/if}
 			<ul class="stack" style="gap:4px;padding-left:18px;margin:0">
 				<li>Takes {buildTakes}. Unattended.</li>
-				<li>Uses {os.build_from ? 4 : 8} GB of host RAM while it runs.</li>
+				<li>Uses {os.build_from ? 4 : 8} GB of compute node RAM while it runs.</li>
 				{#if os.build_from}<li>Downloads the desktop’s packages from the Ubuntu archive.</li>{/if}
 				<li>You can close this tab; it continues on the server.</li>
 			</ul>

@@ -4,8 +4,10 @@ import type { AttachedMedia } from "./AttachedMedia.js";
 import type { MachineArchive } from "./MachineArchive.js";
 import type { MachineHardwareConfig } from "./MachineHardwareConfig.js";
 import type { MachinePackSummary } from "./MachinePackSummary.js";
+import type { MachineShare } from "./MachineShare.js";
 import type { MachineState } from "./MachineState.js";
 import type { MachineStats } from "./MachineStats.js";
+import type { MachineVisibility } from "./MachineVisibility.js";
 import type { NetworkCondition } from "./NetworkCondition.js";
 import type { OsFamily } from "./OsFamily.js";
 import type { ProviderKind } from "./ProviderKind.js";
@@ -134,4 +136,28 @@ attached_media?: Array<AttachedMedia>,
 /**
  * Effective KVM hardware configuration (disk bus, Secure Boot, TPM overrides).
  */
-hardware?: MachineHardwareConfig, };
+hardware?: MachineHardwareConfig, 
+/**
+ * Visibility scope (`private`, `group`, or `everyone`).
+ */
+visibility: MachineVisibility, 
+/**
+ * Optional project/team group associated with this machine.
+ */
+group_id?: string, 
+/**
+ * Display name of the associated group, when `group_id` is set.
+ */
+group_name?: string, 
+/**
+ * Validated lowercase slug tags attached to this machine.
+ */
+tags: Array<string>, 
+/**
+ * Direct per-user collaborator shares attached to this machine.
+ */
+shares: Array<MachineShare>, 
+/**
+ * Whether the requesting caller can control/mutate this machine (start, stop, console input).
+ */
+can_control: boolean, };

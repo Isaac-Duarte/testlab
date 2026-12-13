@@ -1,4 +1,5 @@
 // Builders for unit tests.
+import type { Group } from '#lib/api/types/Group.js';
 import type { HostCapacity } from '#lib/api/types/HostCapacity.js';
 import type { Job } from '#lib/api/types/Job.js';
 import type { Machine } from '#lib/api/types/Machine.js';
@@ -7,6 +8,7 @@ import type { NodeCapacity } from '#lib/api/types/NodeCapacity.js';
 import type { NodeInfo } from '#lib/api/types/NodeInfo.js';
 import type { StorageLocation } from '#lib/api/types/StorageLocation.js';
 import type { User } from '#lib/api/types/User.js';
+import type { UserSummary } from '#lib/api/types/UserSummary.js';
 
 export const GIB = 1024;
 
@@ -28,6 +30,10 @@ export function machine(p: Partial<Machine> = {}): Machine {
 		ip_address: null,
 		notes: '',
 		shared: false,
+		visibility: 'private',
+		tags: [],
+		shares: [],
+		can_control: true,
 		imported: false,
 		created_at: '2026-12-01T10:00:00Z',
 		expires_at: null,
@@ -78,6 +84,31 @@ export function user(p: Partial<User> = {}): User {
 		quota: { max_vcpus: 16, max_memory_mib: 32 * GIB, max_disk_gib: 400, max_running: 3 },
 		created_at: '2026-12-01T09:00:00Z',
 		disabled: false,
+		groups: [],
+		...p
+	};
+}
+
+export function userSummary(p: Partial<UserSummary> = {}): UserSummary {
+	return {
+		id: 'u1',
+		login: 'dana@example.com',
+		display_name: 'Dana Kim',
+		role: 'member',
+		...p
+	};
+}
+
+export function group(p: Partial<Group> = {}): Group {
+	return {
+		id: 'g1',
+		slug: 'qa-team',
+		name: 'QA Team',
+		description: 'Quality assurance engineers',
+		member_count: 2,
+		machine_count: 1,
+		created_at: '2026-12-01T09:00:00Z',
+		updated_at: '2026-12-01T09:00:00Z',
 		...p
 	};
 }
@@ -93,6 +124,7 @@ export function capacity(p: Partial<HostCapacity> = {}): HostCapacity {
 		cpu_threads: 24,
 		storage: [],
 		nodes: [],
+		storage_backend: 'local_fs',
 		...p
 	};
 }

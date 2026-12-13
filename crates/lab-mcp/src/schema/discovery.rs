@@ -55,7 +55,7 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "list_machines",
-            description: "List Testlab machines, optionally filtered by power state, compute node_id, or ownership. When a machine prefix is configured, results are scoped to that prefix by default.",
+            description: "List Testlab machines visible to you, optionally filtered by power state, compute node_id, group_id, tag, or ownership. When a machine prefix is configured, results are scoped to that prefix by default.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -67,6 +67,14 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                     "node_id": {
                         "type": "string",
                         "description": "Optional compute node id filter (see list_nodes)."
+                    },
+                    "group_id": {
+                        "type": "string",
+                        "description": "Optional group UUID filter."
+                    },
+                    "tag": {
+                        "type": "string",
+                        "description": "Optional machine tag filter (case-insensitive exact tag match)."
                     },
                     "mine_only": {
                         "type": "boolean",

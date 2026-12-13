@@ -3,6 +3,7 @@
 use axum::extract::State;
 use lab_core::{
     AuditEntry, AuditPage, AuditQuery, LabError, PageQuery, Quota, Role, UpdateUserRequest, User,
+    UserSummary,
 };
 use uuid::Uuid;
 
@@ -43,6 +44,25 @@ pub async fn list_users(
     Ok(ApiJson(users))
 }
 
+/// Compact non-sensitive directory of active users for machine sharing and pickers.
+#[utoipa::path(get, path = "/api/users/directory", tag = "users",
+    responses((status = 200, body = Vec<UserSummary>)))]
+pub async fn user_directory(
+    State(st): State<AppState>,
+    _user: CurrentUser,
+) -> AppResult<ApiJson<Vec<UserSummary>>> {
+    Ok(ApiJson(db::list_user_directory(&st.db).await?))
+}
+
+fn role_rank(role: Role) -> u8 {
+    match role {
+        Role::Viewer => 0,
+        Role::Member => 1,
+        Role::Operator => 2,
+        Role::Admin => 3,
+    }
+}
+
 /// Admins: change someone's role or quota.
 #[utoipa::path(patch, path = "/api/users/{id}", tag = "admin",
     params(("id" = Uuid, Path, description = "User id")),
@@ -64,7 +84,7 @@ pub async fn update_user(
     super::team::check_quota(&quota)?;
     db::update_user_checked(&st.db, id, &role, &quota).await?;
     // Role demotion immediately revokes all active browser sessions and tears down SSE/console.
-    if target.role == Role::Admin && role != Role::Admin {
+    if role_rank(role) < role_rank(target.role) {
         db::revoke_sessions_for_user(&st.db, id).await?;
         st.session_revocations.revoke_user(id);
     }

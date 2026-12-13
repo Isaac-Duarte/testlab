@@ -29,7 +29,7 @@ pub async fn get_retention(
     user: CurrentUser,
 ) -> AppResult<ApiJson<RetentionSettings>> {
     user.require_human_session()?;
-    user.require_admin()?;
+    user.require_operator_or_admin()?;
     let settings = retention::load_retention_settings(&st.db).await?;
     Ok(ApiJson(settings))
 }
@@ -53,7 +53,7 @@ pub async fn update_retention(
     ApiJson(req): ApiJson<UpdateRetentionRequest>,
 ) -> AppResult<ApiJson<RetentionSettings>> {
     user.require_human_session()?;
-    user.require_admin()?;
+    user.require_operator_or_admin()?;
 
     let before = retention::load_retention_settings(&st.db).await?;
     let after = retention::save_retention_settings(&st.db, &req, &user.0.login).await?;
@@ -92,7 +92,7 @@ pub async fn run_retention(
     user: CurrentUser,
 ) -> AppResult<ApiJson<RetentionReport>> {
     user.require_human_session()?;
-    user.require_admin()?;
+    user.require_operator_or_admin()?;
 
     let report = retention::prune_retention(&st, db::now()).await?;
 

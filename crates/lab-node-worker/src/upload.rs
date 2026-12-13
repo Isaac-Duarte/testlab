@@ -148,6 +148,7 @@ pub async fn upload_artifact(
         }),
         size_bytes,
         sha256: Some(sha256.clone()),
+        required_node_labels: Vec::new(),
     };
 
     let start_resp = start_upload_session(clients, &start_req, cancel).await?;

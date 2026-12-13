@@ -45,7 +45,7 @@ pub async fn start_pack_upload(
     ApiJson(req): ApiJson<StartUploadRequest>,
 ) -> AppResult<(StatusCode, ApiJson<StartUploadResponse>)> {
     user.require_human_session()?;
-    user.require_admin()?;
+    user.require_not_viewer()?;
     if req.purpose != UploadPurpose::PackArtifact {
         return Err(LabError::invalid(
             "purpose must be \"pack_artifact\" for /api/packs/uploads",
@@ -70,6 +70,13 @@ pub async fn start_pack_upload(
     let pack = pack_store::get_pack(&st.db, pack_id)
         .await?
         .ok_or_else(|| LabError::not_found("Software pack"))?;
+    if !pack_store::can_manage_resource(pack.scope, pack.owner_id, &user) {
+        return Err(LabError::forbidden(
+            "You don't have permission to upload artifacts for this software pack",
+            Some("Ask an admin, operator, or the pack owner."),
+        )
+        .into());
+    }
     if let Some(pid) = req.profile_id {
         let profile = pack_store::get_profile(&st.db, pid)
             .await?
@@ -78,6 +85,13 @@ pub async fn start_pack_upload(
             return Err(LabError::invalid(
                 "Pack profile does not belong to the specified pack_id",
                 None,
+            )
+            .into());
+        }
+        if !pack_store::can_manage_resource(profile.scope, profile.owner_id, &user) {
+            return Err(LabError::forbidden(
+                "You don't have permission to upload artifacts for this pack profile",
+                Some("Ask an admin, operator, or the profile owner."),
             )
             .into());
         }
@@ -160,7 +174,7 @@ pub async fn sign_pack_upload_parts(
     ApiJson(req): ApiJson<SignPartsRequest>,
 ) -> AppResult<ApiJson<SignPartsResponse>> {
     user.require_human_session()?;
-    user.require_admin()?;
+    user.require_not_viewer()?;
     let session = load_owned_session(
         &st,
         id,
@@ -190,7 +204,7 @@ pub async fn patch_pack_upload_chunk(
 ) -> Response {
     if let Err(e) = user
         .require_human_session()
-        .and_then(|()| user.require_admin())
+        .and_then(|()| user.require_not_viewer())
     {
         return AppError::from(e).into_response();
     }
@@ -232,7 +246,7 @@ pub async fn head_pack_upload(
 ) -> Response {
     if let Err(e) = user
         .require_human_session()
-        .and_then(|()| user.require_admin())
+        .and_then(|()| user.require_not_viewer())
     {
         return AppError::from(e).into_response();
     }
@@ -267,7 +281,7 @@ pub async fn complete_pack_upload(
     ApiJson(req): ApiJson<CompleteUploadRequest>,
 ) -> AppResult<ApiJson<PackArtifactInfo>> {
     user.require_human_session()?;
-    user.require_admin()?;
+    user.require_not_viewer()?;
     let session = load_owned_session(
         &st,
         id,
@@ -294,6 +308,13 @@ pub async fn complete_pack_upload(
     let pack = pack_store::get_pack(&st.db, pack_id)
         .await?
         .ok_or_else(|| LabError::not_found("Software pack"))?;
+    if !pack_store::can_manage_resource(pack.scope, pack.owner_id, &user) {
+        return Err(LabError::forbidden(
+            "You don't have permission to upload artifacts for this software pack",
+            Some("Ask an admin, operator, or the pack owner."),
+        )
+        .into());
+    }
     let os_spec = pack.manifest.os.get(os).ok_or_else(|| {
         LabError::invalid(
             format!("Pack '{}' is not configured for {os:?}", pack.slug),

@@ -28,7 +28,7 @@ use crate::auth::CurrentUser;
 use crate::console::{Ticket, TicketTarget};
 use crate::db;
 use crate::error::{ApiJson, ApiPath, ApiQuery, AppError, AppResult};
-use crate::services::machines::{can_use, node_for_machine};
+use crate::services::machines::{can_control_machine, can_view_machine, node_for_machine};
 use crate::state::AppState;
 
 pub const WS_PATH: &str = "/api/console/ws";
@@ -38,10 +38,10 @@ const MAX_CONSOLE_WS_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 /// starting a recorded console session.
 const RECORDING_PREFLIGHT_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Who may open a machine's console: whoever may use it (owner, everyone when it's shared
-/// with the team, admins). Same rule as start/stop, see [`can_use`].
+/// Who may open a machine's console (interactive when [`can_control_machine`], view-only when
+/// only [`can_view_machine`]).
 pub fn can_open_console(user: &CurrentUser, m: &Machine) -> bool {
-    can_use(user, m)
+    can_view_machine(user, m)
 }
 
 /// Get a single-use token (valid 60 s) to open a machine's console in the browser.
@@ -67,14 +67,17 @@ pub async fn open_console(
         .ok_or_else(|| LabError::not_found("That machine"))?;
     if !can_open_console(&user, &m) {
         return Err(LabError::forbidden(
-            format!(
-                "Only {} (the owner) or an admin can open this machine's console; it isn't shared",
-                m.owner_login
-            ),
-            Some(&format!(
-                "Ask {} to share it, or create your own machine.",
-                m.owner_login
-            )),
+            "You don't have access to this machine's console",
+            Some("Ask the owner or an admin to share it with you."),
+        )
+        .into());
+    }
+    let can_control = can_control_machine(&user, &m);
+    let read_only = req.read_only || !can_control;
+    if req.record && !can_control {
+        return Err(LabError::forbidden(
+            "View-only access cannot record console sessions",
+            Some("Ask the owner or an admin for control access to record."),
         )
         .into());
     }
@@ -86,7 +89,7 @@ pub async fn open_console(
         .into());
     }
     if m.state == MachineState::Creating {
-        if !req.read_only {
+        if !read_only {
             return Err(LabError::conflict(
                 format!("{} is still being set up", m.name),
                 Some(
@@ -108,7 +111,7 @@ pub async fn open_console(
             StorageKind::Data,
             need,
             "recording this console session",
-            user.is_admin(),
+            user.is_operator_or_admin(),
         )?;
     }
 
@@ -139,12 +142,12 @@ pub async fn open_console(
         add_guest_credentials(&mut endpoints, &g.username, &g.password);
     }
 
-    let join_target = if req.read_only {
+    let join_target = if read_only {
         st.active_consoles.joinable_connection(m.id, req.protocol)
     } else {
         None
     };
-    let picked = pick_endpoint(&m, &endpoints, req.protocol, req.read_only)?;
+    let picked = pick_endpoint(&m, &endpoints, req.protocol, read_only)?;
     let (protocol, joined) = match &join_target {
         Some((_, active_proto)) => (*active_proto, true),
         None => (picked.protocol, false),
@@ -165,7 +168,7 @@ pub async fn open_console(
             name: Some(user.0.login.clone()),
             ..ClientInfo::default()
         },
-        read_only: req.read_only,
+        read_only,
         join_target,
         record: req.record,
         recording_id,
@@ -175,7 +178,7 @@ pub async fn open_console(
         protocol,
         ws_url: WS_PATH.into(),
         expires_in_secs: st.consoles.ttl().as_secs() as u32,
-        read_only: req.read_only,
+        read_only,
         recording: req.record,
         recording_id,
         joined,
@@ -271,7 +274,7 @@ pub async fn open_build_console(
     ApiJson(req): ApiJson<OpenConsoleRequest>,
 ) -> AppResult<ApiJson<OpenConsoleResponse>> {
     user.require_human_session()?;
-    user.require_admin()?;
+    user.require_operator_or_admin()?;
     endpoint::validate(&req)?;
 
     let job = db::get_job(&st.db, job_id)

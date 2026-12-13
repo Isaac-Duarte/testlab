@@ -145,7 +145,7 @@ async fn conditions_apply_live_persist_and_are_audited() {
     assert_eq!(p.shaping.as_ref().unwrap().delay_ms, 300);
 
     // Stored: a fresh read has it.
-    let (_, again) = get(&app, &format!("/api/machines/{id}"), CAROL).await;
+    let (_, again) = get(&app, &format!("/api/machines/{id}"), BOB).await;
     assert_eq!(again["network_condition"], v["network_condition"]);
 
     // Audited with before and after.

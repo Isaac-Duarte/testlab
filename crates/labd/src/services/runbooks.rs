@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use lab_core::{
     CreateRunbookRequest, Job, JobKind, LabError, LabResult, MachineState, PackSource,
-    RunRunbookRequest, RunbookManifest, RunbookRunResult, RunbookScript, UpdateRunbookRequest,
-    validate_bound_params,
+    ResourceScope, RunRunbookRequest, RunbookManifest, RunbookRunResult, RunbookScript,
+    UpdateRunbookRequest, validate_bound_params,
 };
 use tokio::fs::File;
 use uuid::Uuid;
@@ -14,17 +14,81 @@ use crate::auth::CurrentUser;
 use crate::db;
 use crate::error::internal;
 use crate::packs::jobs::run_runbook;
-use crate::packs::store::{self, sanitize_runbook_for_caller};
+use crate::packs::store::{
+    self, ResourceAccessSpec, can_manage_resource, can_see_runbook_scripts,
+    can_see_runbook_secrets, can_view_runbook, require_not_viewer, resolve_create_access,
+    resolve_update_access, sanitize_runbook_for_caller,
+};
 use crate::packs::{os_label, runbook_bundle_zip, runbook_result_json};
 use crate::services::machines::{
     AuditedJobSpec, audited_job, load_usable, load_visible, node_for_machine,
 };
+use crate::services::packs::ImportAccessOptions;
 use crate::state::AppState;
 
-fn require_admin_human(user: &CurrentUser) -> LabResult<()> {
-    user.require_human_session()?;
-    user.require_admin()?;
-    Ok(())
+fn runbook_access_spec(rb: &RunbookScript) -> ResourceAccessSpec {
+    ResourceAccessSpec {
+        scope: rb.scope,
+        owner_id: rb.owner_id,
+        visibility: rb.visibility,
+        allowed_roles: rb.allowed_roles.clone(),
+        allowed_group_ids: rb.allowed_group_ids.clone(),
+        shared_user_ids: rb.shared_user_ids.clone(),
+    }
+}
+
+async fn require_visible_runbook(
+    st: &AppState,
+    user: &CurrentUser,
+    id: Uuid,
+) -> LabResult<RunbookScript> {
+    let rb = store::require_runbook(&st.db, id).await?;
+    if !can_view_runbook(&rb, user) {
+        return Err(LabError::not_found(format!("Runbook {id}")));
+    }
+    Ok(rb)
+}
+
+async fn resolve_visible_runbook_by_slug_or_id(
+    st: &AppState,
+    user: &CurrentUser,
+    slug_or_id: &str,
+) -> LabResult<RunbookScript> {
+    if let Ok(id) = Uuid::parse_str(slug_or_id.trim()) {
+        return require_visible_runbook(st, user, id).await;
+    }
+    let candidates: Vec<RunbookScript> = store::list_runbooks_by_slug(&st.db, slug_or_id)
+        .await?
+        .into_iter()
+        .filter(|rb| can_view_runbook(rb, user))
+        .collect();
+    if candidates.is_empty() {
+        return Err(LabError::not_found(format!("Runbook '{slug_or_id}'")));
+    }
+    // Prefer caller's own personal runbook, then global runbook, then unique shared runbook.
+    if let Some(own) = candidates
+        .iter()
+        .find(|rb| rb.owner_id == Some(user.0.id))
+        .cloned()
+    {
+        return Ok(own);
+    }
+    if let Some(global) = candidates
+        .iter()
+        .find(|rb| rb.scope == ResourceScope::Global)
+        .cloned()
+    {
+        return Ok(global);
+    }
+    if candidates.len() == 1 {
+        return Ok(candidates.into_iter().next().unwrap_or_else(|| {
+            unreachable!("checked candidates.len() == 1");
+        }));
+    }
+    Err(LabError::conflict(
+        format!("Multiple shared runbooks match slug '{slug_or_id}'"),
+        Some("Invoke the runbook by its UUID instead of its slug."),
+    ))
 }
 
 async fn audit_runbook(
@@ -49,12 +113,13 @@ pub async fn list_runbooks(st: &AppState, user: &CurrentUser) -> LabResult<Vec<R
     let list = store::list_runbooks(&st.db).await?;
     Ok(list
         .into_iter()
+        .filter(|rb| can_view_runbook(rb, user))
         .map(|rb| sanitize_runbook_for_caller(rb, user))
         .collect())
 }
 
 pub async fn get_runbook(st: &AppState, user: &CurrentUser, id: Uuid) -> LabResult<RunbookScript> {
-    let rb = store::require_runbook(&st.db, id).await?;
+    let rb = require_visible_runbook(st, user, id).await?;
     Ok(sanitize_runbook_for_caller(rb, user))
 }
 
@@ -63,7 +128,14 @@ pub async fn create_runbook(
     user: &CurrentUser,
     req: &CreateRunbookRequest,
 ) -> LabResult<RunbookScript> {
-    require_admin_human(user)?;
+    let access = resolve_create_access(
+        user,
+        req.scope,
+        req.visibility,
+        req.allowed_roles.as_deref(),
+        req.allowed_group_ids.as_deref(),
+        req.shared_user_ids.as_deref(),
+    )?;
     req.manifest.validate()?;
     validate_bound_params(
         &req.manifest.params,
@@ -73,12 +145,13 @@ pub async fn create_runbook(
         None,
         false,
     )?;
-    let rb = store::insert_runbook(
+    let rb = store::insert_runbook_with_access(
         &st.db,
         &st.secrets,
         &req.manifest,
         PackSource::Ui,
         &req.secrets,
+        &access,
     )
     .await?;
     audit_runbook(
@@ -90,21 +163,38 @@ pub async fn create_runbook(
             "slug": rb.slug,
             "name": rb.name,
             "secret_keys_set": rb.secret_keys_set,
+            "scope": rb.scope,
+            "owner_id": rb.owner_id,
+            "visibility": rb.visibility,
+            "allowed_roles": rb.allowed_roles,
+            "allowed_group_ids": rb.allowed_group_ids,
+            "shared_user_ids": rb.shared_user_ids,
         }),
     )
     .await?;
-    Ok(rb)
+    Ok(sanitize_runbook_for_caller(rb, user))
 }
 
 pub async fn import_runbook_toml(
     st: &AppState,
     user: &CurrentUser,
     raw_toml: &str,
+    opts: &ImportAccessOptions,
 ) -> LabResult<RunbookScript> {
-    require_admin_human(user)?;
+    let access = resolve_create_access(
+        user,
+        opts.scope,
+        opts.visibility,
+        opts.allowed_roles.as_deref(),
+        opts.allowed_group_ids.as_deref(),
+        opts.shared_user_ids.as_deref(),
+    )?;
     let manifest = RunbookManifest::from_toml(raw_toml)?;
     manifest.validate()?;
-    let rb = if let Some(existing) = store::get_runbook_by_slug(&st.db, &manifest.slug).await? {
+    let rb = if let Some(existing) =
+        store::get_runbook_by_slug_in_scope(&st.db, &manifest.slug, access.scope, access.owner_id)
+            .await?
+    {
         if existing.source == PackSource::Gitops {
             return Err(LabError::conflict(
                 format!(
@@ -114,14 +204,41 @@ pub async fn import_runbook_toml(
                 Some("Edit the .runbook.toml file in packs_dir and run POST /api/packs/sync."),
             ));
         }
-        store::update_runbook(&st.db, &st.secrets, existing.id, &manifest, None, &[]).await?
+        if !can_manage_resource(existing.scope, existing.owner_id, user) {
+            return Err(LabError::forbidden(
+                format!(
+                    "You do not have permission to update runbook '{}'",
+                    existing.slug
+                ),
+                None,
+            ));
+        }
+        let existing_access = runbook_access_spec(&existing);
+        let merged = resolve_update_access(
+            &existing_access,
+            opts.visibility,
+            opts.allowed_roles.as_deref(),
+            opts.allowed_group_ids.as_deref(),
+            opts.shared_user_ids.as_deref(),
+        )?;
+        store::update_runbook_with_access(
+            &st.db,
+            &st.secrets,
+            existing.id,
+            &manifest,
+            None,
+            &[],
+            &merged,
+        )
+        .await?
     } else {
-        store::insert_runbook(
+        store::insert_runbook_with_access(
             &st.db,
             &st.secrets,
             &manifest,
             PackSource::Imported,
             &BTreeMap::new(),
+            &access,
         )
         .await?
     };
@@ -130,10 +247,19 @@ pub async fn import_runbook_toml(
         user,
         "runbook.import",
         rb.id,
-        serde_json::json!({ "slug": rb.slug, "name": rb.name }),
+        serde_json::json!({
+            "slug": rb.slug,
+            "name": rb.name,
+            "scope": rb.scope,
+            "owner_id": rb.owner_id,
+            "visibility": rb.visibility,
+            "allowed_roles": rb.allowed_roles,
+            "allowed_group_ids": rb.allowed_group_ids,
+            "shared_user_ids": rb.shared_user_ids,
+        }),
     )
     .await?;
-    Ok(rb)
+    Ok(sanitize_runbook_for_caller(rb, user))
 }
 
 pub async fn export_runbook_toml(
@@ -141,8 +267,14 @@ pub async fn export_runbook_toml(
     user: &CurrentUser,
     id: Uuid,
 ) -> LabResult<(String, String)> {
-    require_admin_human(user)?;
-    let rb = store::require_runbook(&st.db, id).await?;
+    user.require_human_session()?;
+    let rb = require_visible_runbook(st, user, id).await?;
+    if !can_see_runbook_scripts(&rb, user) {
+        return Err(LabError::forbidden(
+            "You do not have permission to export this runbook",
+            None,
+        ));
+    }
     let toml = rb.manifest.to_toml()?;
     Ok((format!("{}.runbook.toml", rb.slug), toml))
 }
@@ -153,8 +285,25 @@ pub async fn update_runbook(
     id: Uuid,
     req: &UpdateRunbookRequest,
 ) -> LabResult<RunbookScript> {
-    require_admin_human(user)?;
-    let existing = store::require_runbook(&st.db, id).await?;
+    user.require_human_session()?;
+    require_not_viewer(user, "update runbooks")?;
+    let existing = require_visible_runbook(st, user, id).await?;
+    if !can_manage_resource(existing.scope, existing.owner_id, user) {
+        return Err(LabError::forbidden(
+            format!(
+                "You do not have permission to edit runbook '{}'",
+                existing.slug
+            ),
+            None,
+        ));
+    }
+    let touches_secrets = req.secrets.is_some() || !req.clear_secrets.is_empty();
+    if touches_secrets && !can_see_runbook_secrets(&existing, user) {
+        return Err(LabError::forbidden(
+            "Only the runbook owner may modify secrets on a personal runbook",
+            None,
+        ));
+    }
     if existing.source == PackSource::Gitops && req.manifest.is_some() {
         return Err(LabError::conflict(
             format!(
@@ -162,10 +311,18 @@ pub async fn update_runbook(
                 existing.slug
             ),
             Some(
-                "Edit the .runbook.toml file in packs_dir (secrets may still be updated via API).",
+                "Edit the .runbook.toml file in packs_dir (secrets and sharing settings may still be updated via API).",
             ),
         ));
     }
+    let existing_access = runbook_access_spec(&existing);
+    let updated_access = resolve_update_access(
+        &existing_access,
+        req.visibility,
+        req.allowed_roles.as_deref(),
+        req.allowed_group_ids.as_deref(),
+        req.shared_user_ids.as_deref(),
+    )?;
     let manifest = req.manifest.clone().unwrap_or(existing.manifest);
     manifest.validate()?;
     let empty = BTreeMap::new();
@@ -178,13 +335,14 @@ pub async fn update_runbook(
         None,
         false,
     )?;
-    let updated = store::update_runbook(
+    let updated = store::update_runbook_with_access(
         &st.db,
         &st.secrets,
         id,
         &manifest,
         req.secrets.as_ref(),
         &req.clear_secrets,
+        &updated_access,
     )
     .await?;
     audit_runbook(
@@ -196,15 +354,31 @@ pub async fn update_runbook(
             "slug": updated.slug,
             "name": updated.name,
             "secret_keys_set": updated.secret_keys_set,
+            "scope": updated.scope,
+            "owner_id": updated.owner_id,
+            "visibility": updated.visibility,
+            "allowed_roles": updated.allowed_roles,
+            "allowed_group_ids": updated.allowed_group_ids,
+            "shared_user_ids": updated.shared_user_ids,
         }),
     )
     .await?;
-    Ok(updated)
+    Ok(sanitize_runbook_for_caller(updated, user))
 }
 
 pub async fn delete_runbook(st: &AppState, user: &CurrentUser, id: Uuid) -> LabResult<()> {
-    require_admin_human(user)?;
-    let existing = store::require_runbook(&st.db, id).await?;
+    user.require_human_session()?;
+    require_not_viewer(user, "delete runbooks")?;
+    let existing = require_visible_runbook(st, user, id).await?;
+    if !can_manage_resource(existing.scope, existing.owner_id, user) {
+        return Err(LabError::forbidden(
+            format!(
+                "You do not have permission to delete runbook '{}'",
+                existing.slug
+            ),
+            None,
+        ));
+    }
     if existing.source == PackSource::Gitops {
         return Err(LabError::conflict(
             format!(
@@ -220,7 +394,12 @@ pub async fn delete_runbook(st: &AppState, user: &CurrentUser, id: Uuid) -> LabR
         user,
         "runbook.delete",
         id,
-        serde_json::json!({ "slug": existing.slug, "name": existing.name }),
+        serde_json::json!({
+            "slug": existing.slug,
+            "name": existing.name,
+            "scope": existing.scope,
+            "owner_id": existing.owner_id,
+        }),
     )
     .await
 }
@@ -232,6 +411,7 @@ pub async fn start_run_runbook(
     slug: &str,
     req: &RunRunbookRequest,
 ) -> LabResult<Job> {
+    require_not_viewer(user, "run runbooks")?;
     let m = load_usable(st, user, machine_id).await?;
     crate::services::packs::require_managed(&m, "running runbooks")?;
     if m.state != MachineState::Running {
@@ -241,9 +421,7 @@ pub async fn start_run_runbook(
         ));
     }
     crate::services::packs::require_hitl_unpaused(st, m.id).await?;
-    let rb = store::get_runbook_by_slug(&st.db, slug)
-        .await?
-        .ok_or_else(|| LabError::not_found(format!("Runbook '{slug}'")))?;
+    let rb = resolve_visible_runbook_by_slug_or_id(st, user, slug).await?;
     if rb.manifest.os.get(m.os).is_none() {
         return Err(LabError::invalid(
             format!(

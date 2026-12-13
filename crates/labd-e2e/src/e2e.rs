@@ -28,8 +28,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use lab_core::{
     BaseImageBootMode, CatalogResponse, ConsoleProtocol, ConsoleRecording, CustomImageInfo,
-    CustomIsoInfo, DiskBus, Image, ImageKind, ImageState, JobState, LabResult, OsFamily, Quota,
-    Role, SizePreset,
+    CustomIsoInfo, DiskBus, GroupQuota, GroupRole, Image, ImageKind, ImageState, JobState,
+    LabResult, MachineShareAccess, MachineVisibility, OsFamily, Quota, Role, SizePreset,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -72,6 +72,9 @@ pub struct Fixture {
     /// In order; give roles explicitly (the first user is not special here).
     #[serde(default)]
     pub users: Vec<FixtureUser>,
+    /// Project/team groups seeded before machines.
+    #[serde(default)]
+    pub groups: Vec<FixtureGroup>,
     /// Images in the library, all ready. A golden image makes its OS creatable.
     #[serde(default)]
     pub images: Vec<FixtureImage>,
@@ -122,6 +125,40 @@ pub struct FixtureCustomIso {
     pub size_bytes: Option<u64>,
     #[serde(default)]
     pub failed: Option<String>,
+    #[serde(default)]
+    pub required_node_labels: Vec<String>,
+}
+
+/// A project/team group seeded in an E2E fixture.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FixtureGroup {
+    pub slug: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub quota: Option<GroupQuota>,
+    #[serde(default)]
+    pub members: Vec<FixtureGroupMember>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FixtureGroupMember {
+    /// Login of a fixture user.
+    pub user: String,
+    #[serde(default)]
+    pub role: GroupRole,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FixtureMachineShare {
+    /// Login of a fixture user.
+    pub user: String,
+    #[serde(default)]
+    pub access: MachineShareAccess,
 }
 
 /// A ready custom base image, as if made from a fixture machine.
@@ -139,6 +176,8 @@ pub struct FixtureCustomImage {
     /// is ISO-booted, otherwise `generalized`).
     #[serde(default)]
     pub boot_mode: Option<BaseImageBootMode>,
+    #[serde(default)]
+    pub required_node_labels: Vec<String>,
 }
 
 fn default_true() -> bool {
@@ -189,6 +228,8 @@ pub struct FixtureImage {
     /// "the build was cancelled".
     #[serde(default)]
     pub failed: Option<String>,
+    #[serde(default)]
+    pub required_node_labels: Vec<String>,
 }
 
 fn golden() -> ImageKind {
@@ -226,6 +267,18 @@ pub struct FixtureMachine {
     pub state: String,
     #[serde(default)]
     pub shared: bool,
+    /// Optional visibility override (`private`, `group`, `everyone`).
+    #[serde(default)]
+    pub visibility: Option<MachineVisibility>,
+    /// Optional group slug from `fixture.groups`.
+    #[serde(default)]
+    pub group: Option<String>,
+    /// Optional machine tags.
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// Optional direct user shares.
+    #[serde(default)]
+    pub shares: Vec<FixtureMachineShare>,
     /// Mark the machine as imported from the host (not created in Testlab).
     #[serde(default)]
     pub imported: bool,
@@ -354,6 +407,7 @@ pub struct Seeded {
     pub marker: &'static str,
     pub fixture: String,
     pub users: HashMap<String, Uuid>,
+    pub groups: HashMap<String, Uuid>,
     pub machines: HashMap<String, Uuid>,
 }
 
@@ -1012,6 +1066,23 @@ async fn seed(
         .find(|u| u.role == Role::Admin)
         .map(|u| u.login.trim().to_lowercase());
 
+    // Groups and memberships (seeded before machines so machines can reference group slugs).
+    for g in &f.groups {
+        let group = db::create_group(&st.db, &g.slug, &g.name, &g.description, g.quota.as_ref())
+            .await
+            .map_err(|e| anyhow::anyhow!("fixture group {}: {e}", g.slug))?;
+        for mem in &g.members {
+            let login = mem.user.trim().to_lowercase();
+            let uid = *out.users.get(&login).ok_or_else(|| {
+                anyhow::anyhow!("fixture group {}: unknown member {:?}", g.slug, mem.user)
+            })?;
+            db::upsert_group_member(&st.db, group.id, uid, mem.role)
+                .await
+                .map_err(|e| anyhow::anyhow!("fixture group {} member: {e}", g.slug))?;
+        }
+        out.groups.insert(g.slug.clone(), group.id);
+    }
+
     // Images: ready records (fake files) in the library.
     let catalog = Catalog::embedded();
     for img in &f.images {
@@ -1047,6 +1118,7 @@ async fn seed(
                     custom: None,
                     custom_iso: None,
                     baked_packs: Vec::new(),
+                    required_node_labels: img.required_node_labels.clone(),
                 },
                 source_url: None,
                 built_from: None,
@@ -1108,6 +1180,7 @@ async fn seed(
                         created_by_login: creator_login,
                     }),
                     baked_packs: Vec::new(),
+                    required_node_labels: ci.required_node_labels.clone(),
                 },
                 source_url: None,
                 built_from: None,
@@ -1195,10 +1268,45 @@ async fn seed(
             .await?;
             wait_job(st, &job["id"]).await?;
         }
-        if m.shared || m.notes.is_some() {
+        if m.shared
+            || m.visibility.is_some()
+            || m.group.is_some()
+            || !m.tags.is_empty()
+            || !m.shares.is_empty()
+            || m.notes.is_some()
+        {
             let mut patch = json!({});
-            if m.shared {
+            if let Some(vis) = m.visibility {
+                patch["visibility"] = json!(vis);
+            } else if m.shared {
                 patch["shared"] = json!(true);
+            }
+            if let Some(ref slug) = m.group {
+                let gid = *out.groups.get(slug).ok_or_else(|| {
+                    anyhow::anyhow!("fixture machine {}: unknown group {:?}", m.name, slug)
+                })?;
+                patch["group_id"] = json!(gid);
+            }
+            if !m.tags.is_empty() {
+                patch["tags"] = json!(m.tags);
+            }
+            if !m.shares.is_empty() {
+                let shares: Vec<Value> = m
+                    .shares
+                    .iter()
+                    .map(|s| {
+                        let login = s.user.trim().to_lowercase();
+                        let uid = *out.users.get(&login).ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "fixture machine {}: unknown share user {:?}",
+                                m.name,
+                                s.user
+                            )
+                        })?;
+                        Ok(json!({ "user_id": uid, "access": s.access }))
+                    })
+                    .collect::<anyhow::Result<Vec<_>>>()?;
+                patch["shares"] = Value::Array(shares);
             }
             if let Some(n) = &m.notes {
                 patch["notes"] = json!(n);
@@ -1418,6 +1526,7 @@ async fn seed(
                     }),
                     custom_iso: None,
                     baked_packs: Vec::new(),
+                    required_node_labels: c.required_node_labels.clone(),
                 },
                 source_url: None,
                 built_from: None,

@@ -836,6 +836,12 @@ mod tests {
             iso_boot: false,
             attached_media: vec![],
             hardware: None,
+            visibility: lab_core::MachineVisibility::Private,
+            group_id: None,
+            group_name: None,
+            tags: Vec::new(),
+            shares: Vec::new(),
+            can_control: true,
         };
 
         let rendered = render_prometheus_snapshot(&[node], &[machine], 3, 2);

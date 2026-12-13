@@ -3,7 +3,9 @@ title: Base images
 description: The OS catalog, building golden base images on worker nodes, and content-addressed distribution.
 ---
 
-Every machine is cloned from a **base image** (golden image) for its operating system. An admin prepares each OS once on **Images**; `labd` stores canonical content-addressed goldens in central artifact storage (Cloudflare R2 or `LocalFS`), and compute nodes pull and cache them on demand.
+Every machine is cloned from a **base image** (golden image) for its operating system. An **Admin** or **Operator** prepares each OS once on **Images**; `labd` stores canonical content-addressed goldens in central artifact storage (Cloudflare R2 / S3 object storage or `LocalFS`), and compute nodes pull and cache them on demand. When object storage is enabled (`storage_backend = "object_store"`), **Images** displays object-storage status and hides controller-local filesystem path imports.
+
+Images can optionally declare **`required_node_labels`** (such as `gpu` or `nested-kvm`) so VMs created from that image automatically schedule only onto matching compute nodes.
 
 ![Artifact Flow — R2 Presigned Pull, Dual-Client SSRF Guard & 64 MiB Multipart Uploads](/docs/images/image-and-make-image-flow.svg)
 
@@ -49,4 +51,4 @@ By default, each KVM worker pulls a golden image once on first VM creation (sing
 
 ## Deleting an image
 
-Delete images on **Images** in the Web UI (human Admin session; Bearer API tokens receive `403`). Testlab refuses while any linked-clone machine references the image and names those machines.
+Delete images on **Images** in the Web UI (human Admin or Operator session; Bearer API tokens receive `403`). Testlab refuses while any linked-clone machine references the image and names those machines.

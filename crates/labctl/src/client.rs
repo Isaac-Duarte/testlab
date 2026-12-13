@@ -507,6 +507,12 @@ pub(crate) mod tests {
             iso_boot: false,
             attached_media: Vec::new(),
             hardware: None,
+            visibility: lab_core::MachineVisibility::Private,
+            group_id: None,
+            group_name: None,
+            tags: Vec::new(),
+            shares: Vec::new(),
+            can_control: true,
         }
     }
 
@@ -556,6 +562,7 @@ pub(crate) mod tests {
             custom: None,
             custom_iso: None,
             baked_packs: Vec::new(),
+            required_node_labels: Vec::new(),
         }
     }
 

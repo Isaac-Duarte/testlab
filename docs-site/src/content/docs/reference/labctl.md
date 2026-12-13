@@ -19,7 +19,7 @@ Usage: labctl [OPTIONS] <COMMAND>
 Commands:
   doctor           Check that this controller host is ready for Testlab (storage, Cloudflare Access, Docker, `labd` health...), with a "Fix:" line for anything that isn't. For hypervisor checks on compute workers, run `lab-node doctor`
   me               Who labd thinks you are, and your quota
-  machines         List the team's machines (everyone sees every machine)
+  machines         List machines visible to you (private machines, group machines, and shared machines)
   machine          Show one machine and its snapshots
   create           Create a machine, or several at once with --count (named NAME-1 to NAME-N; quota and host RAM are checked for all of them first). Examples: `labctl create test-vm --os ubuntu-24.04-server --count 3 --net offline --wait`, `labctl create win-iso --iso "Windows 11" --disk-bus sata --wait`
   net              Show or change a machine's network condition, live (no restart). Examples: `labctl net web-1 offline`, `labctl net web-1 slow_wan`, `labctl net web-1 slow --delay 200 --loss 2 --rate 1000`, `labctl net web-1 isolated --group lab1`, `labctl net web-1 normal`
@@ -44,6 +44,7 @@ Commands:
   jobs             Recent jobs (newest first)
   capacity         Host capacity: memory, disk, CPU, and any connected remote compute nodes
   nodes            Compute nodes: status, RAM, disk, and VM slots (alias for `labctl node list`)
+  groups           List project/team groups (id, slug, member count, and optional quotas)
   node             Inspect distributed compute nodes (`list`, `inspect`, `metrics`, `updates`)
   catalog          What can be created right now (and why not), with the size presets
   images           The image library: installer discs and golden images
@@ -197,7 +198,7 @@ Options:
 ## labctl machines
 
 ```text
-List the team's machines (everyone sees every machine)
+List machines visible to you (private machines, group machines, and shared machines)
 
 Usage: labctl machines [OPTIONS]
 
@@ -220,10 +221,16 @@ Options:
           
           [env: CF_ACCESS_CLIENT_ID]
 
+      --group <GROUP_ID>
+          Filter to machines belonging to this group UUID (see `labctl groups`)
+
       --cf-client-secret <CF_CLIENT_SECRET>
           Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
           
           [env: CF_ACCESS_CLIENT_SECRET]
+
+      --tag <TAG>
+          Filter to machines carrying this tag (case-insensitive)
 
       --json
           Print raw JSON instead of tables (for scripts)
@@ -373,6 +380,20 @@ Options:
 
       --node <NODE>
           Pin creation to a specific compute node id (default: automatic placement)
+
+      --node-label <LABEL>
+          Require compute nodes carrying this label (repeatable, e.g. `--node-label gpu`)
+
+      --tag <TAG>
+          Attach a tag to the machine (repeatable, lowercase `[a-z0-9._-]`, e.g. `--tag qa-env`)
+
+      --group <GROUP_ID>
+          Associate the machine with a project/team group UUID (see `labctl groups`)
+
+      --visibility <VISIBILITY>
+          Initial visibility: `private` (default), `group` (requires `--group`), or `everyone`
+          
+          [possible values: private, group, everyone]
 
       --count <COUNT>
           How many to create (2-10)
@@ -1270,13 +1291,16 @@ Options:
           
           [env: CF_ACCESS_CLIENT_ID]
 
-      --no-wait
-          Queue the move job and exit immediately instead of waiting for completion
+      --force-break-isolated
+          Confirm moving a machine out of a node-local isolated network even when sibling VMs stay on the source node
 
       --cf-client-secret <CF_CLIENT_SECRET>
           Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
           
           [env: CF_ACCESS_CLIENT_SECRET]
+
+      --no-wait
+          Queue the move job and exit immediately instead of waiting for completion
 
       --json
           Print raw JSON instead of tables (for scripts)
@@ -1459,6 +1483,41 @@ Options:
 Compute nodes: status, RAM, disk, and VM slots (alias for `labctl node list`)
 
 Usage: labctl nodes [OPTIONS]
+
+Options:
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help
+```
+
+## labctl groups
+
+```text
+List project/team groups (id, slug, member count, and optional quotas)
+
+Usage: labctl groups [OPTIONS]
 
 Options:
       --url <URL>

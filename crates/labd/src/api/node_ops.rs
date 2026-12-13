@@ -44,7 +44,7 @@ pub async fn node_doctor(
     ApiPath(id): ApiPath<String>,
 ) -> AppResult<ApiJson<NodeDoctorResponse>> {
     user.require_human_session()?;
-    user.require_admin()?;
+    user.require_operator_or_admin()?;
 
     let handle = st
         .nodes
@@ -96,7 +96,7 @@ pub async fn evict_node_cache(
     ApiJson(req): ApiJson<EvictCacheRequest>,
 ) -> AppResult<ApiJson<EvictCacheResponse>> {
     user.require_human_session()?;
-    user.require_admin()?;
+    user.require_operator_or_admin()?;
 
     let normalized = validate_evict_request(&req)?;
     let requested_count = normalized.len();

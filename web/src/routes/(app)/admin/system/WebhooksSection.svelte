@@ -35,7 +35,7 @@
 	};
 
 	const session = getSession();
-	const webhooks = webhooksQuery(() => session.isAdmin);
+	const webhooks = webhooksQuery(() => session.canManageInfra);
 
 	let composerOpen = $state(false);
 	let editing = $state<WebhookEndpoint | null>(null);

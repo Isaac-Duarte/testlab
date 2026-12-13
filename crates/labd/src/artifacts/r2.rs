@@ -14,7 +14,7 @@ use object_store::aws::{AmazonS3, AmazonS3Builder};
 use object_store::multipart::{MultipartStore, PartId};
 use object_store::path::Path as ObjPath;
 use object_store::signer::{Method as SignMethod, SignedUrlOptions, Signer};
-use object_store::{ObjectStore as _, ObjectStoreExt as _, PutPayload};
+use object_store::{ClientOptions, ObjectStore as _, ObjectStoreExt as _, PutPayload};
 use time::OffsetDateTime;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -103,13 +103,20 @@ impl R2ArtifactStore {
             bail!("artifacts.region must not be empty");
         }
 
+        // object_store defaults to a 30s per-request timeout, which is too short for large R2
+        // multipart completions or server-side CopyObject calls (e.g. multi-hundred-MiB packs).
+        let client_options = ClientOptions::new()
+            .with_allow_http(cfg.allow_http)
+            .with_connect_timeout(Duration::from_secs(15))
+            .with_timeout(Duration::from_secs(120));
+
         let client = AmazonS3Builder::new()
             .with_endpoint(endpoint)
             .with_bucket_name(bucket)
             .with_region(region)
             .with_access_key_id(access_key_id)
             .with_secret_access_key(secret_access_key.as_str())
-            .with_allow_http(cfg.allow_http)
+            .with_client_options(client_options)
             // Path-style requests preserve the exact `Welcome.artifact_storage_origin` host
             // (`https://<account_id>.r2.cloudflarestorage.com/<bucket>/<key>`) for both R2 and
             // local S3-compatible mocks.

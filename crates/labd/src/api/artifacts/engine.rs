@@ -32,6 +32,26 @@ const MAX_SIGN_PARTS_BATCH: usize = 100;
 /// Cloudflare R2 / S3 single-request `CopyObject` upper bound (5 GiB).
 const R2_COPY_OBJECT_LIMIT_BYTES: u64 = 5 << 30;
 
+/// Threshold above which optional R2 key promotion (`library/uploads/<uuid>.iso` ->
+/// `library/sha256/<hex>.iso`) is skipped in favor of keeping the completed upload key directly.
+///
+/// Cloudflare R2 performs synchronous byte copies on `CopyObject`, so copying multi-GiB ISOs
+/// inside `/complete` routinely exceeds HTTP/proxy timeouts even though `images.path` already
+/// stores and serves `library/uploads/<uuid>.iso` directly.
+const R2_FAST_COPY_LIMIT_BYTES: u64 = 256 << 20;
+
+/// How R2 `/complete` handles promoting a temporary upload key (`.../uploads/<uuid>.*`) to its
+/// content-addressed `final_object_key`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum R2KeyPromotion {
+    /// Target must live at `final_object_key` (e.g. packs looked up solely by `packs/<sha256>.bin`).
+    Required,
+    /// Caller records `FinalizedBlob::object_key` (e.g. `images.path` for ISOs), so keeping the
+    /// completed `library/uploads/<uuid>.iso` key is safe and avoids multi-GiB R2 `CopyObject`
+    /// timeouts.
+    BestEffort,
+}
+
 pub(super) enum UploadOwner {
     Node(String),
     User(Uuid),
@@ -494,6 +514,7 @@ pub(super) async fn finalize_upload_blob(
     session: &UploadSessionRecord,
     req: &CompleteUploadRequest,
     final_object_key: String,
+    r2_promotion: R2KeyPromotion,
     read_only: bool,
     magic_check: Option<(lab_core::MagicCheck, &str)>,
 ) -> LabResult<FinalizedBlob> {
@@ -539,17 +560,14 @@ pub(super) async fn finalize_upload_blob(
                     session.max_bytes,
                 )
                 .await?;
-            let resolved_key = if session.object_key != final_object_key
-                && size_bytes < R2_COPY_OBJECT_LIMIT_BYTES
-            {
-                st.artifacts
-                    .copy(&session.object_key, &final_object_key)
-                    .await?;
-                let _ = st.artifacts.delete(&session.object_key).await;
-                final_object_key
-            } else {
-                session.object_key.clone()
-            };
+            let resolved_key = resolve_r2_final_key(
+                st.artifacts.as_ref(),
+                &session.object_key,
+                final_object_key,
+                size_bytes,
+                r2_promotion,
+            )
+            .await?;
             let deleted = db::delete_upload_session(&st.db, session.id).await?;
             if deleted.is_none() {
                 return Err(LabError::conflict(
@@ -628,6 +646,53 @@ pub(super) async fn finalize_upload_blob(
     result
 }
 
+async fn resolve_r2_final_key(
+    store: &dyn crate::artifacts::ArtifactStore,
+    uploaded_key: &str,
+    final_object_key: String,
+    size_bytes: u64,
+    r2_promotion: R2KeyPromotion,
+) -> LabResult<String> {
+    if uploaded_key == final_object_key {
+        return Ok(uploaded_key.to_owned());
+    }
+    if matches!(
+        store.head(&final_object_key).await,
+        Ok(Some(meta)) if meta.size_bytes == size_bytes
+    ) {
+        // Content-addressed blob already exists in R2 with the exact same size; reuse it and
+        // drop the duplicate temporary upload without copying bytes.
+        let _ = store.delete(uploaded_key).await;
+        return Ok(final_object_key);
+    }
+    match r2_promotion {
+        R2KeyPromotion::Required if size_bytes < R2_COPY_OBJECT_LIMIT_BYTES => {
+            store.copy(uploaded_key, &final_object_key).await?;
+            let _ = store.delete(uploaded_key).await;
+            Ok(final_object_key)
+        }
+        R2KeyPromotion::BestEffort if size_bytes < R2_FAST_COPY_LIMIT_BYTES => {
+            match store.copy(uploaded_key, &final_object_key).await {
+                Ok(()) => {
+                    let _ = store.delete(uploaded_key).await;
+                    Ok(final_object_key)
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        from = %uploaded_key,
+                        to = %final_object_key,
+                        size_bytes,
+                        error = %err,
+                        "optional R2 CopyObject failed after multipart complete; keeping uploaded object key"
+                    );
+                    Ok(uploaded_key.to_owned())
+                }
+            }
+        }
+        R2KeyPromotion::Required | R2KeyPromotion::BestEffort => Ok(uploaded_key.to_owned()),
+    }
+}
+
 async fn hash_and_peek_file(path: &Path) -> LabResult<(u64, String, Vec<u8>)> {
     let p = path.to_path_buf();
     tokio::task::spawn_blocking(move || -> LabResult<(u64, String, Vec<u8>)> {
@@ -656,4 +721,198 @@ async fn hash_and_peek_file(path: &Path) -> LabResult<(u64, String, Vec<u8>)> {
     })
     .await
     .map_err(|e| LabError::backend(format!("SHA-256 verification task panicked: {e}"), None))?
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use lab_core::CompletedPart;
+
+    use super::*;
+    use crate::artifacts::{ArtifactDownload, ArtifactMeta, ArtifactStore};
+
+    struct StubR2Store {
+        existing_head: Option<ArtifactMeta>,
+        fail_copy: bool,
+        copies: AtomicUsize,
+        deleted: Mutex<Vec<String>>,
+    }
+
+    impl StubR2Store {
+        fn new(existing_head: Option<ArtifactMeta>, fail_copy: bool) -> Self {
+            Self {
+                existing_head,
+                fail_copy,
+                copies: AtomicUsize::new(0),
+                deleted: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl ArtifactStore for StubR2Store {
+        fn backend(&self) -> ArtifactBackend {
+            ArtifactBackend::R2
+        }
+        fn storage_origin(&self) -> Option<String> {
+            Some("https://r2.example.com".into())
+        }
+        async fn head(&self, key: &str) -> LabResult<Option<ArtifactMeta>> {
+            Ok(self
+                .existing_head
+                .as_ref()
+                .filter(|m| m.key == key)
+                .cloned())
+        }
+        async fn delete(&self, key: &str) -> LabResult<()> {
+            self.deleted.lock().unwrap().push(key.to_owned());
+            Ok(())
+        }
+        async fn copy(&self, _from: &str, to: &str) -> LabResult<()> {
+            self.copies.fetch_add(1, Ordering::SeqCst);
+            if self.fail_copy {
+                Err(LabError::backend(
+                    format!("R2/S3 copy failed for {to}: simulated timeout"),
+                    None,
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        async fn list(&self, _prefix: &str) -> LabResult<Vec<ArtifactMeta>> {
+            Ok(vec![])
+        }
+        async fn download_action(&self, _key: &str) -> LabResult<ArtifactDownload> {
+            Err(LabError::unsupported("download_action"))
+        }
+        async fn put_local_file(&self, _key: &str, _src: &Path) -> LabResult<u64> {
+            Err(LabError::unsupported("put_local_file"))
+        }
+        async fn get_to_local_file(&self, _key: &str, _dest: &Path) -> LabResult<u64> {
+            Err(LabError::unsupported("get_to_local_file"))
+        }
+        async fn create_multipart(&self, _key: &str) -> LabResult<String> {
+            Err(LabError::unsupported("create_multipart"))
+        }
+        async fn presign_upload_part(
+            &self,
+            _key: &str,
+            _upload_id: &str,
+            _part_number: u32,
+            _expires_in: Duration,
+        ) -> LabResult<String> {
+            Err(LabError::unsupported("presign_upload_part"))
+        }
+        async fn complete_multipart(
+            &self,
+            _key: &str,
+            _upload_id: &str,
+            _parts: &[CompletedPart],
+            _expected_size: u64,
+        ) -> LabResult<u64> {
+            Err(LabError::unsupported("complete_multipart"))
+        }
+        async fn abort_multipart(&self, _key: &str, _upload_id: &str) -> LabResult<()> {
+            Ok(())
+        }
+        fn local_path(&self, _key: &str) -> Option<PathBuf> {
+            None
+        }
+        fn staging_dir(&self, _target_kind: UploadTargetKind) -> LabResult<PathBuf> {
+            Err(LabError::unsupported("staging_dir"))
+        }
+        async fn promote_staging(
+            &self,
+            _staging_path: &Path,
+            _key: &str,
+            _read_only: bool,
+        ) -> LabResult<PathBuf> {
+            Err(LabError::unsupported("promote_staging"))
+        }
+    }
+
+    #[tokio::test]
+    async fn best_effort_skips_copy_for_large_isos_and_keeps_upload_key() {
+        let store = StubR2Store::new(None, true);
+        let uploaded = "library/uploads/11111111-1111-1111-1111-111111111111.iso";
+        let canonical = format!("library/sha256/{}.iso", "a".repeat(64));
+        let key = resolve_r2_final_key(
+            &store,
+            uploaded,
+            canonical,
+            2 << 30, // 2 GiB ISO
+            R2KeyPromotion::BestEffort,
+        )
+        .await
+        .expect("large ISO should complete without CopyObject");
+        assert_eq!(key, uploaded);
+        assert_eq!(store.copies.load(Ordering::SeqCst), 0);
+        assert!(store.deleted.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn best_effort_falls_back_to_upload_key_when_copy_fails() {
+        let store = StubR2Store::new(None, true);
+        let uploaded = "library/uploads/22222222-2222-2222-2222-222222222222.iso";
+        let canonical = format!("library/sha256/{}.iso", "b".repeat(64));
+        let key = resolve_r2_final_key(
+            &store,
+            uploaded,
+            canonical,
+            10 << 20, // 10 MiB ISO
+            R2KeyPromotion::BestEffort,
+        )
+        .await
+        .expect("best-effort copy failure must keep uploaded key");
+        assert_eq!(key, uploaded);
+        assert_eq!(store.copies.load(Ordering::SeqCst), 1);
+        assert!(store.deleted.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn existing_canonical_blob_deduplicates_without_copy() {
+        let canonical = format!("library/sha256/{}.iso", "c".repeat(64));
+        let size = 3 << 30; // 3 GiB
+        let store = StubR2Store::new(
+            Some(ArtifactMeta {
+                key: canonical.clone(),
+                size_bytes: size,
+            }),
+            true,
+        );
+        let uploaded = "library/uploads/33333333-3333-3333-3333-333333333333.iso";
+        let key = resolve_r2_final_key(
+            &store,
+            uploaded,
+            canonical.clone(),
+            size,
+            R2KeyPromotion::BestEffort,
+        )
+        .await
+        .expect("dedup should succeed without CopyObject");
+        assert_eq!(key, canonical);
+        assert_eq!(store.copies.load(Ordering::SeqCst), 0);
+        assert_eq!(store.deleted.lock().unwrap().as_slice(), &[uploaded]);
+    }
+
+    #[tokio::test]
+    async fn required_promotion_propagates_copy_error() {
+        let store = StubR2Store::new(None, true);
+        let uploaded = "packs/uploads/44444444-4444-4444-4444-444444444444.bin";
+        let canonical = format!("packs/{}.bin", "d".repeat(64));
+        let err = resolve_r2_final_key(
+            &store,
+            uploaded,
+            canonical,
+            10 << 20,
+            R2KeyPromotion::Required,
+        )
+        .await
+        .expect_err("required promotion must fail when CopyObject fails");
+        assert!(err.to_string().contains("R2/S3 copy failed"), "{err}");
+    }
 }

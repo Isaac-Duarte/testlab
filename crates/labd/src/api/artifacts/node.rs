@@ -18,8 +18,8 @@ use crate::error::{ApiJson, ApiPath, ApiQuery, AppError};
 use crate::state::AppState;
 
 use super::engine::{
-    StartParams, UploadOwner, finalize_upload_blob, head_upload_response, load_owned_session,
-    patch_chunk_common, sign_parts_common, start_upload_common,
+    R2KeyPromotion, StartParams, UploadOwner, finalize_upload_blob, head_upload_response,
+    load_owned_session, patch_chunk_common, sign_parts_common, start_upload_common,
 };
 use super::{ChunkOffsetQuery, require_node_auth};
 
@@ -301,6 +301,7 @@ pub async fn node_complete_upload(
         &session,
         &req,
         session.object_key.clone(),
+        R2KeyPromotion::BestEffort,
         read_only,
         None,
     )

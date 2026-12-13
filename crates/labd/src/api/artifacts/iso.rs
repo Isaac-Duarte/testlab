@@ -21,8 +21,8 @@ use crate::state::AppState;
 
 use super::ChunkOffsetQuery;
 use super::engine::{
-    StartParams, UploadOwner, finalize_upload_blob, head_upload_response, load_owned_session,
-    patch_chunk_common, sign_parts_common, start_upload_common,
+    R2KeyPromotion, StartParams, UploadOwner, finalize_upload_blob, head_upload_response,
+    load_owned_session, patch_chunk_common, sign_parts_common, start_upload_common,
 };
 
 /// Maximum ISO upload size (64 GiB safety ceiling).
@@ -159,9 +159,10 @@ pub async fn start_iso_upload(
     };
 
     // When sha256 is omitted upfront (e.g. single-pass browser streaming), upload to a unique
-    // `library/uploads/<uuid>.iso` key; `complete` promotes < 5 GiB ISOs to `library/sha256/<hex>.iso`
-    // via server-side CopyObject and keeps `library/uploads/<uuid>.iso` recorded in `images.path`
-    // for ISOs >= 5 GiB.
+    // `library/uploads/<uuid>.iso` key; `complete` deduplicates against an existing
+    // `library/sha256/<hex>.iso`, promotes small (< 256 MiB) ISOs best-effort, and keeps
+    // `library/uploads/<uuid>.iso` recorded in `images.path` for larger ISOs so completion never
+    // blocks on multi-GiB server-side R2 CopyObject requests.
     let object_key = match expected_sha256.as_deref() {
         Some(sha) => iso_key(sha)?,
         None if st.artifacts.backend() == ArtifactBackend::R2 => {
@@ -374,7 +375,16 @@ pub async fn complete_iso_upload(
     };
 
     let final_key = iso_key(&sha256)?;
-    let finalized = finalize_upload_blob(&st, &session, &req, final_key, false, None).await?;
+    let finalized = finalize_upload_blob(
+        &st,
+        &session,
+        &req,
+        final_key,
+        R2KeyPromotion::BestEffort,
+        false,
+        None,
+    )
+    .await?;
     st.uploads.take_pending_meta(id);
 
     let stored_path = finalized.local_path.as_ref().map_or_else(

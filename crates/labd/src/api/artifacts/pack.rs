@@ -21,8 +21,8 @@ use crate::state::AppState;
 
 use super::ChunkOffsetQuery;
 use super::engine::{
-    StartParams, UploadOwner, finalize_upload_blob, head_upload_response, load_owned_session,
-    patch_chunk_common, sign_parts_common, start_upload_common,
+    R2KeyPromotion, StartParams, UploadOwner, finalize_upload_blob, head_upload_response,
+    load_owned_session, patch_chunk_common, sign_parts_common, start_upload_common,
 };
 
 /// Admin human-only: start a resumable 64 MiB software pack artifact upload (up to 2 GiB, optional
@@ -322,6 +322,7 @@ pub async fn complete_pack_upload(
         &session,
         &req,
         final_key,
+        R2KeyPromotion::Required,
         false,
         Some((art_spec.magic_check, &file_name)),
     )

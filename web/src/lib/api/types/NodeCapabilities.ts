@@ -43,4 +43,8 @@ archive_export: boolean,
 /**
  * Node reports live per-domain CPU and memory statistics (`Provider::domain_stats`).
  */
-domain_stats: boolean, };
+domain_stats: boolean, 
+/**
+ * Node supports attaching and ejecting virtual optical media (CD-ROM ISO images).
+ */
+cdrom_media: boolean, };

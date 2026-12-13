@@ -305,6 +305,7 @@ mod tests {
                     error: None,
                     created_at: db::now(),
                     custom: None,
+                    custom_iso: None,
                     baked_packs: vec![],
                 },
                 source_url: None,

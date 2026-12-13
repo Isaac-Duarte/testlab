@@ -20,6 +20,28 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
             annotations: ToolAnnotations::read_only("List Compute Nodes"),
         },
         ToolDefinition {
+            name: "get_node_metrics",
+            description: "Read recent time-series performance metrics (host CPU %, load average, RAM, disk, disk/network I/O throughput, running VMs, and WebSocket RTT) for a compute node.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["node_id"],
+                "properties": {
+                    "node_id": {
+                        "type": "string",
+                        "description": "Compute node id (see list_nodes)."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 360,
+                        "description": "Optional maximum number of most-recent telemetry points to return (1-360)."
+                    }
+                },
+                "additionalProperties": false
+            }),
+            annotations: ToolAnnotations::read_only("Get Node Metrics"),
+        },
+        ToolDefinition {
             name: "list_catalog",
             description: "List available OS catalog entries (with readiness status) and VM size presets.",
             input_schema: empty_object(),
@@ -73,6 +95,25 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                 "additionalProperties": false
             }),
             annotations: ToolAnnotations::read_only("Get Machine"),
+        },
+        ToolDefinition {
+            name: "get_machine_metrics",
+            description: "Read recent time-series performance metrics (guest CPU %, RAM usage, and actual host disk bytes) for a machine.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["machine"],
+                "properties": {
+                    "machine": machine_prop(),
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 360,
+                        "description": "Optional maximum number of most-recent telemetry points to return (1-360)."
+                    }
+                },
+                "additionalProperties": false
+            }),
+            annotations: ToolAnnotations::read_only("Get Machine Metrics"),
         },
         ToolDefinition {
             name: "list_recordings",

@@ -59,10 +59,13 @@ api_type! {
         /// Node reports live per-domain CPU and memory statistics (`Provider::domain_stats`).
         #[serde(default)]
         pub domain_stats: bool,
+        /// Node supports attaching and ejecting virtual optical media (CD-ROM ISO images).
+        #[serde(default)]
+        pub cdrom_media: bool,
     }
 
-    /// Live hardware capacity and VM slot usage reported by a remote compute node.
-    #[derive(Eq)]
+    /// Live hardware capacity, performance telemetry, and VM slot usage reported by a remote compute node.
+    #[derive(Default)]
     pub struct NodeCapacity {
         /// Hostname reported by the remote node, e.g. `"macbook-pro.local"`.
         pub hostname: String,
@@ -85,11 +88,85 @@ api_type! {
         /// Base OCI images currently cached locally on the node (e.g. `"ghcr.io/cirruslabs/macos-tahoe-base:latest"`).
         #[serde(default)]
         pub cached_images: Vec<String>,
+        /// Host CPU utilization (`0.0..=100.0`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub cpu_usage_pct: Option<f32>,
+        /// 1-minute host load average.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub load_avg_1m: Option<f32>,
+        /// 5-minute host load average.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub load_avg_5m: Option<f32>,
+        /// 15-minute host load average.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub load_avg_15m: Option<f32>,
+        /// Total host swap space in MiB.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub swap_total_mib: Option<u64>,
+        /// Used host swap space in MiB.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub swap_used_mib: Option<u64>,
+        /// Host I/O pressure percentage (Linux PSI `avg10` or macOS equivalent).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub io_pressure_pct: Option<f32>,
+        /// Host memory pressure percentage (Linux PSI `avg10` or macOS memory pressure).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub mem_pressure_pct: Option<f32>,
+        /// Aggregate host disk read throughput in bytes per second.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub disk_read_bytes_per_sec: Option<u64>,
+        /// Aggregate host disk write throughput in bytes per second.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub disk_write_bytes_per_sec: Option<u64>,
+        /// Aggregate host network receive throughput in bytes per second.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub net_rx_bytes_per_sec: Option<u64>,
+        /// Aggregate host network transmit throughput in bytes per second.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub net_tx_bytes_per_sec: Option<u64>,
+        /// Total bytes used by the worker's local artifact cache.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub cache_used_bytes: Option<u64>,
+    }
+
+    /// Live WebSocket transport health metrics for a compute node session.
+    #[derive(Eq, Default)]
+    pub struct NodeTransportStats {
+        /// Latest WebSocket ping/pong round-trip latency in milliseconds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub ws_rtt_ms: Option<u64>,
+        /// UTC timestamp when the current WebSocket session connected.
+        #[ts(type = "string", optional)]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "time::serde::rfc3339::option"
+        )]
+        pub connected_since: Option<OffsetDateTime>,
+        /// Number of times this node has reconnected since `labd` started.
+        #[serde(default)]
+        pub reconnect_count: u64,
+        /// Number of currently active multiplexed binary streams on this node session.
+        #[serde(default)]
+        pub active_streams: u32,
     }
 
     /// Public view of a compute node (`GET /api/nodes`, `GET /api/nodes/{id}`, and
     /// [`crate::HostCapacity::nodes`]).
-    #[derive(Eq)]
     pub struct NodeInfo {
         /// Configured identifier of the node, e.g. `"kvm-main"`, `"mbp-m4"`.
         pub id: String,
@@ -139,6 +216,134 @@ api_type! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         pub capacity: Option<NodeCapacity>,
+        /// Live WebSocket transport health metrics (omitted when unavailable).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub transport: Option<NodeTransportStats>,
+    }
+
+    /// One timestamped telemetry sample for a compute node (`GET /api/nodes/{id}/metrics`).
+    pub struct NodeMetricsPoint {
+        /// Sample capture timestamp (UTC).
+        #[ts(type = "string")]
+        #[serde(with = "time::serde::rfc3339")]
+        pub ts: OffsetDateTime,
+        /// Host CPU utilization (`0.0..=100.0`), when reported.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub cpu_usage_pct: Option<f32>,
+        /// 1-minute host load average, when reported.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub load_avg_1m: Option<f32>,
+        /// Used physical RAM in MiB.
+        pub memory_used_mib: u64,
+        /// Total physical RAM in MiB.
+        pub memory_total_mib: u64,
+        /// Used filesystem space in GiB.
+        pub disk_used_gib: u64,
+        /// Total filesystem space in GiB.
+        pub disk_total_gib: u64,
+        /// Aggregate host disk read throughput in bytes per second, when reported.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub disk_read_bytes_per_sec: Option<u64>,
+        /// Aggregate host disk write throughput in bytes per second, when reported.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub disk_write_bytes_per_sec: Option<u64>,
+        /// Aggregate host network receive throughput in bytes per second, when reported.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub net_rx_bytes_per_sec: Option<u64>,
+        /// Aggregate host network transmit throughput in bytes per second, when reported.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub net_tx_bytes_per_sec: Option<u64>,
+        /// Number of running VMs observed on this node at `ts`.
+        pub running_vms: u32,
+        /// WebSocket ping/pong round-trip latency in milliseconds, when measured.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub ws_rtt_ms: Option<u64>,
+    }
+
+    /// Recent telemetry history for a compute node (`GET /api/nodes/{id}/metrics`).
+    pub struct NodeMetricsHistory {
+        /// Compute node identifier.
+        pub node_id: String,
+        /// Chronologically ordered telemetry samples (oldest first).
+        pub points: Vec<NodeMetricsPoint>,
+    }
+
+    /// Outcome severity of a single remote worker doctor check.
+    #[derive(Copy, Eq, Hash, PartialOrd, Ord)]
+    #[serde(rename_all = "lowercase")]
+    pub enum DoctorCheckStatus {
+        Pass,
+        Warn,
+        Fail,
+    }
+
+    /// One diagnostic check result reported by a remote compute node (`POST /api/nodes/{id}/doctor`).
+    #[derive(Eq)]
+    pub struct DoctorCheck {
+        /// Stable machine-readable check identifier (e.g. `"kvm"`, `"libvirt"`).
+        pub id: String,
+        /// Short human-readable title.
+        pub title: String,
+        /// Check outcome (`pass`, `warn`, or `fail`).
+        pub status: DoctorCheckStatus,
+        /// Plain-English summary of what was observed.
+        pub detail: String,
+        /// Actionable remediation step for `warn` / `fail` checks (omitted on `pass`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub fix: Option<String>,
+    }
+
+    /// Response of `POST /api/nodes/{id}/doctor` and `NodeRpcOp::Doctor`.
+    #[derive(Eq)]
+    pub struct NodeDoctorResponse {
+        /// Compute node identifier (populated by `labd` when returning over HTTP).
+        #[serde(default)]
+        pub node_id: String,
+        /// Individual diagnostic check outcomes reported by the worker.
+        pub checks: Vec<DoctorCheck>,
+        /// One-line summary of the diagnostic run.
+        pub summary: String,
+        /// Diagnostic exit code (`0` = all passed, `1` = warnings, `2` = failures).
+        pub exit_code: i32,
+        /// UTC timestamp when the diagnostics completed.
+        #[ts(type = "string")]
+        #[serde(with = "time::serde::rfc3339")]
+        pub checked_at: OffsetDateTime,
+    }
+
+    /// `POST /api/nodes/{id}/cache/evict`: evict cached artifacts from a remote worker node.
+    #[derive(Default, Eq)]
+    #[serde(deny_unknown_fields)]
+    pub struct EvictCacheRequest {
+        /// Specific lowercase hex SHA-256 digests to evict.
+        #[serde(default)]
+        pub sha256s: Vec<String>,
+        /// When `true`, evict all cached artifacts not currently locked or referenced by a VM backing chain.
+        #[serde(default)]
+        pub all_unused: bool,
+    }
+
+    /// Response of `POST /api/nodes/{id}/cache/evict` and `NodeRpcOp::EvictCache`.
+    #[derive(Default, Eq)]
+    pub struct EvictCacheResponse {
+        /// Lowercase hex SHA-256 digests evicted from the worker cache.
+        #[serde(default)]
+        pub evicted: Vec<String>,
+        /// Digests skipped because they are locked or still referenced by a VM backing chain.
+        #[serde(default)]
+        pub skipped_in_use: Vec<String>,
+        /// Total disk space reclaimed on the worker node, in bytes.
+        #[serde(default)]
+        pub freed_bytes: u64,
     }
 
     /// Semver and protocol compatibility status of a worker node relative to `labd`.
@@ -411,10 +616,19 @@ api_type! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         pub grant_id: Option<Uuid>,
-        /// Target catalog entry ID for admin ISO uploads (`purpose == iso`).
+        /// Target catalog entry ID for admin ISO uploads (`purpose == iso`). Omit to upload a
+        /// custom ISO (providing `name` and `os` instead).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         pub catalog_id: Option<String>,
+        /// Display name for a custom ISO upload (`purpose == iso`, `catalog_id` omitted; 1-64 chars).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub name: Option<String>,
+        /// Optional description for a custom ISO upload (`purpose == iso`, `catalog_id` omitted).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub description: Option<String>,
         /// Target software pack ID for pack artifact uploads (`purpose == pack_artifact`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
@@ -531,6 +745,48 @@ impl fmt::Debug for SeedSpec {
     }
 }
 
+impl From<crate::doctor::Status> for DoctorCheckStatus {
+    fn from(value: crate::doctor::Status) -> Self {
+        match value {
+            crate::doctor::Status::Pass => Self::Pass,
+            crate::doctor::Status::Warn => Self::Warn,
+            crate::doctor::Status::Fail => Self::Fail,
+        }
+    }
+}
+
+impl From<crate::doctor::CheckResult> for DoctorCheck {
+    fn from(value: crate::doctor::CheckResult) -> Self {
+        Self {
+            id: value.id,
+            title: value.title,
+            status: value.status.into(),
+            detail: value.detail,
+            fix: value.fix,
+        }
+    }
+}
+
+impl NodeDoctorResponse {
+    /// Build a [`NodeDoctorResponse`] directly from [`crate::doctor::CheckResult`] items.
+    pub fn from_checks(
+        node_id: impl Into<String>,
+        checks: Vec<crate::doctor::CheckResult>,
+        checked_at: OffsetDateTime,
+    ) -> Self {
+        let summary = crate::doctor::summary(&checks);
+        let exit_code = crate::doctor::exit_code(&checks);
+        let checks = checks.into_iter().map(DoctorCheck::from).collect();
+        Self {
+            node_id: node_id.into(),
+            checks,
+            summary,
+            exit_code,
+            checked_at,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -565,6 +821,25 @@ mod tests {
                 max_vms: 1,
                 running_vms: 0,
                 cached_images: vec!["ghcr.io/cirruslabs/macos-tahoe-base:latest".into()],
+                cpu_usage_pct: Some(23.5),
+                load_avg_1m: Some(1.5),
+                load_avg_5m: Some(1.25),
+                load_avg_15m: Some(1.0),
+                swap_total_mib: Some(2048),
+                swap_used_mib: Some(256),
+                io_pressure_pct: Some(0.5),
+                mem_pressure_pct: Some(12.0),
+                disk_read_bytes_per_sec: Some(1024),
+                disk_write_bytes_per_sec: Some(2048),
+                net_rx_bytes_per_sec: Some(4096),
+                net_tx_bytes_per_sec: Some(8192),
+                cache_used_bytes: Some(1_073_741_824),
+            }),
+            transport: Some(NodeTransportStats {
+                ws_rtt_ms: Some(12),
+                connected_since: Some(OffsetDateTime::UNIX_EPOCH),
+                reconnect_count: 1,
+                active_streams: 2,
             }),
         };
 
@@ -572,6 +847,82 @@ mod tests {
         assert!(json.contains("\"status\":\"online\""));
         let decoded: NodeInfo = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, info);
+
+        // Legacy NodeCapacity without telemetry fields still deserializes cleanly.
+        let legacy_cap: NodeCapacity = serde_json::from_str(
+            r#"{
+                "hostname": "old-node",
+                "memory_total_mib": 16384,
+                "memory_available_mib": 8192,
+                "memory_reserved_mib": 2048,
+                "disk_total_gib": 500,
+                "disk_free_gib": 250,
+                "cpu_threads": 8,
+                "max_vms": 4,
+                "running_vms": 1
+            }"#,
+        )
+        .unwrap();
+        assert!(legacy_cap.cpu_usage_pct.is_none());
+        assert!(legacy_cap.cache_used_bytes.is_none());
+        let val = serde_json::to_value(&legacy_cap).unwrap();
+        assert!(val.get("cpu_usage_pct").is_none());
+        assert!(val.get("cache_used_bytes").is_none());
+    }
+
+    #[test]
+    fn remote_ops_and_metrics_dtos_roundtrip() {
+        let doc = NodeDoctorResponse::from_checks(
+            "kvm-main",
+            vec![crate::doctor::CheckResult {
+                id: "kvm".into(),
+                title: "KVM".into(),
+                status: crate::doctor::Status::Pass,
+                detail: "available".into(),
+                fix: None,
+            }],
+            OffsetDateTime::UNIX_EPOCH,
+        );
+        assert_eq!(doc.exit_code, 0);
+        let doc_val = serde_json::to_value(&doc).unwrap();
+        assert!(doc_val["checks"][0].get("fix").is_none());
+        let decoded: NodeDoctorResponse = serde_json::from_value(doc_val).unwrap();
+        assert_eq!(decoded, doc);
+
+        let evict_req = EvictCacheRequest {
+            sha256s: vec!["a".repeat(64)],
+            all_unused: false,
+        };
+        let evict_json = serde_json::to_string(&evict_req).unwrap();
+        assert_eq!(
+            serde_json::from_str::<EvictCacheRequest>(&evict_json).unwrap(),
+            evict_req
+        );
+
+        let history = NodeMetricsHistory {
+            node_id: "kvm-main".into(),
+            points: vec![NodeMetricsPoint {
+                ts: OffsetDateTime::UNIX_EPOCH,
+                cpu_usage_pct: Some(15.0),
+                load_avg_1m: None,
+                memory_used_mib: 4096,
+                memory_total_mib: 32768,
+                disk_used_gib: 120,
+                disk_total_gib: 1000,
+                disk_read_bytes_per_sec: None,
+                disk_write_bytes_per_sec: None,
+                net_rx_bytes_per_sec: None,
+                net_tx_bytes_per_sec: None,
+                running_vms: 2,
+                ws_rtt_ms: Some(4),
+            }],
+        };
+        let hist_val = serde_json::to_value(&history).unwrap();
+        assert!(hist_val["points"][0].get("load_avg_1m").is_none());
+        assert_eq!(
+            serde_json::from_value::<NodeMetricsHistory>(hist_val).unwrap(),
+            history
+        );
     }
 
     #[test]
@@ -608,6 +959,7 @@ mod tests {
             flatten_disk: true,
             archive_export: true,
             domain_stats: true,
+            cdrom_media: true,
         };
         let json = serde_json::to_string(&kvm).unwrap();
         let decoded: NodeCapabilities = serde_json::from_str(&json).unwrap();

@@ -6,7 +6,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use lab_core::{ConsoleProtocol, ConsoleScope, MachineExport, NodeCapacity, Provider};
+use lab_core::{
+    CdromSlot, ConsoleProtocol, ConsoleScope, EvictCacheResponse, MachineExport, NodeCapacity,
+    NodeDoctorResponse, Provider,
+};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -247,6 +250,19 @@ pub trait NodeHooks: Send + Sync {
         Ok(None)
     }
 
+    /// Optional custom handler for `NodeRpcOp::AttachMedia` (e.g. resolving `ImageRef::Artifact`
+    /// into the worker's local artifact cache before calling `MediaProvider::attach_media`).
+    /// Return `Ok(None)` to fall back to local path resolution + `provider.require_media()`.
+    async fn attach_media_remote(
+        &self,
+        _backend_ref: &str,
+        _media: &ImageRef,
+        _target_dev: Option<&str>,
+        _ctx: &RpcContext,
+    ) -> Result<Option<CdromSlot>, RpcError> {
+        Ok(None)
+    }
+
     async fn ensure_image(&self, _image: &ImageRef, _ctx: &RpcContext) -> Result<(), RpcError> {
         Err(RpcError::unsupported("Image cache pre-warming", None))
     }
@@ -257,6 +273,22 @@ pub trait NodeHooks: Send + Sync {
     /// or still referenced by a VM backing chain.
     async fn evict_image(&self, _sha256: &str, _ctx: &RpcContext) -> Result<bool, RpcError> {
         Err(RpcError::unsupported("Targeted image cache eviction", None))
+    }
+
+    /// Run host diagnostic checks on this worker node (`NodeRpcOp::Doctor`).
+    async fn doctor(&self, _ctx: &RpcContext) -> Result<NodeDoctorResponse, RpcError> {
+        Err(RpcError::unsupported("Remote node diagnostics", None))
+    }
+
+    /// Evict specific SHA-256 digests and/or all unused cached artifacts from this worker's
+    /// local artifact cache (`NodeRpcOp::EvictCache`).
+    async fn evict_cache(
+        &self,
+        _sha256s: &[String],
+        _all_unused: bool,
+        _ctx: &RpcContext,
+    ) -> Result<EvictCacheResponse, RpcError> {
+        Err(RpcError::unsupported("Artifact cache eviction", None))
     }
 
     async fn flatten_and_upload(

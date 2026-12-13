@@ -5,7 +5,8 @@ use axum::http::{StatusCode, header};
 use axum::response::IntoResponse;
 use lab_core::{
     BuildImageRequest, CatalogResponse, DownloadImageRequest, Image, Job, LabError, LabResult,
-    MachineLogin, MakeImageRequest, MakeImageResponse, RegisterImageRequest, UpdateImageRequest,
+    MachineLogin, MakeImageRequest, MakeImageResponse, OsFamily, RegisterImageRequest,
+    UpdateImageRequest,
 };
 use uuid::Uuid;
 
@@ -92,8 +93,8 @@ pub async fn download_image(
     Ok((StatusCode::ACCEPTED, ApiJson(job)))
 }
 
-/// Admins: use a file that's already on the host (e.g. a Windows ISO). It is never moved,
-/// modified or deleted by Testlab. 202 + the checksum job.
+/// Admins: use a file that's already on the host (e.g. a Windows ISO or custom ISO). It is
+/// never moved, modified or deleted by Testlab. 202 + the checksum job.
 #[utoipa::path(post, path = "/api/images/register", tag = "images",
     request_body = RegisterImageRequest,
     responses((status = 202, body = Job), (status = 400, body = lab_core::ApiError), (status = 403, body = lab_core::ApiError)))]
@@ -104,17 +105,59 @@ pub async fn register_image(
 ) -> AppResult<(StatusCode, ApiJson<Job>)> {
     user.require_human_session()?;
     user.require_admin()?;
-    let job = library(&st)?
-        .register(&st, user.0.id, &req.catalog_id, &req.path)
-        .await?;
-    audit_image(
-        &st,
-        &user,
-        "image.register",
-        Some(req.catalog_id.clone()),
-        serde_json::json!({ "path": req.path, "job": job.id }),
-    )
-    .await?;
+    let lib = library(&st)?;
+    let catalog_id = req
+        .catalog_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let (job, target, detail) = if let Some(cid) = catalog_id {
+        let job = lib.register(&st, user.0.id, cid, &req.path).await?;
+        (job, cid.to_owned(), serde_json::json!({ "path": req.path }))
+    } else {
+        let raw_name = req.name.as_deref().ok_or_else(|| {
+            LabError::invalid(
+                "name is required when registering a custom ISO",
+                Some(
+                    "Provide a 1-64 character display name, or pass catalog_id for a catalog ISO.",
+                ),
+            )
+            .on_field("name")
+        })?;
+        let os = match req.os {
+            Some(os @ (OsFamily::Linux | OsFamily::Windows)) => os,
+            Some(OsFamily::MacOs) => {
+                return Err(LabError::invalid(
+                    "Custom ISOs are only supported for Linux and Windows",
+                    Some("Pick Linux or Windows."),
+                )
+                .on_field("os")
+                .into());
+            }
+            None => {
+                return Err(LabError::invalid(
+                    "os is required when registering a custom ISO",
+                    Some("Pass \"linux\" or \"windows\"."),
+                )
+                .on_field("os")
+                .into());
+            }
+        };
+        let description = req.description.as_deref().unwrap_or("");
+        let (image_id, job) = lib
+            .register_custom_iso(&st, &user.0, raw_name, os, description, &req.path)
+            .await?;
+        (
+            job,
+            image_id.to_string(),
+            serde_json::json!({ "name": raw_name.trim(), "os": os, "path": req.path }),
+        )
+    };
+    let mut detail = detail;
+    if let Some(obj) = detail.as_object_mut() {
+        obj.insert("job".into(), serde_json::json!(job.id));
+    }
+    audit_image(&st, &user, "image.register", Some(target), detail).await?;
     Ok((StatusCode::ACCEPTED, ApiJson(job)))
 }
 
@@ -159,14 +202,23 @@ async fn load_changeable(
     if user.is_admin() {
         return Ok(img);
     }
-    match &img.custom {
-        Some(c) if c.created_by == user.0.id => Ok(img),
-        Some(c) => Err(LabError::forbidden(
+    let creator = img
+        .custom
+        .as_ref()
+        .map(|c| (c.created_by, c.created_by_login.as_str()))
+        .or_else(|| {
+            img.custom_iso
+                .as_ref()
+                .map(|c| (c.created_by, c.created_by_login.as_str()))
+        });
+    match creator {
+        Some((created_by, _)) if created_by == user.0.id => Ok(img),
+        Some((_, login)) => Err(LabError::forbidden(
             format!(
-                "Only {} (who made it) or an admin can {what} {}",
-                c.created_by_login, img.name
+                "Only {login} (who made it) or an admin can {what} {}",
+                img.name
             ),
-            Some(&format!("Ask {} or an admin.", c.created_by_login)),
+            Some(&format!("Ask {login} or an admin.")),
         )),
         None => Err(LabError::forbidden(
             format!("Only admins can {what} catalog images"),
@@ -203,7 +255,7 @@ pub async fn delete_image(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Rename a custom image or change its description (its creator or an admin).
+/// Rename a custom image or custom ISO, or update its description (creator or admin).
 #[utoipa::path(patch, path = "/api/images/{id}", tag = "images",
     params(("id" = Uuid, Path, description = "Image id")),
     request_body = UpdateImageRequest,
@@ -217,11 +269,26 @@ pub async fn update_image(
 ) -> AppResult<ApiJson<Image>> {
     user.require_human_session()?;
     let img = load_changeable(&st, &user, id, "change").await?;
-    if img.custom.is_none() {
+    if img.custom.is_none() && img.custom_iso.is_none() {
         return Err(LabError::invalid(
             "Catalog images can't be renamed",
-            Some("Only base images made from a machine have a name and description to edit."),
+            Some("Only custom base images and custom ISOs have a name and description to edit."),
         )
+        .into());
+    }
+    if req.os.is_some() && img.custom_iso.is_none() {
+        return Err(
+            LabError::invalid("Operating system can only be changed on custom ISOs", None)
+                .on_field("os")
+                .into(),
+        );
+    }
+    if let Some(OsFamily::MacOs) = req.os {
+        return Err(LabError::invalid(
+            "Custom ISOs are only supported for Linux and Windows",
+            Some("Pick Linux or Windows."),
+        )
+        .on_field("os")
         .into());
     }
     let name = req
@@ -235,21 +302,27 @@ pub async fn update_image(
         .map(crate::images::custom::validate_description)
         .transpose()?;
     if let Some(n) = &name
-        && store::custom_name_taken(&st.db, n, Some(id)).await?
+        && store::custom_name_taken(&st.db, img.kind, n, Some(id)).await?
     {
+        let label = if img.custom_iso.is_some() {
+            "custom ISO"
+        } else {
+            "base image"
+        };
         return Err(LabError::invalid(
-            format!("There's already a base image called \"{n}\""),
+            format!("There's already a {label} called \"{n}\""),
             Some("Pick a different name."),
         )
+        .on_field("name")
         .into());
     }
-    store::update_custom_image(&st.db, id, name.as_deref(), description.as_deref()).await?;
+    store::update_custom_image(&st.db, id, name.as_deref(), description.as_deref(), req.os).await?;
     audit_image(
         &st,
         &user,
         "image.update",
         Some(id.to_string()),
-        serde_json::json!({ "name": name, "description": description, "was": img.name }),
+        serde_json::json!({ "name": name, "description": description, "os": req.os, "was": img.name }),
     )
     .await?;
     let img = store::get_image(&st.db, id)

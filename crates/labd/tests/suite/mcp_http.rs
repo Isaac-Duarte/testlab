@@ -142,7 +142,7 @@ async fn mcp_http_rpc_scopes_prefix_and_sse_streaming() {
     assert_eq!(s, StatusCode::ACCEPTED);
     assert!(body.is_empty());
 
-    // 3. tools/list only advertises lab:read + lab:vm tools (36 of 60, including get_trajectory, rename_machine, and delete_image; no guest/packs tools)
+    // 3. tools/list only advertises lab:read + lab:vm tools (no guest/packs tools)
     let (s, _, body) = mcp_post(
         &router,
         &secret,
@@ -153,9 +153,13 @@ async fn mcp_http_rpc_scopes_prefix_and_sse_streaming() {
     assert_eq!(s, StatusCode::OK);
     let v: Value = serde_json::from_str(&body).unwrap();
     let tools = v["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 36);
+    let expected_read_vm =
+        lab_mcp::schema::tool_definitions_for(Some(&[TokenScope::Read, TokenScope::Vm])).len();
+    assert_eq!(tools.len(), expected_read_vm);
     assert!(tools.iter().any(|t| t["name"] == "get_trajectory"));
     assert!(tools.iter().any(|t| t["name"] == "rename_machine"));
+    assert!(tools.iter().any(|t| t["name"] == "attach_media"));
+    assert!(tools.iter().any(|t| t["name"] == "eject_media"));
     assert!(tools.iter().any(|t| t["name"] == "delete_image"));
     assert!(tools.iter().any(|t| t["name"] == "list_nodes"));
     assert!(tools.iter().any(|t| t["name"] == "hibernate_machine"));

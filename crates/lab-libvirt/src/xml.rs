@@ -1,9 +1,11 @@
 //! Domain XML generation. Plain string templates; every interpolated value goes
 //! through [`esc`] so names, paths and descriptions can never break the document.
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+pub use lab_core::DiskBus;
 use lab_core::OsFamily;
 
 use crate::firmware::Firmware;
@@ -13,14 +15,8 @@ pub const TESTLAB_NS: &str = "https://testlab.local/schema/1";
 
 pub use lab_core::xml::esc;
 
-fn p(path: &std::path::Path) -> String {
+fn p(path: &Path) -> String {
     esc(&path.to_string_lossy())
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DiskBus {
-    Virtio,
-    Sata,
 }
 
 /// Testlab-owned facts stored in `<metadata>` so a domain can be recognised later.
@@ -265,24 +261,39 @@ pub fn render_domain(d: &DomainPlan) -> String {
         }
     );
     // SATA cdroms in order. If the system disk is SATA it holds sda, so start after it.
+    // Always emit at least one SATA CD-ROM slot (an empty tray when `d.cdroms` is empty) so
+    // any newly created KVM VM supports live `update_device_flags` ISO attach/eject without
+    // hot-plugging SATA.
     let first = usize::from(d.disk_bus == DiskBus::Sata);
-    for (i, iso) in d.cdroms.iter().enumerate() {
-        let boot = if d.boot_from_cdrom && i == 0 {
-            "\n      <boot order='1'/>"
-        } else {
-            ""
-        };
+    if d.cdroms.is_empty() {
         let _ = writeln!(
             w,
             "    <disk type='file' device='cdrom'>
+      <driver name='qemu' type='raw'/>
+      <target dev='{}' bus='sata'/>
+      <readonly/>
+    </disk>",
+            sata_dev(first)
+        );
+    } else {
+        for (i, iso) in d.cdroms.iter().enumerate() {
+            let boot = if d.boot_from_cdrom && i == 0 {
+                "\n      <boot order='1'/>"
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                w,
+                "    <disk type='file' device='cdrom'>
       <driver name='qemu' type='raw'/>
       <source file='{}'/>
       <target dev='{}' bus='sata'/>
       <readonly/>{boot}
     </disk>",
-            p(iso),
-            sata_dev(first + i)
-        );
+                p(iso),
+                sata_dev(first + i)
+            );
+        }
     }
     let _ = writeln!(
         w,
@@ -490,6 +501,166 @@ pub fn rewrite_resources(xml: &str, vcpus: u32, memory_mib: u64) -> lab_core::La
     Ok(out)
 }
 
+/// Rewrite a single `<disk type='file' device='cdrom'>...</disk>` element to insert, swap, or
+/// eject `<source file='...'/>`, strictly preserving `<driver>`, `<target>`, `<readonly/>`,
+/// `<address>`, `<boot order='...'/>`, `<alias>`, and all other attributes required by live
+/// `virDomainUpdateDeviceFlags`.
+pub fn rewrite_cdrom_source(disk_xml: &str, iso: Option<&Path>) -> lab_core::LabResult<String> {
+    let doc = roxmltree::Document::parse(disk_xml).map_err(|e| {
+        lab_core::LabError::backend(format!("could not parse CD-ROM disk XML: {e}"), None)
+    })?;
+    let root = doc.root_element();
+    if !root.has_tag_name("disk") || root.attribute("device") != Some("cdrom") {
+        return Err(lab_core::LabError::backend(
+            "expected a <disk device='cdrom'> XML element",
+            None,
+        ));
+    }
+
+    let sources: Vec<_> = root
+        .children()
+        .filter(|c| c.is_element() && c.has_tag_name("source"))
+        .collect();
+
+    let mut out = disk_xml.to_owned();
+    if let Some(path) = iso {
+        let src_tag = format!("<source file='{}'/>", p(path));
+        if let Some(first) = sources.first() {
+            let mut edits: Vec<(std::ops::Range<usize>, String)> = vec![(first.range(), src_tag)];
+            for extra in sources.iter().skip(1) {
+                edits.push((extra.range(), String::new()));
+            }
+            edits.sort_by_key(|a| std::cmp::Reverse(a.0.start));
+            for (range, repl) in edits {
+                out.replace_range(range, &repl);
+            }
+        } else if let Some(drv) = root
+            .children()
+            .find(|c| c.is_element() && c.has_tag_name("driver"))
+        {
+            out.insert_str(drv.range().end, &format!("\n      {src_tag}"));
+        } else if let Some(tgt) = root
+            .children()
+            .find(|c| c.is_element() && c.has_tag_name("target"))
+        {
+            out.insert_str(tgt.range().start, &format!("{src_tag}\n      "));
+        } else if let Some(close) = out.rfind("</disk>") {
+            out.insert_str(close, &format!("  {src_tag}\n"));
+        } else {
+            return Err(lab_core::LabError::backend(
+                "malformed <disk device='cdrom'> element missing </disk>",
+                None,
+            ));
+        }
+    } else {
+        if sources.is_empty() {
+            return Ok(out);
+        }
+        let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::with_capacity(sources.len());
+        for src in sources {
+            let r = src.range();
+            let mut cut_start = r.start;
+            let before = &disk_xml[..r.start];
+            let trimmed_ws = before.trim_end_matches([' ', '\t']);
+            if let Some(without_nl) = trimmed_ws.strip_suffix('\n') {
+                cut_start = without_nl
+                    .strip_suffix('\r')
+                    .map_or(without_nl.len(), str::len);
+            }
+            edits.push((cut_start..r.end, String::new()));
+        }
+        edits.sort_by_key(|a| std::cmp::Reverse(a.0.start));
+        for (range, repl) in edits {
+            out.replace_range(range, &repl);
+        }
+    }
+
+    roxmltree::Document::parse(&out).map_err(|e| {
+        lab_core::LabError::backend(
+            format!("rewritten CD-ROM disk XML failed validation: {e}"),
+            None,
+        )
+    })?;
+    Ok(out)
+}
+
+/// Append a new SATA CD-ROM `<disk device='cdrom'>` slot (optionally preloaded with `iso`) to
+/// a persistent inactive domain XML document. Used for legacy stopped VMs defined with zero
+/// optical drives. Returns `(updated_domain_xml, assigned_target_dev)`.
+pub fn append_cdrom_slot(
+    domain_xml: &str,
+    iso: Option<&Path>,
+) -> lab_core::LabResult<(String, String)> {
+    let doc = roxmltree::Document::parse(domain_xml).map_err(|e| {
+        lab_core::LabError::backend(
+            format!("could not parse domain XML for CD-ROM add: {e}"),
+            None,
+        )
+    })?;
+    let devices = doc
+        .root_element()
+        .children()
+        .find(|n| n.is_element() && n.has_tag_name("devices"))
+        .ok_or_else(|| {
+            lab_core::LabError::backend("domain XML is missing <devices> element", None)
+        })?;
+
+    let used_devs: HashSet<&str> = devices
+        .children()
+        .filter(|n| n.is_element() && n.has_tag_name("disk"))
+        .filter_map(|d| {
+            d.children()
+                .find(|c| c.is_element() && c.has_tag_name("target"))
+                .and_then(|t| t.attribute("dev"))
+        })
+        .collect();
+    let mut idx = 0usize;
+    let target_dev = loop {
+        let candidate = sata_dev(idx);
+        if !used_devs.contains(candidate.as_str()) {
+            break candidate;
+        }
+        idx += 1;
+    };
+
+    let source_line = iso.map_or_else(String::new, |path| {
+        format!("\n      <source file='{}'/>", p(path))
+    });
+    let cdrom_block = format!(
+        "    <disk type='file' device='cdrom'>\n      <driver name='qemu' type='raw'/>{source_line}\n      <target dev='{target_dev}' bus='sata'/>\n      <readonly/>\n    </disk>"
+    );
+
+    let dev_slice = &domain_xml[devices.range()];
+    let mut out = domain_xml.to_owned();
+    if dev_slice.trim_end().ends_with("/>") {
+        out.replace_range(
+            devices.range(),
+            &format!("<devices>\n{cdrom_block}\n  </devices>"),
+        );
+    } else if let Some(close_rel) = dev_slice.rfind("</devices>") {
+        let pos = devices.range().start + close_rel;
+        let prefix = if domain_xml[..pos].ends_with('\n') {
+            ""
+        } else {
+            "\n"
+        };
+        out.insert_str(pos, &format!("{prefix}{cdrom_block}\n  "));
+    } else {
+        return Err(lab_core::LabError::backend(
+            "malformed <devices> element missing </devices>",
+            None,
+        ));
+    }
+
+    roxmltree::Document::parse(&out).map_err(|e| {
+        lab_core::LabError::backend(
+            format!("updated domain XML with CD-ROM slot failed validation: {e}"),
+            None,
+        )
+    })?;
+    Ok((out, target_dev))
+}
+
 pub(crate) fn redact_graphics_passwords(xml: &str) -> String {
     let mut out = String::with_capacity(xml.len());
     let mut rest = xml;
@@ -690,5 +861,110 @@ mod tests {
         assert!(!redacted.contains("other-secret"), "{redacted}");
         assert!(redacted.contains("passwd='[REDACTED]'"), "{redacted}");
         assert!(redacted.contains("passwd=\"[REDACTED]\""), "{redacted}");
+    }
+
+    #[test]
+    fn rewrite_cdrom_source_preserves_address_boot_and_readonly_across_insert_swap_eject() {
+        let empty_tray = "    <disk type='file' device='cdrom'>
+      <driver name='qemu' type='raw'/>
+      <target dev='sda' bus='sata'/>
+      <readonly/>
+      <boot order='1'/>
+      <alias name='sata0-0-0'/>
+      <address type='drive' controller='0' bus='0' target='0' unit='0'/>
+    </disk>";
+
+        // 1. Insert ISO into empty tray (with XML-special chars in path).
+        let inserted = rewrite_cdrom_source(
+            empty_tray,
+            Some(Path::new("/var/lib/testlab/cache/a&b'1.iso")),
+        )
+        .unwrap();
+        let doc = roxmltree::Document::parse(&inserted).unwrap();
+        let root = doc.root_element();
+        let src = root
+            .children()
+            .find(|c| c.has_tag_name("source"))
+            .expect("source added");
+        assert_eq!(
+            src.attribute("file"),
+            Some("/var/lib/testlab/cache/a&b'1.iso")
+        );
+        assert!(inserted.contains("<target dev='sda' bus='sata'/>"));
+        assert!(inserted.contains("<readonly/>"));
+        assert!(inserted.contains("<boot order='1'/>"));
+        assert!(inserted.contains("<alias name='sata0-0-0'/>"));
+        assert!(
+            inserted.contains("<address type='drive' controller='0' bus='0' target='0' unit='0'/>")
+        );
+
+        // 2. Swap to a different ISO.
+        let swapped = rewrite_cdrom_source(&inserted, Some(Path::new("/iso/second.iso"))).unwrap();
+        let doc2 = roxmltree::Document::parse(&swapped).unwrap();
+        let sources: Vec<_> = doc2
+            .root_element()
+            .children()
+            .filter(|c| c.has_tag_name("source"))
+            .collect();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].attribute("file"), Some("/iso/second.iso"));
+        assert!(swapped.contains("<boot order='1'/>"));
+        assert!(
+            swapped.contains("<address type='drive' controller='0' bus='0' target='0' unit='0'/>")
+        );
+
+        // 3. Eject ISO back to empty tray while keeping address and boot order.
+        let ejected = rewrite_cdrom_source(&swapped, None).unwrap();
+        let doc3 = roxmltree::Document::parse(&ejected).unwrap();
+        assert!(
+            doc3.root_element()
+                .children()
+                .all(|c| !c.has_tag_name("source")),
+            "source must be removed on eject: {ejected}"
+        );
+        assert!(ejected.contains("<driver name='qemu' type='raw'/>"));
+        assert!(ejected.contains("<target dev='sda' bus='sata'/>"));
+        assert!(ejected.contains("<readonly/>"));
+        assert!(ejected.contains("<boot order='1'/>"));
+        assert!(
+            ejected.contains("<address type='drive' controller='0' bus='0' target='0' unit='0'/>")
+        );
+
+        // 4. Rejects non-cdrom disks.
+        let non_cd = "<disk type='file' device='disk'><target dev='vda' bus='virtio'/></disk>";
+        assert!(rewrite_cdrom_source(non_cd, None).is_err());
+    }
+
+    #[test]
+    fn append_cdrom_slot_picks_next_free_sata_device() {
+        let virtio_dom = "<domain type='kvm'><name>tl-old</name><devices>
+    <disk type='file' device='disk'>
+      <driver name='qemu' type='qcow2'/>
+      <source file='/m/tl-old/disk0.qcow2'/>
+      <target dev='vda' bus='virtio'/>
+    </disk>
+  </devices></domain>";
+        let (updated, dev) =
+            append_cdrom_slot(virtio_dom, Some(Path::new("/iso/debian.iso"))).unwrap();
+        assert_eq!(dev, "sda");
+        let parsed = crate::inspect::parse_cdroms(&updated).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].target_dev, "sda");
+        assert_eq!(
+            parsed[0].source.as_deref(),
+            Some(Path::new("/iso/debian.iso"))
+        );
+
+        let sata_dom = "<domain type='kvm'><name>tl-sata</name><devices>
+    <disk type='file' device='disk'>
+      <target dev='sda' bus='sata'/>
+    </disk>
+  </devices></domain>";
+        let (updated2, dev2) = append_cdrom_slot(sata_dom, None).unwrap();
+        assert_eq!(dev2, "sdb");
+        let parsed2 = crate::inspect::parse_cdroms(&updated2).unwrap();
+        assert_eq!(parsed2.len(), 1);
+        assert_eq!(parsed2[0].target_dev, "sdb");
+        assert_eq!(parsed2[0].source, None);
     }
 }

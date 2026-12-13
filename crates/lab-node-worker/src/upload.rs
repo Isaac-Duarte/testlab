@@ -139,6 +139,8 @@ pub async fn upload_artifact(
         pack_id: None,
         profile_id: None,
         os: None,
+        name: None,
+        description: None,
         file_name: spec.file_name.clone().or_else(|| {
             spec.file_path
                 .file_name()

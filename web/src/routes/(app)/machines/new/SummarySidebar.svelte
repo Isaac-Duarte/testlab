@@ -15,6 +15,7 @@
 		finalName,
 		os,
 		base,
+		isIsoBoot = false,
 		resources,
 		diskGib,
 		softwareLabel,
@@ -28,6 +29,7 @@
 		finalName: string;
 		os: OsChoice;
 		base: Image | undefined;
+		isIsoBoot?: boolean;
 		resources: Resources;
 		diskGib: number;
 		softwareLabel: string;
@@ -49,7 +51,11 @@
 				{n > 1 ? `${names[0]} to ${names[n - 1]}` : finalName || '…'}
 			</div>
 			<div class="sm muted wrap-any">
-				{base ? `${os.name}, from ${base.name}` : os.name}
+				{isIsoBoot
+					? `Boot from ISO · ${os.name}`
+					: base
+						? `${os.name}, from ${base.name}`
+						: os.name}
 			</div>
 		</div>
 	</div>
@@ -67,7 +73,11 @@
 		</div>
 		<div class="spec-row">
 			<span class="muted">Ready in</span><span class="ta-r">
-				{os.minutes <= 1 ? 'under a minute' : `about ${os.minutes} min`}
+				{isIsoBoot
+					? 'Starts right away'
+					: os.minutes <= 1
+						? 'under a minute'
+						: `about ${os.minutes} min`}
 			</span>
 		</div>
 	</div>

@@ -1,8 +1,9 @@
 <script lang="ts">
 	// Image library tabbed workspace:
 	// - OS setup: per-OS checklists (download/upload/build) with gliding OS family filter
+	// - Custom ISOs: admin-uploaded or host-registered bootable ISOs
 	// - Made from machines: custom base images captured from VMs
-	// - Library files: host disk usage meter + full file inventory table
+	// - Library files: host disk usage meter + catalog file inventory table
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { Tabs } from 'bits-ui';
@@ -10,6 +11,11 @@
 	import { sentence } from '#lib/api/errors.js';
 	import type { Image } from '#lib/api/types/Image.js';
 	import type { OsFamily } from '#lib/api/types/OsFamily.js';
+	import {
+		isoUploads,
+		uploadPhaseLabel,
+		uploadProgressRatio
+	} from '#lib/data/iso-uploads.svelte.js';
 	import { jobs } from '#lib/data/jobs.svelte.js';
 	import {
 		capacityQuery,
@@ -18,15 +24,18 @@
 		imagesQuery
 	} from '#lib/data/queries.svelte.js';
 	import { meterKind } from '#lib/domain/capacity.js';
+	import { kindOf } from '#lib/domain/catalog.js';
 	import { dateTime } from '#lib/domain/format.js';
 	import {
 		deleteBlocker,
 		fileSize,
+		osFamilyLabel,
 		osSetup,
 		usedByLine,
 		wasCancelled
 	} from '#lib/domain/images.js';
 	import type { StatusLook } from '#lib/domain/status.js';
+	import CustomIsoComposer from '#lib/images/CustomIsoComposer.svelte';
 	import DeleteImageDialog from '#lib/images/DeleteImageDialog.svelte';
 	import EditImageDialog from '#lib/images/EditImageDialog.svelte';
 	import OsSetupCard from '#lib/images/OsSetupCard.svelte';
@@ -34,6 +43,7 @@
 	import Icon from '#lib/ui/Icon.svelte';
 	import LearnMore from '#lib/ui/LearnMore.svelte';
 	import Meter from '#lib/ui/Meter.svelte';
+	import OsIcon from '#lib/ui/OsIcon.svelte';
 	import Progress from '#lib/ui/Progress.svelte';
 	import Segmented from '#lib/ui/Segmented.svelte';
 	import Skeleton from '#lib/ui/Skeleton.svelte';
@@ -44,8 +54,8 @@
 	const imgs = imagesQuery();
 	const cap = capacityQuery();
 
-	type ImagesTab = 'setup' | 'custom' | 'files';
-	const TABS: readonly ImagesTab[] = ['setup', 'custom', 'files'];
+	type ImagesTab = 'setup' | 'isos' | 'custom' | 'files';
+	const TABS: readonly ImagesTab[] = ['setup', 'isos', 'custom', 'files'];
 
 	const activeTab = $derived.by<ImagesTab>(() => {
 		if (page.url.hash.startsWith('#setup-')) return 'setup';
@@ -53,19 +63,30 @@
 		return raw && TABS.includes(raw) ? raw : 'setup';
 	});
 
+	let isoComposerOpen = $state(false);
+
 	function switchTab(next: string) {
 		const t = next as ImagesTab;
 		if (t === activeTab) return;
+		if (t !== 'isos') isoComposerOpen = false;
 		const target = t === 'setup' ? '/images' : `/images?tab=${t}`;
 		void goto(target, { replace: true, reset: false });
 	}
 
 	const catalog = $derived(cat.data);
-	// Base images made from machines have their own tab; Library files lists the rest.
-	const library = $derived(imgs.data?.filter((i) => !i.custom));
-	const customs = $derived(imgs.data?.filter((i) => i.custom) ?? []);
-	/** Its creator or an admin may rename or delete a custom image. */
-	const mayChange = (i: Image) => session.isAdmin || i.custom?.created_by === session.me.id;
+	// Partition inventory across tabs without duplication:
+	// - Custom base images (`i.custom`) -> Made from machines
+	// - Custom ISOs (`i.custom_iso`) -> Custom ISOs
+	// - Catalog files -> Library files
+	const library = $derived(imgs.data?.filter((i) => !i.custom && !i.custom_iso));
+	const customIsos = $derived(imgs.data?.filter((i) => !!i.custom_iso) ?? []);
+	const customs = $derived(imgs.data?.filter((i) => !!i.custom) ?? []);
+	const customUploads = $derived(isoUploads.customEntries);
+	/** Its creator or an admin may rename or delete a custom image or custom ISO. */
+	const mayChange = (i: Image) =>
+		session.isAdmin ||
+		i.custom?.created_by === session.me.id ||
+		i.custom_iso?.created_by === session.me.id;
 	let toEdit = $state<Image | null>(null);
 	let editOpen = $state(false);
 	const loadError = $derived(cat.error ?? imgs.error);
@@ -105,10 +126,15 @@
 	const nothingReady = $derived(setups.length > 0 && !setups.some((s) => s.ready));
 	const totalBytes = $derived((imgs.data ?? []).reduce((n, i) => n + (i.size_bytes ?? 0), 0));
 
-	const catalogName = (id: string) =>
-		cat.data?.os.find((o) => o.id === id)?.name ??
-		cat.data?.media.find((m) => m.id === id)?.name ??
-		id;
+	const catalogName = (id: string, fallbackOs?: OsFamily) => {
+		const match =
+			cat.data?.os.find((o) => o.id === id)?.name ?? cat.data?.media.find((m) => m.id === id)?.name;
+		if (match) return match;
+		if ((id === 'custom' || id === 'custom-iso') && fallbackOs) {
+			return `${osFamilyLabel(fallbackOs)} (custom ISO)`;
+		}
+		return id;
+	};
 	/** Baked software packs summary for a custom base image. */
 	const bakedPacksNote = (i: Image) =>
 		i.baked_packs.length > 0
@@ -169,8 +195,8 @@
 		<div>
 			<h1>Images</h1>
 			<p class="lead">
-				Every machine is a linked copy of a <b style="font-weight:600">base image</b>. Prepare each
-				OS once here; anyone can then create machines from it.
+				Prepare catalog operating systems, upload custom ISOs, or manage base images saved from
+				machines.
 			</p>
 		</div>
 	</div>
@@ -211,6 +237,9 @@
 				<Tabs.List class="tabs" aria-label="Image library sections">
 					<Tabs.Trigger class="tab" value="setup">
 						OS setup <span class="count">{automated.length}</span>
+					</Tabs.Trigger>
+					<Tabs.Trigger class="tab" value="isos">
+						Custom ISOs <span class="count">{customIsos.length}</span>
 					</Tabs.Trigger>
 					<Tabs.Trigger class="tab" value="custom">
 						Made from machines <span class="count">{customs.length}</span>
@@ -268,7 +297,184 @@
 					{/if}
 				</Tabs.Content>
 
-				<!-- TAB 2: MADE FROM MACHINES -->
+				<!-- TAB 2: CUSTOM ISOS -->
+				<Tabs.Content value="isos" class="tab-panel stack g-16">
+					{#if session.isAdmin && isoComposerOpen}
+						<CustomIsoComposer
+							hostname={cap.data?.hostname}
+							onclose={() => (isoComposerOpen = false)}
+						/>
+					{/if}
+
+					<section class="card pad stack g-12" aria-labelledby="isos-t">
+						<div class="between">
+							<div class="stack g-4 min-0">
+								<h2 id="isos-t" class="sec-title">Custom ISOs</h2>
+								<p class="sm muted">
+									Upload any bootable Linux or Windows ISO to install interactively in the console.
+								</p>
+							</div>
+							{#if session.isAdmin && !isoComposerOpen}
+								<button
+									type="button"
+									class="btn btn-pri btn-sm"
+									onclick={() => (isoComposerOpen = true)}
+								>
+									<Icon name="upload" size={14} />Add custom ISO
+								</button>
+							{/if}
+						</div>
+
+						{#if customUploads.length > 0}
+							<ul class="plain stack" style="gap:0" aria-label="In-progress custom ISO uploads">
+								{#each customUploads as u (u.key)}
+									<li class="custom-row tray-in">
+										<div class="iso-lead">
+											<OsIcon kind={kindOf(u.os ?? 'linux')} size="sm" />
+											<div class="stack g-6 min-0 grow">
+												<div class="row g-8">
+													<span class="semi wrap-any">{u.name}</span>
+													<StatusBadge
+														look={u.status === 'uploading'
+															? { tone: 'busy', shape: 'ring', label: 'Uploading' }
+															: { tone: 'err', shape: 'triangle', label: 'Didn’t work' }}
+														dense
+													/>
+												</div>
+												{#if u.status === 'uploading'}
+													<div class="between-sm xs muted">
+														<span class="wrap-any">
+															<code class="mono">{u.fileName}</code> · {uploadPhaseLabel(
+																u.progress
+															)}
+														</span>
+														<span class="num nowrap">
+															{fileSize(u.progress?.loaded ?? 0)} / {fileSize(
+																u.progress?.total ?? u.sizeBytes
+															)}
+														</span>
+													</div>
+													<Progress
+														size="hair"
+														value={uploadProgressRatio(u.progress)}
+														label="Uploading {u.name}"
+													/>
+													<div class="row g-8">
+														<button
+															type="button"
+															class="btn btn-red btn-sm"
+															onclick={() => isoUploads.cancel(u.key)}
+														>
+															Cancel upload
+														</button>
+													</div>
+												{:else}
+													<span class="xs err-text wrap-any">
+														{u.error instanceof Error
+															? sentence(u.error.message)
+															: 'Upload failed.'}
+													</span>
+													<div class="row g-8">
+														<button
+															type="button"
+															class="btn btn-gh btn-sm"
+															onclick={() => isoUploads.clearError(u.key)}
+														>
+															Dismiss
+														</button>
+													</div>
+												{/if}
+											</div>
+										</div>
+									</li>
+								{/each}
+							</ul>
+						{/if}
+
+						{#if customIsos.length === 0 && customUploads.length === 0}
+							<p class="sm muted">
+								No custom ISOs yet. Upload an ISO to boot a machine from your own installer.
+							</p>
+						{:else if customIsos.length > 0}
+							<ul class="plain stack" style="gap:0">
+								{#each customIsos as i, idx (i.id)}
+									{@const ci = i.custom_iso!}
+									{@const j = i.job_id ? jobs.byId[i.job_id] : undefined}
+									<li class="custom-row reveal-rise" style="--i:{idx}">
+										<div class="iso-lead">
+											<OsIcon kind={kindOf(ci.os)} size="sm" />
+											<div class="stack min-0 grow" style="gap:3px">
+												<div class="row g-8">
+													<span class="semi wrap-any">{i.name}</span>
+													<StatusBadge look={look(i)} dense />
+												</div>
+												{#if ci.description}
+													<span class="sm wrap-any">{ci.description}</span>
+												{/if}
+												<span class="xs muted wrap-any">
+													{osFamilyLabel(ci.os)} · Added by {session.nameOf(
+														ci.created_by,
+														ci.created_by_login
+													)}, {dateTime(i.created_at)}{i.managed ? '' : ' · Added from host'}.
+												</span>
+												{#if session.isAdmin && !i.managed && i.path}
+													<span class="xs muted mono wrap-any">{i.path}</span>
+												{/if}
+												{#if i.state === 'pending' && j}
+													<Progress
+														size="hair"
+														value={j.state === 'queued' ? null : j.progress}
+														label="{i.name}: {j.message}"
+													/>
+													<span class="xs muted wrap-any">{j.message}</span>
+												{:else if i.state === 'failed' && i.error}
+													<span class="xs err-text wrap-any">{sentence(i.error)}</span>
+												{:else if i.state === 'ready'}
+													<a
+														class="btn btn-sec btn-sm self-start"
+														style="margin-top:4px"
+														href="/machines/new?iso={encodeURIComponent(i.id)}"
+													>
+														New machine from ISO
+													</a>
+												{/if}
+											</div>
+										</div>
+										<div class="stack r" style="gap:2px;flex:none">
+											<span class="sm num">{fileSize(i.size_bytes) || '–'}</span>
+											<span class="xs muted">{usedByLine(i)}</span>
+										</div>
+										{#if mayChange(i)}
+											<div class="row" style="gap:2px;flex:none">
+												<button
+													type="button"
+													class="btn btn-gh btn-icon btn-sm"
+													aria-label="Edit {i.name}"
+													title="Rename, describe or change OS"
+													disabled={i.state === 'pending'}
+													onclick={() => ((toEdit = i), (editOpen = true))}
+												>
+													<Icon name="edit" />
+												</button>
+												<button
+													type="button"
+													class="btn btn-gh btn-icon btn-sm"
+													aria-label="Delete {i.name}{deleteBlocker(i) ? ' (can’t yet)' : ''}"
+													title={deleteBlocker(i) ?? 'Delete'}
+													onclick={() => ((toDelete = i), (deleteOpen = true))}
+												>
+													<Icon name="trash" />
+												</button>
+											</div>
+										{/if}
+									</li>
+								{/each}
+							</ul>
+						{/if}
+					</section>
+				</Tabs.Content>
+
+				<!-- TAB 3: MADE FROM MACHINES -->
 				<Tabs.Content value="custom" class="tab-panel stack g-16">
 					<section class="card pad stack g-12" aria-labelledby="custom-t">
 						<div class="stack g-4">
@@ -299,11 +505,13 @@
 													{c.description}
 												</span>{/if}
 											<span class="xs muted" style="overflow-wrap:anywhere">
-												{catalogName(i.catalog_id)}, from {c.source_machine_name}, by {session.nameOf(
+												{catalogName(i.catalog_id, c.os)}, from {c.source_machine_name}, by {session.nameOf(
 													c.created_by,
 													c.created_by_login
 												)}, {dateTime(i.created_at)}.
-												{c.disk_gib} GB disk{bakedPacksNote(i)}.
+												{c.disk_gib} GB disk{c.boot_mode === 'raw'
+													? ', raw disk copy'
+													: ''}{bakedPacksNote(i)}.
 											</span>
 											{#if i.state === 'pending'}
 												{#if j}
@@ -516,6 +724,13 @@
 		padding: 12px 0;
 		border-top: 1px solid var(--border);
 	}
+	.iso-lead {
+		display: flex;
+		gap: 12px;
+		align-items: flex-start;
+		flex: 1 1 240px;
+		min-width: 0;
+	}
 	.custom-row:first-child {
 		border-top: 0;
 		padding-top: 0;
@@ -527,6 +742,10 @@
 	@media (max-width: 640px) {
 		.custom-row {
 			flex-wrap: wrap;
+		}
+		.custom-row .r {
+			text-align: left;
+			align-items: flex-start;
 		}
 	}
 </style>

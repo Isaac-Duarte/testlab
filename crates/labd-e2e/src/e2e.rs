@@ -27,8 +27,9 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use lab_core::{
-    CatalogResponse, ConsoleProtocol, ConsoleRecording, CustomImageInfo, Image, ImageKind,
-    ImageState, JobState, LabResult, OsFamily, Quota, Role, SizePreset,
+    BaseImageBootMode, CatalogResponse, ConsoleProtocol, ConsoleRecording, CustomImageInfo,
+    CustomIsoInfo, DiskBus, Image, ImageKind, ImageState, JobState, LabResult, OsFamily, Quota,
+    Role, SizePreset,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -74,6 +75,9 @@ pub struct Fixture {
     /// Images in the library, all ready. A golden image makes its OS creatable.
     #[serde(default)]
     pub images: Vec<FixtureImage>,
+    /// Custom ISOs uploaded or registered outside the OS catalog, all ready unless `failed` is set.
+    #[serde(default)]
+    pub custom_isos: Vec<FixtureCustomIso>,
     #[serde(default)]
     pub machines: Vec<FixtureMachine>,
     /// Extra audit entries (machines and profiles above add their own).
@@ -99,6 +103,24 @@ pub struct Fixture {
     pub net_shaping: bool,
 }
 
+/// A ready custom ISO in the library (`images.custom_iso`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FixtureCustomIso {
+    pub name: String,
+    pub os: OsFamily,
+    #[serde(default)]
+    pub description: String,
+    /// Login of the admin/user who uploaded it (defaults to the first admin).
+    #[serde(default)]
+    pub creator: Option<String>,
+    /// Simulated file size in bytes (default 2 GiB).
+    #[serde(default)]
+    pub size_bytes: Option<u64>,
+    #[serde(default)]
+    pub failed: Option<String>,
+}
+
 /// A ready custom base image, as if made from a fixture machine.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -110,6 +132,10 @@ pub struct FixtureCustomImage {
     pub creator: String,
     /// Name of the fixture machine it was made from.
     pub machine: String,
+    /// Optional boot mode override (`generalized` or `raw`; defaults to `raw` if source machine
+    /// is ISO-booted, otherwise `generalized`).
+    #[serde(default)]
+    pub boot_mode: Option<BaseImageBootMode>,
 }
 
 fn default_true() -> bool {
@@ -172,8 +198,24 @@ pub struct FixtureMachine {
     /// Login of a fixture user.
     pub owner: String,
     pub name: String,
-    /// Catalog id; needs a golden image in `images`.
+    /// Catalog id; needs a golden image in `images` (omit when `iso_image` is set).
+    #[serde(default)]
     pub os_variant: String,
+    /// Optional OS family override (inferred from `iso_image` or `os_variant`).
+    #[serde(default)]
+    pub os: Option<OsFamily>,
+    /// Name of a fixture custom ISO (or catalog ISO id) to boot from on a blank disk.
+    #[serde(default)]
+    pub iso_image: Option<String>,
+    /// Extra ISO names/catalog IDs to attach after creation.
+    #[serde(default)]
+    pub attached_isos: Vec<String>,
+    #[serde(default)]
+    pub disk_bus: Option<DiskBus>,
+    #[serde(default)]
+    pub secure_boot: Option<bool>,
+    #[serde(default)]
+    pub tpm: Option<bool>,
     #[serde(default = "small")]
     pub size: SizePreset,
     /// `running` (default), `stopped`, or `hibernated`.
@@ -380,13 +422,28 @@ impl ImageCatalog for FixtureImages {
         self.library.check(db, os, os_variant).await
     }
     async fn prepare(&self, db: &Db, m: &NewMachine) -> LabResult<Prepared> {
+        if let Some(iso_id) = m.iso_image {
+            self.library.check_iso(db, iso_id).await?;
+            return FakeImages.prepare(db, m).await;
+        }
         match m.base_image {
             Some(id) => {
-                self.library
+                let rec = self
+                    .library
                     .check_custom(db, &m.os, &m.os_variant, id)
                     .await?;
+                let raw = rec
+                    .image
+                    .custom
+                    .as_ref()
+                    .is_some_and(|c| c.boot_mode == BaseImageBootMode::Raw);
                 // Linked to the custom image, so "used by" and the delete refusal show.
                 let mut p = FakeImages.prepare(db, m).await?;
+                p.base_image_id = Some(id);
+                if raw {
+                    p.raw_boot = true;
+                    return Ok(p);
+                }
                 let hostname = format!("TL-{}", &m.id.simple().to_string()[..8]).to_uppercase();
                 // Create jobs always wait until the guest reports its expected hostname.
                 labd::lock_unpoison(&self.provider.hostnames)
@@ -985,6 +1042,7 @@ async fn seed(
                     error: img.failed.clone(),
                     created_at: db::now(),
                     custom: None,
+                    custom_iso: None,
                     baked_packs: Vec::new(),
                 },
                 source_url: None,
@@ -994,34 +1052,135 @@ async fn seed(
         .await?;
     }
 
+    // Custom ISOs: ready records in the library.
+    let mut iso_ids: HashMap<String, (Uuid, OsFamily)> = HashMap::new();
+    for ci in &f.custom_isos {
+        let creator_login = ci
+            .creator
+            .as_deref()
+            .map(|s| s.trim().to_lowercase())
+            .or_else(|| admin.clone())
+            .ok_or_else(|| anyhow::anyhow!("fixture custom ISO {}: no creator/admin", ci.name))?;
+        let created_by = *out
+            .users
+            .get(&creator_login)
+            .ok_or_else(|| anyhow::anyhow!("fixture custom ISO {}: unknown creator", ci.name))?;
+        let id = Uuid::new_v4();
+        let slug = id.simple().to_string();
+        store::insert_image(
+            &st.db,
+            &ImageRecord {
+                image: Image {
+                    id,
+                    catalog_id: labd::images::CUSTOM_CATALOG_ID.to_owned(),
+                    kind: ImageKind::Iso,
+                    name: ci.name.clone(),
+                    path: st
+                        .config
+                        .data_dir
+                        .join(format!("images/iso/custom-{slug}.iso"))
+                        .to_string_lossy()
+                        .into_owned(),
+                    state: if ci.failed.is_some() {
+                        ImageState::Failed
+                    } else {
+                        ImageState::Ready
+                    },
+                    size_bytes: ci
+                        .failed
+                        .is_none()
+                        .then_some(ci.size_bytes.unwrap_or(2 << 30)),
+                    sha256: ci.failed.is_none().then(|| format!("{slug:0<64}")),
+                    managed: true,
+                    used_by: 0,
+                    used_by_names: vec![],
+                    job_id: None,
+                    error: ci.failed.clone(),
+                    created_at: db::now(),
+                    custom: None,
+                    custom_iso: Some(CustomIsoInfo {
+                        description: ci.description.clone(),
+                        os: ci.os,
+                        created_by,
+                        created_by_login: creator_login,
+                    }),
+                    baked_packs: Vec::new(),
+                },
+                source_url: None,
+                built_from: None,
+            },
+        )
+        .await?;
+        iso_ids.insert(ci.name.clone(), (id, ci.os));
+    }
+
     // Machines: created, snapshotted, shared and stopped through the API.
     for m in &f.machines {
         let owner = m.owner.trim().to_lowercase();
-        let entry = catalog
-            .os
-            .iter()
-            .find(|o| o.id == m.os_variant)
-            .ok_or_else(|| anyhow::anyhow!("fixture machine {}: unknown os_variant", m.name))?;
-        let created = ok(
-            router,
-            "POST",
-            "/api/machines",
-            &owner,
-            Some(json!({
+        let create_body = if let Some(ref iso_name) = m.iso_image {
+            let (iso_id, iso_os) = iso_ids.get(iso_name).copied().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "fixture machine {}: unknown iso_image {:?}",
+                    m.name,
+                    iso_name
+                )
+            })?;
+            let mut body = json!({
+                "name": m.name,
+                "os": m.os.unwrap_or(iso_os),
+                "size": m.size,
+                "iso_image_id": iso_id,
+                "expires_in_days": m.expires_in_days,
+            });
+            if let Some(bus) = m.disk_bus {
+                body["disk_bus"] = json!(bus);
+            }
+            if let Some(sb) = m.secure_boot {
+                body["secure_boot"] = json!(sb);
+            }
+            if let Some(tpm) = m.tpm {
+                body["tpm"] = json!(tpm);
+            }
+            body
+        } else {
+            let entry = catalog
+                .os
+                .iter()
+                .find(|o| o.id == m.os_variant)
+                .ok_or_else(|| anyhow::anyhow!("fixture machine {}: unknown os_variant", m.name))?;
+            json!({
                 "name": m.name,
                 "os": entry.os,
                 "os_variant": m.os_variant,
                 "size": m.size,
                 "take_clean_snapshot": m.clean_snapshot,
                 "expires_in_days": m.expires_in_days,
-            })),
-        )
-        .await?;
+            })
+        };
+        let created = ok(router, "POST", "/api/machines", &owner, Some(create_body)).await?;
         wait_job(st, &created["job"]["id"]).await?;
         let id = created["machine"]["id"]
             .as_str()
             .unwrap_or_default()
             .to_owned();
+        for extra_iso in &m.attached_isos {
+            let iso_id = iso_ids.get(extra_iso).map(|(id, _)| *id).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "fixture machine {}: unknown attached_iso {:?}",
+                    m.name,
+                    extra_iso
+                )
+            })?;
+            let job = ok(
+                router,
+                "POST",
+                &format!("/api/machines/{id}/media"),
+                &owner,
+                Some(json!({ "image_id": iso_id })),
+            )
+            .await?;
+            wait_job(st, &job["id"]).await?;
+        }
         for s in &m.snapshots {
             let job = ok(
                 router,
@@ -1196,12 +1355,22 @@ async fn seed(
             .await?
             .ok_or_else(|| anyhow::anyhow!("fixture custom image {}: machine gone", c.name))?;
         let id = Uuid::new_v4();
+        let boot_mode = c.boot_mode.unwrap_or(if m.iso_boot {
+            BaseImageBootMode::Raw
+        } else {
+            BaseImageBootMode::Generalized
+        });
+        let catalog_id = if m.iso_boot {
+            labd::images::CUSTOM_CATALOG_ID.to_owned()
+        } else {
+            m.os_variant.clone()
+        };
         store::insert_image(
             &st.db,
             &ImageRecord {
                 image: Image {
                     id,
-                    catalog_id: m.os_variant.clone(),
+                    catalog_id,
                     kind: ImageKind::Golden,
                     name: c.name.clone(),
                     path: st
@@ -1227,7 +1396,10 @@ async fn seed(
                         source_machine_id: source,
                         source_machine_name: m.name.clone(),
                         disk_gib: m.resources.disk_gib,
+                        boot_mode,
+                        hardware: m.hardware.clone(),
                     }),
+                    custom_iso: None,
                     baked_packs: Vec::new(),
                 },
                 source_url: None,
@@ -1593,5 +1765,63 @@ mod tests {
             "final default-fixture PG database {db2_name} leaked after shutdown"
         );
         assert!(!data_dir.join("state-2").exists());
+    }
+
+    #[tokio::test]
+    async fn custom_iso_fixture_seeds_isos_machines_media_and_raw_base_image() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_dir = dir.path().join("data");
+        let fixtures_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/e2e/fixtures");
+        let lab = FakeLab::new(Options {
+            data_dir,
+            fixtures_dir,
+            job_delay_ms: Some(0),
+        });
+
+        let seeded = lab
+            .reset("custom-iso", Some(0))
+            .await
+            .expect("reset custom-iso fixture");
+        assert_eq!(seeded.fixture, "custom-iso");
+        assert!(seeded.machines.contains_key("max-fedora"));
+        assert!(seeded.machines.contains_key("ada-debian-gold"));
+
+        let router = {
+            let cur = labd::read_unpoison(&lab.current);
+            cur.as_ref().expect("current state").router.clone()
+        };
+
+        let (st, imgs) = call(&router, "GET", "/api/images", "admin@example.com", None).await;
+        assert_eq!(st, StatusCode::OK, "{imgs}");
+        let arr = imgs.as_array().expect("images array");
+        assert!(
+            arr.iter().any(|i| i["name"] == "Fedora Workstation 42"
+                && i["custom_iso"]["os"] == "linux"
+                && i["used_by"] == 2),
+            "expected seeded custom ISO with used_by == 2: {imgs}"
+        );
+        assert!(
+            arr.iter()
+                .any(|i| i["name"] == "Fedora 42 Lab Base" && i["custom"]["boot_mode"] == "raw"),
+            "expected seeded raw custom base image: {imgs}"
+        );
+
+        let mid = seeded.machines["max-fedora"];
+        let (st, m) = call(
+            &router,
+            "GET",
+            &format!("/api/machines/{mid}"),
+            "member@example.com",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{m}");
+        assert_eq!(m["iso_boot"], true);
+        assert_eq!(m["attached_media"].as_array().map(Vec::len), Some(1));
+        assert_eq!(m["hardware"]["disk_bus"], "virtio");
+
+        tokio::task::spawn_blocking(move || lab.shutdown())
+            .await
+            .expect("shutdown blocking");
     }
 }

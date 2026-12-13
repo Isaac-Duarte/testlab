@@ -34,6 +34,52 @@ api_type! {
     #[serde(rename_all = "snake_case")]
     pub enum ConsoleProtocol { Vnc, Spice, Rdp, Ssh, Webrtc }
 
+    /// Primary system disk controller bus for KVM/libvirt machines.
+    #[derive(Copy, Eq, Hash, Default)]
+    #[serde(rename_all = "snake_case")]
+    pub enum DiskBus {
+        /// Paravirtualized VirtIO block device (`vda`); fastest I/O (requires VirtIO drivers on Windows).
+        #[default]
+        Virtio,
+        /// Emulated AHCI SATA disk (`sda`); works out of the box with any OS installer.
+        Sata,
+    }
+
+    /// KVM hardware configuration overrides persisted on a machine or custom base image.
+    #[derive(Default, Eq)]
+    pub struct MachineHardwareConfig {
+        /// Primary system disk controller bus (`virtio` or `sata`).
+        #[serde(default)]
+        pub disk_bus: DiskBus,
+        /// UEFI Secure Boot override (`None` = OS default: `true` for Windows, `false` for Linux).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub secure_boot: Option<bool>,
+        /// Emulated TPM 2.0 override (`None` = OS default: `true` for Windows, `false` for Linux).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub tpm: Option<bool>,
+    }
+
+    /// One virtual optical drive (CD-ROM) slot attached to a machine.
+    #[derive(Eq)]
+    pub struct AttachedMedia {
+        /// Libvirt target device name (e.g. `"sda"`, `"sdb"`).
+        pub target_dev: String,
+        /// Library ISO image ID currently inserted, if any (`None` = empty tray).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub image_id: Option<Uuid>,
+        /// Display name of the inserted ISO image, resolved from the image library.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub image_name: Option<String>,
+        /// Firmware boot priority order (`Some(1)` for the primary bootable optical drive).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub boot_order: Option<u32>,
+    }
+
     /// Size presets offered in the "New machine" wizard.
     #[derive(Copy, Eq, Hash)]
     #[serde(rename_all = "snake_case")]
@@ -55,6 +101,237 @@ api_type! {
         pub memory_used_mib: Option<u64>,
         /// Guest allocated RAM in MiB.
         pub memory_total_mib: u64,
+        /// Host disk space used by the machine's own disks in bytes (`None` if unavailable).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub disk_used_bytes: Option<u64>,
+    }
+
+    /// One timestamped resource sample for a running machine (`GET /api/machines/{id}/metrics`).
+    pub struct MachineMetricsPoint {
+        /// Sample capture timestamp (UTC).
+        #[ts(type = "string")]
+        #[serde(with = "time::serde::rfc3339")]
+        pub ts: OffsetDateTime,
+        /// Guest CPU utilization (`0.0..=100.0`), normalized to allocated vCPUs.
+        pub cpu_pct: f32,
+        /// Live guest RAM used in MiB, when reported by balloon/guest stats.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub memory_used_mib: Option<u64>,
+        /// Guest allocated RAM in MiB.
+        pub memory_total_mib: u64,
+        /// Host disk space used by the machine's own disks in bytes, when reported.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub disk_used_bytes: Option<u64>,
+    }
+
+    /// Recent resource telemetry history for a machine (`GET /api/machines/{id}/metrics`).
+    pub struct MachineMetricsHistory {
+        /// Target machine ID.
+        pub machine_id: Uuid,
+        /// Chronologically ordered resource samples (oldest first).
+        pub points: Vec<MachineMetricsPoint>,
+    }
+
+    /// `POST /api/machines/{id}/move`: migrate a machine to another compatible compute node.
+    #[derive(Eq)]
+    #[serde(deny_unknown_fields)]
+    pub struct MoveMachineRequest {
+        /// Destination compute node identifier.
+        pub target_node_id: String,
+        /// When `true` and the machine was running before migration, start it on the target node
+        /// once transfer completes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub keep_running: Option<bool>,
+    }
+
+    /// Event category that can trigger an outbound webhook notification.
+    #[derive(Copy, Eq, Hash)]
+    #[serde(rename_all = "snake_case")]
+    pub enum WebhookEventKind {
+        /// An automated agent paused and requested human-in-the-loop approval or intervention.
+        HitlRequested,
+        /// A compute worker node disconnected or timed out.
+        NodeOffline,
+        /// A compute worker node connected or came back online.
+        NodeOnline,
+        /// Free disk space on a compute node dropped below the warning threshold.
+        NodeDiskLow,
+        /// Host load or CPU pressure on a compute node exceeded the warning threshold.
+        NodeHighLoad,
+        /// A machine is approaching its automatic expiration timestamp.
+        MachineExpiring,
+        /// A background job transitioned to the `failed` state.
+        JobFailed,
+    }
+
+    /// Outbound HTTP payload format for a webhook endpoint.
+    #[derive(Copy, Eq, Hash, Default)]
+    #[serde(rename_all = "snake_case")]
+    pub enum WebhookFormat {
+        /// Standard Testlab JSON event envelope (signed with HMAC-SHA256 when a secret is set).
+        #[default]
+        Generic,
+        /// Slack incoming webhook payload.
+        Slack,
+        /// Discord webhook embed payload.
+        Discord,
+    }
+
+    /// Configured outbound webhook endpoint (`GET /api/webhooks`).
+    #[derive(Eq)]
+    pub struct WebhookEndpoint {
+        pub id: Uuid,
+        /// Human-friendly display name (e.g. `"Ops Slack"`).
+        pub name: String,
+        /// Destination webhook URL.
+        pub url: String,
+        /// Outbound payload format (`generic`, `slack`, or `discord`).
+        pub format: WebhookFormat,
+        /// Whether a signing secret is configured (the secret itself is never returned).
+        pub has_secret: bool,
+        /// Event kinds subscribed to by this webhook.
+        pub events: Vec<WebhookEventKind>,
+        /// Whether deliveries to this endpoint are active.
+        pub enabled: bool,
+        /// User who created this webhook (omitted if that user was deleted).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub created_by: Option<Uuid>,
+        #[ts(type = "string")]
+        #[serde(with = "time::serde::rfc3339")]
+        pub created_at: OffsetDateTime,
+        #[ts(type = "string")]
+        #[serde(with = "time::serde::rfc3339")]
+        pub updated_at: OffsetDateTime,
+    }
+
+    /// One recorded outbound webhook delivery attempt (`GET /api/webhooks/{id}/deliveries`).
+    #[derive(Eq)]
+    pub struct WebhookDelivery {
+        pub id: Uuid,
+        pub webhook_id: Uuid,
+        /// Event kind name (e.g. `"node_offline"` or `"test"`).
+        pub event: String,
+        /// HTTP status code returned by the remote endpoint (omitted on network/timeout error).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub status_code: Option<u16>,
+        /// `true` when the remote endpoint returned a 2xx response.
+        pub ok: bool,
+        /// Truncated error summary when delivery failed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub error: Option<String>,
+        /// Total round-trip delivery duration in milliseconds.
+        pub duration_ms: u32,
+        #[ts(type = "string")]
+        #[serde(with = "time::serde::rfc3339")]
+        pub created_at: OffsetDateTime,
+    }
+
+    /// Response of `POST /api/webhooks/{id}/test`: result of sending a synthetic test payload.
+    #[derive(Eq)]
+    pub struct WebhookTestResponse {
+        /// `true` if the endpoint accepted the test delivery with a 2xx status.
+        pub ok: bool,
+        /// HTTP status code returned by the remote endpoint, if a response was received.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub status_code: Option<u16>,
+        /// Round-trip request duration in milliseconds.
+        pub duration_ms: u32,
+        /// Error summary when delivery failed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub error: Option<String>,
+    }
+
+    /// `GET /api/host/retention` and response of `PATCH /api/host/retention`: automatic data
+    /// retention and orphan artifact garbage-collection policies.
+    #[derive(Eq)]
+    pub struct RetentionSettings {
+        /// Finished jobs older than this many days are pruned (`0` = keep forever).
+        pub job_retention_days: u32,
+        /// Console `.guac` recordings older than this many days are deleted (`0` = keep forever).
+        pub recording_retention_days: u32,
+        /// CUA trajectory events older than this many days are pruned (`0` = keep forever).
+        pub trajectory_retention_days: u32,
+        /// Resolved HITL approval records older than this many days are pruned (`0` = keep forever).
+        pub hitl_retention_days: u32,
+        /// When `true`, periodically remove unreferenced orphan artifact blobs from storage.
+        pub orphan_gc_enabled: bool,
+    }
+
+    /// `PATCH /api/host/retention` (admin human session only); omitted fields are unchanged.
+    #[derive(Default, Eq)]
+    #[serde(deny_unknown_fields)]
+    pub struct UpdateRetentionRequest {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub job_retention_days: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub recording_retention_days: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub trajectory_retention_days: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub hitl_retention_days: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub orphan_gc_enabled: Option<bool>,
+    }
+
+    /// Operational health state of a controller subsystem or overall deployment.
+    #[derive(Copy, Eq, Hash, Default)]
+    #[serde(rename_all = "snake_case")]
+    pub enum ComponentStatus {
+        /// Subsystem is healthy and operating within normal thresholds.
+        #[default]
+        Ok,
+        /// Subsystem is reachable or partially functional, but degraded.
+        Degraded,
+        /// Subsystem is unreachable or non-functional.
+        Down,
+    }
+
+    /// Health probe outcome for one controller subsystem (database, storage, `guacd`, nodes).
+    #[derive(Eq)]
+    pub struct ComponentHealth {
+        /// Stable subsystem identifier (e.g. `"database"`, `"storage"`, `"guacd"`, `"nodes"`).
+        pub name: String,
+        /// Current operational state (`ok`, `degraded`, or `down`).
+        pub status: ComponentStatus,
+        /// Probe round-trip latency in milliseconds, when measured.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub latency_ms: Option<u64>,
+        /// Optional human-readable diagnostic summary.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub detail: Option<String>,
+    }
+
+    /// Deep readiness and subsystem health report (`GET /api/health/system` / `GET /api/ready`).
+    #[derive(Eq)]
+    pub struct SystemHealthReport {
+        /// Aggregate status rolled up across all checked components.
+        pub status: ComponentStatus,
+        /// Controller version string.
+        pub version: String,
+        /// Controller uptime in seconds since process startup.
+        pub uptime_secs: u64,
+        /// Individual subsystem health probe results.
+        pub components: Vec<ComponentHealth>,
+        /// UTC timestamp when this report was assembled.
+        #[ts(type = "string")]
+        #[serde(with = "time::serde::rfc3339")]
+        pub checked_at: OffsetDateTime,
     }
 
     /// One live browser console session connected to a machine (in-memory).
@@ -219,6 +496,18 @@ api_type! {
         /// Source snapshot name if this machine was forked from a specific snapshot.
         #[serde(default)]
         pub forked_from_snapshot: Option<String>,
+        /// `true` when this machine was created by booting an installer ISO onto a blank disk
+        /// (interactive installation over the console; no Testlab-generated guest account).
+        #[serde(default)]
+        pub iso_boot: bool,
+        /// Library ISO(s) currently mounted in the machine's virtual optical drive(s).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(as = "Option<Vec<AttachedMedia>>", optional)]
+        pub attached_media: Vec<AttachedMedia>,
+        /// Effective KVM hardware configuration (disk bus, Secure Boot, TPM overrides).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub hardware: Option<MachineHardwareConfig>,
     }
 
     pub struct Snapshot {
@@ -258,6 +547,8 @@ api_type! {
         ResizeMachine,
         /// Fork/clone an existing machine or snapshot into a new independent machine.
         Clone,
+        /// Attach or swap optical media (ISO) on a machine's virtual CD-ROM drive.
+        UpdateMedia,
     }
 
     #[derive(Copy, Eq, Hash)]
@@ -407,5 +698,262 @@ impl From<&crate::LabError> for ApiError {
             hint: e.hint().map(str::to_owned),
             field: e.field().map(str::to_owned),
         }
+    }
+}
+
+api_type_no_debug! {
+    /// `POST /api/webhooks` (admin human session only): register an outbound webhook endpoint.
+    #[derive(Eq)]
+    #[serde(deny_unknown_fields)]
+    pub struct CreateWebhookRequest {
+        /// Display name (1-64 chars).
+        pub name: String,
+        /// Destination URL.
+        pub url: String,
+        /// Outbound payload format (default `generic`).
+        #[serde(default)]
+        pub format: WebhookFormat,
+        /// Optional shared HMAC-SHA256 signing secret (stored encrypted; never returned).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub secret: Option<String>,
+        /// Event kinds to subscribe to (at least one).
+        pub events: Vec<WebhookEventKind>,
+        /// Whether the webhook starts enabled (default `true`).
+        #[serde(default = "crate::default_true")]
+        #[ts(as = "Option<bool>", optional)]
+        pub enabled: bool,
+    }
+
+    /// `PATCH /api/webhooks/{id}` (admin human session only); omitted fields are unchanged.
+    #[derive(Default, Eq)]
+    #[serde(deny_unknown_fields)]
+    pub struct UpdateWebhookRequest {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub format: Option<WebhookFormat>,
+        /// Replace the signing secret (`Some("")` clears it; omit to keep existing secret).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub secret: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub events: Option<Vec<WebhookEventKind>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub enabled: Option<bool>,
+    }
+}
+
+impl std::fmt::Debug for CreateWebhookRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreateWebhookRequest")
+            .field("name", &self.name)
+            .field("url", &self.url)
+            .field("format", &self.format)
+            .field("secret", &self.secret.as_ref().map(|_| "[REDACTED]"))
+            .field("events", &self.events)
+            .field("enabled", &self.enabled)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for UpdateWebhookRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpdateWebhookRequest")
+            .field("name", &self.name)
+            .field("url", &self.url)
+            .field("format", &self.format)
+            .field("secret", &self.secret.as_ref().map(|_| "[REDACTED]"))
+            .field("events", &self.events)
+            .field("enabled", &self.enabled)
+            .finish()
+    }
+}
+
+impl Default for RetentionSettings {
+    fn default() -> Self {
+        Self {
+            job_retention_days: 90,
+            recording_retention_days: 30,
+            trajectory_retention_days: 30,
+            hitl_retention_days: 90,
+            orphan_gc_enabled: true,
+        }
+    }
+}
+
+impl WebhookEventKind {
+    /// All supported outbound webhook event kinds.
+    pub const ALL: &[Self] = &[
+        Self::HitlRequested,
+        Self::NodeOffline,
+        Self::NodeOnline,
+        Self::NodeDiskLow,
+        Self::NodeHighLoad,
+        Self::MachineExpiring,
+        Self::JobFailed,
+    ];
+
+    /// Stable snake-case wire and database identifier.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HitlRequested => "hitl_requested",
+            Self::NodeOffline => "node_offline",
+            Self::NodeOnline => "node_online",
+            Self::NodeDiskLow => "node_disk_low",
+            Self::NodeHighLoad => "node_high_load",
+            Self::MachineExpiring => "machine_expiring",
+            Self::JobFailed => "job_failed",
+        }
+    }
+}
+
+impl std::fmt::Display for WebhookEventKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for WebhookEventKind {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim() {
+            "hitl_requested" => Ok(Self::HitlRequested),
+            "node_offline" => Ok(Self::NodeOffline),
+            "node_online" => Ok(Self::NodeOnline),
+            "node_disk_low" => Ok(Self::NodeDiskLow),
+            "node_high_load" => Ok(Self::NodeHighLoad),
+            "machine_expiring" => Ok(Self::MachineExpiring),
+            "job_failed" => Ok(Self::JobFailed),
+            other => Err(format!("unknown webhook event kind '{other}'")),
+        }
+    }
+}
+
+impl WebhookFormat {
+    /// Stable snake-case wire and database identifier.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Generic => "generic",
+            Self::Slack => "slack",
+            Self::Discord => "discord",
+        }
+    }
+}
+
+impl std::fmt::Display for WebhookFormat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for WebhookFormat {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim() {
+            "generic" => Ok(Self::Generic),
+            "slack" => Ok(Self::Slack),
+            "discord" => Ok(Self::Discord),
+            other => Err(format!(
+                "unknown webhook format '{other}' (expected generic, slack, or discord)"
+            )),
+        }
+    }
+}
+
+#[cfg(test)]
+mod observability_tests {
+    use super::*;
+
+    #[test]
+    fn webhook_requests_redact_secret_in_debug() {
+        let create = CreateWebhookRequest {
+            name: "Ops".into(),
+            url: "https://hooks.example.com/123".into(),
+            format: WebhookFormat::Slack,
+            secret: Some("super-secret-hmac-key".into()),
+            events: vec![WebhookEventKind::NodeOffline, WebhookEventKind::JobFailed],
+            enabled: true,
+        };
+        let rendered = format!("{create:?}");
+        assert!(rendered.contains("[REDACTED]"));
+        assert!(!rendered.contains("super-secret-hmac-key"));
+
+        let update = UpdateWebhookRequest {
+            secret: Some("another-secret-key".into()),
+            ..UpdateWebhookRequest::default()
+        };
+        let rendered_upd = format!("{update:?}");
+        assert!(rendered_upd.contains("[REDACTED]"));
+        assert!(!rendered_upd.contains("another-secret-key"));
+    }
+
+    #[test]
+    fn webhook_enums_roundtrip_str_and_json() {
+        for &kind in WebhookEventKind::ALL {
+            let s = kind.to_string();
+            assert_eq!(s.parse::<WebhookEventKind>().unwrap(), kind);
+            let json = serde_json::to_string(&kind).unwrap();
+            assert_eq!(
+                serde_json::from_str::<WebhookEventKind>(&json).unwrap(),
+                kind
+            );
+        }
+        for fmt in [
+            WebhookFormat::Generic,
+            WebhookFormat::Slack,
+            WebhookFormat::Discord,
+        ] {
+            let s = fmt.to_string();
+            assert_eq!(s.parse::<WebhookFormat>().unwrap(), fmt);
+            let json = serde_json::to_string(&fmt).unwrap();
+            assert_eq!(serde_json::from_str::<WebhookFormat>(&json).unwrap(), fmt);
+        }
+    }
+
+    #[test]
+    fn observability_dtos_omit_none_optional_fields() {
+        let stats = MachineStats {
+            cpu_pct: 12.5,
+            memory_used_mib: Some(2048),
+            memory_total_mib: 4096,
+            disk_used_bytes: None,
+        };
+        let val = serde_json::to_value(&stats).unwrap();
+        assert!(val.get("disk_used_bytes").is_none());
+
+        let legacy: MachineStats = serde_json::from_str(
+            r#"{"cpu_pct": 12.5, "memory_used_mib": 2048, "memory_total_mib": 4096}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy, stats);
+
+        let health = SystemHealthReport {
+            status: ComponentStatus::Ok,
+            version: "0.1.0".into(),
+            uptime_secs: 42,
+            components: vec![ComponentHealth {
+                name: "database".into(),
+                status: ComponentStatus::Ok,
+                latency_ms: Some(1),
+                detail: None,
+            }],
+            checked_at: OffsetDateTime::UNIX_EPOCH,
+        };
+        let health_val = serde_json::to_value(&health).unwrap();
+        assert!(health_val["components"][0].get("detail").is_none());
+        assert_eq!(
+            serde_json::from_value::<SystemHealthReport>(health_val).unwrap(),
+            health
+        );
     }
 }

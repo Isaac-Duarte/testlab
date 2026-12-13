@@ -25,17 +25,21 @@ pub mod lifecycle;
 pub mod machines;
 pub mod mcp;
 pub mod network;
+pub mod node_ops;
 pub mod nodes;
 pub mod packs;
 pub mod recordings;
+pub mod retention;
 pub mod runbooks;
 pub mod settings;
 pub mod snapshots;
 pub mod team;
+pub mod telemetry;
 pub mod tokens;
 pub mod tour;
 pub mod trajectory;
 pub mod users;
+pub mod webhooks;
 
 /// Default body size cap for `/api/*` requests (1 MiB).
 const DEFAULT_API_BODY_LIMIT_BYTES: usize = 1024 * 1024;
@@ -54,6 +58,9 @@ const PACK_ARTIFACT_DIRECT_BODY_LIMIT_BYTES: usize =
     ),
     paths(
         health,
+        telemetry::health_ready,
+        telemetry::system_health,
+        telemetry::prometheus_metrics,
         openapi_json,
         auth::auth_status,
         auth::bootstrap,
@@ -99,6 +106,9 @@ const PACK_ARTIFACT_DIRECT_BODY_LIMIT_BYTES: usize =
         nodes::revoke_node,
         nodes::drain_node_vms,
         nodes::warm_node_cache,
+        telemetry::node_metrics,
+        node_ops::node_doctor,
+        node_ops::evict_node_cache,
         nodes::create_join_token,
         nodes::list_join_tokens,
         nodes::delete_join_token,
@@ -114,6 +124,16 @@ const PACK_ARTIFACT_DIRECT_BODY_LIMIT_BYTES: usize =
         artifacts::node_complete_upload,
         lifecycle::get_lifecycle,
         lifecycle::update_lifecycle,
+        retention::get_retention,
+        retention::update_retention,
+        retention::run_retention,
+        webhooks::list_webhooks,
+        webhooks::create_webhook,
+        webhooks::get_webhook,
+        webhooks::update_webhook,
+        webhooks::delete_webhook,
+        webhooks::test_webhook,
+        webhooks::list_webhook_deliveries,
         lifecycle::set_expiry,
         lifecycle::set_keep_running,
         settings::get_setting,
@@ -131,6 +151,11 @@ const PACK_ARTIFACT_DIRECT_BODY_LIMIT_BYTES: usize =
         machines::reboot_machine,
         machines::resize_machine,
         machines::clone_machine,
+        node_ops::move_machine,
+        telemetry::machine_metrics,
+        machines::list_media,
+        machines::attach_media,
+        machines::eject_media,
         machines::delete_machine,
         archive::archive_machine,
         archive::restore_machine,
@@ -267,9 +292,15 @@ const PACK_ARTIFACT_DIRECT_BODY_LIMIT_BYTES: usize =
         lab_core::Machine,
         lab_core::MachineState,
         lab_core::MachineStats,
+        lab_core::MachineMetricsPoint,
+        lab_core::MachineMetricsHistory,
+        lab_core::MoveMachineRequest,
         lab_core::OsFamily,
         lab_core::ProviderKind,
         lab_core::Resources,
+        lab_core::DiskBus,
+        lab_core::MachineHardwareConfig,
+        lab_core::AttachedMedia,
         lab_core::SizePreset,
         lab_core::Snapshot,
         lab_core::Job,
@@ -280,6 +311,14 @@ const PACK_ARTIFACT_DIRECT_BODY_LIMIT_BYTES: usize =
         lab_core::NodeStatus,
         lab_core::NodeCapabilities,
         lab_core::NodeCapacity,
+        lab_core::NodeTransportStats,
+        lab_core::NodeMetricsPoint,
+        lab_core::NodeMetricsHistory,
+        lab_core::DoctorCheckStatus,
+        lab_core::DoctorCheck,
+        lab_core::NodeDoctorResponse,
+        lab_core::EvictCacheRequest,
+        lab_core::EvictCacheResponse,
         lab_core::NodeInfo,
         lab_core::NodeVersionStatus,
         lab_core::NodeJoinRequest,
@@ -313,6 +352,19 @@ const PACK_ARTIFACT_DIRECT_BODY_LIMIT_BYTES: usize =
         lab_core::AuditPage,
         lab_core::PageQuery,
         lab_core::Health,
+        lab_core::ComponentStatus,
+        lab_core::ComponentHealth,
+        lab_core::SystemHealthReport,
+        lab_core::RetentionSettings,
+        lab_core::UpdateRetentionRequest,
+        crate::lifecycle::retention::RetentionReport,
+        lab_core::WebhookEventKind,
+        lab_core::WebhookFormat,
+        lab_core::WebhookEndpoint,
+        lab_core::CreateWebhookRequest,
+        lab_core::UpdateWebhookRequest,
+        lab_core::WebhookDelivery,
+        lab_core::WebhookTestResponse,
         lab_core::TokenScope,
         lab_core::ApiToken,
         lab_core::CreateTokenRequest,
@@ -334,6 +386,8 @@ const PACK_ARTIFACT_DIRECT_BODY_LIMIT_BYTES: usize =
         lab_core::UpdateMachineRequest,
         lab_core::ResizeMachineRequest,
         lab_core::CloneMachineRequest,
+        lab_core::AttachMediaRequest,
+        lab_core::EjectMediaRequest,
         lab_core::CreateSnapshotRequest,
         lab_core::UpdateUserRequest,
         lab_core::ConsoleProtocol,
@@ -406,6 +460,9 @@ const PACK_ARTIFACT_DIRECT_BODY_LIMIT_BYTES: usize =
         lab_core::RegisterImageRequest,
         lab_core::BuildImageRequest,
         lab_core::CustomImageInfo,
+        lab_core::CustomIsoInfo,
+        lab_core::BaseImageBootMode,
+        lab_core::MakeImageMode,
         lab_core::MakeImageRequest,
         lab_core::MakeImageResponse,
         lab_core::UpdateImageRequest,
@@ -545,6 +602,27 @@ pub(crate) fn protected_routes(state: AppState) -> Router<AppState> {
         )
         .route("/host", axum::routing::patch(host::update_host))
         .route("/host/capacity", get(host::capacity))
+        .route(
+            "/host/retention",
+            get(retention::get_retention).patch(retention::update_retention),
+        )
+        .route("/host/retention/run", post(retention::run_retention))
+        .route("/system/health", get(telemetry::system_health))
+        .route(
+            "/webhooks",
+            get(webhooks::list_webhooks).post(webhooks::create_webhook),
+        )
+        .route(
+            "/webhooks/{id}",
+            get(webhooks::get_webhook)
+                .patch(webhooks::update_webhook)
+                .delete(webhooks::delete_webhook),
+        )
+        .route("/webhooks/{id}/test", post(webhooks::test_webhook))
+        .route(
+            "/webhooks/{id}/deliveries",
+            get(webhooks::list_webhook_deliveries),
+        )
         .route("/nodes", get(nodes::list_nodes))
         .route(
             "/nodes/join-tokens",
@@ -563,6 +641,9 @@ pub(crate) fn protected_routes(state: AppState) -> Router<AppState> {
         .route("/nodes/{id}/revoke", post(nodes::revoke_node))
         .route("/nodes/{id}/drain-vms", post(nodes::drain_node_vms))
         .route("/nodes/{id}/cache/warm", post(nodes::warm_node_cache))
+        .route("/nodes/{id}/cache/evict", post(node_ops::evict_node_cache))
+        .route("/nodes/{id}/doctor", post(node_ops::node_doctor))
+        .route("/nodes/{id}/metrics", get(telemetry::node_metrics))
         .route(
             "/host/lifecycle",
             get(lifecycle::get_lifecycle).patch(lifecycle::update_lifecycle),
@@ -596,6 +677,13 @@ pub(crate) fn protected_routes(state: AppState) -> Router<AppState> {
         .route("/machines/{id}/reboot", post(machines::reboot_machine))
         .route("/machines/{id}/resize", post(machines::resize_machine))
         .route("/machines/{id}/clone", post(machines::clone_machine))
+        .route("/machines/{id}/move", post(node_ops::move_machine))
+        .route("/machines/{id}/metrics", get(telemetry::machine_metrics))
+        .route(
+            "/machines/{id}/media",
+            get(machines::list_media).post(machines::attach_media),
+        )
+        .route("/machines/{id}/media/eject", post(machines::eject_media))
         .route(
             "/machines/{id}/expiry",
             axum::routing::put(lifecycle::set_expiry),
@@ -808,6 +896,7 @@ pub fn router(state: AppState) -> Router<AppState> {
     Router::new()
         .merge(protected)
         .route("/health", get(health))
+        .route("/health/ready", get(telemetry::health_ready))
         .route("/auth/status", get(auth::auth_status))
         .route("/auth/bootstrap", post(auth::bootstrap))
         .route("/auth/login", post(auth::login))

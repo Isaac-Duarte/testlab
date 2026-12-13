@@ -681,6 +681,7 @@ async fn protocol_v2_node_session_ws_handshake_and_rpc_round_trip() {
             flatten_disk: true,
             archive_export: true,
             domain_stats: true,
+            cdrom_media: true,
         },
         capacity: NodeCapacity {
             hostname: "kvm-worker-1.local".into(),
@@ -693,6 +694,7 @@ async fn protocol_v2_node_session_ws_handshake_and_rpc_round_trip() {
             max_vms: 0,
             running_vms: 1,
             cached_images: vec!["sha256-test".into()],
+            ..NodeCapacity::default()
         },
     };
     ws.send(TungMsg::Text(serde_json::to_string(&hello).unwrap().into()))
@@ -839,6 +841,7 @@ async fn disconnect_recovery_make_image_preserves_safety_snapshot_and_image_row(
                 used_by: 0,
                 used_by_names: Vec::new(),
                 custom: None,
+                custom_iso: None,
                 baked_packs: Vec::new(),
             },
             source_url: None,

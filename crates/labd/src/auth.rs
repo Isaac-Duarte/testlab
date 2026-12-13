@@ -1041,12 +1041,13 @@ pub fn check_api_token_route(
         (
             _,
             [
-                "auth" | "tokens" | "users" | "team" | "settings" | "audit",
+                "auth" | "tokens" | "users" | "team" | "settings" | "audit" | "webhooks" | "system",
                 ..,
             ]
             | ["nodes", "join-tokens", ..]
             | ["packs" | "images", "uploads", ..],
         )
+        | ("GET" | "PATCH", ["host", "retention"])
         | ("PATCH", ["host"] | ["host", "lifecycle"] | ["images", _])
         | (
             "POST" | "PATCH" | "DELETE" | "PUT",
@@ -1062,7 +1063,8 @@ pub fn check_api_token_route(
         )
         | (
             "POST",
-            ["machines", _, "console" | "archive" | "restore"]
+            ["host", "retention", "run"]
+            | ["machines", _, "console" | "archive" | "restore"]
             | ["machines", _, "hitl", _, "takeover" | "resume"]
             | ["images", "download" | "register" | "build" | "restore"]
             | ["images", _, "backup"]
@@ -1123,8 +1125,9 @@ pub fn check_api_token_route(
                 "machines",
                 _,
                 "start" | "stop" | "hibernate" | "reboot" | "resize" | "clone" | "snapshots"
-                | "make-image",
+                | "make-image" | "media" | "move",
             ]
+            | ["machines", _, "media", "eject"]
             | ["machines", _, "snapshots", _, "revert"]
             | ["jobs", _, "cancel"],
         )
@@ -1139,16 +1142,17 @@ pub fn check_api_token_route(
         | (
             "GET",
             [
-                "me" | "nodes" | "network-conditions" | "machines" | "jobs" | "events" | "catalog"
-                | "images" | "openapi.json",
+                "me" | "metrics" | "nodes" | "network-conditions" | "machines" | "jobs" | "events"
+                | "catalog" | "images" | "openapi.json",
             ]
             | ["me", "tour"]
             | ["host", "capacity" | "lifecycle"]
             | ["nodes" | "machines" | "jobs", _]
+            | ["nodes", _, "metrics"]
             | [
                 "machines",
                 _,
-                "snapshots" | "recordings" | "jobs" | "hitl" | "trajectory",
+                "snapshots" | "recordings" | "jobs" | "hitl" | "trajectory" | "media" | "metrics",
             ]
             | ["machines", _, "hitl", _]
             | ["recordings", _, "trajectory"]
@@ -1769,6 +1773,15 @@ mod tests {
             (Method::DELETE, "/recordings/1"),
             (Method::POST, "/machines/1/archive"),
             (Method::POST, "/images/download"),
+            (Method::GET, "/webhooks"),
+            (Method::POST, "/webhooks"),
+            (Method::POST, "/webhooks/1/test"),
+            (Method::GET, "/host/retention"),
+            (Method::PATCH, "/host/retention"),
+            (Method::POST, "/host/retention/run"),
+            (Method::POST, "/nodes/n1/doctor"),
+            (Method::POST, "/nodes/n1/cache/evict"),
+            (Method::GET, "/system/health"),
         ] {
             assert!(
                 check_api_token_route(&m, p, &all_scopes).is_err(),
@@ -1783,18 +1796,23 @@ mod tests {
         };
         assert!(check_api_token_route(&Method::GET, "/machines", &read_only).is_ok());
         assert!(check_api_token_route(&Method::GET, "/nodes", &read_only).is_ok());
+        assert!(check_api_token_route(&Method::GET, "/nodes/n1/metrics", &read_only).is_ok());
+        assert!(check_api_token_route(&Method::GET, "/machines/1/metrics", &read_only).is_ok());
+        assert!(check_api_token_route(&Method::GET, "/metrics", &read_only).is_ok());
         assert!(check_api_token_route(&Method::GET, "/machines/1/recordings", &read_only).is_ok());
         assert!(check_api_token_route(&Method::GET, "/machines/1/jobs", &read_only).is_ok());
         assert!(check_api_token_route(&Method::POST, "/machines", &read_only).is_err());
+        assert!(check_api_token_route(&Method::POST, "/machines/1/move", &read_only).is_err());
         assert!(check_api_token_route(&Method::POST, "/machines/1/hibernate", &read_only).is_err());
         assert!(check_api_token_route(&Method::POST, "/machines/1/exec", &read_only).is_err());
 
-        // VM scope allows lifecycle actions including hibernate.
+        // VM scope allows lifecycle actions including hibernate and cross-node move.
         let vm_only = TokenClaims {
             scopes: vec![TokenScope::Vm],
             ..all_scopes.clone()
         };
         assert!(check_api_token_route(&Method::POST, "/machines/1/hibernate", &vm_only).is_ok());
+        assert!(check_api_token_route(&Method::POST, "/machines/1/move", &vm_only).is_ok());
 
         // Guest scope allows exec/screenshot/files/unlock/keys/CUA routes.
         let guest_only = TokenClaims {

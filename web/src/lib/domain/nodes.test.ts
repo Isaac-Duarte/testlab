@@ -1,13 +1,18 @@
 import { describe, expect, it } from 'vitest';
+import type { Image } from '#lib/api/types/Image.js';
 import { node, nodeCapabilities, nodeCapacity } from '#lib/test-fixtures.js';
 import {
 	buildJoinCommand,
+	componentStatusLook,
+	doctorStatusLook,
+	eligibleMoveTargets,
 	enabledCapabilities,
 	evaluateNodesForOs,
 	isNodeOffline,
 	joinTokenState,
 	nodeStatusLook,
 	parseNodeLabels,
+	resolveCachedImageName,
 	versionStatusLook
 } from './nodes.js';
 
@@ -97,5 +102,64 @@ describe('node placement compatibility & labels', () => {
 
 	it('deduplicates comma/space separated node labels', () => {
 		expect(parseNodeLabels('gpu, rack-a  gpu, ssd')).toEqual(['gpu', 'rack-a', 'ssd']);
+	});
+
+	it('resolves cached image SHA-256 digests against the image library with short-hash fallback', () => {
+		const sha = 'a'.repeat(64);
+		const unknownSha = 'b'.repeat(64);
+		const img: Image = {
+			id: 'img-1',
+			catalog_id: 'ubuntu-24.04-server',
+			kind: 'golden',
+			name: 'Ubuntu Server 24.04',
+			path: '/srv/images/ubuntu.qcow2',
+			state: 'ready',
+			size_bytes: 2_000_000_000,
+			sha256: sha,
+			managed: true,
+			used_by: 1,
+			used_by_names: ['dev-1'],
+			job_id: null,
+			error: null,
+			created_at: '2026-12-01T00:00:00Z',
+			baked_packs: []
+		};
+		expect(resolveCachedImageName(sha, [img])).toEqual({
+			raw: sha,
+			label: 'Ubuntu Server 24.04',
+			shortHash: 'aaaaaaaaaaaa',
+			known: true
+		});
+		expect(resolveCachedImageName(unknownSha, [img])).toEqual({
+			raw: unknownSha,
+			label: 'bbbbbbbbbbbb',
+			shortHash: 'bbbbbbbbbbbb',
+			known: false
+		});
+		expect(resolveCachedImageName('ghcr.io/cirruslabs/macos-tahoe-base:latest', [img])).toEqual({
+			raw: 'ghcr.io/cirruslabs/macos-tahoe-base:latest',
+			label: 'ghcr.io/cirruslabs/macos-tahoe-base:latest',
+			shortHash: null,
+			known: false
+		});
+	});
+
+	it('filters eligible move targets by provider, OS, status, draining, and schedulability', () => {
+		const nodes = [
+			node({ id: 'kvm-1', provider: 'libvirt', supported_os: ['linux', 'windows'] }),
+			node({ id: 'kvm-2', provider: 'libvirt', supported_os: ['linux', 'windows'] }),
+			node({ id: 'kvm-drain', provider: 'libvirt', supported_os: ['linux'], draining: true }),
+			node({ id: 'kvm-unsched', provider: 'libvirt', supported_os: ['linux'], schedulable: false }),
+			node({ id: 'kvm-off', provider: 'libvirt', supported_os: ['linux'], status: 'offline' }),
+			node({ id: 'mac-1', provider: 'tart', supported_os: ['mac_os'] })
+		];
+		const targets = eligibleMoveTargets(nodes, {
+			node_id: 'kvm-1',
+			provider: 'libvirt',
+			os: 'linux'
+		});
+		expect(targets.map((t) => t.id)).toEqual(['kvm-2']);
+		expect(componentStatusLook('ok').label).toBe('Healthy');
+		expect(doctorStatusLook('warn').label).toBe('Warn');
 	});
 });

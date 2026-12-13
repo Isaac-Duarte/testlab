@@ -151,3 +151,37 @@ export function statsLine(stats: MachineStats): string {
 	}
 	return `${cpu} · RAM ${formatRamUsage(stats.memory_used_mib, stats.memory_total_mib)}`;
 }
+
+/** Bytes/sec → "0 B/s", "420 KB/s", "18.4 MB/s", "1.2 GB/s". */
+export function formatThroughput(bytesPerSec: number): string {
+	const v = Math.max(0, Number.isFinite(bytesPerSec) ? bytesPerSec : 0);
+	if (v < 1024) return `${Math.round(v)} B/s`;
+	const kb = v / 1024;
+	if (kb < 1024) return `${kb >= 100 ? Math.round(kb) : kb.toFixed(1)} KB/s`;
+	const mb = kb / 1024;
+	if (mb < 1024) return `${mb >= 100 ? Math.round(mb) : mb.toFixed(1)} MB/s`;
+	const gbRate = mb / 1024;
+	return `${gbRate >= 10 ? Math.round(gbRate) : gbRate.toFixed(1)} GB/s`;
+}
+
+/** Compact uptime/duration in seconds → "45s", "12m", "3h 14m", "4d 6h". */
+export function formatDurationShort(seconds: number): string {
+	const s = Math.max(0, Math.floor(Number.isFinite(seconds) ? seconds : 0));
+	if (s < 60) return `${s}s`;
+	const m = Math.floor(s / 60);
+	if (m < 60) return `${m}m`;
+	const h = Math.floor(m / 60);
+	const remM = m % 60;
+	if (h < 24) return remM > 0 ? `${h}h ${remM}m` : `${h}h`;
+	const d = Math.floor(h / 24);
+	const remH = h % 24;
+	return remH > 0 ? `${d}d ${remH}h` : `${d}d`;
+}
+
+/** Format 1m / 5m / 15m load averages concisely: "1.24 / 0.98 / 0.85". */
+export function formatLoadAvg(m1?: number, m5?: number, m15?: number): string {
+	const parts = [m1, m5, m15]
+		.filter((v): v is number => v !== undefined && Number.isFinite(v))
+		.map((v) => v.toFixed(2));
+	return parts.join(' / ');
+}

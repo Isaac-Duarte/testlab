@@ -1,0 +1,55 @@
+{
+	"job_delay_ms": 300,
+	"users": [
+		{ "login": "admin@example.com", "name": "Ada Admin", "role": "admin" },
+		{ "login": "member@example.com", "name": "Max Member", "role": "member" },
+		{ "login": "olga@example.com", "name": "Olga Other", "role": "member" }
+	],
+	"images": [
+		{ "catalog_id": "ubuntu-24.04-server" },
+		{ "catalog_id": "virtio-win", "kind": "iso" }
+	],
+	"custom_isos": [
+		{
+			"name": "Fedora Workstation 42",
+			"os": "linux",
+			"description": "Live x86_64 desktop installer.",
+			"creator": "admin@example.com",
+			"size_bytes": 2400000000
+		},
+		{
+			"name": "Windows 11 LTSC Eval",
+			"os": "windows",
+			"description": "Enterprise LTSC evaluation ISO.",
+			"creator": "admin@example.com",
+			"size_bytes": 5400000000
+		}
+	],
+	"machines": [
+		{
+			"owner": "member@example.com",
+			"name": "max-fedora",
+			"iso_image": "Fedora Workstation 42",
+			"size": "medium",
+			"disk_bus": "virtio",
+			"secure_boot": false,
+			"tpm": false
+		},
+		{
+			"owner": "admin@example.com",
+			"name": "ada-debian-gold",
+			"iso_image": "Fedora Workstation 42",
+			"state": "stopped",
+			"disk_bus": "virtio"
+		}
+	],
+	"custom_images": [
+		{
+			"name": "Fedora 42 Lab Base",
+			"description": "Installed from custom ISO with browser and test tools.",
+			"creator": "admin@example.com",
+			"machine": "ada-debian-gold",
+			"boot_mode": "raw"
+		}
+	]
+}

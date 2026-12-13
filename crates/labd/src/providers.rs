@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use lab_core::{
-    LabError, LabResult, NodeCapabilities, NodeCapacity, NodeInfo, NodeStatus, NodeVersionStatus,
-    OsFamily, Provider, ProviderKind,
+    EvictCacheResponse, LabError, LabResult, NodeCapabilities, NodeCapacity, NodeDoctorResponse,
+    NodeInfo, NodeStatus, NodeTransportStats, NodeVersionStatus, OsFamily, Provider, ProviderKind,
 };
 use time::OffsetDateTime;
 
@@ -85,7 +85,7 @@ pub enum NodeTransport {
     Local {
         provider: Arc<dyn Provider>,
         capabilities: RwLock<NodeCapabilities>,
-        capacity: RwLock<Option<NodeCapacity>>,
+        capacity: RwLock<Option<Box<NodeCapacity>>>,
         online: AtomicBool,
     },
     /// Protocol v2 outbound WebSocket worker (`lab-node::NodeSession` + `RemoteProvider`).
@@ -124,6 +124,7 @@ impl NodeHandle {
             flatten_disk: true,
             archive_export: true,
             domain_stats: true,
+            cdrom_media: kind == ProviderKind::Libvirt,
         };
         Self {
             id: id.into(),
@@ -318,7 +319,7 @@ impl NodeHandle {
             capacity: ref lock, ..
         } = self.transport
         {
-            *crate::write_unpoison(lock) = cap;
+            *crate::write_unpoison(lock) = cap.map(Box::new);
         }
     }
 
@@ -380,7 +381,7 @@ impl NodeHandle {
         let reserve = self.memory_reserve_mib();
         match &self.transport {
             NodeTransport::Local { capacity, .. } => {
-                let mut cap = crate::read_unpoison(capacity).clone()?;
+                let mut cap = crate::read_unpoison(capacity).as_deref().cloned()?;
                 cap.memory_reserved_mib = cap.memory_reserved_mib.max(reserve);
                 Some(cap)
             }
@@ -426,51 +427,62 @@ impl NodeHandle {
     #[must_use]
     pub fn node_info(&self) -> NodeInfo {
         let meta = crate::read_unpoison(&self.meta).clone();
-        let (status, version, last_seen_at, capacity, capabilities, arch, supported_os, max_vms) =
-            match &self.transport {
-                NodeTransport::Local { .. } => (
-                    if self.is_online() {
-                        NodeStatus::Online
-                    } else {
-                        NodeStatus::Offline
-                    },
-                    meta.persisted_version.clone(),
-                    meta.persisted_last_seen_at
-                        .or_else(|| Some(OffsetDateTime::now_utc())),
-                    self.capacity(),
-                    self.capabilities(),
-                    meta.arch.clone(),
-                    self.supported_os.clone(),
-                    meta.max_vms,
-                ),
-                NodeTransport::RemoteV2 { session, .. } => {
-                    let snap = session.snapshot();
-                    let version = snap.version.or_else(|| meta.persisted_version.clone());
-                    let last_seen_at = snap.last_seen_at.or(meta.persisted_last_seen_at);
-                    let arch = snap
-                        .arch
-                        .filter(|a| !a.is_empty())
-                        .unwrap_or_else(|| meta.arch.clone());
-                    let supported_os = if snap.supported_os.is_empty() {
-                        self.supported_os.clone()
-                    } else {
-                        snap.supported_os
-                    };
-                    let max_vms = self.max_vms();
-                    let capabilities = self.capabilities();
-                    let capacity = self.capacity();
-                    (
-                        snap.status,
-                        version,
-                        last_seen_at,
-                        capacity,
-                        capabilities,
-                        arch,
-                        supported_os,
-                        max_vms,
-                    )
-                }
-            };
+        let (
+            status,
+            version,
+            last_seen_at,
+            capacity,
+            capabilities,
+            arch,
+            supported_os,
+            max_vms,
+            transport,
+        ) = match &self.transport {
+            NodeTransport::Local { .. } => (
+                if self.is_online() {
+                    NodeStatus::Online
+                } else {
+                    NodeStatus::Offline
+                },
+                meta.persisted_version.clone(),
+                meta.persisted_last_seen_at
+                    .or_else(|| Some(OffsetDateTime::now_utc())),
+                self.capacity(),
+                self.capabilities(),
+                meta.arch.clone(),
+                self.supported_os.clone(),
+                meta.max_vms,
+                None,
+            ),
+            NodeTransport::RemoteV2 { session, .. } => {
+                let snap = session.snapshot();
+                let version = snap.version.or_else(|| meta.persisted_version.clone());
+                let last_seen_at = snap.last_seen_at.or(meta.persisted_last_seen_at);
+                let arch = snap
+                    .arch
+                    .filter(|a| !a.is_empty())
+                    .unwrap_or_else(|| meta.arch.clone());
+                let supported_os = if snap.supported_os.is_empty() {
+                    self.supported_os.clone()
+                } else {
+                    snap.supported_os
+                };
+                let max_vms = self.max_vms();
+                let capabilities = self.capabilities();
+                let capacity = self.capacity();
+                (
+                    snap.status,
+                    version,
+                    last_seen_at,
+                    capacity,
+                    capabilities,
+                    arch,
+                    supported_os,
+                    max_vms,
+                    Some(snap.transport),
+                )
+            }
+        };
         let version_status =
             compute_version_status(version.as_deref(), env!("CARGO_PKG_VERSION"), None);
         NodeInfo {
@@ -490,6 +502,59 @@ impl NodeHandle {
             version_status,
             last_seen_at,
             capacity,
+            transport,
+        }
+    }
+
+    /// Live WebSocket transport metrics for remote Protocol v2 nodes (`None` for local nodes).
+    #[must_use]
+    pub fn transport_stats(&self) -> Option<NodeTransportStats> {
+        match &self.transport {
+            NodeTransport::RemoteV2 { session, .. } => Some(session.transport_stats()),
+            NodeTransport::Local { .. } => None,
+        }
+    }
+
+    /// Run host diagnostic checks (`NodeRpcOp::Doctor`) on this compute node.
+    pub async fn doctor(&self) -> LabResult<NodeDoctorResponse> {
+        match &self.transport {
+            NodeTransport::RemoteV2 { session, .. } => {
+                if !session.is_online() {
+                    return Err(LabError::conflict(
+                        format!("Compute node '{}' is offline", self.display_name()),
+                        Some("Wait for the worker node to reconnect and try again."),
+                    ));
+                }
+                session.doctor().await
+            }
+            NodeTransport::Local { .. } => Err(LabError::unsupported_with_hint(
+                "Remote node diagnostics",
+                "Diagnostics are only supported on enrolled remote lab-node workers.",
+            )),
+        }
+    }
+
+    /// Evict specific SHA-256 digests and/or all unused cached artifacts (`NodeRpcOp::EvictCache`)
+    /// from this compute node's local artifact cache.
+    pub async fn evict_cache(
+        &self,
+        sha256s: Vec<String>,
+        all_unused: bool,
+    ) -> LabResult<EvictCacheResponse> {
+        match &self.transport {
+            NodeTransport::RemoteV2 { session, .. } => {
+                if !session.is_online() {
+                    return Err(LabError::conflict(
+                        format!("Compute node '{}' is offline", self.display_name()),
+                        Some("Wait for the worker node to reconnect and try again."),
+                    ));
+                }
+                session.evict_cache(sha256s, all_unused).await
+            }
+            NodeTransport::Local { .. } => Err(LabError::unsupported_with_hint(
+                "Remote node cache eviction",
+                "Cache eviction is only supported on enrolled remote lab-node workers.",
+            )),
         }
     }
 
@@ -516,6 +581,7 @@ impl NodeHandle {
 #[derive(Default)]
 pub struct NodeRegistry {
     nodes: RwLock<HashMap<String, Arc<NodeHandle>>>,
+    event_listener: RwLock<Option<lab_node::NodeSessionEventListener>>,
 }
 
 impl NodeRegistry {
@@ -524,8 +590,25 @@ impl NodeRegistry {
         Self::default()
     }
 
+    /// Install a non-blocking session lifecycle & heartbeat observer onto all currently
+    /// registered and future remote [`lab_node::NodeSession`]s (never holds locks while
+    /// invoking the listener).
+    pub fn set_event_listener(&self, listener: lab_node::NodeSessionEventListener) {
+        let handles = self.list();
+        for handle in handles {
+            if let Some(session) = handle.v2_session() {
+                session.set_event_listener(listener.clone());
+            }
+        }
+        *crate::write_unpoison(&self.event_listener) = Some(listener);
+    }
+
     /// Register or replace a node handle by its `id`.
     pub fn register(&self, handle: Arc<NodeHandle>) {
+        let listener = crate::read_unpoison(&self.event_listener).clone();
+        if let (Some(session), Some(cb)) = (handle.v2_session(), listener) {
+            session.set_event_listener(cb);
+        }
         crate::write_unpoison(&self.nodes).insert(handle.id.clone(), handle);
     }
 

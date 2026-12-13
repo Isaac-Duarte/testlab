@@ -43,6 +43,7 @@ export function machine(p: Partial<Machine> = {}): Machine {
 		forked_from_machine_id: null,
 		forked_from_machine_name: null,
 		forked_from_snapshot: null,
+		iso_boot: false,
 		...p
 	};
 }
@@ -108,6 +109,7 @@ export function nodeCapabilities(p: Partial<NodeCapabilities> = {}): NodeCapabil
 		flatten_disk: false,
 		archive_export: false,
 		domain_stats: true,
+		cdrom_media: false,
 		...p
 	};
 }

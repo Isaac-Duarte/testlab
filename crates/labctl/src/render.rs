@@ -3,9 +3,10 @@
 use std::fmt::Write as _;
 
 use lab_core::{
-    CatalogResponse, ConsoleRecording, HostCapacity, Image, ImageState, Job, Machine,
-    MachinePackDetail, NodeInfo, PackProfile, RunbookScript, Snapshot, SoftwarePack,
-    SoftwarePackSummary, User,
+    AttachedMedia, BaseImageBootMode, CatalogResponse, ConsoleRecording, HostCapacity, Image,
+    ImageState, Job, Machine, MachineMetricsHistory, MachinePackDetail, NodeInfo,
+    NodeMetricsHistory, PackProfile, RunbookScript, Snapshot, SoftwarePack, SoftwarePackSummary,
+    User,
 };
 use serde::Serialize;
 use time::OffsetDateTime;
@@ -93,6 +94,39 @@ pub fn when(t: &OffsetDateTime) -> String {
         t.hour(),
         t.minute()
     )
+}
+
+fn when_secs(t: &OffsetDateTime) -> String {
+    let t = t.to_offset(time::UtcOffset::UTC);
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}Z",
+        t.year(),
+        u8::from(t.month()),
+        t.day(),
+        t.hour(),
+        t.minute(),
+        t.second()
+    )
+}
+
+fn bytes_human(b: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let f = b as f64;
+    if f >= GIB {
+        format!("{:.1} GiB", f / GIB)
+    } else if f >= MIB {
+        format!("{:.1} MiB", f / MIB)
+    } else if f >= KIB {
+        format!("{:.0} KiB", f / KIB)
+    } else {
+        format!("{b} B")
+    }
+}
+
+fn rate_bps(bps: Option<u64>) -> String {
+    bps.map_or_else(|| "-".into(), |b| format!("{}/s", bytes_human(b)))
 }
 
 fn or_dash(s: Option<&str>) -> String {
@@ -210,11 +244,16 @@ pub fn renamed(old_name: &str, m: &Machine) -> String {
 }
 
 pub fn machine(m: &Machine, snaps: &[Snapshot]) -> String {
+    let os_label = if m.iso_boot {
+        format!("{} ({}, ISO boot)", m.os_variant, label(&m.os))
+    } else {
+        format!("{} ({})", m.os_variant, label(&m.os))
+    };
     let mut out = kv(&[
         ("Name", m.name.clone()),
         ("ID", m.id.to_string()),
         ("State", label(&m.state)),
-        ("OS", format!("{} ({})", m.os_variant, label(&m.os))),
+        ("OS", os_label),
         (
             "Size",
             format!(
@@ -255,6 +294,35 @@ pub fn machine(m: &Machine, snaps: &[Snapshot]) -> String {
         ),
         ("Idle stop", idle_stop(m)),
     ]);
+    if let Some(hw) = &m.hardware {
+        let mut parts = vec![format!("disk {}", label(&hw.disk_bus))];
+        if let Some(sb) = hw.secure_boot {
+            parts.push(format!("secure boot {}", if sb { "on" } else { "off" }));
+        }
+        if let Some(tpm) = hw.tpm {
+            parts.push(format!("TPM {}", if tpm { "on" } else { "off" }));
+        }
+        let _ = writeln!(out, "Hardware: {}", parts.join(", "));
+    }
+    if !m.attached_media.is_empty() {
+        let slots: Vec<String> = m
+            .attached_media
+            .iter()
+            .map(|slot| {
+                let disc = slot
+                    .image_name
+                    .as_deref()
+                    .map(str::to_owned)
+                    .or_else(|| slot.image_id.as_ref().map(short_id))
+                    .unwrap_or_else(|| "empty".into());
+                match slot.boot_order {
+                    Some(n) => format!("{}: {disc} (boot #{n})", slot.target_dev),
+                    None => format!("{}: {disc}", slot.target_dev),
+                }
+            })
+            .collect();
+        let _ = writeln!(out, "Media: {}", slots.join(", "));
+    }
     if m.forked_from_machine_name.is_some() || m.forked_from_machine_id.is_some() {
         let src = m
             .forked_from_machine_name
@@ -307,6 +375,26 @@ pub fn machine(m: &Machine, snaps: &[Snapshot]) -> String {
         out.push_str(&table(&["NAME", "CREATED", "DESCRIPTION"], &rows));
     }
     out
+}
+
+/// `labctl media list`.
+pub fn media(m: &Machine, slots: &[AttachedMedia]) -> String {
+    if slots.is_empty() {
+        return format!("No optical drives on {}.\n", m.name);
+    }
+    let rows: Vec<Vec<String>> = slots
+        .iter()
+        .map(|slot| {
+            vec![
+                slot.target_dev.clone(),
+                slot.image_name.clone().unwrap_or_else(|| "(empty)".into()),
+                slot.image_id.as_ref().map_or_else(|| "-".into(), short_id),
+                slot.boot_order
+                    .map_or_else(|| "-".into(), |n| format!("#{n}")),
+            ]
+        })
+        .collect();
+    table(&["DEVICE", "MEDIA", "IMAGE ID", "BOOT"], &rows)
 }
 
 fn duration_short(secs: Option<u64>) -> String {
@@ -533,6 +621,7 @@ pub fn node_detail(n: &NodeInfo) -> String {
         (c.flatten_disk, "flatten_disk"),
         (c.archive_export, "archive_export"),
         (c.domain_stats, "domain_stats"),
+        (c.cdrom_media, "cdrom_media"),
     ] {
         if flag {
             caps.push(name);
@@ -589,11 +678,101 @@ pub fn node_detail(n: &NodeInfo) -> String {
             ),
         ));
         pairs.push(("Running VMs", cap.running_vms.to_string()));
+        if let Some(cpu) = cap.cpu_usage_pct {
+            pairs.push(("CPU usage", format!("{cpu:.1}%")));
+        }
+        if let (Some(l1), Some(l5), Some(l15)) =
+            (cap.load_avg_1m, cap.load_avg_5m, cap.load_avg_15m)
+        {
+            pairs.push(("Load average", format!("{l1:.2} / {l5:.2} / {l15:.2}")));
+        }
+        if let Some(bytes) = cap.cache_used_bytes {
+            pairs.push(("Cache used", bytes_human(bytes)));
+        }
         if !cap.cached_images.is_empty() {
             pairs.push(("Cached images", cap.cached_images.join(", ")));
         }
     }
+    if let Some(t) = &n.transport {
+        if let Some(rtt) = t.ws_rtt_ms {
+            pairs.push(("WS RTT", format!("{rtt} ms")));
+        }
+        pairs.push(("Active streams", t.active_streams.to_string()));
+    }
     kv(&pairs)
+}
+
+/// Recent host performance telemetry samples (`labctl node metrics <id>`).
+pub fn node_metrics(h: &NodeMetricsHistory) -> String {
+    if h.points.is_empty() {
+        return format!("No metrics recorded yet for node {}.\n", h.node_id);
+    }
+    let rows: Vec<Vec<String>> = h
+        .points
+        .iter()
+        .map(|p| {
+            let disk_io = match (p.disk_read_bytes_per_sec, p.disk_write_bytes_per_sec) {
+                (None, None) => "-".into(),
+                (r, w) => format!("{}/{}", rate_bps(r), rate_bps(w)),
+            };
+            let net_io = match (p.net_rx_bytes_per_sec, p.net_tx_bytes_per_sec) {
+                (None, None) => "-".into(),
+                (rx, tx) => format!("{}/{}", rate_bps(rx), rate_bps(tx)),
+            };
+            vec![
+                when_secs(&p.ts),
+                p.cpu_usage_pct
+                    .map_or_else(|| "-".into(), |c| format!("{c:.1}%")),
+                p.load_avg_1m
+                    .map_or_else(|| "-".into(), |l| format!("{l:.2}")),
+                format!("{}/{}", mib(p.memory_used_mib), mib(p.memory_total_mib)),
+                format!("{}/{} GiB", p.disk_used_gib, p.disk_total_gib),
+                disk_io,
+                net_io,
+                p.running_vms.to_string(),
+                p.ws_rtt_ms
+                    .map_or_else(|| "-".into(), |ms| format!("{ms} ms")),
+            ]
+        })
+        .collect();
+    table(
+        &[
+            "TIME",
+            "CPU",
+            "LOAD 1M",
+            "RAM",
+            "DISK",
+            "DISK R/W",
+            "NET RX/TX",
+            "VMS",
+            "RTT",
+        ],
+        &rows,
+    )
+}
+
+/// Recent VM resource telemetry samples (`labctl metrics <machine>`).
+pub fn machine_metrics(name: &str, h: &MachineMetricsHistory) -> String {
+    if h.points.is_empty() {
+        return format!("No metrics recorded yet for {name}.\n");
+    }
+    let rows: Vec<Vec<String>> = h
+        .points
+        .iter()
+        .map(|p| {
+            let ram = match p.memory_used_mib {
+                Some(used) => format!("{}/{}", mib(used), mib(p.memory_total_mib)),
+                None => format!("-/{}", mib(p.memory_total_mib)),
+            };
+            vec![
+                when_secs(&p.ts),
+                format!("{:.1}%", p.cpu_pct),
+                ram,
+                p.disk_used_bytes.map_or_else(|| "-".into(), bytes_human),
+            ]
+        })
+        .collect();
+    table(&["TIME", "CPU", "RAM", "DISK USED"], &rows)
 }
 
 fn gb(b: u64) -> String {
@@ -686,22 +865,42 @@ pub fn images(is: &[Image]) -> String {
                     Some(j) => format!("in progress (job {})", short_id(&j)),
                     None => "in progress".into(),
                 },
-                _ => match &i.custom {
-                    Some(c) => format!(
-                        "\"{}\" by {} from {}",
-                        i.name, c.created_by_login, c.source_machine_name
-                    ),
-                    None => i.path.clone(),
+                _ => match (&i.custom, &i.custom_iso) {
+                    (Some(c), _) => {
+                        if c.boot_mode == BaseImageBootMode::Raw {
+                            format!(
+                                "\"{}\" (raw) by {} from {}",
+                                i.name, c.created_by_login, c.source_machine_name
+                            )
+                        } else {
+                            format!(
+                                "\"{}\" by {} from {}",
+                                i.name, c.created_by_login, c.source_machine_name
+                            )
+                        }
+                    }
+                    (None, Some(ci)) => {
+                        format!(
+                            "\"{}\" ({}) by {}",
+                            i.name,
+                            label(&ci.os),
+                            ci.created_by_login
+                        )
+                    }
+                    (None, None) => i.path.clone(),
                 },
+            };
+            let kind = if i.custom.is_some() {
+                "custom".to_owned()
+            } else if i.custom_iso.is_some() {
+                "custom iso".to_owned()
+            } else {
+                label(&i.kind)
             };
             vec![
                 short_id(&i.id),
                 i.catalog_id.clone(),
-                if i.custom.is_some() {
-                    "custom".to_owned()
-                } else {
-                    label(&i.kind)
-                },
+                kind,
                 label(&i.state),
                 bytes(i.size_bytes),
                 i.used_by.to_string(),
@@ -1149,7 +1348,9 @@ Member since: 1970-01-01 00:00Z
                 max_vms: 2,
                 running_vms: 1,
                 cached_images: vec!["ghcr.io/cirruslabs/macos-tahoe-base:latest".into()],
+                ..NodeCapacity::default()
             }),
+            transport: None,
         };
         let offline = NodeInfo {
             id: "mac-mini".into(),
@@ -1168,6 +1369,7 @@ Member since: 1970-01-01 00:00Z
             version_status: NodeVersionStatus::UpToDate,
             last_seen_at: None,
             capacity: None,
+            transport: None,
         };
 
         let table_out = nodes(&[online.clone(), offline]);
@@ -1204,8 +1406,137 @@ Member since: 1970-01-01 00:00Z
     fn labels() {
         assert_eq!(label(&MachineState::Running), "running");
         assert_eq!(label(&JobKind::InstallPack), "install pack");
+        assert_eq!(label(&JobKind::UpdateMedia), "update media");
         assert_eq!(mib(1536), "1.5 GiB");
         assert_eq!(mib(512), "512 MiB");
+    }
+
+    #[test]
+    fn machine_iso_boot_hardware_media_and_custom_iso_rendering() {
+        use lab_core::{
+            CustomImageInfo, CustomIsoInfo, DiskBus, ImageKind, MachineHardwareConfig, OsFamily,
+        };
+
+        let iso_id: Uuid = "11111111-0000-4000-8000-000000000001".parse().unwrap();
+        let raw_id: Uuid = "22222222-0000-4000-8000-000000000002".parse().unwrap();
+        let mut x = m("win-iso", "3f2a1b4c-0000-4000-8000-000000000001");
+        x.os = OsFamily::Windows;
+        x.os_variant = "custom-iso".into();
+        x.iso_boot = true;
+        x.hardware = Some(MachineHardwareConfig {
+            disk_bus: DiskBus::Sata,
+            secure_boot: Some(true),
+            tpm: Some(true),
+        });
+        x.attached_media = vec![
+            AttachedMedia {
+                target_dev: "sdb".into(),
+                image_id: Some(iso_id),
+                image_name: Some("Windows 11 ISO".into()),
+                boot_order: Some(1),
+            },
+            AttachedMedia {
+                target_dev: "sdc".into(),
+                image_id: None,
+                image_name: None,
+                boot_order: None,
+            },
+        ];
+
+        let detail = machine(&x, &[]);
+        assert!(
+            detail.contains("OS:         custom-iso (windows, ISO boot)\n"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("Hardware: disk sata, secure boot on, TPM on\n"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("Media: sdb: Windows 11 ISO (boot #1), sdc: empty\n"),
+            "{detail}"
+        );
+
+        let media_out = media(&x, &x.attached_media);
+        assert!(
+            media_out.contains("DEVICE  MEDIA           IMAGE ID  BOOT"),
+            "{media_out}"
+        );
+        assert!(
+            media_out.contains("sdb     Windows 11 ISO  11111111  #1"),
+            "{media_out}"
+        );
+        assert!(
+            media_out.contains("sdc     (empty)         -         -"),
+            "{media_out}"
+        );
+        assert_eq!(media(&x, &[]), "No optical drives on win-iso.\n");
+
+        let imgs = vec![
+            Image {
+                id: iso_id,
+                catalog_id: "custom".into(),
+                kind: ImageKind::Iso,
+                name: "Windows 11 ISO".into(),
+                path: "/srv/library/sha256/abc.iso".into(),
+                state: ImageState::Ready,
+                size_bytes: Some(5_000_000_000),
+                sha256: Some("abc".into()),
+                managed: true,
+                used_by: 1,
+                used_by_names: vec!["win-iso".into()],
+                job_id: None,
+                error: None,
+                created_at: OffsetDateTime::UNIX_EPOCH,
+                custom: None,
+                custom_iso: Some(CustomIsoInfo {
+                    description: "Retail ISO".into(),
+                    os: OsFamily::Windows,
+                    created_by: Uuid::nil(),
+                    created_by_login: "alice@example.com".into(),
+                }),
+                baked_packs: vec![],
+            },
+            Image {
+                id: raw_id,
+                catalog_id: "custom".into(),
+                kind: ImageKind::Golden,
+                name: "Win11 Raw".into(),
+                path: "/srv/library/raw.qcow2".into(),
+                state: ImageState::Ready,
+                size_bytes: Some(12_000_000_000),
+                sha256: Some("def".into()),
+                managed: true,
+                used_by: 0,
+                used_by_names: vec![],
+                job_id: None,
+                error: None,
+                created_at: OffsetDateTime::UNIX_EPOCH,
+                custom: Some(CustomImageInfo {
+                    description: String::new(),
+                    os: OsFamily::Windows,
+                    created_by: Uuid::nil(),
+                    created_by_login: "alice@example.com".into(),
+                    source_machine_id: x.id,
+                    source_machine_name: "win-iso".into(),
+                    disk_gib: 64,
+                    boot_mode: BaseImageBootMode::Raw,
+                    hardware: x.hardware,
+                }),
+                custom_iso: None,
+                baked_packs: vec![],
+            },
+        ];
+        let img_table = images(&imgs);
+        assert!(img_table.contains("custom iso"), "{img_table}");
+        assert!(
+            img_table.contains("\"Windows 11 ISO\" (windows) by alice@example.com"),
+            "{img_table}"
+        );
+        assert!(
+            img_table.contains("\"Win11 Raw\" (raw) by alice@example.com from win-iso"),
+            "{img_table}"
+        );
     }
 
     #[test]
@@ -1224,5 +1555,63 @@ Member since: 1970-01-01 00:00Z
         assert!(out.contains("H1     H2"));
         assert!(out.contains("short\n"));
         assert!(out.contains("alpha  beta  extra-col-wider-than-nothing  col4\n"));
+    }
+
+    #[test]
+    fn metrics_tables_render_empty_and_populated_samples() {
+        use lab_core::{MachineMetricsPoint, NodeMetricsPoint};
+
+        let empty_node = NodeMetricsHistory {
+            node_id: "kvm-01".into(),
+            points: vec![],
+        };
+        assert!(node_metrics(&empty_node).contains("No metrics recorded yet for node kvm-01"));
+
+        let empty_vm = MachineMetricsHistory {
+            machine_id: Uuid::nil(),
+            points: vec![],
+        };
+        assert!(machine_metrics("win-1", &empty_vm).contains("No metrics recorded yet for win-1"));
+
+        let populated_node = NodeMetricsHistory {
+            node_id: "kvm-01".into(),
+            points: vec![NodeMetricsPoint {
+                ts: OffsetDateTime::UNIX_EPOCH,
+                cpu_usage_pct: Some(41.2),
+                load_avg_1m: Some(2.15),
+                memory_used_mib: 16384,
+                memory_total_mib: 65536,
+                disk_used_gib: 80,
+                disk_total_gib: 400,
+                disk_read_bytes_per_sec: Some(10 * 1024 * 1024),
+                disk_write_bytes_per_sec: Some(2 * 1024 * 1024),
+                net_rx_bytes_per_sec: None,
+                net_tx_bytes_per_sec: None,
+                running_vms: 4,
+                ws_rtt_ms: Some(9),
+            }],
+        };
+        let rendered = node_metrics(&populated_node);
+        assert!(rendered.contains("1970-01-01 00:00:00Z"), "{rendered}");
+        assert!(rendered.contains("41.2%"), "{rendered}");
+        assert!(rendered.contains("2.15"), "{rendered}");
+        assert!(rendered.contains("16 GiB/64 GiB"), "{rendered}");
+        assert!(rendered.contains("10.0 MiB/s/2.0 MiB/s"), "{rendered}");
+        assert!(rendered.contains("9 ms"), "{rendered}");
+
+        let populated_vm = MachineMetricsHistory {
+            machine_id: Uuid::nil(),
+            points: vec![MachineMetricsPoint {
+                ts: OffsetDateTime::UNIX_EPOCH,
+                cpu_pct: 7.4,
+                memory_used_mib: Some(2048),
+                memory_total_mib: 4096,
+                disk_used_bytes: Some(3 * 1024 * 1024 * 1024),
+            }],
+        };
+        let vm_rendered = machine_metrics("win-1", &populated_vm);
+        assert!(vm_rendered.contains("7.4%"), "{vm_rendered}");
+        assert!(vm_rendered.contains("2 GiB/4 GiB"), "{vm_rendered}");
+        assert!(vm_rendered.contains("3.0 GiB"), "{vm_rendered}");
     }
 }

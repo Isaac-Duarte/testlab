@@ -114,6 +114,7 @@
 <div class="console bp-720">
 	<ConsoleToolbar
 		machineId={id}
+		machine={m}
 		machineName={m?.name}
 		imported={!!m?.imported}
 		{terminal}

@@ -30,6 +30,9 @@ api_type! {
         pub name: String,
         pub os: OsFamily,
         /// Catalog id, e.g. "win11-24h2", "ubuntu-24.04-desktop".
+        /// Optional when `iso_image_id` or `base_image_id` is provided.
+        #[serde(default)]
+        #[ts(as = "Option<String>", optional)]
         pub os_variant: String,
         pub size: SizePreset,
         /// Required when `size` is `custom`; overrides the preset otherwise.
@@ -69,6 +72,54 @@ api_type! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         pub node_id: Option<String>,
+        /// Boot a blank disk from this ready ISO image (`kind == "iso"`, custom or catalog)
+        /// for interactive console installation. Mutually exclusive with `base_image_id`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub iso_image_id: Option<Uuid>,
+        /// Primary system disk controller bus (`virtio` or `sata`). Omit for OS/mode default
+        /// (`sata` for Windows ISO boot, `virtio` otherwise).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub disk_bus: Option<crate::DiskBus>,
+        /// UEFI Secure Boot override (`None` = OS default: `true` for Windows, `false` for Linux).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub secure_boot: Option<bool>,
+        /// Emulated TPM 2.0 override (`None` = OS default: `true` for Windows, `false` for Linux).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub tpm: Option<bool>,
+        /// When `iso_image_id` is set, also attach the `virtio-win` driver ISO (if ready in the
+        /// library) as a second optical drive (`None` = auto-attach for Windows when ready,
+        /// `false` for Linux).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub attach_virtio_win: Option<bool>,
+    }
+
+    /// `POST /api/machines/{id}/media`: insert or swap a ready ISO image into a machine's
+    /// virtual optical drive (running or stopped).
+    #[serde(deny_unknown_fields)]
+    pub struct AttachMediaRequest {
+        /// Ready ISO image ID from `GET /api/images` (`kind == "iso"`).
+        pub image_id: Uuid,
+        /// Optional optical drive target device (e.g. `"sda"`, `"sdb"`). Omit for the primary slot.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub target_dev: Option<String>,
+    }
+
+    /// `POST /api/machines/{id}/media/eject`: eject an ISO from a machine's virtual optical drive
+    /// (body optional).
+    #[derive(Default)]
+    #[serde(deny_unknown_fields)]
+    pub struct EjectMediaRequest {
+        /// Optional optical drive target device (e.g. `"sda"`, `"sdb"`). Omit to eject the first
+        /// occupied optical drive.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub target_dev: Option<String>,
     }
 
     /// `POST /api/machines/batch`: create several machines with the same choices.
@@ -528,6 +579,8 @@ api_type! {
         Machine(Machine),
         /// A machine was removed.
         MachineDeleted { id: Uuid },
+        /// A compute node connected, disconnected, or updated its capacity/settings.
+        Node(crate::NodeInfo),
         /// This client missed events: refetch everything.
         Resync,
     }
@@ -1282,6 +1335,57 @@ mod exec_shell_tests {
         });
         let machine: Machine = serde_json::from_value(machine_json).unwrap();
         assert!(machine.expires_at.is_none());
+        assert!(!machine.iso_boot);
+        assert!(machine.attached_media.is_empty());
+        assert!(machine.hardware.is_none());
+
+        // New ISO / media / hardware response DTOs omit None optional fields.
+        let hw = serde_json::to_value(crate::MachineHardwareConfig::default()).unwrap();
+        assert_eq!(hw["disk_bus"], "virtio");
+        assert!(hw.get("secure_boot").is_none());
+        assert!(hw.get("tpm").is_none());
+
+        let media = serde_json::to_value(crate::AttachedMedia {
+            target_dev: "sda".into(),
+            image_id: None,
+            image_name: None,
+            boot_order: None,
+        })
+        .unwrap();
+        assert!(media.get("image_id").is_none());
+        assert!(media.get("image_name").is_none());
+        assert!(media.get("boot_order").is_none());
+
+        let custom_info = serde_json::to_value(crate::CustomImageInfo {
+            description: String::new(),
+            os: OsFamily::Linux,
+            created_by: id,
+            created_by_login: "alice".into(),
+            source_machine_id: id,
+            source_machine_name: "vm-1".into(),
+            disk_gib: 24,
+            boot_mode: crate::BaseImageBootMode::Raw,
+            hardware: None,
+        })
+        .unwrap();
+        assert_eq!(custom_info["boot_mode"], "raw");
+        assert!(custom_info.get("hardware").is_none());
+
+        let create_iso: CreateMachineRequest = serde_json::from_value(serde_json::json!({
+            "name": "debian-iso",
+            "os": "linux",
+            "size": "small",
+            "iso_image_id": id,
+            "disk_bus": "sata",
+            "secure_boot": false
+        }))
+        .unwrap();
+        assert!(create_iso.os_variant.is_empty());
+        assert_eq!(create_iso.iso_image_id, Some(id));
+        assert_eq!(create_iso.disk_bus, Some(crate::DiskBus::Sata));
+        assert_eq!(create_iso.secure_boot, Some(false));
+        assert_eq!(create_iso.tpm, None);
+        assert_eq!(create_iso.attach_virtio_win, None);
 
         // OpenAPI OffsetDateTime fields retain native `format: date-time`.
         let audit_schema = serde_json::to_value(AuditEntry::schema()).unwrap();

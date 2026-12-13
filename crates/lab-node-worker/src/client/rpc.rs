@@ -6,7 +6,7 @@ use std::time::Duration;
 use lab_core::Provider;
 
 use super::{NodeHooks, RpcContext};
-use lab_node_proto::protocol::{NodeRpcOp, NodeRpcResult, RpcError};
+use lab_node_proto::protocol::{ImageRef, NodeRpcOp, NodeRpcResult, RpcError};
 
 pub(super) async fn dispatch_rpc(
     provider: &dyn Provider,
@@ -243,6 +243,58 @@ pub(super) async fn dispatch_rpc(
             .map(NodeRpcResult::Nic)
             .map_err(RpcError::from),
 
+        NodeRpcOp::ListMedia { backend_ref } => provider
+            .require_media()
+            .map_err(RpcError::from)?
+            .list_media(&backend_ref)
+            .await
+            .map(NodeRpcResult::MediaSlots)
+            .map_err(RpcError::from),
+        NodeRpcOp::AttachMedia {
+            backend_ref,
+            media,
+            target_dev,
+        } => {
+            if let Some(slot) = hooks
+                .attach_media_remote(&backend_ref, &media, target_dev.as_deref(), ctx)
+                .await?
+            {
+                return Ok(NodeRpcResult::MediaSlot(slot));
+            }
+            let iso_path = match &media {
+                ImageRef::LocalPath { path } => path.as_str(),
+                ImageRef::Oci { .. } => {
+                    return Err(RpcError::unsupported(
+                        "Attaching an OCI image as optical media",
+                        Some("Attach an ISO artifact or local ISO file instead."),
+                    ));
+                }
+                ImageRef::Artifact { sha256, .. } => {
+                    return Err(RpcError::unsupported(
+                        format!("Resolving content-addressed ISO media {sha256}"),
+                        Some("Configure a node artifact cache handler for ImageRef::Artifact."),
+                    ));
+                }
+            };
+            provider
+                .require_media()
+                .map_err(RpcError::from)?
+                .attach_media(&backend_ref, iso_path, target_dev.as_deref())
+                .await
+                .map(NodeRpcResult::MediaSlot)
+                .map_err(RpcError::from)
+        }
+        NodeRpcOp::EjectMedia {
+            backend_ref,
+            target_dev,
+        } => provider
+            .require_media()
+            .map_err(RpcError::from)?
+            .eject_media(&backend_ref, target_dev.as_deref())
+            .await
+            .map(NodeRpcResult::MediaSlot)
+            .map_err(RpcError::from),
+
         NodeRpcOp::EnsureImage { image } => {
             hooks.ensure_image(&image, ctx).await?;
             Ok(NodeRpcResult::Unit)
@@ -251,6 +303,14 @@ pub(super) async fn dispatch_rpc(
             .evict_image(&sha256, ctx)
             .await
             .map(NodeRpcResult::Bool),
+        NodeRpcOp::EvictCache {
+            sha256s,
+            all_unused,
+        } => hooks
+            .evict_cache(&sha256s, all_unused, ctx)
+            .await
+            .map(NodeRpcResult::EvictCache),
+        NodeRpcOp::Doctor => hooks.doctor(ctx).await.map(NodeRpcResult::Doctor),
         NodeRpcOp::FlattenAndUpload {
             backend_ref,
             upload,
@@ -295,5 +355,157 @@ pub(super) async fn dispatch_rpc(
                 .map_err(RpcError::from),
             None => Ok(NodeRpcResult::Unit),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use lab_core::doctor::{CheckResult, Status};
+    use lab_core::{
+        ConsoleEndpoint, CreateSpec, DiscoveredMachine, LabError, LabResult, MachineState,
+        NodeDoctorResponse, Provider, ProviderKind,
+    };
+    use tokio::sync::mpsc;
+    use tokio_util::sync::CancellationToken;
+
+    use super::*;
+    use crate::artifacts::ArtifactNodeHooks;
+    use crate::cache::{
+        ArtifactCacheConfig, ArtifactClientConfig, ArtifactHttpClients, NodeArtifactCache,
+    };
+
+    struct DummyProvider;
+
+    #[async_trait]
+    impl Provider for DummyProvider {
+        fn kind(&self) -> ProviderKind {
+            ProviderKind::Libvirt
+        }
+        async fn list(&self) -> LabResult<Vec<DiscoveredMachine>> {
+            Ok(Vec::new())
+        }
+        async fn state(&self, _r: &str) -> LabResult<MachineState> {
+            Ok(MachineState::Stopped)
+        }
+        async fn create(&self, _spec: &CreateSpec) -> LabResult<String> {
+            Err(LabError::unsupported("create"))
+        }
+        async fn start(&self, _r: &str) -> LabResult<()> {
+            Err(LabError::unsupported("start"))
+        }
+        async fn stop(&self, _r: &str, _f: bool) -> LabResult<()> {
+            Err(LabError::unsupported("stop"))
+        }
+        async fn reboot(&self, _r: &str) -> LabResult<()> {
+            Err(LabError::unsupported("reboot"))
+        }
+        async fn delete(&self, _r: &str) -> LabResult<()> {
+            Err(LabError::unsupported("delete"))
+        }
+        async fn consoles(&self, _r: &str) -> LabResult<Vec<ConsoleEndpoint>> {
+            Ok(Vec::new())
+        }
+        async fn ip_address(&self, _r: &str) -> LabResult<Option<String>> {
+            Ok(None)
+        }
+    }
+
+    struct TestDoctorHook;
+
+    #[async_trait]
+    impl NodeHooks for TestDoctorHook {
+        async fn doctor(&self, _ctx: &RpcContext) -> Result<NodeDoctorResponse, RpcError> {
+            Ok(NodeDoctorResponse::from_checks(
+                "node-test-1",
+                vec![CheckResult {
+                    id: "kvm".into(),
+                    title: "KVM".into(),
+                    status: Status::Pass,
+                    detail: "/dev/kvm accessible".into(),
+                    fix: None,
+                }],
+                time::OffsetDateTime::now_utc(),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_rpc_handles_doctor_and_evict_cache_through_artifact_hooks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Arc::new(NodeArtifactCache::new(ArtifactCacheConfig::new(tmp.path())));
+        std::fs::create_dir_all(cache.cache_dir()).unwrap();
+
+        let sha_unused = "a".repeat(64);
+        let sha_in_use = "b".repeat(64);
+        let p_unused = cache.artifact_path(&sha_unused, "qcow2").unwrap();
+        let p_in_use = cache.artifact_path(&sha_in_use, "qcow2").unwrap();
+        std::fs::write(&p_unused, [1u8; 4096]).unwrap();
+        std::fs::write(&p_in_use, [2u8; 8192]).unwrap();
+
+        let in_use_path = p_in_use.clone();
+        let scanner = Arc::new(move || {
+            let mut paths = HashSet::new();
+            paths.insert(in_use_path.clone());
+            Ok((paths, HashSet::new()))
+        });
+        let mut client_cfg = ArtifactClientConfig::new("http://127.0.0.1:9", "labnode_tok");
+        client_cfg.insecure_http = true;
+        let clients = Arc::new(ArtifactHttpClients::new(client_cfg).unwrap());
+
+        let provider: Arc<dyn Provider> = Arc::new(DummyProvider);
+        let hooks = ArtifactNodeHooks::new(
+            Arc::new(TestDoctorHook),
+            provider.clone(),
+            clients,
+            cache,
+            tmp.path().join("machines"),
+            tmp.path().join("staging"),
+            None,
+            scanner,
+        );
+
+        let (tx, _rx) = mpsc::channel(8);
+        let ctx = RpcContext::new(1, tx, CancellationToken::new());
+
+        // 1. NodeRpcOp::Doctor forwards through ArtifactNodeHooks to inner hook.
+        let doc_res = dispatch_rpc(provider.as_ref(), &hooks, NodeRpcOp::Doctor, &ctx)
+            .await
+            .unwrap();
+        match doc_res {
+            NodeRpcResult::Doctor(resp) => {
+                assert_eq!(resp.node_id, "node-test-1");
+                assert_eq!(resp.exit_code, 0);
+                assert_eq!(resp.checks.len(), 1);
+                assert_eq!(resp.checks[0].id, "kvm");
+            }
+            other => panic!("expected Doctor result, got {other:?}"),
+        }
+
+        // 2. NodeRpcOp::EvictCache evicts unused digest and preserves in-use backing file.
+        let evict_res = dispatch_rpc(
+            provider.as_ref(),
+            &hooks,
+            NodeRpcOp::EvictCache {
+                sha256s: Vec::new(),
+                all_unused: true,
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+        match evict_res {
+            NodeRpcResult::EvictCache(resp) => {
+                assert_eq!(resp.evicted, vec![sha_unused]);
+                assert_eq!(resp.skipped_in_use, vec![sha_in_use]);
+                assert_eq!(resp.freed_bytes, 4096);
+            }
+            other => panic!("expected EvictCache result, got {other:?}"),
+        }
+        assert!(!p_unused.exists());
+        assert!(p_in_use.exists());
     }
 }

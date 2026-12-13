@@ -5,8 +5,9 @@ use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use lab_core::{
-    ApiError, CompleteUploadRequest, Image, ImageKind, ImageState, LabError, SignPartsRequest,
-    SignPartsResponse, StartUploadRequest, StartUploadResponse, UploadPurpose,
+    ApiError, CompleteUploadRequest, CustomIsoInfo, Image, ImageKind, ImageState, LabError,
+    OsFamily, SignPartsRequest, SignPartsResponse, StartUploadRequest, StartUploadResponse,
+    UploadPurpose,
 };
 use uuid::Uuid;
 
@@ -59,51 +60,104 @@ pub async fn start_iso_upload(
         )
         .into());
     }
+    let lib = st.images.library().ok_or_else(|| {
+        LabError::unsupported("managing images (this labd runs without an image library)")
+    })?;
+    let expected_sha256 = req.sha256.as_deref().map(normalize_sha256).transpose()?;
+
     let catalog_id = req
         .catalog_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            LabError::invalid(
-                "catalog_id is required when uploading an installer ISO",
-                Some("Pass the catalog entry id, e.g. \"win11-24h2\" or \"virtio-win\"."),
+        .map(str::to_owned);
+
+    let pending_meta = if let Some(ref cid) = catalog_id {
+        let entry = lib.catalog_def().require(cid)?;
+        if matches!(entry, crate::catalog::Entry::Os(o) if o.download_is_golden()) {
+            return Err(LabError::invalid(
+                format!(
+                    "{} is a cloud golden image and cannot be uploaded as an ISO",
+                    entry.name()
+                ),
+                Some("Download it from the Images page instead."),
             )
-        })?
-        .to_owned();
+            .into());
+        }
+        if image_store::find_image(&st.db, cid, ImageKind::Iso, ImageState::Ready)
+            .await?
+            .is_some()
+        {
+            return Err(LabError::conflict(
+                format!("{} already has a ready installer ISO", entry.name()),
+                Some("Delete the old ISO first if you want to replace it."),
+            )
+            .into());
+        }
+        if let (Some(published), Some(claimed)) =
+            (entry.source().sha256.as_deref(), expected_sha256.as_deref())
+            && !published.eq_ignore_ascii_case(claimed)
+        {
+            return Err(crate::images::download::mismatch(entry.name(), published, claimed).into());
+        }
+        PendingUploadMeta {
+            catalog_id: Some(cid.clone()),
+            file_name: req.file_name,
+            ..PendingUploadMeta::default()
+        }
+    } else {
+        // Custom ISO upload outside the built-in catalog.
+        let raw_name = req.name.as_deref().ok_or_else(|| {
+            LabError::invalid(
+                "name is required when uploading a custom ISO",
+                Some(
+                    "Provide a 1-64 character display name, or pass catalog_id for a catalog ISO.",
+                ),
+            )
+            .on_field("name")
+        })?;
+        let name =
+            crate::images::custom::validate_name(raw_name).map_err(|e| e.on_field("name"))?;
+        if image_store::custom_name_taken(&st.db, ImageKind::Iso, &name, None).await? {
+            return Err(LabError::invalid(
+                format!("There's already a custom ISO called \"{name}\""),
+                Some("Pick a different name."),
+            )
+            .on_field("name")
+            .into());
+        }
+        let os = match req.os {
+            Some(os @ (OsFamily::Linux | OsFamily::Windows)) => os,
+            Some(OsFamily::MacOs) => {
+                return Err(LabError::invalid(
+                    "Custom ISOs are only supported for Linux and Windows",
+                    Some("Pick Linux or Windows."),
+                )
+                .on_field("os")
+                .into());
+            }
+            None => {
+                return Err(LabError::invalid(
+                    "os is required when uploading a custom ISO",
+                    Some("Pass \"linux\" or \"windows\"."),
+                )
+                .on_field("os")
+                .into());
+            }
+        };
+        let description =
+            crate::images::custom::validate_description(req.description.as_deref().unwrap_or(""))
+                .map_err(|e| e.on_field("description"))?;
+        PendingUploadMeta {
+            catalog_id: None,
+            name: Some(name),
+            description: Some(description),
+            os: Some(os),
+            file_name: req.file_name,
+            ..PendingUploadMeta::default()
+        }
+    };
 
-    let lib = st.images.library().ok_or_else(|| {
-        LabError::unsupported("managing images (this labd runs without an image library)")
-    })?;
-    let entry = lib.catalog_def().require(&catalog_id)?;
-    if matches!(entry, crate::catalog::Entry::Os(o) if o.download_is_golden()) {
-        return Err(LabError::invalid(
-            format!(
-                "{} is a cloud golden image and cannot be uploaded as an ISO",
-                entry.name()
-            ),
-            Some("Download it from the Images page instead."),
-        )
-        .into());
-    }
-    if image_store::find_image(&st.db, &catalog_id, ImageKind::Iso, ImageState::Ready)
-        .await?
-        .is_some()
-    {
-        return Err(LabError::conflict(
-            format!("{} already has a ready installer ISO", entry.name()),
-            Some("Delete the old ISO first if you want to replace it."),
-        )
-        .into());
-    }
-
-    let expected_sha256 = req.sha256.as_deref().map(normalize_sha256).transpose()?;
-    if let (Some(published), Some(claimed)) =
-        (entry.source().sha256.as_deref(), expected_sha256.as_deref())
-        && !published.eq_ignore_ascii_case(claimed)
-    {
-        return Err(crate::images::download::mismatch(entry.name(), published, claimed).into());
-    }
     // When sha256 is omitted upfront (e.g. single-pass browser streaming), upload to a unique
     // `library/uploads/<uuid>.iso` key; `complete` promotes < 5 GiB ISOs to `library/sha256/<hex>.iso`
     // via server-side CopyObject and keeps `library/uploads/<uuid>.iso` recorded in `images.path`
@@ -127,11 +181,7 @@ pub async fn start_iso_upload(
             expected_sha256,
             size_bytes: req.size_bytes,
             admin_error_wording: true,
-            pending_meta: PendingUploadMeta {
-                catalog_id: Some(catalog_id),
-                file_name: req.file_name,
-                ..PendingUploadMeta::default()
-            },
+            pending_meta,
         },
     )
     .await?;
@@ -272,20 +322,56 @@ pub async fn complete_iso_upload(
         .uploads
         .get_pending_meta(id)
         .ok_or_else(|| LabError::conflict("Upload session metadata is missing", None))?;
-    let catalog_id = meta
-        .catalog_id
-        .as_deref()
-        .ok_or_else(|| LabError::invalid("Upload session is missing catalog_id", None))?;
     let lib = st.images.library().ok_or_else(|| {
         LabError::unsupported("managing images (this labd runs without an image library)")
     })?;
-    let entry = lib.catalog_def().require(catalog_id)?;
     let sha256 = normalize_sha256(&req.sha256)?;
-    if let Some(published) = entry.source().sha256.as_deref()
-        && !published.eq_ignore_ascii_case(&sha256)
+
+    let (catalog_id, image_name, custom_iso, audit_action, audit_target) = if let Some(cid) =
+        meta.catalog_id.as_deref()
     {
-        return Err(crate::images::download::mismatch(entry.name(), published, &sha256).into());
-    }
+        let entry = lib.catalog_def().require(cid)?;
+        if let Some(published) = entry.source().sha256.as_deref()
+            && !published.eq_ignore_ascii_case(&sha256)
+        {
+            return Err(crate::images::download::mismatch(entry.name(), published, &sha256).into());
+        }
+        (
+            cid.to_owned(),
+            entry.name().to_owned(),
+            None,
+            "image.register",
+            cid.to_owned(),
+        )
+    } else {
+        let name = meta
+            .name
+            .clone()
+            .ok_or_else(|| LabError::invalid("Upload session is missing name", None))?;
+        let os = meta
+            .os
+            .ok_or_else(|| LabError::invalid("Upload session is missing os", None))?;
+        let description = meta.description.clone().unwrap_or_default();
+        if image_store::custom_name_taken(&st.db, ImageKind::Iso, &name, None).await? {
+            return Err(LabError::conflict(
+                format!("There's already a custom ISO called \"{name}\""),
+                Some("Pick a different name."),
+            )
+            .into());
+        }
+        (
+            crate::images::CUSTOM_CATALOG_ID.to_owned(),
+            name,
+            Some(CustomIsoInfo {
+                description,
+                os,
+                created_by: user.0.id,
+                created_by_login: user.0.login.clone(),
+            }),
+            "image.iso.upload",
+            String::new(),
+        )
+    };
 
     let final_key = iso_key(&sha256)?;
     let finalized = finalize_upload_blob(&st, &session, &req, final_key, false, None).await?;
@@ -299,9 +385,9 @@ pub async fn complete_iso_upload(
     let rec = image_store::ImageRecord {
         image: Image {
             id: image_id,
-            catalog_id: catalog_id.to_owned(),
+            catalog_id,
             kind: ImageKind::Iso,
-            name: entry.name().to_owned(),
+            name: image_name.clone(),
             path: stored_path.clone(),
             state: ImageState::Ready,
             size_bytes: Some(finalized.size_bytes),
@@ -313,6 +399,7 @@ pub async fn complete_iso_upload(
             error: None,
             created_at: db::now(),
             custom: None,
+            custom_iso,
             baked_packs: Vec::new(),
         },
         source_url: None,
@@ -320,14 +407,20 @@ pub async fn complete_iso_upload(
     };
     image_store::insert_image(&st.db, &rec).await?;
 
+    let target = if audit_target.is_empty() {
+        image_id.to_string()
+    } else {
+        audit_target
+    };
     db::audit(
         &st.db,
         Some(&user.0),
-        "image.register",
+        audit_action,
         "image",
-        Some(catalog_id.to_owned()),
+        Some(target),
         user.audit_detail(serde_json::json!({
             "image_id": image_id,
+            "name": image_name,
             "path": stored_path,
             "sha256": finalized.sha256,
             "size_bytes": finalized.size_bytes,

@@ -2,7 +2,9 @@
 
 use std::path::PathBuf;
 
-use lab_core::{ConsoleEndpoint, ConsoleProtocol, ConsoleScope, LabError, LabResult, OsFamily};
+use lab_core::{
+    CdromSlot, ConsoleEndpoint, ConsoleProtocol, ConsoleScope, LabError, LabResult, OsFamily,
+};
 use roxmltree::{Document, Node};
 
 use crate::xml::{TESTLAB_NS, os_from_slug};
@@ -37,8 +39,31 @@ pub struct DiskFacts {
     pub source: Option<PathBuf>,
     pub format: Option<String>,
     pub readonly: bool,
+    /// Firmware boot order (`<boot order='...'/>`) if configured on this disk.
+    pub boot_order: Option<u32>,
     /// Backing chain below `source` (only present in live XML), nearest first.
     pub backing: Vec<PathBuf>,
+}
+
+/// One virtual optical drive (`<disk device='cdrom'>`) parsed from domain XML, including its
+/// verbatim `<disk>` XML snippet for `virDomainUpdateDeviceFlags`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CdromFacts {
+    pub target_dev: String,
+    pub source: Option<PathBuf>,
+    pub boot_order: Option<u32>,
+    pub xml: String,
+}
+
+impl CdromFacts {
+    /// Convert into the public [`CdromSlot`] transfer record.
+    pub fn into_slot(self) -> CdromSlot {
+        CdromSlot {
+            target_dev: self.target_dev,
+            source_path: self.source.map(|p| p.to_string_lossy().into_owned()),
+            boot_order: self.boot_order,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -77,6 +102,19 @@ impl DomainFacts {
             .all(|d| d.format.as_deref() == Some("qcow2"));
         let nvram_ok = !self.uefi || self.nvram_format.as_deref() == Some("qcow2");
         disks_ok && nvram_ok
+    }
+
+    /// Return all virtual optical drive (`device="cdrom"`) slots parsed from this domain.
+    pub fn cdrom_slots(&self) -> Vec<CdromSlot> {
+        self.disks
+            .iter()
+            .filter(|d| d.device == "cdrom")
+            .map(|d| CdromSlot {
+                target_dev: d.target.clone(),
+                source_path: d.source.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                boot_order: d.boot_order,
+            })
+            .collect()
     }
 }
 
@@ -224,11 +262,47 @@ pub fn parse_domain(xml: &str) -> LabResult<DomainFacts> {
                     .and_then(|t| t.attribute("type"))
                     .map(str::to_owned),
                 readonly: child(d, "readonly").is_some() || d.attribute("device") == Some("cdrom"),
+                boot_order: child(d, "boot")
+                    .and_then(|b| b.attribute("order"))
+                    .and_then(|o| o.parse().ok()),
                 backing,
             });
         }
     }
     Ok(f)
+}
+
+/// Extract all `<disk device='cdrom'>` elements from `domain_xml`, preserving each element's
+/// verbatim XML slice for `virDomainUpdateDeviceFlags`.
+pub fn parse_cdroms(domain_xml: &str) -> LabResult<Vec<CdromFacts>> {
+    let doc = Document::parse(domain_xml).map_err(|e| xml_err(&e))?;
+    let Some(devs) = child(doc.root_element(), "devices") else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for d in devs.children().filter(|n| {
+        n.is_element() && n.has_tag_name("disk") && n.attribute("device") == Some("cdrom")
+    }) {
+        let target_dev = child(d, "target")
+            .and_then(|t| t.attribute("dev"))
+            .unwrap_or_default()
+            .to_owned();
+        let source = child(d, "source").and_then(|s| {
+            s.attribute("file")
+                .or_else(|| s.attribute("dev"))
+                .map(PathBuf::from)
+        });
+        let boot_order = child(d, "boot")
+            .and_then(|b| b.attribute("order"))
+            .and_then(|o| o.parse().ok());
+        out.push(CdromFacts {
+            target_dev,
+            source,
+            boot_order,
+            xml: domain_xml[d.range()].to_owned(),
+        });
+    }
+    Ok(out)
 }
 
 /// Infer the OS family of a domain. Order: Testlab metadata, libosinfo id, then name/feature
@@ -605,5 +679,55 @@ mod tests {
         let other = "<domain><name>x</name><metadata><o:machine xmlns:o='urn:other' \
                      instance='zzz'/></metadata></domain>";
         assert!(parse_domain(other).unwrap().testlab.is_none());
+    }
+
+    #[test]
+    fn parses_cdrom_slots_mounted_and_empty_with_boot_order() {
+        let xml = "<domain type='kvm'><name>tl-iso</name><devices>
+    <disk type='file' device='disk'>
+      <driver name='qemu' type='qcow2'/>
+      <source file='/m/tl-iso/disk0.qcow2'/>
+      <target dev='vda' bus='virtio'/>
+      <boot order='2'/>
+    </disk>
+    <disk type='file' device='cdrom'>
+      <driver name='qemu' type='raw'/>
+      <source file='/srv/cache/sha256/debian.iso'/>
+      <target dev='sda' bus='sata'/>
+      <readonly/>
+      <boot order='1'/>
+      <address type='drive' controller='0' bus='0' target='0' unit='0'/>
+    </disk>
+    <disk type='file' device='cdrom'>
+      <driver name='qemu' type='raw'/>
+      <target dev='sdb' bus='sata'/>
+      <readonly/>
+    </disk>
+  </devices></domain>";
+
+        let facts = parse_domain(xml).unwrap();
+        assert_eq!(facts.disks[0].boot_order, Some(2));
+        let slots = facts.cdrom_slots();
+        assert_eq!(
+            slots,
+            vec![
+                CdromSlot {
+                    target_dev: "sda".into(),
+                    source_path: Some("/srv/cache/sha256/debian.iso".into()),
+                    boot_order: Some(1),
+                },
+                CdromSlot {
+                    target_dev: "sdb".into(),
+                    source_path: None,
+                    boot_order: None,
+                },
+            ]
+        );
+
+        let cdroms = parse_cdroms(xml).unwrap();
+        assert_eq!(cdroms.len(), 2);
+        assert!(cdroms[0].xml.contains("<address type='drive'"));
+        assert_eq!(cdroms[0].clone().into_slot(), slots[0]);
+        assert_eq!(cdroms[1].clone().into_slot(), slots[1]);
     }
 }

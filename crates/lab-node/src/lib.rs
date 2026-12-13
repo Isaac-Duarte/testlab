@@ -30,6 +30,6 @@ pub use lab_node_proto::protocol::{
 };
 pub use provider::RemoteProvider;
 pub use session::{
-    NodeSession, NodeSessionConfig, NodeSessionSnapshot, OpenedStream, RpcOptions, StreamEvent,
-    StreamReader, StreamWriter,
+    NodeSession, NodeSessionConfig, NodeSessionEvent, NodeSessionEventListener,
+    NodeSessionSnapshot, OpenedStream, RpcOptions, StreamEvent, StreamReader, StreamWriter,
 };

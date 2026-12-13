@@ -51,6 +51,7 @@ function makeMachine(overrides: Partial<Machine> = {}): Machine {
 		forked_from_machine_id: null,
 		forked_from_machine_name: null,
 		forked_from_snapshot: null,
+		iso_boot: false,
 		...overrides
 	};
 }

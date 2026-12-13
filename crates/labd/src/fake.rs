@@ -8,10 +8,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use lab_core::{
-    ArchiveProvider, CloneSpec, ConsoleEndpoint, ConsoleProtocol, ConsoleScope, CreateSpec,
-    CuaProvider, DiscoveredMachine, DomainSample, ExecOutput, GuestProvider, LabError, LabResult,
-    MachineOpsProvider, MachineState, NetworkProvider, OsFamily, Ownership, Provider, ProviderKind,
-    Resources, Snapshot, SnapshotProvider,
+    ArchiveProvider, CdromSlot, CloneSpec, ConsoleEndpoint, ConsoleProtocol, ConsoleScope,
+    CreateSpec, CuaProvider, DiscoveredMachine, DiskBus, DomainSample, ExecOutput, GuestProvider,
+    LabError, LabResult, MachineOpsProvider, MachineState, MediaProvider, NetworkProvider,
+    OsFamily, Ownership, Provider, ProviderKind, Resources, Snapshot, SnapshotProvider,
 };
 
 use crate::lock_unpoison;
@@ -35,6 +35,8 @@ pub struct FakeVm {
     pub net: lab_core::NetworkPlan,
     /// Bumped by every start: the host-side device ("tap") of a new boot is a new one.
     pub boots: u32,
+    /// Virtual optical drive (CD-ROM) slots attached to this VM.
+    pub cdroms: Vec<CdromSlot>,
 }
 
 /// Deterministic synchronization barrier for pausing [`FakeProvider`] calls in tests
@@ -217,6 +219,8 @@ pub const MUTATING_METHODS: &[&str] = &[
     "apply_network",
     "resize",
     "clone_machine",
+    "attach_media",
+    "eject_media",
 ];
 
 /// The error the fake (like the libvirt provider) gives for another instance's VM.
@@ -299,6 +303,11 @@ impl FakeProvider {
                 foreign,
                 net: lab_core::NetworkPlan::normal(),
                 boots: 0,
+                cdroms: vec![CdromSlot {
+                    target_dev: "sda".into(),
+                    source_path: None,
+                    boot_order: None,
+                }],
             },
         );
     }
@@ -490,6 +499,29 @@ impl Provider for FakeProvider {
                 None,
             ));
         }
+        let first = usize::from(spec.hardware.disk_bus == DiskBus::Sata);
+        let sata_dev = |idx: usize| -> String {
+            let n = first + idx;
+            format!("sd{}", (b'a' + (n % 26) as u8) as char)
+        };
+        let boot_cdrom = spec.base_image.is_none() && !spec.install_media.is_empty();
+        let cdroms = if spec.install_media.is_empty() {
+            vec![CdromSlot {
+                target_dev: sata_dev(0),
+                source_path: None,
+                boot_order: None,
+            }]
+        } else {
+            spec.install_media
+                .iter()
+                .enumerate()
+                .map(|(i, path)| CdromSlot {
+                    target_dev: sata_dev(i),
+                    source_path: Some(path.clone()),
+                    boot_order: (boot_cdrom && i == 0).then_some(1),
+                })
+                .collect()
+        };
         vms.insert(
             spec.backend_name.clone(),
             FakeVm {
@@ -502,6 +534,7 @@ impl Provider for FakeProvider {
                 foreign: false,
                 net: lab_core::NetworkPlan::normal(),
                 boots: 0,
+                cdroms,
             },
         );
         Ok(spec.backend_name.clone())
@@ -640,6 +673,10 @@ impl Provider for FakeProvider {
 
     fn as_network(&self) -> Option<&dyn NetworkProvider> {
         Some(self)
+    }
+
+    fn as_media(&self) -> Option<&dyn MediaProvider> {
+        (self.kind == ProviderKind::Libvirt).then_some(self)
     }
 }
 
@@ -831,6 +868,11 @@ impl MachineOpsProvider for FakeProvider {
                 foreign: false,
                 net: lab_core::NetworkPlan::normal(),
                 boots: 0,
+                cdroms: vec![CdromSlot {
+                    target_dev: "sda".into(),
+                    source_path: None,
+                    boot_order: None,
+                }],
             },
         );
         progress(1.0);
@@ -1240,6 +1282,11 @@ impl ArchiveProvider for FakeProvider {
                 foreign: false,
                 net: lab_core::NetworkPlan::normal(),
                 boots: 0,
+                cdroms: vec![CdromSlot {
+                    target_dev: "sda".into(),
+                    source_path: None,
+                    boot_order: None,
+                }],
             },
         );
         progress(1.0);
@@ -1249,5 +1296,103 @@ impl ArchiveProvider for FakeProvider {
     async fn discard_export(&self, export: &lab_core::MachineExport) -> LabResult<()> {
         self.record("discard_export", &export.backend_ref);
         Ok(())
+    }
+}
+
+#[async_trait]
+impl MediaProvider for FakeProvider {
+    async fn list_media(&self, backend_ref: &str) -> LabResult<Vec<CdromSlot>> {
+        self.record("list_media", backend_ref);
+        self.with_vm(backend_ref, |vm| Ok(vm.cdroms.clone()))
+    }
+
+    async fn attach_media(
+        &self,
+        backend_ref: &str,
+        iso_path: &str,
+        target_dev: Option<&str>,
+    ) -> LabResult<CdromSlot> {
+        self.mutate("attach_media", backend_ref)?;
+        self.pause().await;
+        let ours = self.with_vm(backend_ref, |vm| Ok(vm.ownership == Ownership::Ours))?;
+        if !ours {
+            return Err(LabError::forbidden(
+                format!("'{backend_ref}' wasn't created by this Testlab"),
+                None,
+            ));
+        }
+        self.with_vm(backend_ref, |vm| {
+            if vm.state == MachineState::Hibernated {
+                return Err(LabError::conflict(
+                    format!("'{backend_ref}' is hibernated"),
+                    Some("Resume it or discard its saved state before changing optical media."),
+                ));
+            }
+            let slot = if let Some(dev) = target_dev {
+                vm.cdroms
+                    .iter_mut()
+                    .find(|s| s.target_dev == dev)
+                    .ok_or_else(|| {
+                        LabError::invalid(
+                            format!("'{backend_ref}' has no optical drive '{dev}'"),
+                            None,
+                        )
+                    })?
+            } else {
+                if vm.cdroms.is_empty() {
+                    vm.cdroms.push(CdromSlot {
+                        target_dev: "sda".into(),
+                        source_path: None,
+                        boot_order: None,
+                    });
+                }
+                &mut vm.cdroms[0]
+            };
+            slot.source_path = Some(iso_path.to_owned());
+            Ok(slot.clone())
+        })
+    }
+
+    async fn eject_media(
+        &self,
+        backend_ref: &str,
+        target_dev: Option<&str>,
+    ) -> LabResult<CdromSlot> {
+        self.mutate("eject_media", backend_ref)?;
+        self.pause().await;
+        let ours = self.with_vm(backend_ref, |vm| Ok(vm.ownership == Ownership::Ours))?;
+        if !ours {
+            return Err(LabError::forbidden(
+                format!("'{backend_ref}' wasn't created by this Testlab"),
+                None,
+            ));
+        }
+        self.with_vm(backend_ref, |vm| {
+            if vm.state == MachineState::Hibernated {
+                return Err(LabError::conflict(
+                    format!("'{backend_ref}' is hibernated"),
+                    Some("Resume it or discard its saved state before ejecting optical media."),
+                ));
+            }
+            let slot = if let Some(dev) = target_dev {
+                vm.cdroms
+                    .iter_mut()
+                    .find(|s| s.target_dev == dev)
+                    .ok_or_else(|| {
+                        LabError::invalid(
+                            format!("'{backend_ref}' has no optical drive '{dev}'"),
+                            None,
+                        )
+                    })?
+            } else if let Some(s) = vm.cdroms.iter_mut().find(|s| s.source_path.is_some()) {
+                s
+            } else {
+                vm.cdroms.first_mut().ok_or_else(|| {
+                    LabError::invalid(format!("'{backend_ref}' has no optical drive"), None)
+                })?
+            };
+            slot.source_path = None;
+            Ok(slot.clone())
+        })
     }
 }

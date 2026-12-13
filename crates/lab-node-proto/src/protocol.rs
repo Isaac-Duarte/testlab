@@ -14,10 +14,11 @@ use std::time::Duration;
 use base64::engine::general_purpose::STANDARD as B64;
 use bytes::{BufMut as _, Bytes, BytesMut};
 use lab_core::{
-    CloneSpec, ConsoleEndpoint, ConsoleProtocol, CreateSpec, DiscoveredMachine, DisplayGeometry,
-    DomainSample, ExecOutput, GuestActRequest, GuestActResponse, KeyChordStep, LabError,
-    MachineExport, MachineState, MouseStep, NetworkPlan, NicInfo, NodeCapacity, OsFamily,
-    ProviderKind, Resources, Snapshot,
+    CdromSlot, CloneSpec, ConsoleEndpoint, ConsoleProtocol, CreateSpec, DiscoveredMachine,
+    DisplayGeometry, DomainSample, EvictCacheResponse, ExecOutput, GuestActRequest,
+    GuestActResponse, KeyChordStep, LabError, MachineExport, MachineHardwareConfig, MachineState,
+    MouseStep, NetworkPlan, NicInfo, NodeCapacity, NodeDoctorResponse, OsFamily, ProviderKind,
+    Resources, Snapshot,
 };
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -279,6 +280,8 @@ pub struct RemoteCreateSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<SeedSpec>,
     pub network: String,
+    #[serde(default)]
+    pub hardware: MachineHardwareConfig,
 }
 
 impl RemoteCreateSpec {
@@ -304,6 +307,7 @@ impl RemoteCreateSpec {
             install_media,
             seed: None,
             network: spec.network.clone(),
+            hardware: spec.hardware.clone(),
         }
     }
 
@@ -341,6 +345,7 @@ impl RemoteCreateSpec {
             base_image,
             install_media,
             network: self.network.clone(),
+            hardware: self.hardware.clone(),
         })
     }
 }
@@ -520,6 +525,22 @@ pub enum NodeRpcOp {
         plan: NetworkPlan,
     },
 
+    // Optical media (CD-ROM)
+    ListMedia {
+        backend_ref: String,
+    },
+    AttachMedia {
+        backend_ref: String,
+        media: ImageRef,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_dev: Option<String>,
+    },
+    EjectMedia {
+        backend_ref: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_dev: Option<String>,
+    },
+
     // Artifacts & archives
     EnsureImage {
         image: ImageRef,
@@ -527,6 +548,14 @@ pub enum NodeRpcOp {
     EvictImage {
         sha256: String,
     },
+    EvictCache {
+        #[serde(default)]
+        sha256s: Vec<String>,
+        #[serde(default)]
+        all_unused: bool,
+    },
+    /// Run host diagnostics (`lab-node doctor`) on the remote worker node.
+    Doctor,
     FlattenAndUpload {
         backend_ref: String,
         upload: UploadGrant,
@@ -586,8 +615,13 @@ impl NodeRpcOp {
             Self::Consoles { .. } => "consoles",
             Self::Nic { .. } => "nic",
             Self::ApplyNetwork { .. } => "apply_network",
+            Self::ListMedia { .. } => "list_media",
+            Self::AttachMedia { .. } => "attach_media",
+            Self::EjectMedia { .. } => "eject_media",
             Self::EnsureImage { .. } => "ensure_image",
             Self::EvictImage { .. } => "evict_image",
+            Self::EvictCache { .. } => "evict_cache",
+            Self::Doctor => "doctor",
             Self::FlattenAndUpload { .. } => "flatten_and_upload",
             Self::ExportAndUpload { .. } => "export_and_upload",
             Self::ImportFromArtifact { .. } => "import_from_artifact",
@@ -626,6 +660,9 @@ impl NodeRpcOp {
             | Self::Consoles { backend_ref }
             | Self::Nic { backend_ref }
             | Self::ApplyNetwork { backend_ref, .. }
+            | Self::ListMedia { backend_ref }
+            | Self::AttachMedia { backend_ref, .. }
+            | Self::EjectMedia { backend_ref, .. }
             | Self::FlattenAndUpload { backend_ref, .. }
             | Self::ExportAndUpload { backend_ref, .. }
             | Self::ExportSize { backend_ref }
@@ -635,9 +672,12 @@ impl NodeRpcOp {
             Self::ImportFromArtifact { export, .. } | Self::DiscardExport { export } => {
                 Some(&export.backend_ref)
             }
-            Self::List | Self::DomainStats | Self::EnsureImage { .. } | Self::EvictImage { .. } => {
-                None
-            }
+            Self::List
+            | Self::DomainStats
+            | Self::EnsureImage { .. }
+            | Self::EvictImage { .. }
+            | Self::EvictCache { .. }
+            | Self::Doctor => None,
         }
     }
 }
@@ -715,6 +755,10 @@ pub enum NodeRpcResult {
     Uploaded(UploadedArtifact),
     DisplayGeometry(DisplayGeometry),
     GuestAct(GuestActResponse),
+    MediaSlots(Vec<CdromSlot>),
+    MediaSlot(CdromSlot),
+    Doctor(NodeDoctorResponse),
+    EvictCache(EvictCacheResponse),
 }
 
 impl fmt::Debug for NodeRpcResult {
@@ -752,6 +796,22 @@ impl fmt::Debug for NodeRpcResult {
                 .field("steps_executed", &r.steps_executed)
                 .field("failed_step", &r.failed_step)
                 .field("has_screenshot", &r.screenshot_base64.is_some())
+                .finish(),
+            Self::MediaSlots(slots) => f
+                .debug_struct("MediaSlots")
+                .field("count", &slots.len())
+                .finish(),
+            Self::MediaSlot(slot) => f.debug_tuple("MediaSlot").field(slot).finish(),
+            Self::Doctor(report) => f
+                .debug_struct("Doctor")
+                .field("exit_code", &report.exit_code)
+                .field("check_count", &report.checks.len())
+                .finish(),
+            Self::EvictCache(res) => f
+                .debug_struct("EvictCache")
+                .field("evicted", &res.evicted.len())
+                .field("skipped_in_use", &res.skipped_in_use.len())
+                .field("freed_bytes", &res.freed_bytes)
                 .finish(),
         }
     }
@@ -898,6 +958,7 @@ mod tests {
             flatten_disk: true,
             archive_export: true,
             domain_stats: true,
+            cdrom_media: true,
         };
         let cap = NodeCapacity {
             hostname: "kvm-1.internal".into(),
@@ -910,6 +971,7 @@ mod tests {
             max_vms: 0,
             running_vms: 3,
             cached_images: vec!["deadbeef".into()],
+            ..NodeCapacity::default()
         };
         let hello = NodeMessage::Hello {
             protocol_version: PROTOCOL_VERSION,
@@ -1195,6 +1257,23 @@ mod tests {
                     ..Default::default()
                 },
             },
+            NodeRpcOp::ListMedia {
+                backend_ref: "vm-1".into(),
+            },
+            NodeRpcOp::AttachMedia {
+                backend_ref: "vm-1".into(),
+                media: ImageRef::Artifact {
+                    image_id: Uuid::nil(),
+                    sha256: "a".repeat(64),
+                    size_bytes: 4096,
+                    format: "iso".into(),
+                },
+                target_dev: Some("sda".into()),
+            },
+            NodeRpcOp::EjectMedia {
+                backend_ref: "vm-1".into(),
+                target_dev: None,
+            },
         ] {
             assert_eq!(op.backend_ref(), Some("vm-1"));
             let msg = NodeMessage::RpcRequest {
@@ -1217,6 +1296,16 @@ mod tests {
                 settle: None,
                 screenshot_base64: None,
                 screenshot_meta: None,
+            }),
+            NodeRpcResult::MediaSlots(vec![CdromSlot {
+                target_dev: "sda".into(),
+                source_path: Some("/cache/sha256/abc.iso".into()),
+                boot_order: Some(1),
+            }]),
+            NodeRpcResult::MediaSlot(CdromSlot {
+                target_dev: "sda".into(),
+                source_path: None,
+                boot_order: Some(1),
             }),
         ] {
             let msg = NodeMessage::RpcResponse {

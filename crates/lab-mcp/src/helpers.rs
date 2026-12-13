@@ -1,9 +1,9 @@
 //! Pure domain parsing and resource-resolution helpers shared by `labctl` and `lab-mcp`.
 
 use lab_core::{
-    CatalogOs, CatalogResponse, Image, Job, JobState, Machine, NetShaping, NetworkCondition,
-    NetworkMode, OsFamily, PackProfile, ResizeMachineRequest, Resources, RunbookScript, SizePreset,
-    SoftwarePackSummary,
+    CatalogOs, CatalogResponse, DiskBus, Image, ImageKind, Job, JobState, Machine, MakeImageMode,
+    NetShaping, NetworkCondition, NetworkMode, OsFamily, PackProfile, ResizeMachineRequest,
+    Resources, RunbookScript, SizePreset, SoftwarePackSummary,
 };
 use uuid::Uuid;
 
@@ -115,14 +115,51 @@ pub fn resolve_resize_request(
     Ok((req, target))
 }
 
-/// Pick the smallest standard size preset (`Small`, `Medium`, `Large`) that satisfies `entry`'s
-/// catalog minimums (`min`). Falls back to `Small` when `min` is unset, or `Large` if even
-/// `Large` falls short.
-pub fn default_size_for(catalog: &CatalogResponse, entry: &CatalogOs) -> SizePreset {
-    let Some(min) = entry.min.as_ref() else {
-        return SizePreset::Small;
-    };
-    let preset_os = match entry.os {
+/// Parse a CLI/MCP primary disk controller bus (`"virtio"` or `"sata"`).
+pub fn parse_disk_bus(s: &str) -> ClientResult<DiskBus> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "virtio" => Ok(DiskBus::Virtio),
+        "sata" => Ok(DiskBus::Sata),
+        other => Err(ClientError::local(
+            format!("unknown disk bus \"{other}\""),
+            Some("Use virtio or sata."),
+        )),
+    }
+}
+
+/// Parse a CLI/MCP base-image preparation mode (`"auto"`, `"generalize"`, or `"raw"`).
+pub fn parse_make_image_mode(s: &str) -> ClientResult<MakeImageMode> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(MakeImageMode::Auto),
+        "generalize" => Ok(MakeImageMode::Generalize),
+        "raw" => Ok(MakeImageMode::Raw),
+        other => Err(ClientError::local(
+            format!("unknown make-image mode \"{other}\""),
+            Some("Use auto, generalize, or raw."),
+        )),
+    }
+}
+
+/// Parse an ISO-bootable OS family (`"linux"` or `"windows"`).
+pub fn parse_iso_os_family(s: &str) -> ClientResult<OsFamily> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "linux" => Ok(OsFamily::Linux),
+        "windows" => Ok(OsFamily::Windows),
+        other => Err(ClientError::local(
+            format!("unsupported OS family \"{other}\" for ISO boot"),
+            Some("Use linux or windows."),
+        )),
+    }
+}
+
+/// Pick the smallest standard size preset (`Small`, `Medium`, `Large`) for `os` whose resources
+/// satisfy `min`. Falls back to `Large` if even `Large` falls short.
+pub fn default_size_for_min(
+    catalog: &CatalogResponse,
+    os: OsFamily,
+    min: &Resources,
+) -> SizePreset {
+    let preset_os = match os {
         OsFamily::Windows => OsFamily::Windows,
         _ => OsFamily::Linux,
     };
@@ -136,7 +173,7 @@ pub fn default_size_for(catalog: &CatalogResponse, entry: &CatalogOs) -> SizePre
                 memory_mib: p.memory_mib,
                 disk_gib: p.disk_gib,
             })
-            .or_else(|| Resources::preset(&size, &entry.os));
+            .or_else(|| Resources::preset(&size, &os));
         if let Some(r) = resources
             && r.vcpus >= min.vcpus
             && r.memory_mib >= min.memory_mib
@@ -146,6 +183,16 @@ pub fn default_size_for(catalog: &CatalogResponse, entry: &CatalogOs) -> SizePre
         }
     }
     SizePreset::Large
+}
+
+/// Pick the smallest standard size preset (`Small`, `Medium`, `Large`) that satisfies `entry`'s
+/// catalog minimums (`min`). Falls back to `Small` when `min` is unset, or `Large` if even
+/// `Large` falls short.
+pub fn default_size_for(catalog: &CatalogResponse, entry: &CatalogOs) -> SizePreset {
+    let Some(min) = entry.min.as_ref() else {
+        return SizePreset::Small;
+    };
+    default_size_for_min(catalog, entry.os, min)
 }
 
 /// Parse a CLI/MCP network condition (`normal`, `offline`, `isolated`, `slow`, or a preset id)
@@ -375,14 +422,68 @@ pub fn encode_segment(s: &str) -> String {
     percent_encoding::utf8_percent_encode(s, SEGMENT).to_string()
 }
 
+/// Resolve an [`Image`] of a specific [`ImageKind`] by exact id, exact or case-insensitive name,
+/// or unique id prefix.
+///
+/// Filtering by `kind` first allows a custom ISO and a saved custom base image to share the same
+/// display name (e.g. `"Debian 13"`) without colliding. If no image of `kind` matches, checks the
+/// full list so callers receive an actionable kind-mismatch error rather than a generic not-found.
+pub fn resolve_image_by_kind<'a>(
+    images: &'a [Image],
+    query: &str,
+    kind: ImageKind,
+) -> ClientResult<&'a Image> {
+    let matching: Vec<&Image> = images.iter().filter(|i| i.kind == kind).collect();
+    if let Ok(id) = query.parse::<Uuid>() {
+        if let Some(img) = matching.iter().copied().find(|i| i.id == id) {
+            return Ok(img);
+        }
+        if let Some(other) = images.iter().find(|i| i.id == id) {
+            return Err(image_kind_mismatch_err(other, kind));
+        }
+        return Err(ClientError::local(
+            format!("There's no image called '{query}'"),
+            Some(LIST_IMAGES_HINT),
+        ));
+    }
+    match resolve_image_refs(&matching, query) {
+        Ok(img) => Ok(img),
+        Err(err) if err.message().starts_with("There's no image called") => {
+            if let Ok(other) = resolve_image(images, query) {
+                return Err(image_kind_mismatch_err(other, kind));
+            }
+            Err(err)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn image_kind_mismatch_err(found: &Image, expected: ImageKind) -> ClientError {
+    match expected {
+        ImageKind::Iso => ClientError::local(
+            format!("'{}' is a base image, not an ISO image", found.name),
+            Some("Specify a ready ISO image (kind 'iso')."),
+        ),
+        ImageKind::Golden => ClientError::local(
+            format!("'{}' is an ISO image, not a base image", found.name),
+            Some("Specify a base image (kind 'golden')."),
+        ),
+    }
+}
+
 /// Resolve an [`Image`] by exact id, exact or case-insensitive name, or unique id prefix.
 pub fn resolve_image<'a>(images: &'a [Image], query: &str) -> ClientResult<&'a Image> {
+    let refs: Vec<&Image> = images.iter().collect();
+    resolve_image_refs(&refs, query)
+}
+
+fn resolve_image_refs<'a>(images: &[&'a Image], query: &str) -> ClientResult<&'a Image> {
     if let Ok(id) = query.parse::<Uuid>()
-        && let Some(img) = images.iter().find(|i| i.id == id)
+        && let Some(img) = images.iter().copied().find(|i| i.id == id)
     {
         return Ok(img);
     }
-    let by_name: Vec<&Image> = images.iter().filter(|i| i.name == query).collect();
+    let by_name: Vec<&Image> = images.iter().copied().filter(|i| i.name == query).collect();
     match by_name.len() {
         1 => return Ok(by_name[0]),
         n if n > 1 => {
@@ -397,6 +498,7 @@ pub fn resolve_image<'a>(images: &'a [Image], query: &str) -> ClientResult<&'a I
     let q_lower = query.to_lowercase();
     let by_ci_name: Vec<&Image> = images
         .iter()
+        .copied()
         .filter(|i| i.name.to_lowercase() == q_lower)
         .collect();
     match by_ci_name.len() {
@@ -414,6 +516,7 @@ pub fn resolve_image<'a>(images: &'a [Image], query: &str) -> ClientResult<&'a I
     if !q_hex.is_empty() && q_hex.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
         let by_id: Vec<&Image> = images
             .iter()
+            .copied()
             .filter(|i| i.id.to_string().starts_with(&q_hex))
             .collect();
         match by_id.len() {

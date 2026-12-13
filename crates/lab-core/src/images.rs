@@ -177,14 +177,59 @@ api_type! {
         #[ts(type = "string")]
         #[serde(with = "time::serde::rfc3339")]
         pub created_at: OffsetDateTime,
-        /// Present for a custom base image made from a machine; absent for catalog images.
-        /// Its `catalog_id` is the catalog OS it is based on, and `kind` is `golden`.
+        /// Present for a custom base image made from a machine; absent for catalog images and ISOs.
+        /// Its `catalog_id` is the catalog OS it is based on (or `"custom"` for ISO-booted VMs),
+        /// and `kind` is `golden`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         pub custom: Option<CustomImageInfo>,
+        /// Present for a custom ISO uploaded or registered outside the built-in OS catalog;
+        /// absent for catalog ISOs and golden base images. Its `catalog_id` is `"custom"` and
+        /// `kind` is `iso`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub custom_iso: Option<CustomIsoInfo>,
         /// Software packs baked into this image during `MakeImage` (empty for catalog images).
         #[serde(default)]
         pub baked_packs: Vec<crate::BakedPackInfo>,
+    }
+
+    /// Extra metadata carried by a custom installer or utility ISO (`Image::custom_iso`).
+    #[derive(Eq)]
+    pub struct CustomIsoInfo {
+        pub description: String,
+        pub os: OsFamily,
+        pub created_by: Uuid,
+        pub created_by_login: String,
+    }
+
+    /// How clones of a custom base image boot (`CustomImageInfo::boot_mode`).
+    #[derive(Copy, Eq, Hash, Default)]
+    #[serde(rename_all = "snake_case")]
+    pub enum BaseImageBootMode {
+        /// Generalized via Sysprep (Windows) or cloud-init (Linux): clones receive a Testlab
+        /// seed ISO with a unique hostname and generated local account.
+        #[default]
+        Generalized,
+        /// Flattened directly without Sysprep or cloud-init (e.g. from a custom ISO install):
+        /// clones boot the disk directly with no seed ISO or generated guest login.
+        Raw,
+    }
+
+    /// How `POST /api/machines/{id}/make-image` prepares the machine before flattening its disk.
+    #[derive(Copy, Eq, Hash, Default)]
+    #[serde(rename_all = "snake_case")]
+    pub enum MakeImageMode {
+        /// Pick automatically: `generalize` for catalog/generalized Windows & Linux machines,
+        /// `raw` for ISO-booted or raw-base machines.
+        #[default]
+        Auto,
+        /// Run OS generalization (Windows Sysprep or Linux `cloud-init clean`) under a safety
+        /// snapshot before flattening.
+        Generalize,
+        /// Flatten the disk as-is without Sysprep or cloud-init (works for any Windows or Linux
+        /// machine, including custom-ISO installs).
+        Raw,
     }
 
     /// Extra metadata carried by a custom base [`Image`] made from a machine.
@@ -198,15 +243,26 @@ api_type! {
         pub source_machine_name: String,
         /// That machine's disk size: machines made from the image get at least this much.
         pub disk_gib: u64,
+        /// How clones of this image boot (`generalized` vs `raw`).
+        #[serde(default)]
+        pub boot_mode: BaseImageBootMode,
+        /// KVM hardware configuration inherited by clones (disk bus, Secure Boot, TPM).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub hardware: Option<crate::MachineHardwareConfig>,
     }
 
-    /// `POST /api/machines/{id}/make-image` (the machine's owner or an admin): generalize a
-    /// copy of a Windows machine with sysprep and save it as a new base image.
+    /// `POST /api/machines/{id}/make-image` (the machine's owner or an admin): save a copy of a
+    /// Windows or Linux machine as a reusable custom base image.
     pub struct MakeImageRequest {
-        /// Unique among base images (1-64 characters).
+        /// Unique among custom base images (1-64 characters).
         pub name: String,
         #[serde(default)]
         pub description: String,
+        /// Preparation mode (`auto`, `generalize`, or `raw`). Defaults to `auto`.
+        #[serde(default)]
+        #[ts(as = "Option<MakeImageMode>", optional)]
+        pub mode: MakeImageMode,
     }
 
     /// 202 response of `POST /api/machines/{id}/make-image`.
@@ -216,15 +272,19 @@ api_type! {
         pub job: Job,
     }
 
-    /// `PATCH /api/images/{id}` (a custom image's creator or an admin); omitted = unchanged.
+    /// `PATCH /api/images/{id}` (a custom image or custom ISO's creator or an admin); omitted = unchanged.
     #[derive(Default)]
     pub struct UpdateImageRequest {
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         pub name: Option<String>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         pub description: Option<String>,
+        /// Target OS family (`linux` or `windows`); valid for custom ISOs only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub os: Option<OsFamily>,
     }
 
     /// `POST /api/images/download` (admins): download a catalog entry's file.
@@ -233,11 +293,26 @@ api_type! {
     }
 
     /// `POST /api/images/register` (admins): use a file already on the host (never moved
-    /// or modified), e.g. a Windows ISO you downloaded from Microsoft yourself.
+    /// or modified), e.g. a Windows ISO or custom ISO you downloaded yourself.
     pub struct RegisterImageRequest {
-        pub catalog_id: String,
+        /// Catalog entry id (e.g. `"win11-24h2"`). Omit to register a custom ISO.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub catalog_id: Option<String>,
         /// Absolute path on the host.
         pub path: String,
+        /// Display name (required when `catalog_id` is omitted; 1-64 characters).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub name: Option<String>,
+        /// OS family (`linux` or `windows`; required when `catalog_id` is omitted).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub os: Option<OsFamily>,
+        /// Optional description for a custom ISO (max 500 characters).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub description: Option<String>,
     }
 
     /// `POST /api/images/build` (admins): build the golden image for a catalog entry.

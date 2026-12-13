@@ -626,6 +626,9 @@ async fn deleted_machine_job_isolation_and_sse_event_filtering() {
         forked_from_machine_id: None,
         forked_from_machine_name: None,
         forked_from_snapshot: None,
+        iso_boot: false,
+        attached_media: Vec::new(),
+        hardware: None,
     };
     db::insert_machine(&state.db, &imported_machine)
         .await
@@ -877,6 +880,9 @@ async fn bearer_jobs_list_paginates_prefix_scoped_and_excludes_imported_in_sql()
                 forked_from_machine_id: None,
                 forked_from_machine_name: None,
                 forked_from_snapshot: None,
+                iso_boot: false,
+                attached_media: Vec::new(),
+                hardware: None,
             };
             db::insert_machine(&pool, &m).await.unwrap();
             id
@@ -1181,6 +1187,7 @@ async fn bearer_token_delete_image_enforces_custom_only_scope_and_prefix() {
                 error: None,
                 created_at: db::now(),
                 custom,
+                custom_iso: None,
                 baked_packs: Vec::new(),
             },
             source_url: None,
@@ -1197,6 +1204,8 @@ async fn bearer_token_delete_image_enforces_custom_only_scope_and_prefix() {
         source_machine_id: Uuid::new_v4(),
         source_machine_name: src.into(),
         disk_gib: 24,
+        boot_mode: lab_core::BaseImageBootMode::Generalized,
+        hardware: None,
     };
 
     let (catalog_id, catalog_rec) = insert_img("ubuntu-24.04-server", None);
@@ -1253,6 +1262,9 @@ async fn bearer_token_delete_image_enforces_custom_only_scope_and_prefix() {
             forked_from_machine_id: None,
             forked_from_machine_name: None,
             forked_from_snapshot: None,
+            iso_boot: false,
+            attached_media: Vec::new(),
+            hardware: None,
         },
     )
     .await

@@ -126,6 +126,7 @@ fn spec(name: &str, os: OsFamily, base: Option<&Path>) -> CreateSpec {
         base_image: base.map(|b| b.to_string_lossy().into_owned()),
         install_media: vec![],
         network: String::new(),
+        hardware: lab_core::MachineHardwareConfig::default(),
     }
 }
 

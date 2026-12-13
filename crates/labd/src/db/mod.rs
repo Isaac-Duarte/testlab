@@ -17,6 +17,7 @@ pub mod snapshots;
 pub mod tokens;
 pub mod uploads;
 pub mod users;
+pub mod webhooks;
 
 pub use archives::*;
 pub use audit::*;
@@ -1900,7 +1901,10 @@ mod tests {
                     source_machine_id: m1_id,
                     source_machine_name: "DevBox".into(),
                     disk_gib: 20,
+                    boot_mode: lab_core::BaseImageBootMode::Generalized,
+                    hardware: None,
                 }),
+                custom_iso: None,
                 baked_packs: vec![],
             },
             source_url: None,

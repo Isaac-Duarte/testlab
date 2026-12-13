@@ -87,7 +87,12 @@ Test machines.
 | `PUT` | `/api/machines/{id}/keep-running` | Owner or admin: never stop this machine for being idle (for long-running tests), or allow it again. Audited (`machine.keep_running`). |
 | `POST` | `/api/machines/{id}/keys` | Send named keyboard chords and/or text to a running machine's virtual keyboard. |
 | `GET` | `/api/machines/{id}/login` | The local account inside the machine, for anyone who may use it (owner, admins, and everyone when it is shared). Every reveal is audited; the password is never logged. |
+| `GET` | `/api/machines/{id}/media` | List library ISO(s) currently mounted in a machine's virtual optical drive(s). |
+| `POST` | `/api/machines/{id}/media` | Insert or swap a ready ISO image into a machine's virtual optical drive (running or stopped). Returns 202 Accepted with an `update_media` job. |
+| `POST` | `/api/machines/{id}/media/eject` | Eject an ISO image from a machine's virtual optical drive (running or stopped). Body is optional. |
+| `GET` | `/api/machines/{id}/metrics` | Return recent in-memory CPU, memory, and disk telemetry points for one machine. |
 | `POST` | `/api/machines/{id}/mouse` | Send virtual pointer actions (click, double/triple-click, right/middle-click, mouse down/up, move, drag, vertical/horizontal scroll) in framebuffer pixel coordinates or by `target_ref`. |
+| `POST` | `/api/machines/{id}/move` | Owner or admin: migrate a machine to another compatible online compute node. Returns `202 Accepted` with a tracked background job. |
 | `PUT` | `/api/machines/{id}/network` | Change a machine's network condition: normal, offline (cable unplugged), isolated (reaches its group only) or slow (latency, loss, bandwidth). Takes effect at once, no restart; a stopped machine gets it when it starts. Anyone who can use the machine. |
 | `POST` | `/api/machines/{id}/reboot` | Gracefully reboot a running machine. |
 | `GET` | `/api/machines/{id}/recordings` | List recorded console sessions for a machine, newest first. |
@@ -153,6 +158,13 @@ Users, team defaults and the audit log (admins).
 | `POST` | `/api/users/{id}/enable` | Admins: re-enable a previously disabled user account. |
 | `POST` | `/api/users/{id}/reset-password` | Admins: issue a single-use password-reset link for a user and immediately revoke all their existing sessions. |
 | `POST` | `/api/users/{id}/reset-totp` | Admins: clear a user's TOTP 2FA secret and recovery codes, and revoke all their sessions. |
+| `GET` | `/api/webhooks` | List all configured outbound webhook endpoints (admin human session only). |
+| `POST` | `/api/webhooks` | Create a new outbound webhook endpoint (admin human session only). |
+| `GET` | `/api/webhooks/{id}` | Fetch one configured outbound webhook endpoint (admin human session only). |
+| `PATCH` | `/api/webhooks/{id}` | Update an existing outbound webhook endpoint (admin human session only). |
+| `DELETE` | `/api/webhooks/{id}` | Delete an outbound webhook endpoint and its delivery history (admin human session only). |
+| `GET` | `/api/webhooks/{id}/deliveries` | List recent delivery attempts for one webhook endpoint (admin human session only). |
+| `POST` | `/api/webhooks/{id}/test` | Send a synthetic test notification to a webhook endpoint (admin human session only). |
 
 ## host
 
@@ -161,10 +173,14 @@ Host capacity, the RAM reserve, expiry and idle stop.
 | Method | Path | |
 |---|---|---|
 | `GET` | `/api/health` | Minimal unauthenticated liveness check (omits `version` and `instance_id` to avoid leaking host metadata on internet-facing deployments). |
+| `GET` | `/api/health/ready` | Deep readiness probe checking PostgreSQL, leader lock liveness, `guacd`, storage, and nodes. Returns `200 OK` when the controller is `ok` or `degraded`, and `503 Service Unavailable` when a critical control-plane dependency (PostgreSQL or the leader lock) is `down`. |
 | `PATCH` | `/api/host` | Admins: change how much RAM is always left free for non-lab services. Kept in the database (survives restarts) and wins over `memory_reserve_mib` in labd's config. |
 | `GET` | `/api/host/capacity` | RAM, disk (of the data dir), CPU threads, host name, and each storage location (data, library, archive): free space, whether it's usable now (e.g. its USB drive is mounted), and what kind of disk it's on. Members get the locations without paths, devices or commands (an unusable one says to ask an admin). |
 | `GET` | `/api/host/lifecycle` | What labd does on its own with expired and idle machines. Everyone can read it. |
 | `PATCH` | `/api/host/lifecycle` | Admins: switch automatic deletion of expired machines on or off, and set after how many idle hours running machines are stopped (0 = never). Kept in the database; audited. |
+| `GET` | `/api/host/retention` | Admins: inspect effective automatic retention and orphan artifact GC settings. |
+| `PATCH` | `/api/host/retention` | Admin human-only: update data retention day limits (`0` = keep forever, max `3650`) and toggle orphan artifact garbage collection. Persisted in PostgreSQL and audit-logged. |
+| `POST` | `/api/host/retention/run` | Admin human-only: run a retention pruning and orphan artifact GC pass immediately and return counts of pruned records and files. |
 | `GET` | `/api/node/artifacts/pack/{sha256}` | Worker node download for content-addressed software pack artifacts (`GET /api/node/artifacts/pack/{sha256}`, §9.3). |
 | `POST` | `/api/node/artifacts/uploads` | Worker node: start a 64 MiB resumable upload session backed by a controller-issued `UploadGrant`. |
 | `PATCH` | `/api/node/artifacts/uploads/{id}` | Worker node: upload one ≤ 64 MiB chunk in `LocalFS` fallback mode (`PATCH ?offset=`). |
@@ -181,10 +197,15 @@ Host capacity, the RAM reserve, expiry and idle stop.
 | `GET` | `/api/nodes/{id}` | Inspect one compute node by id (`lab:read` allowed). |
 | `PATCH` | `/api/nodes/{id}` | Admin human-only: update a compute node's display name, draining/schedulable flags, RAM reserve, concurrent VM limit, or placement labels. |
 | `DELETE` | `/api/nodes/{id}` | Admin human-only: remove a compute node from the cluster (refuses while VMs are still assigned to it unless `?force=true` is passed). |
+| `POST` | `/api/nodes/{id}/cache/evict` | Admin human-only: evict specific SHA-256 digests and/or all unused artifacts from a worker node's local cache (`NodeRpcOp::EvictCache`), never removing files in active VM backing chains. |
 | `POST` | `/api/nodes/{id}/cache/warm` | Admin human-only: pre-warm a ready golden image into a worker node's local cache via `NodeRpcOp::EnsureImage` (§6.2). |
+| `POST` | `/api/nodes/{id}/doctor` | Admin human-only: run remote host diagnostics (`NodeRpcOp::Doctor`) on an enrolled compute node and return structured pass/warn/fail check results. |
 | `POST` | `/api/nodes/{id}/drain-vms` | Admin human-only convenience action (§5.2): stop or hibernate all running VMs on a node (typically after setting `draining = true` before host maintenance). |
+| `GET` | `/api/nodes/{id}/metrics` | Return recent in-memory performance telemetry points for one compute node. |
 | `POST` | `/api/nodes/{id}/revoke` | Admin human-only: immediately disconnect a node's active WebSocket session and invalidate its persistent `labnode_...` credential (zero restart). |
 | `GET` | `/api/openapi.json` | Return the machine-readable OpenAPI 3.1 document for all `/api/*` endpoints. |
+| `GET` | `/api/system/health` | Detailed control-plane and subsystem health report for administrators (human session only). |
+| `GET` | `/metrics` | Export fleet, node, machine, job, and console metrics in Prometheus text exposition format. |
 
 ## settings
 
@@ -216,13 +237,13 @@ OS catalog and image library.
 | `POST` | `/api/images/builds/{job_id}/console` | Admins: get a single-use token (valid 60 s) to view an active golden-image build VM's console in the browser. |
 | `POST` | `/api/images/download` | Admins: download a catalog entry's file (checked against its SHA-256). 202 + job. |
 | `GET` | `/api/images/logs/{job_id}` | Admins: the log of a golden-image build job (plain text). |
-| `POST` | `/api/images/register` | Admins: use a file that's already on the host (e.g. a Windows ISO). It is never moved, modified or deleted by Testlab. 202 + the checksum job. |
+| `POST` | `/api/images/register` | Admins: use a file that's already on the host (e.g. a Windows ISO or custom ISO). It is never moved, modified or deleted by Testlab. 202 + the checksum job. |
 | `POST` | `/api/images/restore` | Admins: copy a golden-image backup back into the library (same image id). |
 | `POST` | `/api/images/uploads` | Admins: start a resumable 64 MiB ISO upload session (R2 presigned multipart or `LocalFS` chunked). |
 | `PATCH` | `/api/images/uploads/{id}` | Admins: upload one ≤ 64 MiB chunk of an ISO in `LocalFS` mode (`PATCH ?offset=`). |
 | `POST` | `/api/images/uploads/{id}/complete` | Admins: finalize a resumable ISO upload and promote it into the image library as `ready`. |
 | `POST` | `/api/images/uploads/{id}/parts` | Admins: presign 64 MiB R2 `UploadPart` URLs for an ISO upload session. |
-| `PATCH` | `/api/images/{id}` | Rename a custom image or change its description (its creator or an admin). |
+| `PATCH` | `/api/images/{id}` | Rename a custom image or custom ISO, or update its description (creator or admin). |
 | `DELETE` | `/api/images/{id}` | Delete an image: human admins any, members a custom image they made, and scoped `lab:vm` API tokens custom base images only (never catalog images; must match `machine_prefix` if set). Refused while a machine is cloned from it or a golden image was built from it (ADR-0002 #9). Registered host files are only forgotten, never deleted. |
 | `POST` | `/api/images/{id}/backup` | Admins: copy a ready golden image into the archive. |
 | `POST` | `/api/machines/{id}/make-image` | Make a base image from a Windows or Linux machine (its owner or an admin). The machine is generalized (sysprep on Windows, cloud-init on Linux) under a safety snapshot and put back as it was afterwards; the image is independent of the image the machine came from. 202 + the image (pending) and the job. |

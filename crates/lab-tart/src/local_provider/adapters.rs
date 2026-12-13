@@ -82,7 +82,8 @@ impl NodeMetricsProbe for MacNodeMetricsProbe {
             net_slow_tc: false,
             flatten_disk: false,
             archive_export: false,
-            domain_stats: false,
+            domain_stats: true,
+            cdrom_media: false,
         }
     }
 }

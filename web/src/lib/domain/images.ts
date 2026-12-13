@@ -9,9 +9,11 @@
 //   (Ubuntu Desktop):          2. Base image: build it (installs the desktop, ~15 min)
 import type { CatalogMedia } from '#lib/api/types/CatalogMedia.js';
 import type { CatalogOs } from '#lib/api/types/CatalogOs.js';
+import type { DiskBus } from '#lib/api/types/DiskBus.js';
 import type { Image } from '#lib/api/types/Image.js';
 import type { ImageKind } from '#lib/api/types/ImageKind.js';
 import type { Machine } from '#lib/api/types/Machine.js';
+import type { MachineHardwareConfig } from '#lib/api/types/MachineHardwareConfig.js';
 import type { OsFamily } from '#lib/api/types/OsFamily.js';
 
 /** Where one checklist item stands. */
@@ -143,9 +145,51 @@ export function setupSummary(s: OsSetup): string {
 	return `${done} of ${s.items.length} steps done.`;
 }
 
-/** "Used by 2 machines" / "Used by 1 base image" / "Not used". */
-export function usedByLine(img: Pick<Image, 'kind' | 'used_by'>): string {
+/** True when `img` is a custom (uncataloged) ISO uploaded or registered by an admin. */
+export function isCustomIso(img: Pick<Image, 'custom_iso'>): boolean {
+	return !!img.custom_iso;
+}
+
+/** Suggest a clean display name from an ISO filename (`Fedora-42_x86_64.iso` -> `Fedora 42 x86 64`). */
+export function suggestIsoName(fileName: string): string {
+	const base = fileName
+		.replace(/^.*[\\/]/, '')
+		.replace(/\.(iso|img)$/i, '')
+		.replace(/[_-]+/g, ' ')
+		.replace(/\s+/g, ' ')
+		.trim();
+	return base.slice(0, 64);
+}
+
+/** OS family label in plain words (`Linux`, `Windows`, `macOS`). */
+export function osFamilyLabel(os: OsFamily): string {
+	return os === 'windows' ? 'Windows' : os === 'linux' ? 'Linux' : 'macOS';
+}
+
+/** Human-readable KVM hardware summary (`VirtIO disk, UEFI`, `SATA disk, UEFI + Secure Boot, TPM`). */
+export function hardwareSummary(
+	hw: MachineHardwareConfig | undefined,
+	os: OsFamily,
+	attachVirtioWin = false
+): string {
+	const bus: DiskBus = hw?.disk_bus ?? 'virtio';
+	const secureBoot = hw?.secure_boot ?? os === 'windows';
+	const tpm = hw?.tpm ?? os === 'windows';
+	const parts = [
+		bus === 'sata' ? 'SATA disk' : 'VirtIO disk',
+		secureBoot ? 'UEFI + Secure Boot' : 'UEFI'
+	];
+	if (tpm) parts.push('TPM');
+	if (attachVirtioWin) parts.push('VirtIO drivers');
+	return parts.join(', ');
+}
+
+/** "Used by 2 machines" / "Attached to 1 machine" / "Used by 1 base image" / "Not used". */
+export function usedByLine(img: Pick<Image, 'kind' | 'used_by' | 'custom_iso'>): string {
 	if (!img.used_by) return 'Not used';
+	if (img.custom_iso) {
+		return `Attached to ${img.used_by} ${img.used_by === 1 ? 'machine' : 'machines'}`;
+	}
 	const what = img.kind === 'golden' ? 'machine' : 'base image';
 	return `Used by ${img.used_by} ${what}${img.used_by === 1 ? '' : 's'}`;
 }
@@ -160,7 +204,9 @@ export function fileSize(bytes: number | null | undefined): string {
 
 /** Why a delete would be refused, before asking the server (it re-checks). */
 export function deleteBlocker(
-	img: Pick<Image, 'state' | 'kind' | 'used_by' | 'name'> & { used_by_names?: string[] }
+	img: Pick<Image, 'state' | 'kind' | 'used_by' | 'name' | 'custom_iso'> & {
+		used_by_names?: string[];
+	}
 ): string | undefined {
 	if (img.state === 'pending')
 		return 'It’s still being downloaded, verified or built. Cancel or wait for it to finish.';
@@ -170,6 +216,9 @@ export function deleteBlocker(
 		const list = names.length
 			? ` (${names.length > 5 ? `${names.slice(0, 5).join(', ')} and ${names.length - 5} more` : names.join(', ')})`
 			: '';
+		if (img.custom_iso) {
+			return `Attached to ${img.used_by === 1 ? '1 machine' : `${img.used_by} machines`}${list}. Eject it first.`;
+		}
 		return img.kind === 'golden'
 			? `${img.used_by === 1 ? 'A machine is' : `${img.used_by} machines are`} linked to it${list}. Delete ${img.used_by === 1 ? 'it' : 'them'} first.`
 			: `${img.used_by === 1 ? 'A base image was' : `${img.used_by} base images were`} built from it${list}. Delete ${img.used_by === 1 ? 'it' : 'them'} first.`;

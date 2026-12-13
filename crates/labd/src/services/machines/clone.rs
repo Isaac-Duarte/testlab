@@ -297,6 +297,9 @@ async fn submit_clone(
         forked_from_machine_id: Some(source.id),
         forked_from_machine_name: Some(source.name.clone()),
         forked_from_snapshot: snapshot.clone(),
+        iso_boot: false,
+        attached_media: Vec::new(),
+        hardware: source.hardware.clone(),
     };
     db::insert_machine_on_node(&st.db, &child, source_node_id).await?;
     if let Err(e) =
@@ -886,6 +889,9 @@ mod tests {
             forked_from_machine_id: None,
             forked_from_machine_name: None,
             forked_from_snapshot: None,
+            iso_boot: false,
+            attached_media: Vec::new(),
+            hardware: None,
         };
         db::insert_machine_on_node(&db, &m, "local").await.unwrap();
         (st, current, m, wrapped, (dir, test_db))

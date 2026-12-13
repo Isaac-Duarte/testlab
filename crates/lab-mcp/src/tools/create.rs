@@ -3,18 +3,19 @@
 use std::collections::BTreeMap;
 
 use lab_core::{
-    CreateMachineRequest, CreateMachinesRequest, JobState, MachinePackInstallSpec, Resources,
-    SizePreset,
+    CreateMachineRequest, CreateMachinesRequest, DiskBus, ImageKind, JobState,
+    MachinePackInstallSpec, OsFamily, Resources, SizePreset,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 use super::network::parse_network_condition_value;
 use super::packs::resolve_optional_profile;
 use super::polling::{emit_progress, poll_job};
 use super::{DEFAULT_WAIT_SECS, check_create_prefix, default_true, parse_args, wait_timeout};
 use crate::McpConfig;
-use crate::helpers::{default_size_for, resolve_image, resolve_pack};
+use crate::helpers::{default_size_for, default_size_for_min, resolve_image_by_kind, resolve_pack};
 use crate::protocol::{CallToolResult, ProgressSink};
 use crate::transport::{ApiClient, ApiTransport};
 
@@ -32,7 +33,13 @@ struct PackInstallArg {
 struct CreateMachineArgs {
     name: String,
     os_variant: Option<String>,
+    os: Option<OsFamily>,
     base_image_id: Option<String>,
+    iso_image_id: Option<String>,
+    disk_bus: Option<DiskBus>,
+    secure_boot: Option<bool>,
+    tpm: Option<bool>,
+    attach_virtio_win: Option<bool>,
     size: Option<SizePreset>,
     vcpus: Option<u32>,
     memory_mib: Option<u64>,
@@ -49,6 +56,165 @@ struct CreateMachineArgs {
     timeout_secs: Option<u64>,
 }
 
+struct ResolvedCreateTarget {
+    os: OsFamily,
+    os_variant: String,
+    base_image_id: Option<Uuid>,
+    iso_image_id: Option<Uuid>,
+    default_size: SizePreset,
+}
+
+async fn resolve_create_target<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    os_variant: Option<&str>,
+    explicit_os: Option<OsFamily>,
+    base_image_query: Option<&str>,
+    iso_image_query: Option<&str>,
+) -> Result<ResolvedCreateTarget, CallToolResult> {
+    if base_image_query.is_some() && iso_image_query.is_some() {
+        return Err(CallToolResult::error(
+            "Specify either base_image_id or iso_image_id, not both.",
+        ));
+    }
+    let clean_variant = os_variant
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    if let Some(q) = iso_image_query {
+        if explicit_os == Some(OsFamily::MacOs) {
+            return Err(CallToolResult::error(
+                "ISO boot is only supported for 'linux' and 'windows' machines.",
+            ));
+        }
+        let images = client
+            .images()
+            .await
+            .map_err(|e| CallToolResult::from_client_error(&e))?;
+        let iso = resolve_image_by_kind(&images, q, ImageKind::Iso)
+            .map_err(|e| CallToolResult::from_client_error(&e))?;
+        let resolved_os = if let Some(os) = explicit_os {
+            os
+        } else if let Some(ci) = &iso.custom_iso {
+            ci.os
+        } else {
+            let catalog = client
+                .catalog()
+                .await
+                .map_err(|e| CallToolResult::from_client_error(&e))?;
+            catalog
+                .os
+                .iter()
+                .find(|o| o.id == iso.catalog_id)
+                .map(|o| o.os)
+                .ok_or_else(|| {
+                    CallToolResult::error(format!(
+                        "Could not infer OS family for ISO '{}'; pass os='linux' or os='windows'.",
+                        iso.name
+                    ))
+                })?
+        };
+        if resolved_os == OsFamily::MacOs {
+            return Err(CallToolResult::error(
+                "ISO boot is only supported for 'linux' and 'windows' machines.",
+            ));
+        }
+        return Ok(ResolvedCreateTarget {
+            os: resolved_os,
+            os_variant: clean_variant.unwrap_or_else(|| "custom-iso".to_owned()),
+            base_image_id: None,
+            iso_image_id: Some(iso.id),
+            default_size: SizePreset::Small,
+        });
+    }
+
+    let base_image = match base_image_query {
+        Some(q) => {
+            let images = client
+                .images()
+                .await
+                .map_err(|e| CallToolResult::from_client_error(&e))?;
+            let img = resolve_image_by_kind(&images, q, ImageKind::Golden)
+                .map_err(|e| CallToolResult::from_client_error(&e))?;
+            Some(img.clone())
+        }
+        None => None,
+    };
+
+    let variant = match (clean_variant, &base_image) {
+        (Some(v), _) => v,
+        (None, Some(img)) => img.catalog_id.clone(),
+        (None, None) => {
+            return Err(CallToolResult::error(
+                "Specify os_variant (see list_catalog), base_image_id, or iso_image_id (see list_images).",
+            ));
+        }
+    };
+
+    let catalog = client
+        .catalog()
+        .await
+        .map_err(|e| CallToolResult::from_client_error(&e))?;
+    if let Some(entry) = catalog.os.iter().find(|o| o.id == variant) {
+        let mut default_size = default_size_for(&catalog, entry);
+        if let Some(custom) = base_image.as_ref().and_then(|img| img.custom.as_ref()) {
+            let min_disk = Resources {
+                vcpus: 1,
+                memory_mib: 512,
+                disk_gib: custom.disk_gib,
+            };
+            let disk_size = default_size_for_min(&catalog, entry.os, &min_disk);
+            default_size = max_preset(default_size, disk_size);
+        }
+        return Ok(ResolvedCreateTarget {
+            os: entry.os,
+            os_variant: variant,
+            base_image_id: base_image.map(|i| i.id),
+            iso_image_id: None,
+            default_size,
+        });
+    }
+
+    if let Some(img) = &base_image
+        && let Some(custom) = &img.custom
+    {
+        let os = explicit_os.unwrap_or(custom.os);
+        let min = Resources {
+            vcpus: 1,
+            memory_mib: 512,
+            disk_gib: custom.disk_gib,
+        };
+        return Ok(ResolvedCreateTarget {
+            os,
+            os_variant: variant,
+            base_image_id: Some(img.id),
+            iso_image_id: None,
+            default_size: default_size_for_min(&catalog, os, &min),
+        });
+    }
+
+    Err(CallToolResult::error(format!(
+        "Unknown os_variant '{variant}'. Call list_catalog to see valid catalog IDs."
+    )))
+}
+
+const fn preset_rank(p: SizePreset) -> u8 {
+    match p {
+        SizePreset::Small => 0,
+        SizePreset::Medium => 1,
+        SizePreset::Large => 2,
+        SizePreset::Custom => 3,
+    }
+}
+
+const fn max_preset(a: SizePreset, b: SizePreset) -> SizePreset {
+    if preset_rank(a) >= preset_rank(b) {
+        a
+    } else {
+        b
+    }
+}
+
 async fn build_create_machine_request<T: ApiTransport + ?Sized>(
     client: &ApiClient<'_, T>,
     args: CreateMachineArgs,
@@ -61,38 +227,20 @@ async fn build_create_machine_request<T: ApiTransport + ?Sized>(
         None => None,
     };
 
-    let base_image = match &args.base_image_id {
-        Some(q) => {
-            let images = client
-                .images()
-                .await
-                .map_err(|e| CallToolResult::from_client_error(&e))?;
-            let img =
-                resolve_image(&images, q).map_err(|e| CallToolResult::from_client_error(&e))?;
-            Some(img.clone())
-        }
-        None => None,
-    };
+    if args.iso_image_id.is_some() && !args.packs.is_empty() {
+        return Err(CallToolResult::error(
+            "Software packs cannot be installed automatically when booting from an ISO.",
+        ));
+    }
 
-    let variant = match (&args.os_variant, &base_image) {
-        (Some(v), _) => v.clone(),
-        (None, Some(img)) => img.catalog_id.clone(),
-        (None, None) => {
-            return Err(CallToolResult::error(
-                "Specify os_variant (see list_catalog) or base_image_id (see list_images).",
-            ));
-        }
-    };
-
-    let catalog = client
-        .catalog()
-        .await
-        .map_err(|e| CallToolResult::from_client_error(&e))?;
-    let Some(entry) = catalog.os.iter().find(|o| o.id == variant) else {
-        return Err(CallToolResult::error(format!(
-            "Unknown os_variant '{variant}'. Call list_catalog to see valid catalog IDs."
-        )));
-    };
+    let target = resolve_create_target(
+        client,
+        args.os_variant.as_deref(),
+        args.os,
+        args.base_image_id.as_deref(),
+        args.iso_image_id.as_deref(),
+    )
+    .await?;
 
     let any_custom = args.vcpus.is_some() || args.memory_mib.is_some() || args.disk_gib.is_some();
     let (size, resources) = if any_custom {
@@ -112,9 +260,7 @@ async fn build_create_machine_request<T: ApiTransport + ?Sized>(
             }
         }
     } else {
-        let size = args
-            .size
-            .unwrap_or_else(|| default_size_for(&catalog, entry));
+        let size = args.size.unwrap_or(target.default_size);
         if size == SizePreset::Custom {
             return Err(CallToolResult::error(
                 "size='custom' requires vcpus, memory_mib, and disk_gib.",
@@ -144,17 +290,22 @@ async fn build_create_machine_request<T: ApiTransport + ?Sized>(
 
     Ok(CreateMachineRequest {
         name: args.name,
-        os: entry.os,
-        os_variant: variant,
+        os: target.os,
+        os_variant: target.os_variant,
         size,
         resources,
         packs: resolved_packs,
         take_clean_snapshot: args.take_clean_snapshot,
         network: None,
         expires_in_days: args.expires_in_days,
-        base_image_id: base_image.map(|i| i.id),
+        base_image_id: target.base_image_id,
         network_condition,
         node_id: args.node_id,
+        iso_image_id: target.iso_image_id,
+        disk_bus: args.disk_bus,
+        secure_boot: args.secure_boot,
+        tpm: args.tpm,
+        attach_virtio_win: args.attach_virtio_win,
     })
 }
 
@@ -212,7 +363,13 @@ struct CreateMachinesArgs {
     name: String,
     count: u32,
     os_variant: Option<String>,
+    os: Option<OsFamily>,
     base_image_id: Option<String>,
+    iso_image_id: Option<String>,
+    disk_bus: Option<DiskBus>,
+    secure_boot: Option<bool>,
+    tpm: Option<bool>,
+    attach_virtio_win: Option<bool>,
     size: Option<SizePreset>,
     vcpus: Option<u32>,
     memory_mib: Option<u64>,
@@ -259,7 +416,13 @@ pub(super) async fn create_machines<T: ApiTransport + ?Sized>(
         CreateMachineArgs {
             name: args.name,
             os_variant: args.os_variant,
+            os: args.os,
             base_image_id: args.base_image_id,
+            iso_image_id: args.iso_image_id,
+            disk_bus: args.disk_bus,
+            secure_boot: args.secure_boot,
+            tpm: args.tpm,
+            attach_virtio_win: args.attach_virtio_win,
             size: args.size,
             vcpus: args.vcpus,
             memory_mib: args.memory_mib,

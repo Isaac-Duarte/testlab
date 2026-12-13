@@ -19,6 +19,7 @@ use crate::protocol::{CallToolResult, ProgressSink};
 use crate::transport::{ApiClient, ApiTransport};
 
 const RECENT_MACHINE_JOBS_LIMIT: usize = 20;
+const MAX_METRICS_LIMIT: u32 = 360;
 
 pub(super) async fn host_capacity<T: ApiTransport + ?Sized>(
     client: &ApiClient<'_, T>,
@@ -45,6 +46,38 @@ pub(super) async fn list_nodes<T: ApiTransport + ?Sized>(
             "count": nodes.len(),
             "nodes": nodes,
         })),
+        Err(e) => CallToolResult::from_client_error(&e),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GetNodeMetricsArgs {
+    node_id: String,
+    limit: Option<u32>,
+}
+
+pub(super) async fn get_node_metrics<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    args: Value,
+) -> CallToolResult {
+    let args: GetNodeMetricsArgs = match parse_args(args) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let node_id = args.node_id.trim();
+    if node_id.is_empty() {
+        return CallToolResult::error("node_id must not be empty.");
+    }
+    if let Some(n) = args.limit
+        && !(1..=MAX_METRICS_LIMIT).contains(&n)
+    {
+        return CallToolResult::error(format!(
+            "limit must be between 1 and {MAX_METRICS_LIMIT} (got {n})."
+        ));
+    }
+    match client.node_metrics(node_id, args.limit).await {
+        Ok(history) => CallToolResult::json(&history),
         Err(e) => CallToolResult::from_client_error(&e),
     }
 }
@@ -162,6 +195,39 @@ pub(super) async fn get_machine<T: ApiTransport + ?Sized>(
         "snapshots": snapshots,
         "recent_jobs": jobs,
     }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GetMachineMetricsArgs {
+    machine: String,
+    limit: Option<u32>,
+}
+
+pub(super) async fn get_machine_metrics<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    config: &McpConfig,
+    args: Value,
+) -> CallToolResult {
+    let args: GetMachineMetricsArgs = match parse_args(args) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    if let Some(n) = args.limit
+        && !(1..=MAX_METRICS_LIMIT).contains(&n)
+    {
+        return CallToolResult::error(format!(
+            "limit must be between 1 and {MAX_METRICS_LIMIT} (got {n})."
+        ));
+    }
+    let m = match resolve_target_machine(client, config, &args.machine).await {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    match client.machine_metrics(m.id, args.limit).await {
+        Ok(history) => CallToolResult::json(&history),
+        Err(e) => CallToolResult::from_client_error(&e),
+    }
 }
 
 pub(super) async fn list_recordings<T: ApiTransport + ?Sized>(

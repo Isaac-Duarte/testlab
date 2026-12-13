@@ -9,9 +9,12 @@ import {
 	deleteBlocker,
 	deleteEffect,
 	fileSize,
+	hardwareSummary,
+	osFamilyLabel,
 	osSetup,
 	pickImage,
 	setupSummary,
+	suggestIsoName,
 	usedByLine
 } from './images.js';
 
@@ -255,5 +258,37 @@ describe('library helpers', () => {
 		expect(canMakeBaseImage(undefined, true)).toBe(false);
 		expect(defaultMakeImageSecs('linux')).toBe(180);
 		expect(defaultMakeImageSecs('windows')).toBe(900);
+	});
+
+	it('formats custom ISO helpers, mounted delete blockers, and hardware summaries', () => {
+		expect(suggestIsoName('Fedora-Workstation-Live-x86_64-42.iso')).toBe(
+			'Fedora Workstation Live x86 64 42'
+		);
+		expect(suggestIsoName('/srv/iso/debian_13.img')).toBe('debian 13');
+		expect(osFamilyLabel('linux')).toBe('Linux');
+		expect(osFamilyLabel('windows')).toBe('Windows');
+		expect(osFamilyLabel('mac_os')).toBe('macOS');
+
+		const customIso = img({
+			catalog_id: 'custom',
+			kind: 'iso',
+			used_by: 1,
+			used_by_names: ['fedora-vm'],
+			custom_iso: {
+				description: 'Live installer',
+				os: 'linux',
+				created_by: 'u1',
+				created_by_login: 'ada@example.com'
+			}
+		});
+		expect(usedByLine(customIso)).toBe('Attached to 1 machine');
+		expect(deleteBlocker(customIso)).toBe('Attached to 1 machine (fedora-vm). Eject it first.');
+
+		expect(hardwareSummary({ disk_bus: 'virtio', secure_boot: false, tpm: false }, 'linux')).toBe(
+			'VirtIO disk, UEFI'
+		);
+		expect(
+			hardwareSummary({ disk_bus: 'sata', secure_boot: true, tpm: true }, 'windows', true)
+		).toBe('SATA disk, UEFI + Secure Boot, TPM, VirtIO drivers');
 	});
 });

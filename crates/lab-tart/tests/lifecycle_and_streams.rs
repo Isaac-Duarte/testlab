@@ -26,6 +26,7 @@ fn make_spec(name: &str) -> CreateSpec {
         base_image: Some("ghcr.io/cirruslabs/macos-tahoe-base:latest".into()),
         install_media: Vec::new(),
         network: "shared".into(),
+        hardware: lab_core::MachineHardwareConfig::default(),
     }
 }
 

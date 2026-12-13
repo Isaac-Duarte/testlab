@@ -20,6 +20,7 @@ Testlab splits the **central control plane (`labd` + PostgreSQL 17 + `guacd` + C
 | [`Dockerfile`](./Dockerfile) | Multi-stage image build for `labd` (non-root UID/GID `10001`, zero hypervisor dependencies) |
 | [`.env.example`](./.env.example) | Environment template (`cp deploy/.env.example deploy/.env && chmod 600 deploy/.env`) |
 | [`labd.Caddyfile`](./labd.Caddyfile) | Automatic Let’s Encrypt HTTPS ingress (WebSockets, unbuffered SSE, stripped `CF-Connecting-IP`) |
+| [`backup.sh`](./backup.sh) | Online PostgreSQL 17 + SecretBox `key_file` backup, SHA-256 manifest, verification, and `--retain N` pruning |
 | [`install-node.sh`](./install-node.sh) | Installs `minisign`-verified `lab-node` binaries on Linux (`x86_64`, `aarch64`) and macOS (`arm64`) |
 | [`install.sh`](./install.sh) | Idempotent bare-metal systemd installer for `labd` and `labctl` |
 | [`uninstall.sh`](./uninstall.sh) | Removes bare-metal `labd` units and binaries (`--purge` also deletes `/etc/labd`, `data_dir`, and user `labd`) |
@@ -93,4 +94,81 @@ sudo deploy/install.sh \
   --database-url postgres://testlab:<password>@127.0.0.1:5432/testlab
 ```
 
-Uninstall with `sudo /usr/local/share/testlab/uninstall.sh` (add `--purge` to delete `/etc/labd`, `data_dir`, and user `labd`). Back up `deploy/secrets/labd_key` (or `/etc/labd/key`) together with `pg_dump` — see [`docs-site/src/content/docs/admin/backups.md`](../docs-site/src/content/docs/admin/backups.md).
+Uninstall with `sudo /usr/local/share/testlab/uninstall.sh` (add `--purge` to delete `/etc/labd`, `data_dir`, and user `labd`).
+
+## Backups & Recovery
+
+Always back up **PostgreSQL 17** and the **SecretBox encryption key (`key_file`)** together:
+
+- **Why `key_file` is mandatory:** `labd` seals TOTP enrollments, Software Pack / Runbook secrets, and guest passwords in PostgreSQL using the 32-byte ChaCha20-Poly1305 hex key in `deploy/secrets/labd_key` (Compose) or `/etc/labd/key` (bare metal). Losing `key_file` permanently breaks decryption of those sealed secrets on restore.
+- **Protect & encrypt off-host copies:** Every backup contains `labd_key` (mode `0600`) alongside `testlab.dump`. Anyone with both files can decrypt sealed secrets. Encrypt backups (e.g. `age`, `gpg`, `restic`, or `borg`) before replicating them off-host.
+
+### Creating and verifying backups (`deploy/backup.sh`)
+
+`deploy/backup.sh` takes an online `pg_dump --format=custom` snapshot, copies `key_file` (`0600`) plus `labd.toml` (if present) and optional `.env` (`--include-env`), writes `manifest.sha256` inside a mode-`0700` timestamped directory (or mode-`0600` `.tar.gz` with `--archive`), self-verifies before finalizing, and optionally prunes older local backups (`--retain N`).
+
+```sh
+# Docker Compose (directory backup, keep 14 most recent):
+deploy/backup.sh backup --out-dir /var/backups/testlab --retain 14
+
+# Docker Compose as a mode-0600 .tar.gz archive including deploy/.env:
+deploy/backup.sh backup --out-dir /var/backups/testlab --include-env --archive --retain 14
+
+# Bare metal via DATABASE_URL:
+sudo DATABASE_URL='postgres://testlab:<password>@127.0.0.1:5432/testlab' \
+  deploy/backup.sh backup --key-file /etc/labd/key --out-dir /var/backups/testlab --retain 14
+
+# Verify checksums, exact 32-byte hex key format, PGDMP header, and pg_restore TOC:
+deploy/backup.sh verify /var/backups/testlab/testlab-backup-20260101T020000Z
+```
+
+### Restoring a backup
+
+1. Verify the backup with `deploy/backup.sh verify <backup-dir-or-tar.gz>`.
+2. Stop `labd` (`docker compose -f deploy/compose.yaml stop labd` or `sudo systemctl stop labd`).
+3. Restore `labd_key` **first** with mode `0600` (owned by UID/GID `10001` for Compose, or `labd:labd` for bare metal).
+4. Restore PostgreSQL from `testlab.dump` (this preserves `labd_instance_id`, so worker nodes immediately recognize existing VMs as `Ours`):
+   ```sh
+   # Docker Compose:
+   docker compose -f deploy/compose.yaml exec -T postgres \
+     pg_restore -U testlab -d testlab --clean --if-exists < testlab.dump
+
+   # Bare metal:
+   sudo -u postgres pg_restore -d testlab --clean --if-exists testlab.dump
+   ```
+5. Start `labd` and confirm `GET /api/health` returns `200`.
+
+### Automated schedule (cron or systemd timer)
+
+**Cron** (`/etc/cron.d/testlab-backup`, daily at 02:00 UTC):
+
+```cron
+0 2 * * * root /opt/testlab/deploy/backup.sh backup --compose-file /opt/testlab/deploy/compose.yaml --out-dir /var/backups/testlab --archive --retain 14
+```
+
+**systemd timer** (`/etc/systemd/system/testlab-backup.service` + `testlab-backup.timer`):
+
+```ini
+# /etc/systemd/system/testlab-backup.service
+[Unit]
+Description=Testlab controller backup
+
+[Service]
+Type=oneshot
+ExecStart=/opt/testlab/deploy/backup.sh backup --compose-file /opt/testlab/deploy/compose.yaml --out-dir /var/backups/testlab --archive --retain 14
+```
+
+```ini
+# /etc/systemd/system/testlab-backup.timer
+[Unit]
+Description=Daily Testlab controller backup
+
+[Timer]
+OnCalendar=*-*-* 02:00:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
+Enable with `sudo systemctl enable --now testlab-backup.timer`. See [`docs-site/src/content/docs/admin/backups.md`](../docs-site/src/content/docs/admin/backups.md) for off-node VM archives and base image backups.

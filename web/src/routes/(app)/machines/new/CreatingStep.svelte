@@ -15,6 +15,8 @@
 	let {
 		machine,
 		os,
+		isIsoBoot = false,
+		isoName = '',
 		job,
 		plan,
 		createPct,
@@ -26,6 +28,8 @@
 	}: {
 		machine: Machine;
 		os: OsChoice;
+		isIsoBoot?: boolean;
+		isoName?: string;
 		job: Job | undefined;
 		plan: PlanStep[];
 		createPct: number;
@@ -151,12 +155,20 @@
 						: ''}{ready ? `Created by ${creatorName}.` : `Started by ${creatorName}.`}
 				</span>
 			</div>
-			{#if !ready && machine.os === 'windows'}
+			{#if !ready && machine.os === 'windows' && !isIsoBoot}
 				<div class="note info win-note" role="note">
 					<Icon name="clock" /><span>
 						Windows takes about {os.minutes} minutes, including
 						<b class="semi">one automatic restart</b>. Progress can stall for several minutes;
 						that’s normal.
+					</span>
+				</div>
+			{/if}
+			{#if ready && isIsoBoot}
+				<div class="note info win-note" role="note">
+					<Icon name="info" /><span>
+						Booted from <b class="semi">{isoName || 'the ISO'}</b>. Install the OS in the console,
+						then eject the ISO on the machine’s page.
 					</span>
 				</div>
 			{/if}
@@ -166,9 +178,11 @@
 			<div class="row">
 				{#if ready}
 					<a class="btn btn-pri btn-lg" href="/machines/{machine.id}/console">
-						<Icon name={os.terminal ? 'terminal' : 'desktop'} size={18} />{os.terminal
-							? 'Open terminal'
-							: 'Open desktop'}
+						<Icon name={os.terminal ? 'terminal' : 'desktop'} size={18} />{isIsoBoot
+							? 'Open console'
+							: os.terminal
+								? 'Open terminal'
+								: 'Open desktop'}
 					</a>
 					<a class="btn btn-gh btn-lg" href="/machines/{machine.id}">Details</a>
 				{:else}

@@ -27,6 +27,7 @@ mod ci_multinode_loopback;
 mod clone;
 mod console;
 mod custom_images;
+mod custom_iso_and_media;
 mod db_contention_and_cancel;
 mod desktop_image;
 mod distributed_nodes;
@@ -39,6 +40,7 @@ mod lifecycle;
 mod mcp_http;
 mod network_conditions_and_batch;
 mod no_backdoor;
+mod observability_and_webhooks;
 mod packs;
 mod phase2_multinode;
 mod resize;
@@ -1081,6 +1083,7 @@ async fn imported_vs_managed_and_imported_cannot_be_deleted() {
         base_image: None,
         install_media: vec![],
         network: "default".into(),
+        hardware: lab_core::MachineHardwareConfig::default(),
     };
     app.provider.create(&spec).await.unwrap();
 

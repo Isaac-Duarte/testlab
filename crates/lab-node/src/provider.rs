@@ -11,11 +11,11 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use lab_core::{
-    ArchiveProvider, CloneSpec, ConsoleEndpoint, ConsoleProtocol, CreateSpec, CuaProvider,
-    DiscoveredMachine, DisplayGeometry, DomainSample, ExecOutput, GuestActRequest,
+    ArchiveProvider, CdromSlot, CloneSpec, ConsoleEndpoint, ConsoleProtocol, CreateSpec,
+    CuaProvider, DiscoveredMachine, DisplayGeometry, DomainSample, ExecOutput, GuestActRequest,
     GuestActResponse, GuestProvider, KeyAction, KeyChordStep, LabError, LabResult, MachineExport,
-    MachineOpsProvider, MachineState, MouseStep, NetworkPlan, NetworkProvider, NicInfo, ProgressFn,
-    Provider, ProviderKind, Resources, Snapshot, SnapshotProvider,
+    MachineOpsProvider, MachineState, MediaProvider, MouseStep, NetworkPlan, NetworkProvider,
+    NicInfo, ProgressFn, Provider, ProviderKind, Resources, Snapshot, SnapshotProvider,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -302,6 +302,34 @@ impl RemoteProvider {
         }
     }
 
+    /// Attach or swap an ISO [`ImageRef`] into a CD-ROM slot on this worker node with streaming
+    /// progress, logs, and cancellation (uses [`ARTIFACT_RPC_TIMEOUT`] so multi-GB ISO downloads
+    /// into the node cache can complete).
+    pub async fn attach_media_remote(
+        &self,
+        backend_ref: &str,
+        media: ImageRef,
+        target_dev: Option<&str>,
+        opts: RpcOptions<'_>,
+    ) -> LabResult<CdromSlot> {
+        match self
+            .session
+            .call_with_options(
+                NodeRpcOp::AttachMedia {
+                    backend_ref: backend_ref.to_owned(),
+                    media,
+                    target_dev: target_dev.map(str::to_owned),
+                },
+                ARTIFACT_RPC_TIMEOUT,
+                opts,
+            )
+            .await?
+        {
+            NodeRpcResult::MediaSlot(slot) => Ok(slot),
+            other => Err(self.unexpected_reply("attach_media", &other)),
+        }
+    }
+
     fn unexpected_reply(&self, op: &str, got: &NodeRpcResult) -> LabError {
         LabError::backend(
             format!(
@@ -482,6 +510,10 @@ impl Provider for RemoteProvider {
     }
 
     fn as_network(&self) -> Option<&dyn NetworkProvider> {
+        Some(self)
+    }
+
+    fn as_media(&self) -> Option<&dyn MediaProvider> {
         Some(self)
     }
 }
@@ -1001,6 +1033,63 @@ impl NetworkProvider for RemoteProvider {
         {
             NodeRpcResult::Nic(info) => Ok(info),
             other => Err(self.unexpected_reply("apply_network", &other)),
+        }
+    }
+}
+
+#[async_trait]
+impl MediaProvider for RemoteProvider {
+    async fn list_media(&self, backend_ref: &str) -> LabResult<Vec<CdromSlot>> {
+        match self
+            .session
+            .call(
+                NodeRpcOp::ListMedia {
+                    backend_ref: backend_ref.to_owned(),
+                },
+                QUICK_RPC_TIMEOUT,
+            )
+            .await?
+        {
+            NodeRpcResult::MediaSlots(slots) => Ok(slots),
+            other => Err(self.unexpected_reply("list_media", &other)),
+        }
+    }
+
+    async fn attach_media(
+        &self,
+        backend_ref: &str,
+        iso_path: &str,
+        target_dev: Option<&str>,
+    ) -> LabResult<CdromSlot> {
+        self.attach_media_remote(
+            backend_ref,
+            ImageRef::LocalPath {
+                path: iso_path.to_owned(),
+            },
+            target_dev,
+            RpcOptions::default(),
+        )
+        .await
+    }
+
+    async fn eject_media(
+        &self,
+        backend_ref: &str,
+        target_dev: Option<&str>,
+    ) -> LabResult<CdromSlot> {
+        match self
+            .session
+            .call(
+                NodeRpcOp::EjectMedia {
+                    backend_ref: backend_ref.to_owned(),
+                    target_dev: target_dev.map(str::to_owned),
+                },
+                QUICK_RPC_TIMEOUT,
+            )
+            .await?
+        {
+            NodeRpcResult::MediaSlot(slot) => Ok(slot),
+            other => Err(self.unexpected_reply("eject_media", &other)),
         }
     }
 }

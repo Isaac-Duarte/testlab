@@ -1,19 +1,43 @@
 <script lang="ts">
 	// Host capacity section on the Team page: RAM (with inline reserve editor),
 	// CPU threads, disk meters, and storage locations.
-	import { capacityQuery, machinesQuery } from '#lib/data/queries.svelte.js';
+	import {
+		capacityQuery,
+		getSession,
+		imagesQuery,
+		machinesQuery,
+		systemHealthQuery
+	} from '#lib/data/queries.svelte.js';
 	import { updateHostMemoryReserve } from '#lib/data/team-actions.js';
 	import { isActive, meterKind, pendingMibForNode } from '#lib/domain/capacity.js';
-	import { gb } from '#lib/domain/format.js';
+	import { formatDurationShort, gb, utcTitle } from '#lib/domain/format.js';
+	import { componentStatusLook } from '#lib/domain/nodes.js';
 	import StorageSection from '#lib/host/StorageSection.svelte';
 	import RemoteNodeCard from '#lib/machines/RemoteNodeCard.svelte';
 	import ErrorNote from '#lib/ui/ErrorNote.svelte';
 	import Meter from '#lib/ui/Meter.svelte';
 	import Skeleton from '#lib/ui/Skeleton.svelte';
 	import StatusBadge from '#lib/ui/StatusBadge.svelte';
+	import StatusShape from '#lib/ui/StatusShape.svelte';
 
+	const session = getSession();
 	const cap = capacityQuery();
 	const machines = machinesQuery();
+	const images = imagesQuery();
+	const sysHealth = systemHealthQuery(() => session.isAdmin);
+
+	const COMPONENT_LABELS: Record<string, string> = {
+		database: 'Database',
+		leader: 'Leader lock',
+		leader_lock: 'Leader lock',
+		guacd: 'Console relay',
+		storage: 'Artifact storage',
+		nodes: 'Compute nodes'
+	};
+
+	function componentLabel(name: string): string {
+		return COMPONENT_LABELS[name] ?? name;
+	}
 
 	const c = $derived(cap.data);
 	const hostMachines = $derived(
@@ -59,6 +83,43 @@
 				{gb(c.memory_total_mib)} RAM, {c.cpu_threads} CPU threads, {c.disk_total_gib} GB disk
 			</span>{/if}
 	</div>
+
+	{#if sysHealth.data}
+		{@const h = sysHealth.data}
+		{@const overallLook = componentStatusLook(h.status)}
+		<div class="health-bar stack g-8" role="region" aria-label="Control plane health">
+			<div class="between-sm" style="align-items:center;flex-wrap:wrap">
+				<div class="row g-8">
+					<span class="xs semi">Control plane health</span>
+					<StatusBadge look={overallLook} />
+				</div>
+				<span class="xs muted num" title={utcTitle(h.checked_at)}>
+					v{h.version} · up {formatDurationShort(h.uptime_secs)}
+				</span>
+			</div>
+			<div class="row g-6">
+				{#each h.components as comp (comp.name)}
+					{@const clook = componentStatusLook(comp.status)}
+					<span
+						class="chip {comp.status === 'ok'
+							? 'ok'
+							: comp.status === 'degraded'
+								? 'warn'
+								: 'err-chip'}"
+						title={comp.detail ?? clook.label}
+					>
+						<StatusShape shape={clook.shape} size={8} />
+						<span>{componentLabel(comp.name)}</span>
+						{#if comp.latency_ms !== undefined}
+							<span class="num muted">{comp.latency_ms} ms</span>
+						{:else if comp.detail}
+							<span class="health-detail">{comp.detail}</span>
+						{/if}
+					</span>
+				{/each}
+			</div>
+		</div>
+	{/if}
 
 	{#if c}
 		<div class="cap-grid">
@@ -197,6 +258,7 @@
 						<RemoteNodeCard
 							{node}
 							pending={pendingMibForNode(machines.data ?? [], node.id)}
+							images={images.data ?? []}
 							detailed
 						/>
 					{/each}
@@ -221,7 +283,7 @@
 <style>
 	.cap-grid {
 		display: grid;
-		grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+		grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr));
 		gap: 20px 32px;
 	}
 	.meter-col {
@@ -262,5 +324,18 @@
 	}
 	.nodes-list :global(.node-row + .node-row) {
 		border-top: 1px solid var(--border);
+	}
+	.health-bar {
+		padding: 12px 14px;
+		border: 1px solid var(--border);
+		border-radius: var(--radius-md);
+		background: var(--muted);
+	}
+	.err-chip {
+		background: var(--status-error-soft);
+		color: var(--status-error-text);
+	}
+	.health-detail {
+		opacity: 0.85;
 	}
 </style>

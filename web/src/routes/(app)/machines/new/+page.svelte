@@ -39,7 +39,7 @@
 	</div>
 
 	{#if w.step < 5}
-		<Stepper steps={w.steps} current={w.step} ongo={w.go} />
+		<Stepper steps={w.steps} current={w.stepperCurrent} ongo={w.goStepper} />
 
 		<div class="split">
 			<section class="card grow stack wizard-panel g-20" aria-labelledby="wizard-step">
@@ -47,11 +47,24 @@
 					<div class="stack g-20 wizard-step-stage">
 						{#if w.step === 1}
 							<SystemStep
+								sourceMode={w.sourceMode}
+								onsetSourceMode={w.setSourceMode}
 								bind:osId={w.osId}
 								bind:basePick={w.basePick}
+								bind:isoId={w.isoId}
+								bind:diskBus={w.diskBus}
+								bind:secureBoot={w.secureBoot}
+								bind:tpm={w.tpm}
+								bind:attachVirtioWin={w.attachVirtioWin}
+								bind:hwOpen={w.hwOpen}
 								os={w.os}
 								osGroups={w.osGroups}
 								bases={w.bases}
+								allCustomBases={w.readyCustomBases}
+								bootableIsos={w.bootableIsos}
+								selectedIso={w.selectedIso}
+								virtioWinReady={w.virtioWinReady}
+								isoHardwareSummary={w.isoHardwareSummary}
 								loading={!w.cat.data}
 								error={w.cat.isError ? w.cat.error : null}
 								isAdmin={session.isAdmin}
@@ -110,6 +123,9 @@
 								countProblem={w.countProblem}
 								os={w.os}
 								base={w.base}
+								isIsoBoot={w.isIsoBoot}
+								selectedIso={w.selectedIso}
+								isoHardwareSummary={w.isoHardwareSummary}
 								resources={w.resources}
 								diskGib={w.diskGib}
 								netChoice={w.netChoice}
@@ -133,20 +149,15 @@
 
 				<div class="sticky-foot between">
 					{#if w.step > 1}
-						<button type="button" class="btn btn-gh" onclick={() => w.go(w.step - 1)}>
+						<button type="button" class="btn btn-gh" onclick={w.prevStep}>
 							<Icon name="chevronLeft" />Back
 						</button>
 					{:else}
-						<span class="sm muted">Step 1 of 4</span>
+						<span class="sm muted">Step 1 of {w.steps.length}</span>
 					{/if}
 					{#if w.step < 4}
-						<button
-							type="button"
-							class="btn btn-pri"
-							disabled={!w.canNext}
-							onclick={() => w.go(w.step + 1)}
-						>
-							Next: {w.steps[w.step]?.label.toLowerCase() ?? ''}<Icon name="chevronRight" />
+						<button type="button" class="btn btn-pri" disabled={!w.canNext} onclick={w.nextStep}>
+							Next: {w.nextStepLabel}<Icon name="chevronRight" />
 						</button>
 					{:else}
 						<button
@@ -167,6 +178,7 @@
 				finalName={w.finalName}
 				os={w.os}
 				base={w.base}
+				isIsoBoot={w.isIsoBoot}
 				resources={w.resources}
 				diskGib={w.diskGib}
 				softwareLabel={w.softwareSidebarLabel}
@@ -181,6 +193,8 @@
 			<CreatingStep
 				machine={w.created.machine}
 				os={w.os}
+				isIsoBoot={w.isIsoBoot}
+				isoName={w.selectedIso?.image.name ?? ''}
 				job={w.job}
 				plan={w.plan}
 				createPct={w.createPct}

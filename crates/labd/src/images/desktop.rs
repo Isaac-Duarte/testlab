@@ -223,6 +223,7 @@ async fn build(
                     .collect(),
             }),
             network: st.config.network.clone(),
+            hardware: lab_core::MachineHardwareConfig::default(),
         };
         let remote = lab_node::RemoteProvider::new(session, node.kind, st.config.stop_timeout_secs);
         let bridge = crate::artifacts::JobRpcBridge::start(steps.ctx, 1, STEPS.len());
@@ -238,6 +239,7 @@ async fn build(
             base_image: Some(b.base.image.path.clone()),
             install_media: vec![seed_iso.to_string_lossy().into_owned()],
             network: st.config.network.clone(),
+            hardware: lab_core::MachineHardwareConfig::default(),
         };
         provider.create(&spec).await?;
     }
@@ -438,6 +440,7 @@ mod tests {
                 error: None,
                 created_at: crate::db::now(),
                 custom: None,
+                custom_iso: None,
                 baked_packs: vec![],
             },
             source_url: None,

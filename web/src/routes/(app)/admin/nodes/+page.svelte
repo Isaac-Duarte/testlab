@@ -12,6 +12,7 @@
 	import { clock } from '#lib/data/clock.svelte.js';
 	import {
 		getSession,
+		imagesQuery,
 		joinTokensQuery,
 		machinesQuery,
 		nodesQuery
@@ -19,12 +20,24 @@
 	import { keys } from '#lib/data/query.js';
 	import { toasts } from '#lib/data/toasts.svelte.js';
 	import { formatRamDisplay, meterLevel, nodeRam } from '#lib/domain/capacity.js';
-	import { ago, dateTime, utcTitle } from '#lib/domain/format.js';
+	import {
+		ago,
+		dateTime,
+		diskSize,
+		formatCpuPct,
+		formatDurationShort,
+		formatLoadAvg,
+		formatThroughput,
+		gb,
+		plural,
+		utcTitle
+	} from '#lib/domain/format.js';
 	import {
 		enabledCapabilities,
 		joinTokenState,
 		nodeStatusLook,
 		osLabelShort,
+		resolveCachedImageName,
 		versionStatusLook
 	} from '#lib/domain/nodes.js';
 	import FleetTopology from '#lib/nodes/FleetTopology.svelte';
@@ -39,6 +52,8 @@
 	import StatusShape from '#lib/ui/StatusShape.svelte';
 	import AddNodeComposer from './AddNodeComposer.svelte';
 	import EditNodeDialog from './EditNodeDialog.svelte';
+	import NodeDoctorTray from './NodeDoctorTray.svelte';
+	import NodePerfTray from './NodePerfTray.svelte';
 	import NodeSetupGuide from './NodeSetupGuide.svelte';
 	import WarmCacheTray from './WarmCacheTray.svelte';
 
@@ -46,6 +61,7 @@
 	const nodes = nodesQuery(() => session.isAdmin);
 	const joinTokens = joinTokensQuery(() => session.isAdmin);
 	const machines = machinesQuery();
+	const images = imagesQuery();
 
 	let addOpen = $state(false);
 	let composerAnchor = $state.raw<HTMLDivElement | null>(null);
@@ -54,6 +70,8 @@
 	let editingNode = $state<NodeInfo | null>(null);
 	let editOpen = $state(false);
 	let warmingNodeId = $state<string | null>(null);
+	let doctorNodeId = $state<string | null>(null);
+	let evictingNodeId = $state<string | null>(null);
 
 	let drainTarget = $state<NodeInfo | null>(null);
 	let drainAction = $state<DrainNodeVmsAction>('stop');
@@ -64,6 +82,7 @@
 	let removeForce = $state(false);
 	let actionBusy = $state(false);
 	let expandedCache = $state<Record<string, boolean>>({});
+	let expandedPerf = $state<Record<string, boolean>>({});
 
 	const lvl = (l: 'ok' | 'warn' | 'err') => (l === 'ok' ? 'used' : l);
 
@@ -176,6 +195,40 @@
 		}
 	}
 
+	async function evictUnusedCache(n: NodeInfo) {
+		if (evictingNodeId) return;
+		evictingNodeId = n.id;
+		const res = await attempt(
+			() => nodesApi.evictCache(n.id, { sha256s: [], all_unused: true }),
+			`Couldn’t evict cache on ${n.name}`
+		);
+		evictingNodeId = null;
+		if (res) {
+			if (res.evicted.length === 0) {
+				toasts.success(
+					`Nothing unused to evict on ${n.name}`,
+					res.skipped_in_use.length > 0
+						? `${plural(res.skipped_in_use.length, 'cached item')} still in use by active VMs.`
+						: undefined
+				);
+			} else {
+				toasts.success(
+					`Evicted ${plural(res.evicted.length, 'cached item')} on ${n.name}`,
+					res.freed_bytes > 0 ? `Freed ${diskSize(res.freed_bytes)}.` : undefined
+				);
+			}
+			void refresh(keys.nodes);
+			void refresh(keys.capacity);
+		}
+	}
+
+	function connectedUptime(iso: string | undefined, nowMs: number): string {
+		if (!iso) return '';
+		const started = Date.parse(iso);
+		if (!Number.isFinite(started)) return '';
+		return formatDurationShort(Math.max(0, (nowMs - started) / 1000));
+	}
+
 	function nodeMenu(n: NodeInfo): MenuItem[] {
 		const online = n.status === 'online';
 		return [
@@ -184,6 +237,14 @@
 				run: () => {
 					editingNode = n;
 					editOpen = true;
+				}
+			},
+			{
+				label: doctorNodeId === n.id ? 'Hide diagnostics' : 'Diagnostics',
+				aside: 'remote checks',
+				disabled: !online,
+				run: () => {
+					doctorNodeId = doctorNodeId === n.id ? null : n.id;
 				}
 			},
 			{
@@ -362,7 +423,61 @@
 						</div>
 
 						{#if n.status === 'online' && ncap && ram && ramFmt}
+							{@const cpuPct = ncap.cpu_usage_pct}
+							{@const cpuRounded =
+								cpuPct !== undefined ? Math.min(100, Math.max(0, Math.round(cpuPct))) : null}
+							{@const loadText = formatLoadAvg(
+								ncap.load_avg_1m,
+								ncap.load_avg_5m,
+								ncap.load_avg_15m
+							)}
+							{@const hasDiskIo =
+								ncap.disk_read_bytes_per_sec !== undefined ||
+								ncap.disk_write_bytes_per_sec !== undefined}
+							{@const hasNetIo =
+								ncap.net_rx_bytes_per_sec !== undefined || ncap.net_tx_bytes_per_sec !== undefined}
+							{@const hasSwap = ncap.swap_total_mib !== undefined && ncap.swap_total_mib > 0}
+							{@const hasIoPressure = ncap.io_pressure_pct !== undefined}
+							{@const hasMemPressure = ncap.mem_pressure_pct !== undefined}
+							{@const wsUp = connectedUptime(n.transport?.connected_since, clock.now.getTime())}
+							{@const hasTelemetryStrip =
+								hasDiskIo ||
+								hasNetIo ||
+								hasSwap ||
+								hasIoPressure ||
+								hasMemPressure ||
+								!!n.transport}
 							<div class="node-meters">
+								<div class="stack g-6">
+									<div class="between-sm">
+										<span class="sm semi">CPU</span>
+										<span class="xs num muted">
+											{cpuPct !== undefined
+												? `${formatCpuPct(cpuPct)} · ${ncap.cpu_threads} threads`
+												: `${ncap.cpu_threads} threads`}
+										</span>
+									</div>
+									{#if cpuRounded !== null}
+										<Meter
+											size="mid"
+											label="CPU on {n.name}"
+											total={100}
+											valueText="{cpuRounded}% CPU utilization"
+											segments={[
+												{
+													value: cpuRounded,
+													kind: cpuRounded >= 95 ? 'err' : cpuRounded >= 80 ? 'warn' : 'used'
+												}
+											]}
+										/>
+									{:else}
+										<div class="meter mid"></div>
+									{/if}
+									<span class="xs muted num">
+										{loadText ? `Load ${loadText}` : `${ncap.cpu_threads} logical CPU threads`}
+									</span>
+								</div>
+
 								<div class="stack g-6">
 									<div class="between-sm">
 										<span class="sm semi">RAM</span>
@@ -399,7 +514,9 @@
 										]}
 									/>
 									<span class="xs muted">
-										{ncap.disk_free_gib} GB free · {ncap.cpu_threads} CPU threads
+										{ncap.disk_free_gib} GB free{ncap.cache_used_bytes
+											? ` · Cache ${diskSize(ncap.cache_used_bytes)}`
+											: ''}
 									</span>
 								</div>
 
@@ -431,30 +548,136 @@
 											></span>
 										</div>
 									{/if}
-									{#if ncap.cached_images.length > 0}
-										<button
-											type="button"
-											class="disclosure-btn self-start"
-											aria-expanded={!!expandedCache[n.id]}
-											onclick={() => (expandedCache[n.id] = !expandedCache[n.id])}
-										>
-											<span>
-												{ncap.cached_images.length} cached
-												{ncap.cached_images.length === 1 ? 'image' : 'images'}
-											</span>
-											<Icon name="chevronDown" size={14} />
-										</button>
-									{:else}
-										<span class="xs muted">0 cached images</span>
-									{/if}
+									<span class="xs muted">
+										{ncap.cached_images.length} cached
+										{ncap.cached_images.length === 1 ? 'image' : 'images'}
+									</span>
 								</div>
 							</div>
 
-							{#if expandedCache[n.id] && ncap.cached_images.length > 0}
-								<div class="row g-6 cache-list tray-in">
-									{#each ncap.cached_images as img (img)}
-										<span class="chip mono">{img}</span>
-									{/each}
+							{#if hasTelemetryStrip}
+								<div class="row g-6 telemetry-strip xs num">
+									{#if hasDiskIo}
+										<span class="chip">
+											Disk R {formatThroughput(ncap.disk_read_bytes_per_sec ?? 0)} · W {formatThroughput(
+												ncap.disk_write_bytes_per_sec ?? 0
+											)}
+										</span>
+									{/if}
+									{#if hasNetIo}
+										<span class="chip">
+											Net ↓ {formatThroughput(ncap.net_rx_bytes_per_sec ?? 0)} · ↑ {formatThroughput(
+												ncap.net_tx_bytes_per_sec ?? 0
+											)}
+										</span>
+									{/if}
+									{#if hasSwap}
+										{@const swapUsed = ncap.swap_used_mib ?? 0}
+										{@const swapTotal = ncap.swap_total_mib ?? 0}
+										<span class="chip {swapTotal > 0 && swapUsed / swapTotal >= 0.7 ? 'warn' : ''}">
+											Swap {gb(swapUsed)} / {gb(swapTotal)}
+										</span>
+									{/if}
+									{#if hasIoPressure}
+										{@const ioP = ncap.io_pressure_pct ?? 0}
+										<span
+											class="chip {ioP >= 40 ? 'err-chip' : ioP >= 15 ? 'warn' : ''}"
+											title="Host I/O pressure (10s avg)"
+										>
+											I/O pressure {Math.round(ioP)}%
+										</span>
+									{/if}
+									{#if hasMemPressure}
+										{@const memP = ncap.mem_pressure_pct ?? 0}
+										<span
+											class="chip {memP >= 40 ? 'err-chip' : memP >= 15 ? 'warn' : ''}"
+											title="Host memory pressure (10s avg)"
+										>
+											Mem pressure {Math.round(memP)}%
+										</span>
+									{/if}
+									{#if n.transport}
+										{@const rtt = n.transport.ws_rtt_ms}
+										<span
+											class="chip {rtt !== undefined && rtt >= 150 ? 'warn' : ''}"
+											title={n.transport.connected_since
+												? `Connected since ${utcTitle(n.transport.connected_since)} (${plural(n.transport.reconnect_count, 'reconnect')})`
+												: `${plural(n.transport.reconnect_count, 'reconnect')}`}
+										>
+											WS{rtt !== undefined ? ` ${rtt} ms` : ''}{wsUp ? ` · up ${wsUp}` : ''} · {plural(
+												n.transport.active_streams,
+												'stream'
+											)}
+										</span>
+									{/if}
+								</div>
+							{/if}
+
+							<div class="row g-8">
+								<button
+									type="button"
+									class="disclosure-btn"
+									aria-expanded={!!expandedPerf[n.id]}
+									onclick={() => (expandedPerf[n.id] = !expandedPerf[n.id])}
+								>
+									<span>Performance trends</span>
+									<Icon name="chevronDown" size={14} />
+								</button>
+								{#if ncap.cached_images.length > 0 || (ncap.cache_used_bytes ?? 0) > 0}
+									<button
+										type="button"
+										class="disclosure-btn"
+										aria-expanded={!!expandedCache[n.id]}
+										onclick={() => (expandedCache[n.id] = !expandedCache[n.id])}
+									>
+										<span>
+											{ncap.cached_images.length} cached
+											{ncap.cached_images.length === 1 ? 'image' : 'images'}{ncap.cache_used_bytes
+												? ` · ${diskSize(ncap.cache_used_bytes)}`
+												: ''}
+										</span>
+										<Icon name="chevronDown" size={14} />
+									</button>
+								{/if}
+							</div>
+
+							{#if expandedPerf[n.id]}
+								<NodePerfTray node={n} />
+							{/if}
+
+							{#if expandedCache[n.id] && (ncap.cached_images.length > 0 || (ncap.cache_used_bytes ?? 0) > 0)}
+								<div class="cache-list stack g-10 tray-in">
+									<div class="between-sm" style="align-items:center;flex-wrap:wrap">
+										<span class="xs semi muted">
+											Cached artifacts{ncap.cache_used_bytes
+												? ` · ${diskSize(ncap.cache_used_bytes)} total`
+												: ''}
+										</span>
+										<button
+											type="button"
+											class="btn btn-sec btn-sm"
+											disabled={evictingNodeId !== null}
+											onclick={() => void evictUnusedCache(n)}
+										>
+											<Icon name="trash" size={13} />{evictingNodeId === n.id
+												? 'Evicting…'
+												: 'Evict unused cache'}
+										</button>
+									</div>
+									{#if ncap.cached_images.length > 0}
+										<div class="row g-6">
+											{#each ncap.cached_images as img (img)}
+												{@const resolved = resolveCachedImageName(img, images.data ?? [])}
+												<span class="chip {resolved.known ? '' : 'mono'}" title={resolved.raw}>
+													{resolved.label}{#if resolved.known && resolved.shortHash}<span
+															class="xs muted mono"
+														>
+															{resolved.shortHash.slice(0, 8)}
+														</span>{/if}
+												</span>
+											{/each}
+										</div>
+									{/if}
 								</div>
 							{/if}
 						{:else if n.status === 'offline'}
@@ -472,6 +695,10 @@
 									<span class="chip">{c}</span>
 								{/each}
 							</div>
+						{/if}
+
+						{#if doctorNodeId === n.id && n.status === 'online'}
+							<NodeDoctorTray node={n} onclose={() => (doctorNodeId = null)} />
 						{/if}
 
 						{#if warmingNodeId === n.id && n.status === 'online'}
@@ -688,14 +915,20 @@
 	}
 	.node-meters {
 		display: grid;
-		grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr));
+		grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr));
 		gap: 16px 24px;
 	}
-	.cache-list {
+	.telemetry-strip {
 		flex-wrap: wrap;
+	}
+	.cache-list {
 		padding: 10px 12px;
 		border-radius: var(--radius-md);
 		background: var(--muted);
+	}
+	.cache-list .chip {
+		background: var(--card);
+		border: 1px solid var(--border);
 	}
 	.err-chip {
 		background: var(--status-error-soft);

@@ -11,15 +11,28 @@ export const keys = {
 	tokens: ['tokens'] as const,
 	users: ['users'] as const,
 	capacity: ['capacity'] as const,
+	systemHealth: ['system-health'] as const,
 	nodes: ['nodes'] as const,
+	nodeMetrics: (id: string, limit?: number) =>
+		limit !== undefined ? (['node-metrics', id, limit] as const) : (['node-metrics', id] as const),
 	joinTokens: ['node-join-tokens'] as const,
 	/** `GET /api/host/lifecycle`: expiry on/off, idle stop hours. */
 	lifecycle: ['lifecycle'] as const,
+	/** `GET /api/host/retention`: automatic pruning retention periods and orphan GC. */
+	retention: ['retention'] as const,
+	/** `GET /api/webhooks`: configured outbound alerting webhooks. */
+	webhooks: ['webhooks'] as const,
+	webhookDeliveries: (id: string) => ['webhook-deliveries', id] as const,
 	/** `GET /api/team/settings`: default quota for new members, audit log retention. */
 	teamSettings: ['team-settings'] as const,
 	/** The machines this user can see (admins: every machine). */
 	machines: ['machines'] as const,
 	machine: (id: string) => ['machine', id] as const,
+	machineMetrics: (id: string, limit?: number) =>
+		limit !== undefined
+			? (['machine-metrics', id, limit] as const)
+			: (['machine-metrics', id] as const),
+	machineMedia: (id: string) => ['machine-media', id] as const,
 	machinePacks: (id: string) => ['machine-packs', id] as const,
 	snapshots: (id: string) => ['snapshots', id] as const,
 	recordings: (id: string) => ['recordings', id] as const,

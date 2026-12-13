@@ -12,6 +12,11 @@ use uuid::Uuid;
 use super::{GUEST_ACTIVE_CPU_PCT, Now, default_settings};
 use crate::db;
 
+/// Non-blocking callback invoked whenever a fresh [`MachineStats`] sample is computed.
+pub type MachineStatsListener = Arc<dyn Fn(Uuid, OffsetDateTime, &MachineStats) + Send + Sync>;
+/// Non-blocking callback invoked to prune deleted machine IDs from telemetry ring buffers.
+pub type MachinePruneListener = Arc<dyn Fn(&HashSet<Uuid>) + Send + Sync>;
+
 pub(super) struct Clocks {
     /// Idle time never counts from before this (labd's start, or the last clock jump).
     pub(super) floor: OffsetDateTime,
@@ -41,6 +46,8 @@ pub struct Lifecycle {
     consoles: Arc<Mutex<HashMap<Uuid, usize>>>,
     pub(super) clocks: Mutex<Clocks>,
     pub(super) stats: Mutex<Stats>,
+    stats_listener: RwLock<Option<MachineStatsListener>>,
+    prune_listener: RwLock<Option<MachinePruneListener>>,
 }
 
 impl Default for Lifecycle {
@@ -62,6 +69,31 @@ impl Lifecycle {
                 dry_run_logged: HashSet::new(),
             }),
             stats: Mutex::new(Stats::default()),
+            stats_listener: RwLock::new(None),
+            prune_listener: RwLock::new(None),
+        }
+    }
+
+    /// Monotonic uptime in seconds since controller state was initialized.
+    #[must_use]
+    pub fn uptime_secs(&self) -> u64 {
+        self.origin.elapsed().as_secs()
+    }
+
+    /// Attach a non-blocking observer notified whenever a fresh [`MachineStats`] sample is recorded.
+    pub fn set_stats_listener(&self, listener: MachineStatsListener) {
+        *crate::write_unpoison(&self.stats_listener) = Some(listener);
+    }
+
+    /// Attach a non-blocking observer notified when deleted machine IDs are pruned.
+    pub fn set_prune_listener(&self, listener: MachinePruneListener) {
+        *crate::write_unpoison(&self.prune_listener) = Some(listener);
+    }
+
+    pub(super) fn notify_prune_machines(&self, keep: &HashSet<Uuid>) {
+        let listener = crate::read_unpoison(&self.prune_listener).clone();
+        if let Some(cb) = listener {
+            cb(keep);
         }
     }
 
@@ -130,40 +162,54 @@ impl Lifecycle {
             .copied()
     }
 
-    /// Update the live UI CPU/RAM sample for `id` at monotonic time `mono`.
-    pub(super) fn record_live_sample(&self, id: Uuid, mono: Duration, sample: DomainSample) {
-        let mut s = crate::lock_unpoison(&self.stats);
-        let prev = s.live_prev.get(&id).copied();
-        match prev {
-            Some((prev_mono, prev_sample)) => {
+    /// Update the live UI CPU/RAM/disk sample for `id` at `now` and notify any telemetry listener.
+    pub(super) fn record_live_sample(
+        &self,
+        id: Uuid,
+        now: Now,
+        sample: DomainSample,
+    ) -> Option<MachineStats> {
+        let produced = {
+            let mut s = crate::lock_unpoison(&self.stats);
+            let prev = s.live_prev.get(&id).copied();
+            if let Some((prev_mono, prev_sample)) = prev {
                 if sample.cpu_time_ns < prev_sample.cpu_time_ns {
                     // Counter reset after VM reboot: reset baseline and drop stale reading.
-                    s.live_prev.insert(id, (mono, sample));
+                    s.live_prev.insert(id, (now.mono, sample));
                     s.current.remove(&id);
-                    return;
+                    return None;
                 }
-                let elapsed = mono.saturating_sub(prev_mono);
+                let elapsed = now.mono.saturating_sub(prev_mono);
                 if let Some(cpu_pct) = lab_core::stats::cpu_pct(
                     prev_sample.cpu_time_ns,
                     sample.cpu_time_ns,
                     elapsed,
                     sample.vcpus,
                 ) {
-                    s.current.insert(
-                        id,
-                        MachineStats {
-                            cpu_pct,
-                            memory_used_mib: sample.memory_used_mib,
-                            memory_total_mib: sample.memory_total_mib,
-                        },
-                    );
-                    s.live_prev.insert(id, (mono, sample));
+                    let stats = MachineStats {
+                        cpu_pct,
+                        memory_used_mib: sample.memory_used_mib,
+                        memory_total_mib: sample.memory_total_mib,
+                        disk_used_bytes: sample.disk_used_bytes,
+                    };
+                    s.current.insert(id, stats.clone());
+                    s.live_prev.insert(id, (now.mono, sample));
+                    Some(stats)
+                } else {
+                    None
                 }
+            } else {
+                s.live_prev.insert(id, (now.mono, sample));
+                None
             }
-            None => {
-                s.live_prev.insert(id, (mono, sample));
+        };
+        if let Some(ref stats) = produced {
+            let listener = crate::read_unpoison(&self.stats_listener).clone();
+            if let Some(cb) = listener {
+                cb(id, now.wall, stats);
             }
         }
+        produced
     }
 
     /// Update the sweep-interval CPU baseline for a running `Ours` machine; if the average

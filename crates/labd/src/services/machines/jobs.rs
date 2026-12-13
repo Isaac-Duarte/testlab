@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use lab_core::{
-    CreateMachineRequest, CreateMachineResponse, CreateSpec, JobKind, LabError, LabResult, Machine,
-    MachineState, OsFamily, Provider, User,
+    BaseImageBootMode, CreateMachineRequest, CreateMachineResponse, CreateSpec, DiskBus, JobKind,
+    LabError, LabResult, Machine, MachineState, OsFamily, Provider, ProviderKind, User,
 };
 use uuid::Uuid;
 
@@ -67,6 +67,39 @@ pub fn create_steps(os: &OsFamily, clean: bool) -> Vec<String> {
     steps
 }
 
+/// Step labels for an interactive ISO-boot create job (no guest-agent wait or auto clean snapshot).
+pub fn iso_create_steps() -> Vec<String> {
+    vec![
+        "Preparing blank disk and media".to_owned(),
+        "Starting the machine".to_owned(),
+    ]
+}
+
+/// Step labels for a raw custom base-image clone (no guest-agent wait).
+pub fn raw_clone_steps(clean: bool) -> Vec<String> {
+    let mut steps = vec!["Copying the image".to_owned()];
+    if clean {
+        steps.push("Taking the clean snapshot".to_owned());
+    }
+    steps.push("Starting the machine".to_owned());
+    steps
+}
+
+/// Compute libvirt SATA optical device name (`sda`, `sdb`, ...) matching `lab-libvirt/src/xml.rs`.
+fn sata_cdrom_dev(index: usize, disk_bus: DiskBus) -> String {
+    let mut n = index + usize::from(disk_bus == DiskBus::Sata);
+    let mut s = Vec::new();
+    loop {
+        s.push(b'a' + (n % 26) as u8);
+        if n < 26 {
+            break;
+        }
+        n = n / 26 - 1;
+    }
+    s.reverse();
+    format!("sd{}", String::from_utf8_lossy(&s))
+}
+
 /// Insert machine `name` and submit its creation job.
 ///
 /// `gate` limits concurrency for batch creations; `batch` records `(index_from_1, count)` in
@@ -87,13 +120,20 @@ pub(crate) async fn submit_create(
 ) -> LabResult<CreateMachineResponse> {
     let id = Uuid::new_v4();
     let resources = checked.resources.clone();
+    let iso_boot = checked.iso.is_some();
+    let raw_base = checked
+        .custom
+        .as_ref()
+        .and_then(|r| r.image.custom.as_ref())
+        .is_some_and(|c| c.boot_mode == BaseImageBootMode::Raw);
+    let hardware_opt = (placed.kind == ProviderKind::Libvirt).then(|| checked.hardware.clone());
     let machine = Machine {
         id,
         name: name.to_owned(),
         owner_id: user.0.id,
         owner_login: user.0.login.clone(),
         os: req.os,
-        os_variant: req.os_variant.clone(),
+        os_variant: checked.os_variant.clone(),
         provider: placed.kind,
         node_id: placed.node_id.clone(),
         node_name: placed.node_name.clone(),
@@ -121,8 +161,14 @@ pub(crate) async fn submit_create(
         forked_from_machine_id: None,
         forked_from_machine_name: None,
         forked_from_snapshot: None,
+        iso_boot,
+        attached_media: Vec::new(),
+        hardware: hardware_opt,
     };
     db::insert_machine_on_node(&st.db, &machine, &placed.node_id).await?;
+    if let Some(r) = &checked.custom {
+        db::set_machine_base_image_id(&st.db, id, Some(r.image.id)).await?;
+    }
     // Software packs baked into a custom base image propagate to every clone (§9.6).
     if let Some(r) = &checked.custom
         && !r.image.baked_packs.is_empty()
@@ -176,28 +222,38 @@ pub(crate) async fn submit_create(
     let spec = CreateSpec {
         backend_name: machine.backend_ref.clone(),
         os: req.os,
-        os_variant: req.os_variant.clone(),
+        os_variant: checked.os_variant.clone(),
         resources,
         base_image: None,
         install_media: vec![],
         network: checked.network.clone(),
+        hardware: checked.hardware.clone(),
     };
     let new = NewMachine {
         id,
         name: name.to_owned(),
         backend_ref: machine.backend_ref.clone(),
         os: req.os,
-        os_variant: req.os_variant.clone(),
+        os_variant: checked.os_variant.clone(),
         base_image: req.base_image_id,
+        iso_image: checked.iso.as_ref().map(|r| r.image.id),
+        virtio_win_image: checked.virtio_win.as_ref().map(|r| r.image.id),
+        hardware: checked.hardware.clone(),
     };
-    let clean = req.take_clean_snapshot.then(|| user.0.clone());
+    let clean = (!iso_boot && req.take_clean_snapshot).then(|| user.0.clone());
     let auto_packs: Vec<crate::services::packs::ValidatedCreatePack> = checked
         .packs
         .iter()
         .filter(|p| p.mode == lab_core::PackMode::Automatic)
         .cloned()
         .collect();
-    let mut steps = create_steps(&req.os, clean.is_some());
+    let mut steps = if iso_boot {
+        iso_create_steps()
+    } else if raw_base {
+        raw_clone_steps(clean.is_some())
+    } else {
+        create_steps(&req.os, clean.is_some())
+    };
     for p in &auto_packs {
         steps.extend(
             crate::packs::jobs::install_steps(clean.is_none())
@@ -302,13 +358,23 @@ async fn run_create(
         if let Some(g) = &p.guest {
             image_store::insert_guest(&st.db, &st.secrets, g).await?;
         }
+        if let Some(base_id) = p.base_image_id {
+            db::set_machine_base_image_id(&st.db, id, Some(base_id)).await?;
+        }
         let remote_base = p.remote_base_image.clone();
+        let remote_install_media = p.remote_install_media.clone();
+        let attached_media = p.attached_media.clone();
+        let raw_boot = p.raw_boot;
+        let is_iso_boot = new.iso_image.is_some();
         let seed_spec = p.seed_spec.clone();
         prepared = Some(p);
         let backend_ref = if let Some((kind, session)) = remote_session {
             let mut remote_spec = lab_node::RemoteCreateSpec::from_create_spec(&spec, kind);
             if let Some(base_ref) = remote_base {
                 remote_spec.base_image = Some(base_ref);
+            }
+            if !remote_install_media.is_empty() {
+                remote_spec.install_media = remote_install_media;
             }
             if let Some(seed) = seed_spec {
                 remote_spec.seed = Some(seed);
@@ -327,6 +393,87 @@ async fn run_create(
             db::set_machine_backend_ref(&st.db, id, &backend_ref).await?;
         }
         actual_backend_ref.clone_from(&backend_ref);
+        for (idx, (img_id, boot_order)) in attached_media.iter().enumerate() {
+            let target_dev = sata_cdrom_dev(idx, spec.hardware.disk_bus);
+            db::upsert_machine_media(&st.db, id, &target_dev, *img_id, *boot_order).await?;
+        }
+
+        // ISO-boot path: start immediately and hand off to interactive console installation.
+        if is_iso_boot {
+            ctx.step(1, None).await?;
+            provider.start(&backend_ref).await?;
+            let state = provider
+                .state(&backend_ref)
+                .await
+                .unwrap_or(MachineState::Running);
+            let _ = set_state(&st, id, state, None).await?;
+            crate::netcond::after_boot(&st, id, Some(&ctx), false).await;
+            return ctx
+                .update(
+                    "Machine started from ISO — open the console to install the OS",
+                    Some(1.0),
+                )
+                .await;
+        }
+
+        // Raw custom base-image clone path: optional cold clean snapshot before start, skip guest wait.
+        if raw_boot {
+            let mut done = "Machine created and started".to_owned();
+            if let Some(by) = &clean {
+                ctx.step(1, None).await?;
+                let snap_res = match provider.require_snapshots() {
+                    Ok(snaps) => snaps
+                        .snapshot(&backend_ref, CLEAN_SNAPSHOT, CLEAN_DESCRIPTION)
+                        .await,
+                    Err(e) => Err(e),
+                };
+                done = match snap_res {
+                    Ok(()) => {
+                        db::record_snapshot(&st.db, id, CLEAN_SNAPSHOT, &by.login).await?;
+                        if let Some(m) = db::get_machine(&st.db, id).await? {
+                            db::audit(
+                                &st.db,
+                                Some(by),
+                                "snapshot.create",
+                                "machine",
+                                Some(id.to_string()),
+                                serde_json::json!({
+                                    "name": m.name,
+                                    "snapshot": CLEAN_SNAPSHOT,
+                                    "automatic": true,
+                                }),
+                            )
+                            .await?;
+                        }
+                        "Machine ready, clean snapshot taken".to_owned()
+                    }
+                    Err(LabError::Unsupported { .. }) => "Machine created and started".to_owned(),
+                    Err(_) if ctx.cancellation().is_cancelled() => {
+                        return Err(LabError::conflict("Machine creation was cancelled", None));
+                    }
+                    Err(e) => {
+                        let line = format!(
+                            "The machine is ready, but the clean snapshot failed: {e}. Take one on its Snapshots tab."
+                        );
+                        ctx.log(line.clone()).await?;
+                        line
+                    }
+                };
+                ctx.step(2, None).await?;
+            } else {
+                ctx.step(1, None).await?;
+            }
+            provider.start(&backend_ref).await?;
+            let state = provider
+                .state(&backend_ref)
+                .await
+                .unwrap_or(MachineState::Running);
+            let ip = provider.ip_address(&backend_ref).await.ok().flatten();
+            let _ = set_state(&st, id, state, ip.as_deref()).await?;
+            crate::netcond::after_boot(&st, id, Some(&ctx), false).await;
+            return ctx.update(done, Some(1.0)).await;
+        }
+
         ctx.step(1, None).await?;
         provider.start(&backend_ref).await?;
         let mut done = "Machine created and started".to_owned();

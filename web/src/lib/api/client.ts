@@ -2,8 +2,11 @@
 // (ts-rs, from lab-core): don't hand-write API types here.
 import type { ApiError } from './types/ApiError.js';
 import type { ApiToken } from './types/ApiToken.js';
+import type { AttachedMedia } from './types/AttachedMedia.js';
+import type { AttachMediaRequest } from './types/AttachMediaRequest.js';
 import type { CreateTokenRequest } from './types/CreateTokenRequest.js';
 import type { CreateTokenResponse } from './types/CreateTokenResponse.js';
+import type { EjectMediaRequest } from './types/EjectMediaRequest.js';
 import type { OpenConsoleRequest } from './types/OpenConsoleRequest.js';
 import type { OpenConsoleResponse } from './types/OpenConsoleResponse.js';
 import type { ConsoleRecording } from './types/ConsoleRecording.js';
@@ -270,6 +273,15 @@ export const api = {
 	/** Fork/clone a machine (or one of its snapshots) into a new independent machine. */
 	cloneMachine: (id: string, req: CloneMachineRequest) =>
 		request<CreateMachineResponse, CloneMachineRequest>('POST', `/machines/${enc(id)}/clone`, req),
+	/** List virtual optical drive slots and mounted ISO(s) for a machine. */
+	listMedia: (id: string, signal?: AbortSignal) =>
+		get<AttachedMedia[]>(`/machines/${enc(id)}/media`, signal),
+	/** Attach or swap a ready library ISO into a machine's virtual optical drive. */
+	attachMedia: (id: string, req: AttachMediaRequest) =>
+		request<Job, AttachMediaRequest>('POST', `/machines/${enc(id)}/media`, req),
+	/** Eject an ISO from a machine's virtual optical drive. */
+	ejectMedia: (id: string, req: EjectMediaRequest = {}) =>
+		request<Machine, EjectMediaRequest>('POST', `/machines/${enc(id)}/media/eject`, req),
 
 	snapshots: (id: string, signal?: AbortSignal) =>
 		get<Snapshot[]>(`/machines/${enc(id)}/snapshots`, signal),

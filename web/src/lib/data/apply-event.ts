@@ -2,9 +2,11 @@
 // it is given, so it is unit-tested with a real QueryClient.
 import type { QueryClient } from '@tanstack/svelte-query';
 import type { Event } from '#lib/api/types/Event.js';
+import type { HostCapacity } from '#lib/api/types/HostCapacity.js';
 import type { Job } from '#lib/api/types/Job.js';
 import type { JobsPage } from '#lib/api/types/JobsPage.js';
 import type { Machine } from '#lib/api/types/Machine.js';
+import type { NodeInfo } from '#lib/api/types/NodeInfo.js';
 import { PACK_JOB_KINDS } from '#lib/domain/packs.js';
 import { keys } from './query.js';
 
@@ -145,6 +147,7 @@ export function applyEvent(qc: QueryClient, ev: Event, sinks: EventSinks = {}): 
 			qc.removeQueries({ queryKey: keys.recordings(id) });
 			qc.removeQueries({ queryKey: keys.machinePacks(id) });
 			qc.removeQueries({ queryKey: keys.machineHitl(id) });
+			qc.removeQueries({ queryKey: ['machine-metrics', id] });
 			qc.removeQueries({ queryKey: keys.machineJobs(id) });
 			qc.removeQueries({ queryKey: keys.audit(id) });
 			sinks.machineDeleted?.(id);
@@ -184,9 +187,24 @@ export function applyEvent(qc: QueryClient, ev: Event, sinks: EventSinks = {}): 
 						void qc.invalidateQueries({ queryKey: keys.machine(mid) });
 						void qc.invalidateQueries({ queryKey: keys.machines });
 					}
+					if (job.kind === 'update_media') {
+						void qc.invalidateQueries({ queryKey: keys.machine(mid) });
+						void qc.invalidateQueries({ queryKey: keys.machineMedia(mid) });
+						void qc.invalidateQueries({ queryKey: keys.machines });
+						void qc.invalidateQueries({ queryKey: keys.images });
+					}
 					void qc.invalidateQueries({ queryKey: ['audit'] });
 				}
 			}
+			break;
+		}
+		case 'node': {
+			const n = ev.data;
+			qc.setQueryData<NodeInfo[]>(keys.nodes, (list) => upsertById(list, n));
+			qc.setQueryData<HostCapacity>(keys.capacity, (cap) =>
+				cap ? { ...cap, nodes: upsertById(cap.nodes, n) ?? cap.nodes } : cap
+			);
+			void qc.invalidateQueries({ queryKey: keys.capacity });
 			break;
 		}
 		case 'resync': {
@@ -206,7 +224,7 @@ export function parseEvent(data: string): Event | null {
 			typeof ev === 'object' &&
 			'type' in ev &&
 			typeof ev.type === 'string' &&
-			['job', 'machine', 'machine_deleted', 'resync'].includes(ev.type)
+			['job', 'machine', 'machine_deleted', 'node', 'resync'].includes(ev.type)
 		)
 			return ev as Event;
 	} catch {

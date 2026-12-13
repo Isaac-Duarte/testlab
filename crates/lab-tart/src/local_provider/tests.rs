@@ -191,6 +191,7 @@ impl HostMetrics for FakeHostMetrics {
             max_vms,
             running_vms,
             cached_images,
+            ..NodeCapacity::default()
         }
     }
 }
@@ -435,6 +436,7 @@ async fn local_provider_enforces_welcome_gate_and_delegates_ops() {
     assert!(caps.hibernate);
     assert!(caps.send_key);
     assert!(caps.send_mouse);
+    assert!(caps.domain_stats);
     assert!(!caps.live_snapshots);
     assert!(!caps.net_slow_tc);
 }
@@ -974,4 +976,31 @@ async fn adr0003_ownership_guard_blocks_unmanaged_and_foreign_vms_with_forbidden
             "forbidden"
         );
     }
+}
+
+#[tokio::test]
+async fn domain_stats_reports_owned_running_vms_and_host_disk_bytes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_cli, runner) = make_test_runner(tmp.path(), "inst-owner");
+
+    // Populate a VM disk directory under the test tart_home so disk_used_bytes is measured via stat blocks.
+    let vm_dir = tmp.path().join("tart-home").join("vms").join("tl-mac-1");
+    std::fs::create_dir_all(&vm_dir).unwrap();
+    std::fs::write(vm_dir.join("disk.img"), vec![0xAAu8; 64 * 1024]).unwrap();
+
+    // Unbound provider refuses domain_stats per ADR-0003 gating.
+    let gated = LocalTartProvider::new(runner.clone(), 1);
+    assert_eq!(gated.domain_stats().await.unwrap_err().code(), "conflict");
+
+    let provider = LocalTartProvider::with_instance_id(runner, 1, "inst-owner").unwrap();
+    let stats = provider.domain_stats().await.unwrap();
+    assert_eq!(stats.len(), 1);
+    let sample = &stats["tl-mac-1"];
+    assert_eq!(sample.vcpus, 4);
+    assert_eq!(sample.memory_total_mib, 8192);
+    assert!(
+        sample.disk_used_bytes.unwrap_or(0) >= 64 * 1024,
+        "expected >= 64 KiB disk usage, got {:?}",
+        sample.disk_used_bytes
+    );
 }

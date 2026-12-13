@@ -4,8 +4,12 @@ import { getContext, setContext } from 'svelte';
 import { authApi } from '#lib/api/auth.js';
 import { api } from '#lib/api/client.js';
 import { cuaApi } from '#lib/api/cua.js';
+import { machinesApi } from '#lib/api/machines.js';
 import { nodesApi } from '#lib/api/nodes.js';
 import { packsApi } from '#lib/api/packs.js';
+import { retentionApi } from '#lib/api/retention.js';
+import { systemApi } from '#lib/api/system.js';
+import { webhooksApi } from '#lib/api/webhooks.js';
 import type { Machine } from '#lib/api/types/Machine.js';
 import type { SoftwarePack } from '#lib/api/types/SoftwarePack.js';
 import type { User } from '#lib/api/types/User.js';
@@ -58,6 +62,90 @@ export function nodesQuery(enabled: () => boolean = () => true) {
 		queryKey: keys.nodes,
 		queryFn: ({ signal }) => nodesApi.list(signal),
 		refetchInterval: 15_000,
+		enabled: enabled()
+	}));
+}
+
+/** Recent telemetry samples for a compute node (polled every 25 s while open). */
+export function nodeMetricsQuery(
+	id: () => string,
+	enabled: () => boolean = () => true,
+	limit = 60
+) {
+	return createQuery(() => {
+		const nid = id();
+		return {
+			queryKey: keys.nodeMetrics(nid, limit),
+			queryFn: ({ signal }) => nodesApi.metrics(nid, limit, signal),
+			refetchInterval: 25_000,
+			staleTime: 15_000,
+			enabled: !!nid && enabled()
+		};
+	});
+}
+
+/** Recent CPU/RAM/disk samples for a running machine (polled every 15 s while running). */
+export function machineMetricsQuery(
+	id: () => string,
+	enabled: () => boolean = () => true,
+	limit = 60
+) {
+	return createQuery(() => {
+		const mid = id();
+		return {
+			queryKey: keys.machineMetrics(mid, limit),
+			queryFn: ({ signal }) => machinesApi.metrics(mid, limit, signal),
+			refetchInterval: 15_000,
+			staleTime: 10_000,
+			enabled: !!mid && enabled()
+		};
+	});
+}
+
+/** Detailed controller subsystem health checks (admins; polled every 30 s). */
+export function systemHealthQuery(enabled: () => boolean = () => true) {
+	return createQuery(() => ({
+		queryKey: keys.systemHealth,
+		queryFn: ({ signal }) => systemApi.health(signal),
+		refetchInterval: 30_000,
+		staleTime: 15_000,
+		enabled: enabled()
+	}));
+}
+
+/** Configured outbound alerting webhooks (admin human sessions). */
+export function webhooksQuery(enabled: () => boolean = () => true) {
+	return createQuery(() => ({
+		queryKey: keys.webhooks,
+		queryFn: ({ signal }) => webhooksApi.list(signal),
+		staleTime: 30_000,
+		enabled: enabled()
+	}));
+}
+
+/** Recent outbound delivery attempts for one webhook endpoint. */
+export function webhookDeliveriesQuery(
+	id: () => string,
+	enabled: () => boolean = () => true,
+	limit = 25
+) {
+	return createQuery(() => {
+		const wid = id();
+		return {
+			queryKey: keys.webhookDeliveries(wid),
+			queryFn: ({ signal }) => webhooksApi.deliveries(wid, limit, signal),
+			staleTime: 10_000,
+			enabled: !!wid && enabled()
+		};
+	});
+}
+
+/** Automatic data retention and orphan artifact GC policies (admins). */
+export function retentionQuery(enabled: () => boolean = () => true) {
+	return createQuery(() => ({
+		queryKey: keys.retention,
+		queryFn: ({ signal }) => retentionApi.get(signal),
+		staleTime: 60_000,
 		enabled: enabled()
 	}));
 }

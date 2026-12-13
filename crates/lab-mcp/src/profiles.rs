@@ -38,10 +38,12 @@ pub const INFRA_PROFILE_TOOLS: &[&str] = &[
     // Discovery & jobs
     "host_capacity",
     "list_nodes",
+    "get_node_metrics",
     "list_catalog",
     "list_images",
     "list_machines",
     "get_machine",
+    "get_machine_metrics",
     "list_recordings",
     "get_job",
     "get_job_logs",
@@ -59,6 +61,9 @@ pub const INFRA_PROFILE_TOOLS: &[&str] = &[
     "restart_machine",
     "resize_machine",
     "clone_machine",
+    "move_machine",
+    "attach_media",
+    "eject_media",
     "delete_machine",
     // Snapshots, base images & network
     "list_snapshots",

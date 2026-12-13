@@ -270,7 +270,8 @@ function makeCustomImage(overrides: Partial<Image> = {}): Image {
 			created_by_login: 'dana@example.com',
 			source_machine_id: 'm-gold',
 			source_machine_name: 'win11-gold',
-			disk_gib: 120
+			disk_gib: 120,
+			boot_mode: 'generalized'
 		},
 		baked_packs: [
 			{
@@ -626,5 +627,116 @@ describe('MachineWizard domain state & validation', () => {
 		w.go(2);
 		expect(w.step).toBe(2);
 		expect(w.submitError).toBeNull();
+	});
+
+	it('supports Boot from ISO mode with OS hardware defaults, 3-step stepper, and ISO payload', async () => {
+		mockState.imgs = [
+			...mockState.imgs,
+			{
+				id: 'iso-fedora',
+				catalog_id: 'custom',
+				kind: 'iso',
+				name: 'Fedora Workstation 42',
+				path: '/srv/testlab/images/fedora.iso',
+				state: 'ready',
+				size_bytes: 2_400_000_000,
+				sha256: 'abc',
+				managed: true,
+				used_by: 0,
+				used_by_names: [],
+				job_id: null,
+				error: null,
+				created_at: '2026-12-01T00:00:00Z',
+				custom_iso: {
+					description: 'Workstation live installer',
+					os: 'linux',
+					created_by: 'u1',
+					created_by_login: 'dana@example.com'
+				},
+				baked_packs: []
+			},
+			{
+				id: 'iso-win-custom',
+				catalog_id: 'custom',
+				kind: 'iso',
+				name: 'Windows 11 Custom',
+				path: '/srv/testlab/images/win11.iso',
+				state: 'ready',
+				size_bytes: 5_800_000_000,
+				sha256: 'def',
+				managed: true,
+				used_by: 0,
+				used_by_names: [],
+				job_id: null,
+				error: null,
+				created_at: '2026-12-01T00:00:00Z',
+				custom_iso: {
+					description: 'Enterprise evaluation',
+					os: 'windows',
+					created_by: 'u1',
+					created_by_login: 'dana@example.com'
+				},
+				baked_packs: []
+			},
+			{
+				id: 'iso-virtio',
+				catalog_id: 'virtio-win',
+				kind: 'iso',
+				name: 'virtio-win',
+				path: '/srv/testlab/images/virtio.iso',
+				state: 'ready',
+				size_bytes: 700_000_000,
+				sha256: 'ghi',
+				managed: true,
+				used_by: 0,
+				used_by_names: [],
+				job_id: null,
+				error: null,
+				created_at: '2026-12-01T00:00:00Z',
+				baked_packs: []
+			}
+		];
+
+		const createdMachine = machine({ id: 'm-iso', name: 'fedora-box', iso_boot: true });
+		createMachineMock.mockResolvedValue({
+			machine: createdMachine,
+			job: job({ id: 'j-iso', kind: 'create_machine', state: 'running' })
+		});
+
+		const w = new MachineWizard();
+		w.setSourceMode('iso');
+		expect(w.isIsoBoot).toBe(true);
+		expect(w.steps).toHaveLength(3);
+		expect(w.selectedIso?.image.id).toBe('iso-fedora');
+		expect(w.canNext).toBe(true);
+		expect(w.diskBus).toBe('virtio');
+		expect(w.secureBoot).toBe(false);
+		expect(w.tpm).toBe(false);
+
+		// Switching to step 2 -> nextStep skips Software straight to step 4 (Review).
+		w.nextStep();
+		expect(w.step).toBe(2);
+		expect(w.nextStepLabel).toBe('review and name');
+		w.nextStep();
+		expect(w.step).toBe(4);
+		expect(w.stepperCurrent).toBe(3);
+
+		// Submit sends iso_image_id + hardware overrides and take_clean_snapshot: false.
+		w.nameTouched = true;
+		w.name = 'fedora-box';
+		w.secureBoot = true;
+		await w.submit();
+		expect(createMachineMock).toHaveBeenCalledWith(
+			expect.objectContaining({
+				name: 'fedora-box',
+				os: 'linux',
+				iso_image_id: 'iso-fedora',
+				disk_bus: 'virtio',
+				secure_boot: true,
+				tpm: false,
+				take_clean_snapshot: false
+			}),
+			false
+		);
 	});
 });

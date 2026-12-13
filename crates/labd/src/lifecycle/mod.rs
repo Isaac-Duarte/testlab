@@ -40,10 +40,11 @@
 //! Time comes in as [`Now`] (wall clock + monotonic), so tests drive hours in microseconds.
 
 mod idle;
+pub mod retention;
 mod state;
 mod sweep;
 
-pub use state::{ConsoleGuard, Lifecycle};
+pub use state::{ConsoleGuard, Lifecycle, MachinePruneListener, MachineStatsListener};
 pub use sweep::{sample_stats, sweep};
 
 use std::time::Duration;

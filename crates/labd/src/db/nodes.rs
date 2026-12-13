@@ -215,6 +215,7 @@ pub async fn ensure_local_node(
         flatten_disk: true,
         archive_export: true,
         domain_stats: true,
+        cdrom_media: provider == ProviderKind::Libvirt,
     };
     sqlx::query(
         "INSERT INTO nodes (id, name, provider, arch, token_prefix, token_hash, draining,

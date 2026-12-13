@@ -507,6 +507,7 @@ async fn run_archive(
         },
     )
     .await?;
+    db::clear_machine_media(&st.db, m.id).await?;
     emit_machine(&st, m.id).await?;
     ctx.update(
         format!("{} is archived ({})", m.name, human_bytes(size)),
@@ -1246,6 +1247,7 @@ mod tests {
                 error: None,
                 created_at: db::now(),
                 custom: None,
+                custom_iso: None,
                 baked_packs: vec![],
             },
             file: "win11.qcow2".into(),
@@ -1459,6 +1461,7 @@ mod tests {
                     error: None,
                     created_at: db::now(),
                     custom: None,
+                    custom_iso: None,
                     baked_packs: vec![],
                 },
                 source_url: None,

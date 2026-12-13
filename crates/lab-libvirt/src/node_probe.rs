@@ -23,17 +23,18 @@ use std::time::Duration;
 use async_trait::async_trait;
 use lab_core::procfs::parse_meminfo;
 use lab_core::{
-    ArchiveProvider, CloneSpec, ConsoleEndpoint, ConsoleProtocol, CreateSpec, CuaProvider,
-    DiscoveredMachine, DisplayGeometry, DomainSample, ExecOutput, GuestActRequest,
+    ArchiveProvider, CdromSlot, CloneSpec, ConsoleEndpoint, ConsoleProtocol, CreateSpec,
+    CuaProvider, DiscoveredMachine, DisplayGeometry, DomainSample, ExecOutput, GuestActRequest,
     GuestActResponse, GuestProvider, KeyChordStep, LabError, LabResult, MachineExport,
-    MachineOpsProvider, MachineState, MouseStep, NetworkPlan, NetworkProvider, NicInfo,
-    NodeCapabilities, NodeCapacity, ProgressFn, Provider, ProviderKind, Resources, Snapshot,
-    SnapshotProvider,
+    MachineOpsProvider, MachineState, MediaProvider, MouseStep, NetworkPlan, NetworkProvider,
+    NicInfo, NodeCapabilities, NodeCapacity, ProgressFn, Provider, ProviderKind, Resources,
+    Snapshot, SnapshotProvider,
 };
 use lab_node_proto::protocol::RpcError;
 use lab_node_proto::{ConsoleDialer, NodeHooks, NodeMetricsProbe, WelcomeInfo};
 use tokio::net::TcpStream;
 
+use crate::host_metrics::{LinuxHostPerfSample, LinuxPerfSampler};
 use crate::inspect::{self, DomainFacts};
 use crate::{LibvirtConfig, LibvirtProvider};
 
@@ -306,6 +307,15 @@ impl GatedLibvirtProvider {
                 )
             })
     }
+
+    /// Return host paths of all ISOs currently attached to any domain's CD-ROM drives once
+    /// connected (or an empty list before `Welcome` initializes the provider).
+    pub fn attached_media_paths(&self) -> Vec<PathBuf> {
+        match self.require_ready() {
+            Ok(p) => p.attached_media_paths(),
+            Err(_) => Vec::new(),
+        }
+    }
 }
 
 /// Generates an `#[async_trait]` forwarding implementation for [`GatedLibvirtProvider`]
@@ -400,6 +410,10 @@ impl Provider for GatedLibvirtProvider {
     fn as_network(&self) -> Option<&dyn NetworkProvider> {
         Some(self)
     }
+
+    fn as_media(&self) -> Option<&dyn MediaProvider> {
+        Some(self)
+    }
 }
 
 gate_async_impl! {
@@ -459,6 +473,14 @@ gate_async_impl! {
     }
 }
 
+gate_async_impl! {
+    impl MediaProvider for GatedLibvirtProvider {
+        fn list_media(&self, backend_ref: &str) -> LabResult<Vec<CdromSlot>>;
+        fn attach_media(&self, backend_ref: &str, iso_path: &str, target_dev: Option<&str>) -> LabResult<CdromSlot>;
+        fn eject_media(&self, backend_ref: &str, target_dev: Option<&str>) -> LabResult<CdromSlot>;
+    }
+}
+
 /// [`NodeMetricsProbe`] implementation for Linux KVM/libvirt worker nodes.
 pub struct LinuxNodeMetricsProbe {
     data_dir: PathBuf,
@@ -466,6 +488,7 @@ pub struct LinuxNodeMetricsProbe {
     effective_memory_reserve_mib: AtomicU64,
     tc_command: Vec<String>,
     provider: Option<Arc<GatedLibvirtProvider>>,
+    perf: Arc<LinuxPerfSampler>,
 }
 
 impl LinuxNodeMetricsProbe {
@@ -477,6 +500,7 @@ impl LinuxNodeMetricsProbe {
             effective_memory_reserve_mib: AtomicU64::new(memory_reserve_mib),
             tc_command: vec!["tc".into()],
             provider: None,
+            perf: Arc::new(LinuxPerfSampler::new()),
         }
     }
 
@@ -514,21 +538,46 @@ impl LinuxNodeMetricsProbe {
 impl NodeMetricsProbe for LinuxNodeMetricsProbe {
     async fn sample_capacity(&self, effective_max_vms: Option<u32>) -> NodeCapacity {
         let data_dir = self.data_dir.clone();
-        let (hostname, mem_total_mib, mem_avail_mib, disk_total_gib, disk_free_gib, cached_images) =
-            tokio::task::spawn_blocking(move || {
-                let hostname = read_hostname();
-                let (mem_total, mem_avail) = std::fs::read_to_string("/proc/meminfo")
-                    .ok()
-                    .and_then(|t| parse_meminfo(&t))
-                    .map_or((0, 0), |m| (m.total_mib(), m.available_mib()));
-                let (disk_total, disk_free) = probe_disk_gib(&data_dir).unwrap_or((0, 0));
-                let cached = scan_cached_sha256s(&data_dir);
-                (
-                    hostname, mem_total, mem_avail, disk_total, disk_free, cached,
-                )
-            })
-            .await
-            .unwrap_or_else(|_| ("kvm-node".into(), 0, 0, 0, 0, Vec::new()));
+        let perf = Arc::clone(&self.perf);
+        let (
+            hostname,
+            mem_total_mib,
+            mem_avail_mib,
+            disk_total_gib,
+            disk_free_gib,
+            cached_images,
+            perf_sample,
+        ) = tokio::task::spawn_blocking(move || {
+            let hostname = read_hostname();
+            let (mem_total, mem_avail) = std::fs::read_to_string("/proc/meminfo")
+                .ok()
+                .and_then(|t| parse_meminfo(&t))
+                .map_or((0, 0), |m| (m.total_mib(), m.available_mib()));
+            let (disk_total, disk_free) = probe_disk_gib(&data_dir).unwrap_or((0, 0));
+            let cached = scan_cached_sha256s(&data_dir);
+            let perf_sample = perf.sample_blocking(&data_dir);
+            (
+                hostname,
+                mem_total,
+                mem_avail,
+                disk_total,
+                disk_free,
+                cached,
+                perf_sample,
+            )
+        })
+        .await
+        .unwrap_or_else(|_| {
+            (
+                "kvm-node".into(),
+                0,
+                0,
+                0,
+                0,
+                Vec::new(),
+                LinuxHostPerfSample::default(),
+            )
+        });
 
         let cpu_threads = std::thread::available_parallelism().map_or(1, |n| n.get() as u32);
         let running_vms = match self.provider.as_ref().and_then(|p| p.require_ready().ok()) {
@@ -551,6 +600,19 @@ impl NodeMetricsProbe for LinuxNodeMetricsProbe {
             max_vms: effective_max_vms.unwrap_or(0),
             running_vms,
             cached_images,
+            cpu_usage_pct: perf_sample.cpu_usage_pct,
+            load_avg_1m: perf_sample.load_avg_1m,
+            load_avg_5m: perf_sample.load_avg_5m,
+            load_avg_15m: perf_sample.load_avg_15m,
+            swap_total_mib: perf_sample.swap_total_mib,
+            swap_used_mib: perf_sample.swap_used_mib,
+            io_pressure_pct: perf_sample.io_pressure_pct,
+            mem_pressure_pct: perf_sample.mem_pressure_pct,
+            disk_read_bytes_per_sec: perf_sample.disk_read_bytes_per_sec,
+            disk_write_bytes_per_sec: perf_sample.disk_write_bytes_per_sec,
+            net_rx_bytes_per_sec: perf_sample.net_rx_bytes_per_sec,
+            net_tx_bytes_per_sec: perf_sample.net_tx_bytes_per_sec,
+            cache_used_bytes: Some(perf_sample.cache_used_bytes),
         }
     }
 
@@ -568,6 +630,7 @@ impl NodeMetricsProbe for LinuxNodeMetricsProbe {
             flatten_disk: true,
             archive_export: true,
             domain_stats: true,
+            cdrom_media: true,
         }
     }
 }
@@ -800,6 +863,24 @@ mod tests {
                 .code(),
             "conflict"
         );
+        // MediaProvider RPCs are also gated before Welcome.
+        assert_eq!(
+            gated.list_media("tl-vm").await.unwrap_err().code(),
+            "conflict"
+        );
+        assert_eq!(
+            gated
+                .attach_media("tl-vm", "/tmp/a.iso", None)
+                .await
+                .unwrap_err()
+                .code(),
+            "conflict"
+        );
+        assert_eq!(
+            gated.eject_media("tl-vm", None).await.unwrap_err().code(),
+            "conflict"
+        );
+        assert!(gated.attached_media_paths().is_empty());
 
         // Dialer also refuses before Welcome.
         let dialer = LibvirtConsoleDialer::new(gated.clone());
@@ -845,6 +926,19 @@ mod tests {
         assert!(!cap.hostname.is_empty());
         assert!(cap.cpu_threads >= 1);
         assert_eq!(cap.memory_reserved_mib, 8192);
+        assert!(cap.load_avg_1m.is_some());
+        assert_eq!(cap.cache_used_bytes, Some(0));
+
+        // Cache usage reflects files written under `<data_dir>/cache/sha256/`.
+        let sha_dir = tmp.path().join("cache").join("sha256");
+        std::fs::create_dir_all(&sha_dir).unwrap();
+        std::fs::write(
+            sha_dir.join(format!("{}.qcow2", "a".repeat(64))),
+            [0u8; 4096],
+        )
+        .unwrap();
+        let cap2 = metrics.sample_capacity(None).await;
+        assert_eq!(cap2.cache_used_bytes, Some(4096));
         let caps = metrics.probe_capabilities().await;
         assert!(caps.live_snapshots);
         assert!(caps.hibernate);
@@ -855,6 +949,7 @@ mod tests {
         assert!(caps.flatten_disk);
         assert!(caps.archive_export);
         assert!(caps.domain_stats);
+        assert!(caps.cdrom_media);
     }
 
     #[test]

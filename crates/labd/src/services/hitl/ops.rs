@@ -248,6 +248,18 @@ pub async fn request_human(
     .await;
 
     let _ = emit_machine(st, m.id).await;
+    st.webhooks.emit(
+        st,
+        lab_core::WebhookEventKind::HitlRequested,
+        format!("Human input requested on {}", m.name),
+        reason.to_owned(),
+        serde_json::json!({
+            "approval_id": id,
+            "machine_id": m.id,
+            "machine_name": m.name,
+            "console_url": approval.console_url,
+        }),
+    );
     Ok(approval)
 }
 

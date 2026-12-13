@@ -90,6 +90,7 @@ impl HostMetrics for MockMetrics {
             max_vms,
             running_vms,
             cached_images,
+            ..NodeCapacity::default()
         }
     }
 }

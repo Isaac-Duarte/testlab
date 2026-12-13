@@ -3,13 +3,16 @@
 import { goto } from '$app/navigation';
 import { api } from '#lib/api/client.js';
 import { toUiError } from '#lib/api/errors.js';
+import { machinesApi } from '#lib/api/machines.js';
 import type { CloneMachineRequest } from '#lib/api/types/CloneMachineRequest.js';
+import type { MoveMachineRequest } from '#lib/api/types/MoveMachineRequest.js';
 import type { CreateMachineRequest } from '#lib/api/types/CreateMachineRequest.js';
 import type { CreateMachineResponse } from '#lib/api/types/CreateMachineResponse.js';
 import type { CreateMachinesRequest } from '#lib/api/types/CreateMachinesRequest.js';
 import type { CreateMachinesResponse } from '#lib/api/types/CreateMachinesResponse.js';
 import type { Job } from '#lib/api/types/Job.js';
 import type { Machine } from '#lib/api/types/Machine.js';
+import type { MakeImageMode } from '#lib/api/types/MakeImageMode.js';
 import type { ResizeMachineRequest } from '#lib/api/types/ResizeMachineRequest.js';
 import type { Snapshot } from '#lib/api/types/Snapshot.js';
 import { stampedName } from '#lib/domain/names.js';
@@ -140,8 +143,17 @@ export async function deleteMachine(m: M, confirmName: string): Promise<Job | un
 }
 
 /** Make a base image from a Windows or Linux machine. Throws so the dialog can show why not. */
-export async function makeImage(m: M, name: string, description: string): Promise<Job> {
-	const res = await api.makeImage(m.id, { name, description });
+export async function makeImage(
+	m: M,
+	name: string,
+	description: string,
+	mode?: MakeImageMode
+): Promise<Job> {
+	const res = await api.makeImage(m.id, {
+		name,
+		description,
+		...(mode ? { mode } : {})
+	});
 	void queryClient.invalidateQueries({ queryKey: keys.images });
 	jobs.track(res.job, {
 		running: `Making the base image “${name}”`,
@@ -150,6 +162,56 @@ export async function makeImage(m: M, name: string, description: string): Promis
 		failed: `Couldn’t make the base image “${name}”`
 	});
 	return res.job;
+}
+
+/** Attach or swap a ready ISO into a machine's optical drive. */
+export async function attachMachineMedia(
+	m: M,
+	imageId: string,
+	imageName: string,
+	targetDev?: string
+): Promise<Job | undefined> {
+	const failed = `Couldn’t attach ${imageName} to ${m.name}`;
+	const job = await attempt(
+		() =>
+			api.attachMedia(m.id, {
+				image_id: imageId,
+				...(targetDev ? { target_dev: targetDev } : {})
+			}),
+		failed,
+		() => void attachMachineMedia(m, imageId, imageName, targetDev)
+	);
+	if (job) {
+		jobs.track(job, {
+			running: `Attaching ${imageName} to ${m.name}`,
+			done: `Attached ${imageName} to ${m.name}`,
+			failed,
+			retry: () => void attachMachineMedia(m, imageId, imageName, targetDev)
+		});
+	}
+	return job;
+}
+
+/** Eject an ISO from a machine's optical drive. */
+export async function ejectMachineMedia(
+	m: M,
+	imageName: string,
+	targetDev?: string
+): Promise<Machine | undefined> {
+	const failed = `Couldn’t eject ${imageName} from ${m.name}`;
+	const updated = await attempt(
+		() => api.ejectMedia(m.id, targetDev ? { target_dev: targetDev } : {}),
+		failed,
+		() => void ejectMachineMedia(m, imageName, targetDev)
+	);
+	if (updated) {
+		queryClient.setQueryData(keys.machine(m.id), updated);
+		queryClient.setQueryData<Machine[]>(keys.machines, (list) => upsertById(list, updated));
+		void queryClient.invalidateQueries({ queryKey: keys.machineMedia(m.id) });
+		void queryClient.invalidateQueries({ queryKey: keys.images });
+		toasts.success(`Ejected ${imageName} from ${m.name}`);
+	}
+	return updated;
 }
 
 /** Archive: stop it, copy it (compressed) to the archive drive, then remove it from the host. */
@@ -187,6 +249,24 @@ export async function restoreMachine(m: M, start = false): Promise<Job | undefin
 			failed,
 			retry: () => void restoreMachine(m, start)
 		});
+	return job;
+}
+
+/** Move a machine to another compatible compute node. Throws so the dialog can show errors inline. */
+export async function moveMachine(
+	m: M,
+	req: MoveMachineRequest,
+	targetNodeName: string
+): Promise<Job> {
+	const job = await machinesApi.move(m.id, req);
+	jobs.track(job, {
+		running: `Moving ${m.name} to ${targetNodeName}`,
+		done: `${m.name} moved to ${targetNodeName}`,
+		doneBody: req.keep_running
+			? 'Running on the destination node.'
+			: 'Available on the destination node.',
+		failed: `Couldn’t move ${m.name} to ${targetNodeName}`
+	});
 	return job;
 }
 

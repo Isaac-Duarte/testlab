@@ -452,6 +452,9 @@ async fn import(
         forked_from_machine_id: None,
         forked_from_machine_name: None,
         forked_from_snapshot: None,
+        iso_boot: false,
+        attached_media: Vec::new(),
+        hardware: None,
     };
     machine.ip_address = ip_of(provider, &machine, &d.state).await;
     db::insert_machine_on_node(&st.db, &machine, node_id).await?;

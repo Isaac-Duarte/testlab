@@ -449,6 +449,7 @@ impl FixedMetrics {
                 max_vms: 0,
                 running_vms: 0,
                 cached_images,
+                ..NodeCapacity::default()
             }),
             caps: NodeCapabilities {
                 net_slow_tc: true,
@@ -949,6 +950,7 @@ impl LoopbackCluster {
                             error: None,
                             created_at: db::now(),
                             custom: None,
+                            custom_iso: None,
                             baked_packs: vec![],
                         },
                         source_url: None,
@@ -1433,6 +1435,7 @@ async fn loopback_ws_cold_image_pull_dedupe_r2_302_and_localfs_range_206_and_sco
                 error: None,
                 created_at: db::now(),
                 custom: None,
+                custom_iso: None,
                 baked_packs: vec![],
             },
             source_url: None,
@@ -1638,6 +1641,7 @@ async fn loopback_ws_cold_image_pull_dedupe_r2_302_and_localfs_range_206_and_sco
                 error: None,
                 created_at: db::now(),
                 custom: None,
+                custom_iso: None,
                 baked_packs: vec![],
             },
             source_url: None,
@@ -1781,6 +1785,8 @@ async fn loopback_ws_resumable_64mib_uploads_r2_and_localfs_plus_ttl_reaper() {
             profile_id: None,
             os: None,
             file_name: None,
+            name: None,
+            description: None,
         })
         .send()
         .await
@@ -1843,6 +1849,8 @@ async fn loopback_ws_resumable_64mib_uploads_r2_and_localfs_plus_ttl_reaper() {
             profile_id: None,
             os: None,
             file_name: None,
+            name: None,
+            description: None,
         })
         .send()
         .await
@@ -1959,6 +1967,8 @@ async fn loopback_ws_resumable_64mib_uploads_r2_and_localfs_plus_ttl_reaper() {
             profile_id: None,
             os: None,
             file_name: None,
+            name: None,
+            description: None,
         })
         .send()
         .await
@@ -2626,6 +2636,7 @@ async fn loopback_ws_r2_browser_uploads_without_upfront_sha256_and_direct_pack_p
                 error: None,
                 created_at: db::now(),
                 custom: None,
+                custom_iso: None,
                 baked_packs: vec![],
             },
             source_url: None,
@@ -2980,6 +2991,7 @@ async fn r2_uploaded_pack_create_install_and_image_register_upload() {
             error: None,
             created_at: db::now(),
             custom: None,
+            custom_iso: None,
             baked_packs: Vec::new(),
         },
         source_url: None,

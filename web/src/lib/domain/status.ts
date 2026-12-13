@@ -58,7 +58,8 @@ export const JOB_VERBS: Partial<Record<JobKind, string>> = {
 	restore_machine: 'Restoring',
 	make_image: 'Making base image',
 	resize_machine: 'Resizing',
-	clone: 'Cloning'
+	clone: 'Cloning',
+	update_media: 'Updating disc'
 };
 
 export function isActiveJob(j: Pick<Job, 'state'>): boolean {
@@ -146,7 +147,8 @@ export const JOB_NAMES: Record<JobKind, string> = {
 	restore_image: 'Restore image from backup',
 	make_image: 'Make base image',
 	resize_machine: 'Resize machine',
-	clone: 'Clone machine'
+	clone: 'Clone machine',
+	update_media: 'Update optical drive'
 };
 
 /** Machine states that hold host RAM and count as "running" for quotas (labd's `is_active`). */
@@ -171,7 +173,8 @@ export function jobTitle(j: Pick<Job, 'kind' | 'message'>, machineName?: string)
 		'collect_pack_logs',
 		'check_pack_health',
 		'run_pack_action',
-		'run_runbook'
+		'run_runbook',
+		'update_media'
 	].includes(j.kind);
 	return `${verb} ${on ? 'on ' : ''}${machineName}`;
 }

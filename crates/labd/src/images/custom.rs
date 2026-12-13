@@ -27,8 +27,9 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use lab_core::{
-    CustomImageInfo, Image, ImageKind, ImageState, Job, JobKind, LabError, LabResult, Machine,
-    MachineState, MakeImageRequest, OsFamily, Provider, StorageKind, User,
+    BakedPackInfo, BaseImageBootMode, CustomImageInfo, Image, ImageKind, ImageState, Job, JobKind,
+    LabError, LabResult, Machine, MachineState, MakeImageMode, MakeImageRequest, OsFamily,
+    Provider, StorageKind, User,
 };
 use uuid::Uuid;
 
@@ -67,6 +68,23 @@ pub const LINUX_MAKE_STEPS: [&str; 6] = [
     "Saving the base image",
     "Putting the machine back",
 ];
+
+pub const RAW_STOPPED_MAKE_STEPS: [&str; 2] = ["Checking the machine", "Saving the base image"];
+
+pub const RAW_RUNNING_MAKE_STEPS: [&str; 5] = [
+    "Checking the machine",
+    "Taking a safety snapshot",
+    "Shutting down cleanly",
+    "Saving the base image",
+    "Putting the machine back",
+];
+
+/// Concrete execution mode resolved from [`MakeImageMode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResolvedMode {
+    Generalize,
+    Raw,
+}
 
 /// Rough minutes for the whole job on Windows (shown before it starts).
 pub const TYPICAL_MINUTES: u32 = 15;
@@ -112,10 +130,25 @@ struct Plan {
     name: String,
     m: Machine,
     was_running: bool,
+    mode: ResolvedMode,
     by: User,
     dest: PathBuf,
     timeouts: golden::BuildTimeouts,
     ready_timeout: Duration,
+}
+
+fn make_steps_for_plan(os: OsFamily, mode: ResolvedMode, was_running: bool) -> Vec<String> {
+    match mode {
+        ResolvedMode::Generalize => make_steps_for(os),
+        ResolvedMode::Raw if was_running => RAW_RUNNING_MAKE_STEPS
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect(),
+        ResolvedMode::Raw => RAW_STOPPED_MAKE_STEPS
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect(),
+    }
 }
 
 /// Check everything, add the pending image row and submit the job. The caller checked that
@@ -139,9 +172,7 @@ pub async fn start(
     if m.imported {
         return Err(LabError::invalid(
             format!("{} wasn't created in Testlab", m.name),
-            Some(
-                "Only machines created from a Windows or Linux catalog or custom image can become base images.",
-            ),
+            Some("Only machines created in Testlab can become base images."),
         ));
     }
     let supported_install = |o: &crate::catalog::OsEntry| match m.os {
@@ -152,20 +183,45 @@ pub async fn start(
         ),
         OsFamily::MacOs => false,
     };
-    let entry = lib
-        .catalog_def()
-        .os_entry(&m.os_variant)
-        .filter(|o| o.os == m.os && supported_install(o))
-        .ok_or_else(|| {
-            LabError::invalid(
-                format!(
-                    "{} wasn't made from a {} base image in Testlab",
-                    m.name,
-                    os_name(m.os)
-                ),
-                Some("Only machines created from a Windows or Linux catalog or custom image can become base images."),
-            )
-        })?;
+    let catalog_entry = (!m.iso_boot)
+        .then(|| {
+            lib.catalog_def()
+                .os_entry(&m.os_variant)
+                .filter(|o| o.os == m.os && supported_install(o))
+        })
+        .flatten();
+    let source_base_is_raw = match db::get_machine_base_image_id(&st.db, m.id).await? {
+        Some(bid) => store::get_image(&st.db, bid)
+            .await?
+            .and_then(|r| r.image.custom)
+            .is_some_and(|c| c.boot_mode == BaseImageBootMode::Raw),
+        None => false,
+    };
+    let is_catalog_generalizable = catalog_entry.is_some() && !source_base_is_raw;
+    let mode = match req.mode {
+        MakeImageMode::Auto => {
+            if is_catalog_generalizable {
+                ResolvedMode::Generalize
+            } else {
+                ResolvedMode::Raw
+            }
+        }
+        MakeImageMode::Generalize => {
+            if m.os == OsFamily::Windows && !is_catalog_generalizable {
+                return Err(LabError::invalid(
+                    format!(
+                        "{} wasn't created from a Testlab Windows base image, so automatic Sysprep generalization isn't available",
+                        m.name
+                    ),
+                    Some(
+                        "Use mode \"raw\" (Copy disk as-is) to save its disk directly as a base image.",
+                    ),
+                ));
+            }
+            ResolvedMode::Generalize
+        }
+        MakeImageMode::Raw => ResolvedMode::Raw,
+    };
     let was_running = match m.state {
         MachineState::Running => true,
         MachineState::Stopped => false,
@@ -179,19 +235,21 @@ pub async fn start(
     st.jobs.ensure_idle(m.id)?;
     let name = validate_name(&req.name)?;
     let description = validate_description(&req.description)?;
-    if store::custom_name_taken(&st.db, &name, None).await? {
+    if store::custom_name_taken(&st.db, ImageKind::Golden, &name, None).await? {
         return Err(LabError::invalid(
             format!("There's already a base image called \"{name}\""),
             Some("Pick a different name."),
         ));
     }
     let provider = node_for_machine(st, &m).await?.provider();
-    if provider
-        .require_snapshots()?
-        .snapshots(&m.backend_ref)
-        .await?
-        .iter()
-        .any(|s| s.name == SAFETY_SNAPSHOT)
+    let needs_snapshot = mode == ResolvedMode::Generalize || was_running;
+    if needs_snapshot
+        && provider
+            .require_snapshots()?
+            .snapshots(&m.backend_ref)
+            .await?
+            .iter()
+            .any(|s| s.name == SAFETY_SNAPSHOT)
     {
         return Err(LabError::conflict(
             format!(
@@ -203,7 +261,7 @@ pub async fn start(
             ),
         ));
     }
-    // Room for the flattened image, plus the machine's memory in the safety snapshot.
+    // Room for the flattened image, plus the machine's memory in the safety snapshot when taken running.
     let image_bytes = provider
         .require_archive()?
         .export_size(&m.backend_ref)
@@ -220,9 +278,18 @@ pub async fn start(
             &format!("Making the base image \"{name}\""),
         )?;
     }
-    if !was_running {
+    if mode == ResolvedMode::Generalize && !was_running {
         admit(st, m.resources.memory_mib, Some(m.id)).await?;
     }
+
+    let catalog_id = match catalog_entry {
+        Some(entry) => entry.id.clone(),
+        None => super::CUSTOM_CATALOG_ID.to_owned(),
+    };
+    let boot_mode = match mode {
+        ResolvedMode::Generalize => BaseImageBootMode::Generalized,
+        ResolvedMode::Raw => BaseImageBootMode::Raw,
+    };
 
     let image_id = Uuid::new_v4();
     let dest = lib
@@ -231,7 +298,7 @@ pub async fn start(
         .join(format!("custom-{image_id}.qcow2"));
     let image = Image {
         id: image_id,
-        catalog_id: entry.id.clone(),
+        catalog_id,
         kind: ImageKind::Golden,
         name: name.clone(),
         path: dest.to_string_lossy().into_owned(),
@@ -252,7 +319,10 @@ pub async fn start(
             source_machine_id: m.id,
             source_machine_name: m.name.clone(),
             disk_gib: m.resources.disk_gib,
+            boot_mode,
+            hardware: m.hardware.clone(),
         }),
+        custom_iso: None,
         baked_packs: Vec::new(),
     };
     store::insert_image(
@@ -269,11 +339,13 @@ pub async fn start(
         name: name.clone(),
         m: m.clone(),
         was_running,
+        mode,
         by: by.clone(),
         dest,
         timeouts: lib.timeouts.clone(),
         ready_timeout: Duration::from_secs(st.config.ready_timeout_secs),
     };
+    let steps = make_steps_for_plan(m.os, mode, was_running);
     let st2 = st.clone();
     let job = st
         .jobs
@@ -282,7 +354,7 @@ pub async fn start(
             Some(m.id),
             by.id,
             format!("Waiting to make the base image \"{name}\""),
-            make_steps_for(m.os),
+            steps,
             move |ctx| async move {
                 tokio::spawn(run(st2, ctx, plan)).await.map_err(|e| {
                     LabError::backend(format!("the job stopped unexpectedly: {e}"), None)
@@ -476,6 +548,9 @@ async fn make_disk(
         ));
     }
     let running = state == MachineState::Running;
+    if p.mode == ResolvedMode::Raw {
+        return make_disk_raw(st, ctx, node, provider, p, prog, running).await;
+    }
     ctx.log(format!(
         "{} is {}: {}",
         p.m.name,
@@ -538,28 +613,8 @@ async fn make_disk(
     // 4. Flatten into an independent image (remote worker uses UploadGrant + FlattenAndUpload;
     //    local FakeProvider uses provider.flatten_disk).
     ctx.step(4, None).await?;
-    let (size, sha, stored_path) = if node.is_remote() {
-        let (stored_path, size, sha) =
-            golden::remote_flatten_golden(st, ctx, node, vm, 4, MAKE_STEPS.len()).await?;
-        store::set_image_path(&st.db, p.image_id, &stored_path).await?;
-        (size, sha, stored_path)
-    } else {
-        let part = part_path(&p.dest);
-        let _ = tokio::fs::remove_file(&part).await;
-        let (report, reporting) = crate::services::archive::reporter(ctx, 4, MAKE_STEPS.len());
-        let flattened = match provider.require_archive() {
-            Ok(arch) => arch.flatten_disk(vm, &part, &report).await,
-            Err(e) => Err(e),
-        };
-        reporting.finish().await;
-        let size = flattened?;
-        tokio::fs::rename(&part, &p.dest).await.map_err(|e| {
-            LabError::backend(format!("can't move the image into place: {e}"), None)
-        })?;
-        golden::make_read_only(&p.dest).await?;
-        let (_, sha) = super::download::hash_file(None, &p.dest, "the base image").await?;
-        (size, sha, p.dest.to_string_lossy().into_owned())
-    };
+    let (size, sha, stored_path) =
+        flatten_and_save(st, ctx, node, provider, p, 4, MAKE_STEPS.len()).await?;
     // The host path goes to the journal only: the job log is for people.
     tracing::info!(
         image = %p.image_id,
@@ -577,6 +632,158 @@ async fn make_disk(
     Ok((size, sha))
 }
 
+async fn make_disk_raw(
+    st: &AppState,
+    ctx: &JobCtx,
+    node: &Arc<crate::providers::NodeHandle>,
+    provider: &Arc<dyn Provider>,
+    p: &Plan,
+    prog: &mut Progress,
+    running: bool,
+) -> LabResult<(u64, String)> {
+    let vm = p.m.backend_ref.as_str();
+    let token = ctx.cancellation().clone();
+    let check = || check_cancelled(&token);
+
+    let (flatten_step, total_steps) = if running {
+        ctx.log(format!(
+            "{} is running: taking a safety snapshot, shutting it down cleanly to copy the disk, then putting it back running",
+            p.m.name
+        ))
+        .await?;
+        check()?;
+
+        // 1. Safety snapshot (keeps live RAM + disk state).
+        ctx.step(1, None).await?;
+        provider
+            .require_snapshots()?
+            .snapshot(vm, SAFETY_SNAPSHOT, SAFETY_DESCRIPTION)
+            .await?;
+        prog.snapshot = true;
+        db::record_snapshot(&st.db, p.m.id, SAFETY_SNAPSHOT, &p.by.login).await?;
+        check()?;
+
+        // 2. Clean graceful shutdown (never force-kill before raw disk flatten).
+        ctx.step(2, None).await?;
+        let limit = Duration::from_secs(st.config.stop_timeout_secs);
+        let stop_res = tokio::time::timeout(limit, provider.stop(vm, false)).await;
+        match stop_res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                return Err(LabError::conflict(
+                    format!(
+                        "Couldn't shut down {} cleanly to save a raw base image: {e}",
+                        p.m.name
+                    ),
+                    Some(
+                        "Stop the machine from the console, then save the base image while stopped.",
+                    ),
+                ));
+            }
+            Err(_) => {
+                return Err(LabError::conflict(
+                    format!(
+                        "{} didn't shut down cleanly within {}s",
+                        p.m.name,
+                        limit.as_secs()
+                    ),
+                    Some(
+                        "Stop the machine from the console, then save the base image while stopped.",
+                    ),
+                ));
+            }
+        }
+        if provider.state(vm).await? != MachineState::Stopped {
+            return Err(LabError::conflict(
+                format!("{} didn't stop cleanly before disk copy", p.m.name),
+                Some("Stop the machine from the console, then save the base image while stopped."),
+            ));
+        }
+        check()?;
+        (3, RAW_RUNNING_MAKE_STEPS.len())
+    } else {
+        ctx.log(format!(
+            "{} is stopped: copying its disk directly as a raw base image",
+            p.m.name
+        ))
+        .await?;
+        check()?;
+        (1, RAW_STOPPED_MAKE_STEPS.len())
+    };
+
+    // Preserve installed software pack summaries (marked not generalized for clones).
+    let baked: Vec<BakedPackInfo> =
+        crate::packs::store::list_machine_pack_summaries(&st.db, p.m.id)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|pk| pk.state == lab_core::HealthState::Installed)
+            .map(|pk| BakedPackInfo {
+                pack_id: pk.pack_id,
+                pack_slug: pk.pack_slug,
+                profile_id: pk.profile_id,
+                version: pk.version,
+                ready_for_clones: false,
+            })
+            .collect();
+    if !baked.is_empty() {
+        store::set_image_baked_packs(&st.db, p.image_id, &baked).await?;
+    }
+
+    ctx.step(flatten_step, None).await?;
+    let (size, sha, stored_path) =
+        flatten_and_save(st, ctx, node, provider, p, flatten_step, total_steps).await?;
+    tracing::info!(
+        image = %p.image_id,
+        path = %stored_path,
+        bytes = size,
+        sha256 = %sha,
+        mode = "raw",
+        "base image saved"
+    );
+    ctx.log(format!(
+        "Saved the base image ({:.1} GB)",
+        size as f64 / 1e9
+    ))
+    .await?;
+    check()?;
+    Ok((size, sha))
+}
+
+async fn flatten_and_save(
+    st: &AppState,
+    ctx: &JobCtx,
+    node: &Arc<crate::providers::NodeHandle>,
+    provider: &Arc<dyn Provider>,
+    p: &Plan,
+    step: usize,
+    total_steps: usize,
+) -> LabResult<(u64, String, String)> {
+    let vm = p.m.backend_ref.as_str();
+    if node.is_remote() {
+        let (stored_path, size, sha) =
+            golden::remote_flatten_golden(st, ctx, node, vm, step, total_steps).await?;
+        store::set_image_path(&st.db, p.image_id, &stored_path).await?;
+        Ok((size, sha, stored_path))
+    } else {
+        let part = part_path(&p.dest);
+        let _ = tokio::fs::remove_file(&part).await;
+        let (report, reporting) = crate::services::archive::reporter(ctx, step, total_steps);
+        let flattened = match provider.require_archive() {
+            Ok(arch) => arch.flatten_disk(vm, &part, &report).await,
+            Err(e) => Err(e),
+        };
+        reporting.finish().await;
+        let size = flattened?;
+        tokio::fs::rename(&part, &p.dest).await.map_err(|e| {
+            LabError::backend(format!("can't move the image into place: {e}"), None)
+        })?;
+        golden::make_read_only(&p.dest).await?;
+        let (_, sha) = super::download::hash_file(None, &p.dest, "the base image").await?;
+        Ok((size, sha, p.dest.to_string_lossy().into_owned()))
+    }
+}
+
 async fn finish_make(
     st: &AppState,
     ctx: &JobCtx,
@@ -586,10 +793,16 @@ async fn finish_make(
     size: u64,
     sha: &str,
 ) -> LabResult<()> {
-    // 5. The machine back as it was.
-    ctx.step(5, None).await?;
-    put_back(st, ctx, provider, p).await?;
-    prog.snapshot = false;
+    // Restore safety snapshot when one was taken (generalize mode, or running raw mode).
+    if prog.snapshot {
+        let restore_step = match p.mode {
+            ResolvedMode::Generalize => 5,
+            ResolvedMode::Raw => 4,
+        };
+        ctx.step(restore_step, None).await?;
+        put_back(st, ctx, provider, p).await?;
+        prog.snapshot = false;
+    }
     store::set_image_result(
         &st.db,
         p.image_id,
@@ -1244,6 +1457,7 @@ mod tests {
                 base_image: None,
                 install_media: vec![],
                 network: "default".to_owned(),
+                hardware: lab_core::MachineHardwareConfig::default(),
             })
             .await
             .unwrap();
@@ -1288,6 +1502,9 @@ mod tests {
             forked_from_machine_id: None,
             forked_from_machine_name: None,
             forked_from_snapshot: None,
+            iso_boot: false,
+            attached_media: Vec::new(),
+            hardware: None,
         };
         db::insert_machine(&app.state.db, &machine).await.unwrap();
 
@@ -1298,6 +1515,7 @@ mod tests {
             &MakeImageRequest {
                 name: "Hashed Custom".to_owned(),
                 description: "verifies sha256 persistence".to_owned(),
+                mode: lab_core::MakeImageMode::Auto,
             },
         )
         .await
@@ -1381,6 +1599,9 @@ mod tests {
             forked_from_machine_id: None,
             forked_from_machine_name: None,
             forked_from_snapshot: None,
+            iso_boot: false,
+            attached_media: Vec::new(),
+            hardware: None,
         };
         db::insert_machine(&app.state.db, &machine).await.unwrap();
 
@@ -1402,6 +1623,7 @@ mod tests {
                 error: None,
                 created_at: now,
                 custom: None,
+                custom_iso: None,
                 baked_packs: vec![],
             },
             source_url: None,
@@ -1413,6 +1635,7 @@ mod tests {
             image_id,
             name: "Pending Custom".to_owned(),
             m: machine.clone(),
+            mode: ResolvedMode::Generalize,
             was_running: true,
             by: owner.clone(),
             dest: app.state.config.data_dir.join("images/golden/custom.qcow2"),
@@ -1497,6 +1720,7 @@ mod tests {
                 base_image: None,
                 install_media: vec![],
                 network: "default".to_owned(),
+                hardware: lab_core::MachineHardwareConfig::default(),
             })
             .await
             .unwrap();
@@ -1549,6 +1773,9 @@ mod tests {
             forked_from_machine_id: None,
             forked_from_machine_name: None,
             forked_from_snapshot: None,
+            iso_boot: false,
+            attached_media: Vec::new(),
+            hardware: None,
         };
         db::insert_machine(&app.state.db, &machine).await.unwrap();
 
@@ -1559,6 +1786,7 @@ mod tests {
             &MakeImageRequest {
                 name: "Cancelled Custom".to_owned(),
                 description: "verifies prompt cancellation".to_owned(),
+                mode: lab_core::MakeImageMode::Auto,
             },
         )
         .await

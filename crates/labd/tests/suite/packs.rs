@@ -1478,6 +1478,9 @@ async fn pack_and_runbook_ops_reject_imported_and_hitl_paused_machines() {
             forked_from_machine_id: None,
             forked_from_machine_name: None,
             forked_from_snapshot: None,
+            iso_boot: false,
+            attached_media: Vec::new(),
+            hardware: None,
         },
     )
     .await

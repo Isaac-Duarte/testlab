@@ -2,7 +2,8 @@
 //! (`machine_guest`).
 
 use lab_core::{
-    BakedPackInfo, CustomImageInfo, Image, ImageKind, ImageState, LabError, LabResult, OsFamily,
+    BakedPackInfo, BaseImageBootMode, CustomImageInfo, CustomIsoInfo, Image, ImageKind, ImageState,
+    LabError, LabResult, MachineHardwareConfig, OsFamily,
 };
 use sqlx::FromRow;
 use sqlx::types::Json;
@@ -52,6 +53,8 @@ struct ImageRow {
     source_machine_name: Option<String>,
     disk_gib: Option<i64>,
     baked_packs_json: Json<Vec<BakedPackInfo>>,
+    boot_mode: String,
+    hardware_json: Option<serde_json::Value>,
     #[sqlx(default)]
     used_by_machines: Option<String>,
     #[sqlx(default)]
@@ -66,16 +69,28 @@ macro_rules! select {
                 i.size_bytes, i.sha256, i.source_url, i.built_from, i.job_id, i.error,
                 i.created_at, i.custom, i.description, i.os, i.created_by,
                 i.source_machine_id, i.source_machine_name, i.disk_gib,
-                i.baked_packs_json,
+                i.baked_packs_json, i.boot_mode, i.hardware_json,
                 (SELECT u.login FROM users u WHERE u.id = i.created_by) AS created_by_login,
-                (SELECT COUNT(*) FROM machine_guest g WHERE g.image_id = i.id)
+                (SELECT COUNT(*) FROM (
+                    SELECT g.machine_id AS mid FROM machine_guest g WHERE g.image_id = i.id
+                    UNION
+                    SELECT m.id AS mid FROM machines m WHERE m.base_image_id = i.id
+                    UNION
+                    SELECT mm.machine_id AS mid FROM machine_media mm WHERE mm.image_id = i.id
+                ) used_m)
               + (SELECT COUNT(*) FROM images x
                  WHERE x.state != 'failed'
                    AND (x.built_from = i.id
                         OR EXISTS (SELECT 1 FROM image_build_inputs b
                                    WHERE b.image_id = x.id AND b.source_image_id = i.id))) AS used_by,
-                (SELECT string_agg(m.name, chr(10)) FROM machine_guest g
-                   JOIN machines m ON m.id = g.machine_id WHERE g.image_id = i.id) AS used_by_machines,
+                (SELECT string_agg(m.name, chr(10)) FROM machines m
+                 WHERE m.id IN (
+                    SELECT g.machine_id FROM machine_guest g WHERE g.image_id = i.id
+                    UNION
+                    SELECT m2.id FROM machines m2 WHERE m2.base_image_id = i.id
+                    UNION
+                    SELECT mm.machine_id FROM machine_media mm WHERE mm.image_id = i.id
+                 )) AS used_by_machines,
                 (SELECT string_agg(x.name, chr(10)) FROM images x
                  WHERE x.state != 'failed'
                    AND (x.built_from = i.id
@@ -89,33 +104,57 @@ macro_rules! select {
 }
 
 impl ImageRow {
-    fn custom_info(&self) -> LabResult<Option<CustomImageInfo>> {
+    fn custom_info(
+        &self,
+        kind: ImageKind,
+    ) -> LabResult<(Option<CustomImageInfo>, Option<CustomIsoInfo>)> {
         if !self.custom {
-            return Ok(None);
+            return Ok((None, None));
         }
-        Ok(Some(CustomImageInfo {
-            description: self.description.clone().unwrap_or_default(),
-            os: self
-                .os
-                .as_deref()
-                .map(dec)
-                .transpose()?
-                .unwrap_or(OsFamily::Windows),
-            created_by: self.created_by.unwrap_or_default(),
-            created_by_login: self.created_by_login.clone().unwrap_or_default(),
-            source_machine_id: self.source_machine_id.unwrap_or_default(),
-            source_machine_name: self.source_machine_name.clone().unwrap_or_default(),
-            disk_gib: self.disk_gib.unwrap_or(0).max(0) as u64,
-        }))
+        let os = self
+            .os
+            .as_deref()
+            .map(dec)
+            .transpose()?
+            .unwrap_or(OsFamily::Windows);
+        match kind {
+            ImageKind::Golden => Ok((
+                Some(CustomImageInfo {
+                    description: self.description.clone().unwrap_or_default(),
+                    os,
+                    created_by: self.created_by.unwrap_or_default(),
+                    created_by_login: self.created_by_login.clone().unwrap_or_default(),
+                    source_machine_id: self.source_machine_id.unwrap_or_default(),
+                    source_machine_name: self.source_machine_name.clone().unwrap_or_default(),
+                    disk_gib: self.disk_gib.unwrap_or(0).max(0) as u64,
+                    boot_mode: dec(&self.boot_mode).unwrap_or_default(),
+                    hardware: self
+                        .hardware_json
+                        .clone()
+                        .and_then(|v| serde_json::from_value(v).ok()),
+                }),
+                None,
+            )),
+            ImageKind::Iso => Ok((
+                None,
+                Some(CustomIsoInfo {
+                    description: self.description.clone().unwrap_or_default(),
+                    os,
+                    created_by: self.created_by.unwrap_or_default(),
+                    created_by_login: self.created_by_login.clone().unwrap_or_default(),
+                }),
+            )),
+        }
     }
 
     fn into_record(self) -> LabResult<ImageRecord> {
-        let custom = self.custom_info()?;
+        let kind: ImageKind = dec(&self.kind)?;
+        let (custom, custom_iso) = self.custom_info(kind)?;
         Ok(ImageRecord {
             image: Image {
                 id: self.id,
                 catalog_id: self.catalog_id,
-                kind: dec(&self.kind)?,
+                kind,
                 name: self.name,
                 path: self.path,
                 state: dec(&self.state)?,
@@ -136,6 +175,7 @@ impl ImageRow {
                 error: self.error,
                 created_at: self.created_at,
                 custom,
+                custom_iso,
                 baked_packs: self.baked_packs_json.0,
             },
             source_url: self.source_url,
@@ -157,14 +197,27 @@ pub async fn insert_image_with_inputs(
 ) -> LabResult<()> {
     let i = &r.image;
     let c = i.custom.as_ref();
+    let ci = i.custom_iso.as_ref();
+    let is_custom = c.is_some() || ci.is_some();
+    let description = c
+        .map(|x| x.description.clone())
+        .or_else(|| ci.map(|x| x.description.clone()));
+    let os = c
+        .map(|x| enc(&x.os))
+        .or_else(|| ci.map(|x| enc(&x.os)))
+        .transpose()?;
+    let created_by = c.map(|x| x.created_by).or_else(|| ci.map(|x| x.created_by));
+    let boot_mode = c.map_or(BaseImageBootMode::Generalized, |x| x.boot_mode);
+    let hardware: Option<Json<&MachineHardwareConfig>> =
+        c.and_then(|x| x.hardware.as_ref()).map(Json);
     let mut tx = db.begin().await.map_err(internal)?;
     sqlx::query(
         "INSERT INTO images (id, catalog_id, kind, name, path, managed, state, size_bytes, sha256,
                              source_url, built_from, job_id, error, created_at,
                              custom, description, os, created_by, source_machine_id,
-                             source_machine_name, disk_gib, baked_packs_json)
+                             source_machine_name, disk_gib, baked_packs_json, boot_mode, hardware_json)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
-                 $15, $16, $17, $18, $19, $20, $21, $22)",
+                 $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)",
     )
     .bind(i.id)
     .bind(&i.catalog_id)
@@ -180,14 +233,16 @@ pub async fn insert_image_with_inputs(
     .bind(i.job_id)
     .bind(&i.error)
     .bind(i.created_at)
-    .bind(c.is_some())
-    .bind(c.map(|c| c.description.clone()))
-    .bind(c.map(|c| enc(&c.os)).transpose()?)
-    .bind(c.map(|c| c.created_by))
+    .bind(is_custom)
+    .bind(description)
+    .bind(os)
+    .bind(created_by)
     .bind(c.map(|c| c.source_machine_id))
     .bind(c.map(|c| c.source_machine_name.clone()))
     .bind(c.map(|c| c.disk_gib as i64))
     .bind(Json(&i.baked_packs))
+    .bind(enc(&boot_mode)?)
+    .bind(hardware)
     .execute(&mut *tx)
     .await
     .map_err(internal)?;
@@ -248,32 +303,45 @@ pub async fn set_image_baked_packs(
     Ok(())
 }
 
-/// Rename a custom image and/or change its description.
+/// Rename a custom image or custom ISO and/or change its description or OS family.
 pub async fn update_custom_image(
     db: &Db,
     id: Uuid,
     name: Option<&str>,
     description: Option<&str>,
+    os: Option<OsFamily>,
 ) -> LabResult<()> {
+    let os_str = os.map(|o| enc(&o)).transpose()?;
     sqlx::query(
-        "UPDATE images SET name = COALESCE($2, name), description = COALESCE($3, description)
+        "UPDATE images
+         SET name = COALESCE($2, name),
+             description = COALESCE($3, description),
+             os = COALESCE($4, os)
          WHERE id = $1 AND custom = TRUE",
     )
     .bind(id)
     .bind(name)
     .bind(description)
+    .bind(os_str)
     .execute(db)
     .await
     .map_err(internal)?;
     Ok(())
 }
 
-/// A custom image (any state) with this name, case-insensitively, other than `except`.
-pub async fn custom_name_taken(db: &Db, name: &str, except: Option<Uuid>) -> LabResult<bool> {
+/// A custom image of `kind` (any state) with this name, case-insensitively, other than `except`.
+pub async fn custom_name_taken(
+    db: &Db,
+    kind: ImageKind,
+    name: &str,
+    except: Option<Uuid>,
+) -> LabResult<bool> {
     let n: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM images
-         WHERE custom = TRUE AND LOWER(name) = LOWER($1) AND ($2::uuid IS NULL OR id != $2)",
+         WHERE custom = TRUE AND kind = $1 AND LOWER(name) = LOWER($2)
+           AND ($3::uuid IS NULL OR id != $3)",
     )
+    .bind(enc(&kind)?)
     .bind(name)
     .bind(except)
     .fetch_one(db)
@@ -442,6 +510,19 @@ pub async fn delete_image_checked(
         ));
     }
 
+    let mounted = machines_mounting_media_on(&mut *tx, id).await?;
+    if !mounted.is_empty() {
+        return Err(LabError::conflict(
+            format!(
+                "{} is mounted on {} machine(s): {}",
+                img.name,
+                mounted.len(),
+                mounted.join(", ")
+            ),
+            Some("Eject it from those machines first."),
+        ));
+    }
+
     let goldens = images_built_from_on(&mut *tx, id).await?;
     if !goldens.is_empty() {
         return Err(LabError::conflict(
@@ -555,8 +636,26 @@ where
     E: sqlx::PgExecutor<'e>,
 {
     sqlx::query_scalar(
-        "SELECT m.name FROM machine_guest g JOIN machines m ON m.id = g.machine_id
-         WHERE g.image_id = $1 ORDER BY m.name",
+        "SELECT DISTINCT m.name FROM machines m
+         LEFT JOIN machine_guest g ON g.machine_id = m.id
+         WHERE g.image_id = $1 OR m.base_image_id = $1
+         ORDER BY m.name",
+    )
+    .bind(id)
+    .fetch_all(ex)
+    .await
+    .map_err(internal)
+}
+
+async fn machines_mounting_media_on<'e, E>(ex: E, id: Uuid) -> LabResult<Vec<String>>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    sqlx::query_scalar(
+        "SELECT DISTINCT m.name FROM machine_media mm
+         JOIN machines m ON m.id = mm.machine_id
+         WHERE mm.image_id = $1
+         ORDER BY m.name",
     )
     .bind(id)
     .fetch_all(ex)

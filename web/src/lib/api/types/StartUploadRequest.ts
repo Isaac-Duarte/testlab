@@ -11,9 +11,18 @@ export type StartUploadRequest = { purpose: UploadPurpose,
  */
 grant_id?: string, 
 /**
- * Target catalog entry ID for admin ISO uploads (`purpose == iso`).
+ * Target catalog entry ID for admin ISO uploads (`purpose == iso`). Omit to upload a
+ * custom ISO (providing `name` and `os` instead).
  */
 catalog_id?: string, 
+/**
+ * Display name for a custom ISO upload (`purpose == iso`, `catalog_id` omitted; 1-64 chars).
+ */
+name?: string, 
+/**
+ * Optional description for a custom ISO upload (`purpose == iso`, `catalog_id` omitted).
+ */
+description?: string, 
 /**
  * Target software pack ID for pack artifact uploads (`purpose == pack_artifact`).
  */

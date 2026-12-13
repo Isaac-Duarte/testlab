@@ -2,22 +2,25 @@
 	// Remote compute node summary (e.g. an Apple Silicon Mac Tart node): connectivity badge,
 	// usable RAM, disk space, and concurrent VM slots. Compact for the Machines capacity strip;
 	// detailed for the Team host section.
+	import type { Image } from '#lib/api/types/Image.js';
 	import type { NodeInfo } from '#lib/api/types/NodeInfo.js';
 	import { clock } from '#lib/data/clock.svelte.js';
 	import { formatRamDisplay, meterLevel, nodeRam } from '#lib/domain/capacity.js';
 	import { ago, utcTitle } from '#lib/domain/format.js';
-	import { nodeStatusLook, versionStatusLook } from '#lib/domain/nodes.js';
+	import { nodeStatusLook, resolveCachedImageName, versionStatusLook } from '#lib/domain/nodes.js';
 	import Meter from '#lib/ui/Meter.svelte';
 	import StatusBadge from '#lib/ui/StatusBadge.svelte';
 
 	let {
 		node,
 		pending = 0,
-		detailed = false
+		detailed = false,
+		images = []
 	}: {
 		node: NodeInfo;
 		pending?: number;
 		detailed?: boolean;
+		images?: readonly Image[];
 	} = $props();
 
 	const online = $derived(node.status === 'online');
@@ -103,7 +106,10 @@
 				<div class="row g-8 cached-row">
 					<span class="xs muted">Cached images:</span>
 					{#each ncap.cached_images as img (img)}
-						<span class="chip mono">{img}</span>
+						{@const resolved = resolveCachedImageName(img, images)}
+						<span class="chip cached-chip {resolved.known ? '' : 'mono'}" title={resolved.raw}>
+							{resolved.label}
+						</span>
 					{/each}
 				</div>
 			{/if}
@@ -178,7 +184,7 @@
 	}
 	.node-meters {
 		display: grid;
-		grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+		grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr));
 		gap: 16px 28px;
 	}
 	.meter-col {
@@ -187,5 +193,10 @@
 	.cached-row {
 		flex-wrap: wrap;
 		align-items: center;
+	}
+	.cached-chip {
+		max-width: 100%;
+		overflow: hidden;
+		text-overflow: ellipsis;
 	}
 </style>

@@ -1,6 +1,7 @@
 //! Local macOS Tart runner configuration, host capacity probing, and Tart CLI orchestration.
 
 pub mod config;
+pub mod host_metrics;
 pub mod metrics;
 pub mod runner;
 

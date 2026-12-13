@@ -2,6 +2,7 @@
 import type { NodeCapabilities } from "./NodeCapabilities.js";
 import type { NodeCapacity } from "./NodeCapacity.js";
 import type { NodeStatus } from "./NodeStatus.js";
+import type { NodeTransportStats } from "./NodeTransportStats.js";
 import type { NodeVersionStatus } from "./NodeVersionStatus.js";
 import type { OsFamily } from "./OsFamily.js";
 import type { ProviderKind } from "./ProviderKind.js";
@@ -74,4 +75,8 @@ last_seen_at: string | null,
 /**
  * Latest hardware capacity snapshot reported by the node (omitted while never connected).
  */
-capacity?: NodeCapacity, };
+capacity?: NodeCapacity, 
+/**
+ * Live WebSocket transport health metrics (omitted when unavailable).
+ */
+transport?: NodeTransportStats, };

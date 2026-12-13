@@ -6,9 +6,10 @@
 use axum::extract::State;
 use axum::http::StatusCode;
 use lab_core::{
-    CloneMachineRequest, CreateMachineRequest, CreateMachineResponse, CreateMachinesRequest,
-    CreateMachinesResponse, DeleteMachineRequest, Job, ListMachinesQuery, Machine,
-    ResizeMachineRequest, StopRequest, UpdateMachineRequest,
+    AttachMediaRequest, AttachedMedia, CloneMachineRequest, CreateMachineRequest,
+    CreateMachineResponse, CreateMachinesRequest, CreateMachinesResponse, DeleteMachineRequest,
+    EjectMediaRequest, Job, ListMachinesQuery, Machine, ResizeMachineRequest, StopRequest,
+    UpdateMachineRequest,
 };
 use uuid::Uuid;
 
@@ -205,6 +206,64 @@ pub async fn clone_machine(
 ) -> AppResult<(StatusCode, ApiJson<CreateMachineResponse>)> {
     let created = svc::clone_machine(&st, &user, id, &req).await?;
     Ok((StatusCode::ACCEPTED, ApiJson(created)))
+}
+
+/// List library ISO(s) currently mounted in a machine's virtual optical drive(s).
+#[utoipa::path(get, path = "/api/machines/{id}/media", tag = "machines",
+    params(("id" = Uuid, Path, description = "Machine id")),
+    responses(
+        (status = 200, body = Vec<AttachedMedia>),
+        (status = 403, body = lab_core::ApiError),
+        (status = 404, body = lab_core::ApiError),
+    ))]
+pub async fn list_media(
+    State(st): State<AppState>,
+    user: CurrentUser,
+    ApiPath(id): ApiPath<Uuid>,
+) -> AppResult<ApiJson<Vec<AttachedMedia>>> {
+    Ok(ApiJson(svc::list_media(&st, &user, id).await?))
+}
+
+/// Insert or swap a ready ISO image into a machine's virtual optical drive (running or stopped).
+/// Returns 202 Accepted with an `update_media` job.
+#[utoipa::path(post, path = "/api/machines/{id}/media", tag = "machines",
+    params(("id" = Uuid, Path, description = "Machine id")),
+    request_body = AttachMediaRequest,
+    responses(
+        (status = 202, body = Job),
+        (status = 400, body = lab_core::ApiError, description = "Invalid ISO or target device"),
+        (status = 403, body = lab_core::ApiError, description = "Not owner/admin/shared or imported machine"),
+        (status = 404, body = lab_core::ApiError, description = "Machine or ISO not found"),
+        (status = 409, body = lab_core::ApiError, description = "Busy, hibernated, or incompatible state"),
+    ))]
+pub async fn attach_media(
+    State(st): State<AppState>,
+    user: CurrentUser,
+    ApiPath(id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<AttachMediaRequest>,
+) -> AppResult<(StatusCode, ApiJson<Job>)> {
+    let job = svc::attach_media(&st, &user, id, &req).await?;
+    Ok((StatusCode::ACCEPTED, ApiJson(job)))
+}
+
+/// Eject an ISO image from a machine's virtual optical drive (running or stopped). Body is optional.
+#[utoipa::path(post, path = "/api/machines/{id}/media/eject", tag = "machines",
+    params(("id" = Uuid, Path, description = "Machine id")),
+    request_body(content = Option<EjectMediaRequest>, description = "Optional; defaults to the first occupied optical drive"),
+    responses(
+        (status = 200, body = Machine),
+        (status = 400, body = lab_core::ApiError, description = "Invalid target device"),
+        (status = 403, body = lab_core::ApiError, description = "Not owner/admin/shared or imported machine"),
+        (status = 404, body = lab_core::ApiError, description = "Machine not found"),
+        (status = 409, body = lab_core::ApiError, description = "Busy, hibernated, or incompatible state"),
+    ))]
+pub async fn eject_media(
+    State(st): State<AppState>,
+    user: CurrentUser,
+    ApiPath(id): ApiPath<Uuid>,
+    OptionalApiJson(req): OptionalApiJson<EjectMediaRequest>,
+) -> AppResult<ApiJson<Machine>> {
+    Ok(ApiJson(svc::eject_media(&st, &user, id, Some(req)).await?))
 }
 
 /// Delete a machine and its disks. `confirm_name` must equal the machine's name.

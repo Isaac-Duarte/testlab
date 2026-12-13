@@ -121,6 +121,13 @@ impl RealTartRunner {
         self
     }
 
+    /// Resolve the configured or environment Tart home directory (`$TART_HOME` / `$HOME/.tart`).
+    pub fn resolved_tart_home(&self) -> Option<PathBuf> {
+        self.tart_home
+            .clone()
+            .or_else(crate::node::config::resolve_tart_home_env)
+    }
+
     /// Classify ADR-0003 ownership of `backend_ref` for `labd_instance_id` in O(1) by reading
     /// `<data_dir>/meta/<backend_ref>.json` (fail-closed on I/O or JSON parse errors).
     pub async fn vm_ownership(

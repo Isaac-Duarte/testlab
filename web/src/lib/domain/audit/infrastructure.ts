@@ -1,4 +1,4 @@
-import { gb } from '../format.js';
+import { diskSize, gb, plural } from '../format.js';
 import { quotaText, SETTING_NAMES, str } from './formatters.js';
 import type { AuditContext, AuditLine } from './types.js';
 
@@ -35,6 +35,44 @@ export function describeInfrastructureAudit({
 				what: 'Changed expiry and idle stop',
 				on: 'The host',
 				details: parts.join(', '),
+				group: 'admin',
+				tone: 'admin'
+			};
+		}
+		case 'host.retention': {
+			const after =
+				d.after && typeof d.after === 'object' ? (d.after as Record<string, unknown>) : null;
+			const parts: string[] = [];
+			if (typeof after?.job_retention_days === 'number')
+				parts.push(`jobs ${after.job_retention_days} d`);
+			if (typeof after?.recording_retention_days === 'number')
+				parts.push(`recordings ${after.recording_retention_days} d`);
+			if (typeof after?.trajectory_retention_days === 'number')
+				parts.push(`trajectories ${after.trajectory_retention_days} d`);
+			if (typeof after?.hitl_retention_days === 'number')
+				parts.push(`approvals ${after.hitl_retention_days} d`);
+			if (typeof after?.orphan_gc_enabled === 'boolean')
+				parts.push(`orphan GC ${after.orphan_gc_enabled ? 'on' : 'off'}`);
+			return {
+				what: 'Changed data retention',
+				on: 'The host',
+				details: parts.join(', '),
+				group: 'admin',
+				tone: 'admin'
+			};
+		}
+		case 'host.retention.run': {
+			const total =
+				(typeof d.jobs_pruned === 'number' ? d.jobs_pruned : 0) +
+				(typeof d.recordings_pruned === 'number' ? d.recordings_pruned : 0) +
+				(typeof d.trajectories_pruned === 'number' ? d.trajectories_pruned : 0) +
+				(typeof d.hitl_pruned === 'number' ? d.hitl_pruned : 0) +
+				(typeof d.webhook_deliveries_pruned === 'number' ? d.webhook_deliveries_pruned : 0) +
+				(typeof d.orphan_blobs_pruned === 'number' ? d.orphan_blobs_pruned : 0);
+			return {
+				what: 'Ran retention cleanup',
+				on: 'The host',
+				details: total > 0 ? `Pruned ${plural(total, 'expired item')}` : 'Nothing expired',
 				group: 'admin',
 				tone: 'admin'
 			};
@@ -119,6 +157,73 @@ export function describeInfrastructureAudit({
 				details: str(d.image_name) || str(d.image_id),
 				group: 'admin',
 				tone: 'neutral'
+			};
+		case 'node.cache_evict': {
+			const evicted = typeof d.evicted_count === 'number' ? d.evicted_count : 0;
+			const freed =
+				typeof d.freed_bytes === 'number' && d.freed_bytes > 0 ? diskSize(d.freed_bytes) : '';
+			return {
+				what: 'Evicted cached artifacts on node',
+				on: name,
+				details: [
+					evicted > 0 ? `${plural(evicted, 'item')} evicted` : 'nothing evicted',
+					freed ? `freed ${freed}` : ''
+				]
+					.filter(Boolean)
+					.join(', '),
+				group: 'admin',
+				tone: 'admin'
+			};
+		}
+		case 'node.doctor':
+			return {
+				what: 'Ran remote node diagnostics',
+				on: name,
+				details: str(d.summary),
+				group: 'admin',
+				tone: d.exit_code === 0 ? 'ok' : 'admin'
+			};
+		case 'webhook.create':
+			return {
+				what: 'Created webhook',
+				on: name,
+				details: [str(d.format), d.enabled === false ? 'paused' : ''].filter(Boolean).join(', '),
+				group: 'admin',
+				tone: 'admin'
+			};
+		case 'webhook.update':
+			return {
+				what: 'Updated webhook',
+				on: name,
+				details: [
+					str(d.format),
+					typeof d.enabled === 'boolean' ? (d.enabled ? 'enabled' : 'paused') : ''
+				]
+					.filter(Boolean)
+					.join(', '),
+				group: 'admin',
+				tone: 'admin'
+			};
+		case 'webhook.delete':
+			return {
+				what: 'Deleted webhook',
+				on: name,
+				details: '',
+				group: 'admin',
+				tone: 'admin'
+			};
+		case 'webhook.test':
+			return {
+				what: 'Tested webhook',
+				on: name,
+				details: [
+					typeof d.status_code === 'number' ? `HTTP ${d.status_code}` : d.ok ? 'OK' : 'failed',
+					typeof d.duration_ms === 'number' ? `${d.duration_ms} ms` : ''
+				]
+					.filter(Boolean)
+					.join(', '),
+				group: 'admin',
+				tone: d.ok ? 'ok' : 'err'
 			};
 		case 'node.join_token.create':
 			return {

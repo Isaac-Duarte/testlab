@@ -2,14 +2,19 @@
 	// Dark toolbar for the remote console: keeps the machine name and Disconnect visible on
 	// small screens and collapses secondary actions into "More".
 	import { Popover } from 'bits-ui';
+	import type { AttachedMedia } from '#lib/api/types/AttachedMedia.js';
+	import type { Machine } from '#lib/api/types/Machine.js';
 	import LoginPopover from '#lib/console/LoginPopover.svelte';
 	import type { ConsolePhase } from '#lib/console/session.svelte.js';
+	import { attachMachineMedia, ejectMachineMedia } from '#lib/data/actions.js';
+	import { imagesQuery } from '#lib/data/queries.svelte.js';
 	import Icon from '#lib/ui/Icon.svelte';
 	import Menu from '#lib/ui/Menu.svelte';
 	import type { MenuItem } from '#lib/ui/menu.js';
 
 	let {
 		machineId,
+		machine = undefined,
 		machineName,
 		imported,
 		terminal,
@@ -30,6 +35,7 @@
 		onreconnect
 	}: {
 		machineId: string;
+		machine?: Machine;
 		machineName: string | undefined;
 		imported: boolean;
 		terminal: boolean;
@@ -54,7 +60,20 @@
 	let clipOpen = $state(false);
 	let clipInline = $state(false);
 	let loginInline = $state(false);
+	let mediaOpen = $state(false);
+	let mediaInline = $state(false);
+	let mediaIsoId = $state('');
+	let mediaBusy = $state(false);
 	let lastMachineId = $state('');
+
+	const imgs = imagesQuery();
+	const readyIsos = $derived(
+		(imgs.data ?? []).filter((i) => i.kind === 'iso' && i.state === 'ready')
+	);
+	const canManageMedia = $derived(
+		!readOnly && canAct && !!machine && !imported && machine.provider === 'libvirt'
+	);
+	const mountedMedia = $derived((machine?.attached_media ?? []).filter((s) => !!s.image_id));
 
 	$effect(() => {
 		if (machineId !== lastMachineId) {
@@ -63,8 +82,46 @@
 			clipOpen = false;
 			clipInline = false;
 			loginInline = false;
+			mediaOpen = false;
+			mediaInline = false;
+			mediaIsoId = '';
 		}
 	});
+
+	$effect(() => {
+		if ((mediaOpen || mediaInline) && !mediaIsoId && readyIsos.length > 0) {
+			mediaIsoId = readyIsos[0]!.id;
+		}
+	});
+
+	async function attachSelectedIso() {
+		if (!machine || !mediaIsoId || mediaBusy) return;
+		const chosen = readyIsos.find((i) => i.id === mediaIsoId);
+		if (!chosen) return;
+		mediaBusy = true;
+		try {
+			await attachMachineMedia(
+				machine,
+				chosen.id,
+				chosen.name,
+				mountedMedia[0]?.target_dev ?? undefined
+			);
+			mediaOpen = false;
+			mediaInline = false;
+		} finally {
+			mediaBusy = false;
+		}
+	}
+
+	async function ejectSlot(slot: AttachedMedia) {
+		if (!machine || mediaBusy) return;
+		mediaBusy = true;
+		try {
+			await ejectMachineMedia(machine, slot.image_name ?? slot.target_dev, slot.target_dev);
+		} finally {
+			mediaBusy = false;
+		}
+	}
 
 	function sendClip() {
 		if (clipText) ontype(clipText);
@@ -73,7 +130,9 @@
 		clipInline = false;
 	}
 
-	const canSignIn = $derived(!readOnly && canAct && !!machineName && !imported);
+	const canSignIn = $derived(
+		!readOnly && canAct && !!machineName && !imported && !machine?.iso_boot
+	);
 
 	const more: MenuItem[] = $derived([
 		...(readOnly || terminal
@@ -85,7 +144,20 @@
 						label: 'Sign-in details…',
 						run: () => {
 							clipInline = false;
+							mediaInline = false;
 							loginInline = true;
+						}
+					}
+				]
+			: []),
+		...(canManageMedia
+			? [
+					{
+						label: 'Optical drive…',
+						run: () => {
+							clipInline = false;
+							loginInline = false;
+							mediaInline = true;
 						}
 					}
 				]
@@ -98,6 +170,7 @@
 						disabled: !live,
 						run: () => {
 							loginInline = false;
+							mediaInline = false;
 							clipInline = true;
 						}
 					}
@@ -142,7 +215,21 @@
 				>
 					<Icon name="keyboard" size={15} />Send Ctrl+Alt+Del
 				</button>{/if}
-			{#if canAct && machineName && !imported}<LoginPopover {machineId} {live} {ontype} />{/if}
+			{#if canSignIn}<LoginPopover {machineId} {live} {ontype} />{/if}
+			{#if canManageMedia}
+				<Popover.Root bind:open={mediaOpen}>
+					<Popover.Trigger class="btn btn-gh btn-sm">
+						<Icon name="images" size={15} />Media{mountedMedia.length > 0
+							? ` (${mountedMedia.length})`
+							: ''}
+					</Popover.Trigger>
+					<Popover.Portal>
+						<Popover.Content class="dark popover clip" sideOffset={8} align="end">
+							{@render mediaPanel('console-media-iso', false)}
+						</Popover.Content>
+					</Popover.Portal>
+				</Popover.Root>
+			{/if}
 			<Popover.Root bind:open={clipOpen}>
 				<Popover.Trigger class="btn btn-gh btn-sm" disabled={!live}>
 					<Icon name="clipboard" size={15} />Clipboard
@@ -203,6 +290,75 @@
 		<LoginPopover {machineId} {live} {ontype} inline onclose={() => (loginInline = false)} />
 	</div>
 {/if}
+
+{#if mediaInline && canManageMedia}
+	<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+	<div
+		class="narrow-block clip-inline"
+		role="region"
+		aria-label="Optical drive"
+		onkeydown={(e) => {
+			if (e.key === 'Escape') mediaInline = false;
+		}}
+	>
+		{@render mediaPanel('console-media-iso-sm', true)}
+	</div>
+{/if}
+
+{#snippet mediaPanel(selectId: string, inline: boolean)}
+	<div class="stack g-10">
+		<span class="clip-label">Optical drive</span>
+		{#if mountedMedia.length === 0}
+			<span class="clip-hint">No disc attached.</span>
+		{:else}
+			<ul class="plain stack g-6">
+				{#each mountedMedia as slot (slot.target_dev)}
+					<li class="between-sm" style="align-items:center">
+						<span class="xs wrap-any" style="color:var(--console-foreground-strong)">
+							{slot.image_name ?? slot.target_dev}
+						</span>
+						<button
+							type="button"
+							class="btn btn-sec btn-sm"
+							disabled={mediaBusy}
+							onclick={() => void ejectSlot(slot)}
+						>
+							Eject
+						</button>
+					</li>
+				{/each}
+			</ul>
+		{/if}
+		{#if readyIsos.length > 0}
+			<form
+				class="stack g-8"
+				onsubmit={(e) => {
+					e.preventDefault();
+					void attachSelectedIso();
+				}}
+			>
+				<label for={selectId} class="clip-hint">Attach or swap ISO</label>
+				<select id={selectId} class="input sm" bind:value={mediaIsoId}>
+					{#each readyIsos as iso (iso.id)}
+						<option value={iso.id}>{iso.name}</option>
+					{/each}
+				</select>
+				<div class="clip-actions">
+					{#if inline}
+						<button type="button" class="btn btn-gh btn-sm" onclick={() => (mediaInline = false)}>
+							Close
+						</button>
+					{/if}
+					<button type="submit" class="btn btn-pri btn-sm" disabled={mediaBusy || !mediaIsoId}>
+						{mediaBusy ? 'Updating…' : mountedMedia.length > 0 ? 'Swap ISO' : 'Attach ISO'}
+					</button>
+				</div>
+			</form>
+		{:else}
+			<span class="clip-hint">No ready ISOs in the library.</span>
+		{/if}
+	</div>
+{/snippet}
 
 {#snippet clip(inputId: string, inline: boolean)}
 	<form

@@ -7,6 +7,7 @@
 		capacityQuery,
 		getSession,
 		lifecycleQuery,
+		machineMetricsQuery,
 		packsQuery
 	} from '#lib/data/queries.svelte.js';
 	import { toasts } from '#lib/data/toasts.svelte.js';
@@ -14,6 +15,7 @@
 	import {
 		ago,
 		dateTime,
+		diskSize,
 		formatCpuPct,
 		formatRamUsage,
 		gb,
@@ -21,6 +23,7 @@
 		utcTitle
 	} from '#lib/domain/format.js';
 	import { expiryDetail, idleDetail } from '#lib/domain/lifecycle.js';
+	import { hardwareSummary } from '#lib/domain/images.js';
 	import { isNodeOffline } from '#lib/domain/nodes.js';
 	import { packsForOs, summarizeMachinePacks } from '#lib/domain/packs.js';
 	import { resizeBlocker } from '#lib/domain/resize.js';
@@ -29,11 +32,13 @@
 	import { jobs } from '#lib/data/jobs.svelte.js';
 	import Icon from '#lib/ui/Icon.svelte';
 	import Meter from '#lib/ui/Meter.svelte';
+	import Sparkline from '#lib/ui/Sparkline.svelte';
 	import StatusBadge from '#lib/ui/StatusBadge.svelte';
 	import Tip from '#lib/ui/Tip.svelte';
 	import GuestLogin from './GuestLogin.svelte';
 	import LifecycleControls from './LifecycleControls.svelte';
 	import MachineAgentTray from './MachineAgentTray.svelte';
+	import MediaControl from './MediaControl.svelte';
 	import NetworkControl from './NetworkControl.svelte';
 	import { createLiveScreenshot } from './screenshot.svelte.js';
 
@@ -66,6 +71,17 @@
 	const packBadge = $derived(summarizeMachinePacks(m.packs ?? []));
 	const packsPossible = $derived(!allPacks.data || packsForOs(allPacks.data, m.os).length > 0);
 	const resizeWhy = $derived(resizeBlocker(m, !!jobs.activeFor(m.id)));
+	const metrics = machineMetricsQuery(
+		() => m.id,
+		() => m.state === 'running' && !nodeOffline
+	);
+	const metricPoints = $derived(metrics.data?.points ?? []);
+	const cpuTrend = $derived(metricPoints.map((p) => p.cpu_pct));
+	const ramTrend = $derived(
+		metricPoints
+			.filter((p) => p.memory_used_mib !== undefined && p.memory_total_mib > 0)
+			.map((p) => Math.min(100, ((p.memory_used_mib ?? 0) / p.memory_total_mib) * 100))
+	);
 
 	const livePreview = $derived(m.state === 'running' && canUse && !m.imported && !nodeOffline);
 	const screenshot = createLiveScreenshot({
@@ -86,9 +102,11 @@
 		],
 		[
 			'Disk',
-			m.disk_used_gib !== null
-				? `${m.disk_used_gib} GB used on the host, up to ${m.resources.disk_gib} GB`
-				: `Up to ${m.resources.disk_gib} GB`
+			m.stats?.disk_used_bytes !== undefined
+				? `${diskSize(m.stats.disk_used_bytes)} used on the host, up to ${m.resources.disk_gib} GB`
+				: m.disk_used_gib !== null
+					? `${m.disk_used_gib} GB used on the host, up to ${m.resources.disk_gib} GB`
+					: `Up to ${m.resources.disk_gib} GB`
 		],
 		[
 			'IP address',
@@ -103,8 +121,11 @@
 				? `Forked from ${m.forked_from_machine_name ?? m.forked_from_machine_id}${m.forked_from_snapshot ? ` (@ ${m.forked_from_snapshot})` : ''}`
 				: m.imported
 					? 'Found on the host (made outside Testlab)'
-					: 'Created in Testlab'
+					: m.iso_boot
+						? 'Booted from ISO'
+						: 'Created in Testlab'
 		],
+		...(m.hardware ? [['Hardware', hardwareSummary(m.hardware, m.os)]] : []),
 		[
 			'Deletes itself',
 			expiryDetail(m, lifecycle.data, clock.now),
@@ -218,7 +239,10 @@
 			</div>
 		</section>
 
-		{#if canUse && !m.imported && m.state !== 'creating'}<GuestLogin {m} revealIndex={1} />{/if}
+		{#if canUse && !m.imported && !m.iso_boot && m.state !== 'creating'}<GuestLogin
+				{m}
+				revealIndex={1}
+			/>{/if}
 
 		<section
 			class="card pad stack reveal-rise"
@@ -252,6 +276,10 @@
 		</section>
 
 		{#if !m.imported && m.state !== 'archived'}<NetworkControl {m} {canUse} revealIndex={3} />{/if}
+
+		{#if !m.imported && m.state !== 'archived' && m.provider !== 'tart'}
+			<MediaControl {m} {canUse} revealIndex={4} />
+		{/if}
 
 		<section class="card pad stack reveal-rise" style="--i:4;gap:10px" aria-labelledby="notes-t">
 			<h2 id="notes-t" class="sec-title">Notes</h2>
@@ -359,39 +387,92 @@
 				{/if}
 			{/if}
 		</div>
-		{#if m.state === 'running' && m.stats}
+		{#if m.state === 'running' && (m.stats || cpuTrend.length >= 2)}
 			{@const stats = m.stats}
-			{@const cpuVal = Math.min(100, Math.max(0, Math.round(stats.cpu_pct)))}
+			{@const cpuVal = stats
+				? Math.min(100, Math.max(0, Math.round(stats.cpu_pct)))
+				: Math.min(100, Math.max(0, Math.round(cpuTrend[cpuTrend.length - 1] ?? 0)))}
 			<div class="usage-box stack" style="gap:10px" aria-label="Live usage">
-				<div class="stack" style="gap:4px">
-					<div class="usage-row">
-						<span class="muted">CPU</span>
-						<span class="num">{formatCpuPct(stats.cpu_pct)}</span>
-					</div>
-					<Meter
-						size="thin"
-						label="Guest CPU usage"
-						total={100}
-						valueText={formatCpuPct(stats.cpu_pct)}
-						segments={[{ value: cpuVal, kind: cpuVal >= 90 ? 'warn' : 'used' }]}
-					/>
-				</div>
-				{#if stats.memory_used_mib !== null && stats.memory_used_mib !== undefined}
-					{@const memUsed = stats.memory_used_mib}
-					{@const memTotal = stats.memory_total_mib}
-					{@const memPct = memTotal > 0 ? (memUsed / memTotal) * 100 : 0}
+				{#if stats}
 					<div class="stack" style="gap:4px">
 						<div class="usage-row">
-							<span class="muted">RAM</span>
-							<span class="num">{formatRamUsage(memUsed, memTotal)}</span>
+							<span class="muted">CPU</span>
+							<span class="num">{formatCpuPct(stats.cpu_pct)}</span>
 						</div>
 						<Meter
 							size="thin"
-							label="Guest RAM usage"
-							total={memTotal}
-							valueText={formatRamUsage(memUsed, memTotal)}
-							segments={[{ value: memUsed, kind: memPct >= 90 ? 'warn' : 'used' }]}
+							label="Guest CPU usage"
+							total={100}
+							valueText={formatCpuPct(stats.cpu_pct)}
+							segments={[{ value: cpuVal, kind: cpuVal >= 90 ? 'warn' : 'used' }]}
 						/>
+					</div>
+					{#if stats.memory_used_mib !== null && stats.memory_used_mib !== undefined}
+						{@const memUsed = stats.memory_used_mib}
+						{@const memTotal = stats.memory_total_mib}
+						{@const memPct = memTotal > 0 ? (memUsed / memTotal) * 100 : 0}
+						<div class="stack" style="gap:4px">
+							<div class="usage-row">
+								<span class="muted">RAM</span>
+								<span class="num">{formatRamUsage(memUsed, memTotal)}</span>
+							</div>
+							<Meter
+								size="thin"
+								label="Guest RAM usage"
+								total={memTotal}
+								valueText={formatRamUsage(memUsed, memTotal)}
+								segments={[{ value: memUsed, kind: memPct >= 90 ? 'warn' : 'used' }]}
+							/>
+						</div>
+					{/if}
+					{#if stats.disk_used_bytes !== undefined}
+						{@const allocBytes = m.resources.disk_gib * 1024 ** 3}
+						{@const diskPct = allocBytes > 0 ? (stats.disk_used_bytes / allocBytes) * 100 : 0}
+						<div class="stack" style="gap:4px">
+							<div class="usage-row">
+								<span class="muted">Disk</span>
+								<span class="num">
+									{diskSize(stats.disk_used_bytes)} / {m.resources.disk_gib} GB
+								</span>
+							</div>
+							<Meter
+								size="thin"
+								label="Host disk used"
+								total={Math.max(allocBytes, stats.disk_used_bytes)}
+								valueText="{diskSize(stats.disk_used_bytes)} of {m.resources.disk_gib} GB allocated"
+								segments={[
+									{
+										value: stats.disk_used_bytes,
+										kind: diskPct >= 90 ? 'warn' : 'used'
+									}
+								]}
+							/>
+						</div>
+					{/if}
+				{/if}
+				{#if cpuTrend.length >= 2}
+					<div class="vm-sparks">
+						<Sparkline
+							label="CPU trend"
+							values={cpuTrend}
+							min={0}
+							max={100}
+							height={32}
+							formatValue={formatCpuPct}
+							tone={cpuVal >= 90 ? 'warn' : 'default'}
+						/>
+						{#if ramTrend.length >= 2}
+							{@const lastRam = ramTrend[ramTrend.length - 1] ?? 0}
+							<Sparkline
+								label="RAM trend"
+								values={ramTrend}
+								min={0}
+								max={100}
+								height={32}
+								formatValue={formatCpuPct}
+								tone={lastRam >= 90 ? 'warn' : 'default'}
+							/>
+						{/if}
 					</div>
 				{/if}
 			</div>
@@ -505,5 +586,11 @@
 		justify-content: space-between;
 		gap: 12px;
 		font-size: 13px;
+	}
+	.vm-sparks {
+		display: grid;
+		grid-template-columns: repeat(auto-fit, minmax(min(130px, 100%), 1fr));
+		gap: 8px;
+		padding-top: 4px;
 	}
 </style>

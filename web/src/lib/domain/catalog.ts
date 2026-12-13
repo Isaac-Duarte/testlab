@@ -157,12 +157,16 @@ export function estimateMinutes(e: Estimate | null | undefined, fallback: number
 	return e && e.seconds > 0 ? Math.max(1, Math.round(e.seconds / 60)) : fallback;
 }
 
-/** "Windows 11" for a known variant; otherwise the family plus the raw variant id. */
-export function osLabel(m: Pick<Machine, 'os' | 'os_variant'>): string {
+/** "Windows 11" for a known variant; otherwise the family plus a readable variant label. */
+export function osLabel(m: Pick<Machine, 'os' | 'os_variant'> & { iso_boot?: boolean }): string {
 	const k = KNOWN[m.os_variant];
 	if (k) return k.name;
-	const v = m.os_variant && m.os_variant !== 'unknown' ? ` (${m.os_variant})` : '';
-	return `${FAMILY_NAMES[m.os] ?? m.os}${v}`;
+	const family = FAMILY_NAMES[m.os] ?? m.os;
+	if (!m.os_variant || m.os_variant === 'unknown') return family;
+	if (m.os_variant === 'custom-iso' || m.os_variant === 'custom') {
+		return m.iso_boot ? `${family} (ISO)` : `${family} (custom)`;
+	}
+	return `${family} (${m.os_variant})`;
 }
 
 /** Desktop or terminal: what "Open" shows for this machine. */

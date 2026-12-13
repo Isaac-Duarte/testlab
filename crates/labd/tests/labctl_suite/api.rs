@@ -861,6 +861,11 @@ async fn client_guest_ops_and_extended_methods() {
             network: None,
             expires_in_days: None,
             base_image_id: None,
+            iso_image_id: None,
+            disk_bus: None,
+            secure_boot: None,
+            tpm: None,
+            attach_virtio_win: None,
             network_condition: None,
             node_id: None,
         })
@@ -1385,7 +1390,10 @@ async fn create_with_image_name_prefix_ambiguity_and_missing() {
                     source_machine_id: Uuid::nil(),
                     source_machine_name: "src-vm".into(),
                     disk_gib: 24,
+                    boot_mode: lab_core::BaseImageBootMode::Generalized,
+                    hardware: None,
                 }),
+                custom_iso: None,
                 baked_packs: Vec::new(),
             },
             source_url: None,
@@ -1696,7 +1704,9 @@ async fn nodes_command_and_capacity_with_nodes() {
             max_vms: 2,
             running_vms: 1,
             cached_images: vec!["ghcr.io/cirruslabs/macos-tahoe-base:latest".into()],
+            ..NodeCapacity::default()
         }),
+        transport: None,
     };
     let nodes_payload = vec![online.clone()];
     let cap_payload = HostCapacity {

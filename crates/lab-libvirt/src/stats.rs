@@ -46,6 +46,7 @@ pub(crate) fn collect_blocking(
             }
         };
         let mem_stats = dom.memory_stats(0).unwrap_or_default();
+        let disk_used_bytes = crate::host_metrics::dir_disk_used_bytes(&inner.machine_dir(&name));
         out.insert(
             name,
             DomainSample {
@@ -53,6 +54,7 @@ pub(crate) fn collect_blocking(
                 vcpus: info.nr_virt_cpu,
                 memory_used_mib: memory_used_mib(info.max_mem, &mem_stats),
                 memory_total_mib: info.max_mem / 1024,
+                disk_used_bytes,
             },
         );
     }

@@ -25,8 +25,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use lab_core::{
-    CatalogMedia, CatalogOs, CatalogPreset, CatalogResponse, Image, ImageKind, ImageSetup,
-    ImageState, Job, JobKind, LabError, LabResult, OsFamily, Resources, SizePreset, StorageKind,
+    BaseImageBootMode, CatalogMedia, CatalogOs, CatalogPreset, CatalogResponse, CustomIsoInfo,
+    Image, ImageKind, ImageSetup, ImageState, Job, JobKind, LabError, LabResult,
+    MachineHardwareConfig, OsFamily, Resources, SizePreset, StorageKind, User,
 };
 use uuid::Uuid;
 
@@ -35,6 +36,13 @@ use crate::db::Db;
 use crate::state::AppState;
 use golden::{BuildTimeouts, WindowsBuild};
 use store::{GuestRecord, ImageRecord};
+
+/// Reserved `images.catalog_id` sentinel used by custom ISOs and custom base images derived from
+/// ISO-booted or uncataloged machines (never matches any entry in `catalog.toml`).
+pub const CUSTOM_CATALOG_ID: &str = "custom";
+
+/// Reserved `machines.os_variant` sentinel for machines created via interactive ISO boot.
+pub const CUSTOM_ISO_VARIANT: &str = "custom-iso";
 
 /// Host paths for a machine's base image / install media (see `lab_core::CreateSpec`).
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -50,9 +58,18 @@ pub struct Prepared {
     pub media: ResolvedMedia,
     /// Content-addressed or OCI logical base image reference for Protocol v2 remote workers (§6.1).
     pub remote_base_image: Option<lab_node::ImageRef>,
+    /// Content-addressed logical install media references (ISOs) for Protocol v2 remote workers.
+    pub remote_install_media: Vec<lab_node::ImageRef>,
+    /// Ordered library ISO `(image_id, boot_order)` records to persist into `machine_media`.
+    pub attached_media: Vec<(Uuid, Option<u32>)>,
     /// In-memory node-local seed ISO payload (zero `xorriso` or plaintext passwords on `labd`'s disk, §6.3).
     pub seed_spec: Option<lab_node::SeedSpec>,
     pub guest: Option<GuestRecord>,
+    /// `true` for ISO-boot machines and `BaseImageBootMode::Raw` clones (skip guest-agent /
+    /// hostname wait in `run_create`).
+    pub raw_boot: bool,
+    /// Base image ID recorded on `machines.base_image_id` for `used_by` protection.
+    pub base_image_id: Option<Uuid>,
 }
 
 /// The machine being created.
@@ -65,6 +82,12 @@ pub struct NewMachine {
     pub os_variant: String,
     /// A custom base image to clone instead of the catalog image.
     pub base_image: Option<Uuid>,
+    /// An installer ISO to boot on a blank disk instead of cloning a base image.
+    pub iso_image: Option<Uuid>,
+    /// Optional `virtio-win` driver ISO ID to attach as a second optical drive on ISO boot.
+    pub virtio_win_image: Option<Uuid>,
+    /// Effective KVM hardware configuration (disk bus, Secure Boot, TPM).
+    pub hardware: MachineHardwareConfig,
 }
 
 pub const NO_IMAGE_HINT: &str = "Ask an admin to add it on the Images page.";
@@ -74,7 +97,8 @@ pub trait ImageCatalog: Send + Sync {
     /// Ok if a machine of this variant can be created now, else an error saying why.
     async fn check(&self, db: &Db, os: &OsFamily, os_variant: &str) -> LabResult<()>;
     /// Like [`check`](Self::check) for a custom base image: it exists, is ready and
-    /// is based on `os_variant`. Returns it. The catalog image itself isn't needed.
+    /// matches `os` (and `os_variant` unless `os_variant` is empty or `catalog_id == "custom"`).
+    /// Returns it. The catalog image itself isn't needed.
     async fn check_custom(
         &self,
         db: &Db,
@@ -87,7 +111,10 @@ pub trait ImageCatalog: Send + Sync {
             .filter(|r| r.image.custom.is_some())
             .ok_or_else(|| LabError::not_found("That base image"))?;
         let c = r.image.custom.as_ref().expect("custom");
-        if r.image.catalog_id != os_variant || c.os != *os {
+        let variant_ok = os_variant.is_empty()
+            || r.image.catalog_id == os_variant
+            || (r.image.catalog_id == CUSTOM_CATALOG_ID && os_variant == CUSTOM_ISO_VARIANT);
+        if !variant_ok || c.os != *os {
             return Err(LabError::invalid(
                 format!(
                     "{} is based on \"{}\", not \"{os_variant}\"",
@@ -105,6 +132,24 @@ pub trait ImageCatalog: Send + Sync {
             ImageState::Failed => Err(LabError::invalid(
                 format!("{} failed", r.image.name),
                 Some("Pick another image."),
+            )),
+        }
+    }
+    /// Verify that `iso_id` refers to a `Ready` ISO image (`kind == ImageKind::Iso`).
+    async fn check_iso(&self, db: &Db, iso_id: Uuid) -> LabResult<ImageRecord> {
+        let r = store::get_image(db, iso_id)
+            .await?
+            .filter(|r| r.image.kind == ImageKind::Iso)
+            .ok_or_else(|| LabError::not_found("That ISO image"))?;
+        match r.image.state {
+            ImageState::Ready => Ok(r),
+            ImageState::Pending => Err(LabError::invalid(
+                format!("{} is still being uploaded or checked", r.image.name),
+                Some("Wait for it to finish on the Images page."),
+            )),
+            ImageState::Failed => Err(LabError::invalid(
+                format!("{} failed", r.image.name),
+                Some("Delete it and upload or register it again."),
             )),
         }
     }
@@ -268,15 +313,65 @@ impl ImageCatalog for FakeImages {
     async fn check(&self, _: &Db, _: &OsFamily, _: &str) -> LabResult<()> {
         Ok(())
     }
-    async fn prepare(&self, _: &Db, m: &NewMachine) -> LabResult<Prepared> {
+    async fn prepare(&self, db: &Db, m: &NewMachine) -> LabResult<Prepared> {
+        if let Some(iso_id) = m.iso_image {
+            let iso = self.check_iso(db, iso_id).await?;
+            let mut install_media = vec![iso.image.path.clone()];
+            let mut attached_media = vec![(iso.image.id, Some(1))];
+            if let Some(vw_id) = m.virtio_win_image
+                && let Ok(vw) = self.check_iso(db, vw_id).await
+            {
+                install_media.push(vw.image.path);
+                attached_media.push((vw.image.id, None));
+            }
+            return Ok(Prepared {
+                media: ResolvedMedia {
+                    base_image: None,
+                    install_media,
+                },
+                remote_base_image: None,
+                remote_install_media: vec![],
+                attached_media,
+                seed_spec: None,
+                guest: None,
+                raw_boot: true,
+                base_image_id: None,
+            });
+        }
+        if let Some(base_id) = m.base_image
+            && let Ok(rec) = self.check_custom(db, &m.os, &m.os_variant, base_id).await
+        {
+            let raw_boot = rec
+                .image
+                .custom
+                .as_ref()
+                .is_some_and(|c| c.boot_mode == BaseImageBootMode::Raw);
+            return Ok(Prepared {
+                media: ResolvedMedia {
+                    base_image: Some(rec.image.path),
+                    install_media: vec![],
+                },
+                remote_base_image: None,
+                remote_install_media: vec![],
+                attached_media: vec![],
+                seed_spec: None,
+                guest: None,
+                raw_boot,
+                base_image_id: Some(base_id),
+            });
+        }
         Ok(Prepared {
             media: ResolvedMedia {
                 base_image: Some(format!("/fake/images/{}.qcow2", m.os_variant)),
                 install_media: vec![],
             },
             remote_base_image: None,
+            remote_install_media: vec![],
+            attached_media: vec![],
             seed_spec: None,
             guest: None,
+            raw_boot: false,
+            base_image_id: None,
         })
     }
     async fn catalog(&self, _: &Db) -> LabResult<CatalogResponse> {
@@ -549,6 +644,7 @@ impl ImageLibrary {
                 error: None,
                 created_at: crate::db::now(),
                 custom: None,
+                custom_iso: None,
                 baked_packs: Vec::new(),
             },
             source_url: Some(url.clone()),
@@ -738,6 +834,7 @@ impl ImageLibrary {
                 error: None,
                 created_at: crate::db::now(),
                 custom: None,
+                custom_iso: None,
                 baked_packs: Vec::new(),
             },
             source_url: None,
@@ -811,6 +908,154 @@ impl ImageLibrary {
         };
         store::set_image_job(&st.db, id, job.id).await?;
         Ok(job)
+    }
+
+    /// Register a custom (non-catalog) ISO file that is already on the host (never moved,
+    /// modified, or deleted by Testlab). Computes its SHA-256 in a background job and uploads
+    /// a copy to R2 when running in R2 artifact mode.
+    pub async fn register_custom_iso(
+        &self,
+        st: &AppState,
+        by: &User,
+        raw_name: &str,
+        os: OsFamily,
+        raw_description: &str,
+        path: &str,
+    ) -> LabResult<(Uuid, Job)> {
+        if !matches!(os, OsFamily::Linux | OsFamily::Windows) {
+            return Err(LabError::invalid(
+                "Custom ISOs are only supported for Linux and Windows",
+                Some("Pick Linux or Windows."),
+            )
+            .on_field("os"));
+        }
+        let name = custom::validate_name(raw_name).map_err(|e| e.on_field("name"))?;
+        let description =
+            custom::validate_description(raw_description).map_err(|e| e.on_field("description"))?;
+        if store::custom_name_taken(&st.db, ImageKind::Iso, &name, None).await? {
+            return Err(LabError::invalid(
+                format!("There's already a custom ISO called \"{name}\""),
+                Some("Pick a different name."),
+            )
+            .on_field("name"));
+        }
+        let p = Path::new(path);
+        if !p.is_absolute() {
+            return Err(LabError::invalid(
+                format!("\"{path}\" isn't an absolute path"),
+                Some("Use the full path on the host, like /srv/iso/debian-13.iso."),
+            )
+            .on_field("path"));
+        }
+        let canon = tokio::fs::canonicalize(p).await.map_err(|e| {
+            LabError::invalid(
+                format!("{path} can't be opened on the host: {e}"),
+                Some("Check the path; the file must be on the Testlab host itself."),
+            )
+            .on_field("path")
+        })?;
+        let meta = tokio::fs::metadata(&canon)
+            .await
+            .map_err(|e| LabError::invalid(format!("{path}: {e}"), None).on_field("path"))?;
+        if !meta.is_file() {
+            return Err(LabError::invalid(
+                format!("{path} isn't a regular file"),
+                Some("Point at the .iso file itself."),
+            )
+            .on_field("path"));
+        }
+
+        let id = Uuid::new_v4();
+        let rec = ImageRecord {
+            image: Image {
+                id,
+                catalog_id: CUSTOM_CATALOG_ID.to_owned(),
+                kind: ImageKind::Iso,
+                name: name.clone(),
+                path: canon.to_string_lossy().into_owned(),
+                state: ImageState::Pending,
+                size_bytes: Some(meta.len()),
+                sha256: None,
+                managed: false,
+                used_by: 0,
+                used_by_names: vec![],
+                job_id: None,
+                error: None,
+                created_at: crate::db::now(),
+                custom: None,
+                custom_iso: Some(CustomIsoInfo {
+                    description,
+                    os,
+                    created_by: by.id,
+                    created_by_login: by.login.clone(),
+                }),
+                baked_packs: Vec::new(),
+            },
+            source_url: None,
+            built_from: None,
+        };
+        store::insert_image(&st.db, &rec).await?;
+        let st2 = st.clone();
+        let name_for_job = name.clone();
+        let job = st
+            .jobs
+            .submit_with_steps(
+                JobKind::DownloadImage,
+                None,
+                by.id,
+                format!("Waiting to check {name}"),
+                vec![format!("Checking {name} (SHA-256)")],
+                move |ctx| async move {
+                    let r = async {
+                        ctx.step(0, Some(0.0)).await?;
+                        let (size, sha) =
+                            download::hash_file(Some(&ctx), &canon, &name_for_job).await?;
+                        if st2.artifacts.backend() == crate::config::ArtifactBackend::R2 {
+                            let key = crate::artifacts::iso_key(&sha)?;
+                            ctx.log(format!(
+                                "Uploading {name_for_job} to object storage ({key})"
+                            ))
+                            .await?;
+                            st2.artifacts.put_local_file(&key, &canon).await?;
+                            store::set_image_path(&st2.db, id, &key).await?;
+                        }
+                        store::set_image_result(
+                            &st2.db,
+                            id,
+                            ImageState::Ready,
+                            Some(size),
+                            Some(&sha),
+                            None,
+                        )
+                        .await?;
+                        ctx.update(format!("{name_for_job} is registered"), Some(1.0))
+                            .await
+                    }
+                    .await;
+                    if let Err(e) = &r {
+                        let _ = store::set_image_result(
+                            &st2.db,
+                            id,
+                            ImageState::Failed,
+                            None,
+                            None,
+                            Some(&e.to_string()),
+                        )
+                        .await;
+                    }
+                    r
+                },
+            )
+            .await;
+        let job = match job {
+            Ok(j) => j,
+            Err(e) => {
+                store::delete_image(&st.db, id).await?;
+                return Err(e);
+            }
+        };
+        store::set_image_job(&st.db, id, job.id).await?;
+        Ok((id, job))
     }
 
     /// Build the golden image for a catalog entry. Cloud images: this is the download.
@@ -951,6 +1196,7 @@ impl ImageLibrary {
                 error: None,
                 created_at: crate::db::now(),
                 custom: None,
+                custom_iso: None,
                 baked_packs: Vec::new(),
             },
             source_url: None,
@@ -1068,6 +1314,7 @@ impl ImageLibrary {
                 error: None,
                 created_at: crate::db::now(),
                 custom: None,
+                custom_iso: None,
                 baked_packs: Vec::new(),
             },
             source_url: None,
@@ -1256,6 +1503,8 @@ impl ImageLibrary {
                     install_media: vec![],
                 },
                 remote_base_image: Some(golden::image_ref_for_record(golden)),
+                remote_install_media: vec![],
+                attached_media: vec![],
                 seed_spec: Some(seed_spec),
                 guest: Some(GuestRecord {
                     machine_id: m.id,
@@ -1265,6 +1514,8 @@ impl ImageLibrary {
                     password,
                     seed_path: None,
                 }),
+                raw_boot: false,
+                base_image_id: Some(golden.image.id),
             });
         }
 
@@ -1277,6 +1528,8 @@ impl ImageLibrary {
                 install_media: vec![seed_path_str.clone()],
             },
             remote_base_image: None,
+            remote_install_media: vec![],
+            attached_media: vec![],
             seed_spec: None,
             guest: Some(GuestRecord {
                 machine_id: m.id,
@@ -1286,18 +1539,151 @@ impl ImageLibrary {
                 password,
                 seed_path: Some(seed_path_str),
             }),
+            raw_boot: false,
+            base_image_id: Some(golden.image.id),
+        })
+    }
+
+    /// Prepare a blank-disk ISO boot (with optional `virtio-win` driver ISO).
+    async fn prepare_iso_boot(
+        &self,
+        db: &Db,
+        iso_id: Uuid,
+        m: &NewMachine,
+        remote: bool,
+    ) -> LabResult<Prepared> {
+        let iso = self.check_iso(db, iso_id).await?;
+        let mut install_media = vec![iso.image.path.clone()];
+        let mut remote_install_media = if remote {
+            vec![golden::image_ref_for_record(&iso)]
+        } else {
+            vec![]
+        };
+        let mut attached_media = vec![(iso.image.id, Some(1))];
+
+        if let Some(vw_id) = m.virtio_win_image {
+            let vw = self.check_iso(db, vw_id).await?;
+            install_media.push(vw.image.path.clone());
+            if remote {
+                remote_install_media.push(golden::image_ref_for_record(&vw));
+            }
+            attached_media.push((vw.image.id, None));
+        }
+
+        Ok(Prepared {
+            media: ResolvedMedia {
+                base_image: None,
+                install_media,
+            },
+            remote_base_image: None,
+            remote_install_media,
+            attached_media,
+            seed_spec: None,
+            guest: None,
+            raw_boot: true,
+            base_image_id: None,
+        })
+    }
+
+    /// Prepare a NoCloud Linux cloud-init clone for a generalized custom-ISO Linux base image
+    /// whose `catalog_id` is `"custom"` (not backed by a `catalog.toml` entry).
+    async fn prepare_custom_linux_cloud_init(
+        &self,
+        golden: &ImageRecord,
+        m: &NewMachine,
+        remote: bool,
+    ) -> LabResult<Prepared> {
+        let hostname = seed::guest_hostname(&m.name, m.id, false);
+        let password = seed::generate_password();
+        let ud = seed::cloud_init_user_data(&hostname, seed::GUEST_USER, &password, &self.ssh_keys);
+        let md = seed::cloud_init_meta_data(m.id, &hostname);
+        let nc = seed::cloud_init_network_config();
+        let seed_files = vec![("user-data", ud), ("meta-data", md), ("network-config", nc)];
+        if remote {
+            let seed_spec = lab_node::SeedSpec {
+                volume_label: "cidata".into(),
+                files: seed_files
+                    .into_iter()
+                    .map(|(path, content)| (path.into(), content.into_bytes()))
+                    .collect(),
+            };
+            return Ok(Prepared {
+                media: ResolvedMedia {
+                    base_image: Some(golden.image.path.clone()),
+                    install_media: vec![],
+                },
+                remote_base_image: Some(golden::image_ref_for_record(golden)),
+                remote_install_media: vec![],
+                attached_media: vec![],
+                seed_spec: Some(seed_spec),
+                guest: Some(GuestRecord {
+                    machine_id: m.id,
+                    image_id: Some(golden.image.id),
+                    hostname,
+                    username: seed::GUEST_USER.into(),
+                    password,
+                    seed_path: None,
+                }),
+                raw_boot: false,
+                base_image_id: Some(golden.image.id),
+            });
+        }
+        let seed_path = self.seeds_dir().join(format!("{}.iso", m.backend_ref));
+        seed::write_iso(&seed_path, "cidata", &seed_files).await?;
+        let seed_path_str = seed_path.to_string_lossy().into_owned();
+        Ok(Prepared {
+            media: ResolvedMedia {
+                base_image: Some(golden.image.path.clone()),
+                install_media: vec![seed_path_str.clone()],
+            },
+            remote_base_image: None,
+            remote_install_media: vec![],
+            attached_media: vec![],
+            seed_spec: None,
+            guest: Some(GuestRecord {
+                machine_id: m.id,
+                image_id: Some(golden.image.id),
+                hostname,
+                username: seed::GUEST_USER.into(),
+                password,
+                seed_path: Some(seed_path_str),
+            }),
+            raw_boot: false,
+            base_image_id: Some(golden.image.id),
         })
     }
 
     async fn prepare_inner(&self, db: &Db, m: &NewMachine, remote: bool) -> LabResult<Prepared> {
+        if let Some(iso_id) = m.iso_image {
+            return self.prepare_iso_boot(db, iso_id, m, remote).await;
+        }
         if let Some(id) = m.base_image {
             let golden = self.check_custom(db, &m.os, &m.os_variant, id).await?;
-            let o = self
-                .catalog
-                .os_entry(&m.os_variant)
-                .cloned()
-                .ok_or_else(|| no_image(&m.os_variant))?;
-            return self.prepare_clone(&o, &golden, m, remote).await;
+            let custom = golden.image.custom.as_ref().expect("custom");
+            if custom.boot_mode == BaseImageBootMode::Raw {
+                return Ok(Prepared {
+                    media: ResolvedMedia {
+                        base_image: Some(golden.image.path.clone()),
+                        install_media: vec![],
+                    },
+                    remote_base_image: remote.then(|| golden::image_ref_for_record(&golden)),
+                    remote_install_media: vec![],
+                    attached_media: vec![],
+                    seed_spec: None,
+                    guest: None,
+                    raw_boot: true,
+                    base_image_id: Some(golden.image.id),
+                });
+            }
+            if let Some(o) = self.catalog.os_entry(&golden.image.catalog_id).cloned() {
+                return self.prepare_clone(&o, &golden, m, remote).await;
+            }
+            if custom.os == OsFamily::Linux {
+                return self
+                    .prepare_custom_linux_cloud_init(&golden, m, remote)
+                    .await;
+            }
+            return Err(no_image(&m.os_variant));
         }
         let o = self
             .resolve_os_entry(db, &m.os, &m.os_variant)
@@ -1330,6 +1716,8 @@ impl ImageLibrary {
             remote_base_image: Some(lab_node::ImageRef::Oci {
                 reference: oci.to_owned(),
             }),
+            remote_install_media: vec![],
+            attached_media: vec![],
             seed_spec: None,
             guest: Some(GuestRecord {
                 machine_id: m.id,
@@ -1339,6 +1727,8 @@ impl ImageLibrary {
                 password: "admin".into(),
                 seed_path: None,
             }),
+            raw_boot: false,
+            base_image_id: None,
         })
     }
 
@@ -1523,6 +1913,7 @@ mod tests {
                 error: None,
                 created_at: crate::db::now(),
                 custom: None,
+                custom_iso: None,
                 baked_packs: vec![],
             },
             source_url: None,
@@ -1736,6 +2127,7 @@ mod tests {
                     max_vms: 4,
                     running_vms: 0,
                     cached_images: cached,
+                    ..NodeCapacity::default()
                 },
             };
             cli_tx

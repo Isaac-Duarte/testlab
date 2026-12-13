@@ -924,4 +924,112 @@ describe('describeAudit', () => {
 			tone: 'neutral'
 		});
 	});
+
+	it('describes retention, remote node ops, VM moves, and webhooks in words', () => {
+		expect(
+			describeAudit(
+				entry(
+					'host.retention',
+					{
+						after: {
+							job_retention_days: 60,
+							recording_retention_days: 14,
+							trajectory_retention_days: 14,
+							hitl_retention_days: 90,
+							orphan_gc_enabled: true
+						}
+					},
+					null
+				)
+			)
+		).toMatchObject({
+			what: 'Changed data retention',
+			on: 'The host',
+			details: 'jobs 60 d, recordings 14 d, trajectories 14 d, approvals 90 d, orphan GC on',
+			group: 'admin'
+		});
+		expect(
+			describeAudit(entry('host.retention.run', { jobs_pruned: 3, orphan_blobs_pruned: 2 }, null))
+		).toMatchObject({
+			what: 'Ran retention cleanup',
+			details: 'Pruned 5 expired items',
+			group: 'admin'
+		});
+		expect(
+			describeAudit(
+				entry('machine.move', {
+					name: 'win11-qa',
+					from_node_name: 'KVM Rack A',
+					to_node_name: 'KVM Rack B',
+					keep_running: true
+				})
+			)
+		).toMatchObject({
+			what: 'Moved machine to another node',
+			on: 'win11-qa',
+			details: 'KVM Rack A to KVM Rack B, kept running',
+			group: 'machines'
+		});
+		expect(
+			describeAudit(
+				entry('node.doctor', { name: 'KVM Rack A', exit_code: 0, summary: '5 passed' }, 'kvm-main')
+			)
+		).toMatchObject({
+			what: 'Ran remote node diagnostics',
+			on: 'KVM Rack A',
+			details: '5 passed',
+			tone: 'ok'
+		});
+		expect(
+			describeAudit(
+				entry(
+					'node.cache_evict',
+					{ name: 'KVM Rack A', evicted_count: 2, freed_bytes: 4 * 1024 ** 3 },
+					'kvm-main'
+				)
+			)
+		).toMatchObject({
+			what: 'Evicted cached artifacts on node',
+			on: 'KVM Rack A',
+			details: '2 items evicted, freed 4 GB',
+			group: 'admin'
+		});
+		expect(
+			describeAudit(
+				entry('webhook.create', { name: 'Ops Slack', format: 'slack', enabled: true }, 'wh-1')
+			)
+		).toMatchObject({
+			what: 'Created webhook',
+			on: 'Ops Slack',
+			details: 'slack',
+			group: 'admin'
+		});
+		expect(
+			describeAudit(
+				entry('webhook.update', { name: 'Ops Slack', format: 'slack', enabled: false }, 'wh-1')
+			)
+		).toMatchObject({
+			what: 'Updated webhook',
+			on: 'Ops Slack',
+			details: 'slack, paused'
+		});
+		expect(describeAudit(entry('webhook.delete', { name: 'Ops Slack' }, 'wh-1'))).toMatchObject({
+			what: 'Deleted webhook',
+			on: 'Ops Slack'
+		});
+		expect(
+			describeAudit(
+				entry(
+					'webhook.test',
+					{ name: 'Ops Slack', ok: true, status_code: 200, duration_ms: 84 },
+					'wh-1'
+				)
+			)
+		).toMatchObject({
+			what: 'Tested webhook',
+			on: 'Ops Slack',
+			details: 'HTTP 200, 84 ms',
+			tone: 'ok'
+		});
+	});
 });

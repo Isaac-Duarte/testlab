@@ -432,6 +432,32 @@ pub fn scan_active_backing_refs(machines_dir: &Path) -> (HashSet<PathBuf>, HashS
     (paths, shas)
 }
 
+/// Merge mounted CD-ROM ISO paths (and their canonical paths + SHA-256 stems) into an active
+/// backing-reference set so `NodeArtifactCache::evict_lru` never evicts an ISO currently mounted
+/// on any VM.
+pub fn merge_media_refs<S1: std::hash::BuildHasher, S2: std::hash::BuildHasher>(
+    paths: &mut HashSet<PathBuf, S1>,
+    shas: &mut HashSet<String, S2>,
+    media: impl IntoIterator<Item = PathBuf>,
+) {
+    for p in media {
+        if let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+            && let Ok(hex) = lab_node_proto::normalize_sha256(stem)
+        {
+            shas.insert(hex);
+        }
+        if let Ok(canon) = p.canonicalize() {
+            if let Some(stem) = canon.file_stem().and_then(|s| s.to_str())
+                && let Ok(hex) = lab_node_proto::normalize_sha256(stem)
+            {
+                shas.insert(hex);
+            }
+            paths.insert(canon);
+        }
+        paths.insert(p);
+    }
+}
+
 fn scan_qcow2_dir(dir: &Path, out: &mut HashSet<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -1841,5 +1867,25 @@ mod tests {
         trim_progress_tail(&mut tail);
         assert!(tail.len() <= 64);
         assert_eq!(parse_progress(&tail), Some(0.5));
+    }
+
+    #[test]
+    fn merge_media_refs_adds_paths_and_normalized_sha256_stems() {
+        let dir = tempfile::tempdir().unwrap();
+        let sha = "A".repeat(64);
+        let iso = dir.path().join(format!("{sha}.iso"));
+        std::fs::write(&iso, b"iso").unwrap();
+        let non_sha = dir.path().join("custom.iso");
+        std::fs::write(&non_sha, b"iso").unwrap();
+
+        let mut paths = HashSet::new();
+        let mut shas = HashSet::new();
+        merge_media_refs(&mut paths, &mut shas, [iso.clone(), non_sha.clone()]);
+
+        assert!(paths.contains(&iso));
+        assert!(paths.contains(&iso.canonicalize().unwrap()));
+        assert!(paths.contains(&non_sha));
+        assert!(shas.contains(&"a".repeat(64)));
+        assert_eq!(shas.len(), 1);
     }
 }

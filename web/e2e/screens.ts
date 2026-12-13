@@ -26,7 +26,7 @@ export const LONG = {
 export interface Screen {
 	/** File-name friendly: the golden is `<name>-<desktop|phone>-linux.png`. */
 	name: string;
-	fixture: 'default' | 'empty' | 'long-values' | 'base-images' | 'network';
+	fixture: 'default' | 'empty' | 'long-values' | 'base-images' | 'network' | 'custom-iso';
 	who: Who | (string & {}) | null;
 	/** Open the screen and wait until it shows what it should (data loaded). */
 	open: (page: Page, seeded: Seeded) => Promise<void>;
@@ -300,6 +300,48 @@ export const SCREENS: Screen[] = [
 			await page.getByLabel('Machine name').fill('agent');
 			await page.getByLabel('How many').fill('2');
 			await expect(page.getByText('Creates agent-1 to agent-2.')).toBeVisible();
+		}
+	},
+	// Custom ISOs, Boot from ISO wizard, and ISO-booted machine detail (fixtures/custom-iso.json).
+	{
+		name: 'images-isos',
+		fixture: 'custom-iso',
+		who: 'admin',
+		open: async (page) => {
+			await page.goto('/images?tab=isos');
+			await h1(page, 'Images');
+			await expect(
+				page
+					.getByRole('region', { name: 'Custom ISOs' })
+					.getByText('Fedora Workstation 42', { exact: true })
+			).toBeVisible();
+		}
+	},
+	{
+		name: 'wizard-iso',
+		fixture: 'custom-iso',
+		who: 'member',
+		open: async (page) => {
+			await page.goto('/machines/new');
+			await page
+				.getByRole('group', { name: 'Machine source' })
+				.getByRole('button', { name: /^Boot from ISO/ })
+				.click();
+			await expect(page.getByRole('radio', { name: /^Fedora Workstation 42/ })).toBeChecked();
+			await page.getByRole('button', { name: 'Hardware & boot options' }).click();
+			await expect(page.getByRole('group', { name: 'Disk bus' })).toBeVisible();
+			await page.getByLabel('Enable emulated TPM 2.0').scrollIntoViewIfNeeded();
+		}
+	},
+	{
+		name: 'machine-detail-iso',
+		fixture: 'custom-iso',
+		who: 'member',
+		open: async (page, seeded) => {
+			await page.goto(`/machines/${seeded.machines['max-fedora']}`);
+			await h1(page, 'max-fedora');
+			await expect(page.getByRole('region', { name: 'Optical drive' })).toBeVisible();
+			await expect(page.getByText(/Installing from Fedora Workstation 42/)).toBeVisible();
 		}
 	}
 ];

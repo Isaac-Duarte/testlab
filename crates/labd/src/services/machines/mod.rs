@@ -10,6 +10,8 @@ pub mod admission;
 pub mod clone;
 pub mod jobs;
 pub mod lifecycle;
+pub mod media;
+pub mod move_vm;
 pub mod resize;
 pub mod scheduler;
 
@@ -28,6 +30,7 @@ pub use lifecycle::{
     BATCH_MAX, BATCH_MIN, create_machine, create_machines, delete_machine, get_machine,
     hibernate_machine, list_machines, reboot_machine, start_machine, stop_machine, update_machine,
 };
+pub use media::{attach_media, eject_media, list_media};
 pub use resize::resize_machine;
 pub use scheduler::{PlacedNode, PlacementRequest, admit_node, select_nodes};
 

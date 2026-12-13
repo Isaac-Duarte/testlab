@@ -1,8 +1,8 @@
 //! VM lifecycle MCP tool handlers (power, expiry, resize, clone, delete).
 
 use lab_core::{
-    CloneMachineRequest, JobState, KeepRunningRequest, SetExpiryRequest, SizePreset,
-    UpdateMachineRequest,
+    AttachMediaRequest, CloneMachineRequest, EjectMediaRequest, ImageKind, JobState,
+    KeepRunningRequest, MoveMachineRequest, SetExpiryRequest, SizePreset, UpdateMachineRequest,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -13,7 +13,7 @@ use super::{
     resolve_target_machine, wait_timeout,
 };
 use crate::McpConfig;
-use crate::helpers::{ResizeSpec, resolve_resize_request};
+use crate::helpers::{ResizeSpec, resolve_image_by_kind, resolve_resize_request};
 use crate::protocol::{CallToolResult, ProgressSink};
 use crate::transport::{ApiClient, ApiTransport};
 
@@ -431,6 +431,141 @@ pub(super) async fn clone_machine<T: ApiTransport + ?Sized>(
                 failed,
             )
         }
+        Err(e) => CallToolResult::from_client_error(&e),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MoveMachineArgs {
+    machine: String,
+    target_node_id: String,
+    keep_running: Option<bool>,
+    #[serde(default = "default_true")]
+    wait: bool,
+    timeout_secs: Option<u64>,
+}
+
+pub(super) async fn move_machine<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    config: &McpConfig,
+    args: Value,
+    progress: Option<&ProgressSink>,
+) -> CallToolResult {
+    let args: MoveMachineArgs = match parse_args(args) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let target_node_id = args.target_node_id.trim();
+    if target_node_id.is_empty() {
+        return CallToolResult::error("target_node_id must not be empty.");
+    }
+    let timeout = match wait_timeout(config, args.timeout_secs, DEFAULT_WAIT_SECS) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let m = match resolve_target_machine(client, config, &args.machine).await {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let req = MoveMachineRequest {
+        target_node_id: target_node_id.to_owned(),
+        keep_running: args.keep_running,
+    };
+    let job = match client.move_machine(m.id, &req).await {
+        Ok(v) => v,
+        Err(e) => return CallToolResult::from_client_error(&e),
+    };
+    finish_machine_job(client, m.id, job, args.wait, timeout, true, progress).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AttachMediaArgs {
+    machine: String,
+    image: String,
+    target_dev: Option<String>,
+    #[serde(default = "default_true")]
+    wait: bool,
+    timeout_secs: Option<u64>,
+}
+
+pub(super) async fn attach_media<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    config: &McpConfig,
+    args: Value,
+    progress: Option<&ProgressSink>,
+) -> CallToolResult {
+    let args: AttachMediaArgs = match parse_args(args) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let query = args.image.trim();
+    if query.is_empty() {
+        return CallToolResult::error("image must not be empty.");
+    }
+    let timeout = match wait_timeout(config, args.timeout_secs, DEFAULT_WAIT_SECS) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let m = match resolve_target_machine(client, config, &args.machine).await {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let images = match client.images().await {
+        Ok(v) => v,
+        Err(e) => return CallToolResult::from_client_error(&e),
+    };
+    let iso = match resolve_image_by_kind(&images, query, ImageKind::Iso) {
+        Ok(i) => i,
+        Err(e) => return CallToolResult::from_client_error(&e),
+    };
+    let req = AttachMediaRequest {
+        image_id: iso.id,
+        target_dev: args
+            .target_dev
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+    };
+    let job = match client.attach_media(m.id, &req).await {
+        Ok(v) => v,
+        Err(e) => return CallToolResult::from_client_error(&e),
+    };
+    finish_machine_job(client, m.id, job, args.wait, timeout, true, progress).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EjectMediaArgs {
+    machine: String,
+    target_dev: Option<String>,
+}
+
+pub(super) async fn eject_media<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    config: &McpConfig,
+    args: Value,
+) -> CallToolResult {
+    let args: EjectMediaArgs = match parse_args(args) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let m = match resolve_target_machine(client, config, &args.machine).await {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let req = EjectMediaRequest {
+        target_dev: args
+            .target_dev
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+    };
+    match client.eject_media(m.id, &req).await {
+        Ok(machine) => CallToolResult::json(&machine),
         Err(e) => CallToolResult::from_client_error(&e),
     }
 }

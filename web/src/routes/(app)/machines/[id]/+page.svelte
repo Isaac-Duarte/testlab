@@ -41,6 +41,7 @@
 	import CreatingView from '#lib/machines/CreatingView.svelte';
 	import DeleteDialog from '#lib/machines/DeleteDialog.svelte';
 	import MakeImageDialog from '#lib/machines/MakeImageDialog.svelte';
+	import MoveMachineDialog from '#lib/machines/MoveMachineDialog.svelte';
 	import OverviewTab from '#lib/machines/OverviewTab.svelte';
 	import RecordingsTab from '#lib/machines/RecordingsTab.svelte';
 	import RenameDialog from '#lib/machines/RenameDialog.svelte';
@@ -109,6 +110,7 @@
 	let makeImageOpen = $state(false);
 	let renameOpen = $state(false);
 	let resizeOpen = $state(false);
+	let moveOpen = $state(false);
 	let cloneOpen = $state(false);
 	let cloneSnapshot = $state<string | null>(null);
 	let forceStopOpen = $state(false);
@@ -139,6 +141,7 @@
 		makeImageOpen = false;
 		renameOpen = false;
 		resizeOpen = false;
+		moveOpen = false;
 		cloneOpen = false;
 		cloneSnapshot = null;
 		forceStopOpen = false;
@@ -190,6 +193,10 @@
 	const nodeOffline = $derived(m ? isNodeOffline(cap.data?.nodes, m.node_id) : false);
 	const activePackCount = $derived(
 		m ? m.packs.filter((p) => p.state !== 'not_installed').length : 0
+	);
+	const mountedMedia = $derived((m?.attached_media ?? []).filter((s) => !!s.image_id));
+	const showIsoGuide = $derived(
+		!!m && m.iso_boot && mountedMedia.length > 0 && (m.state === 'running' || m.state === 'stopped')
 	);
 
 	function takeSnapshot() {
@@ -297,6 +304,13 @@
 				disabled: nodeOffline,
 				run: () => (resizeOpen = true)
 			});
+		if (!m.imported && m.state !== 'creating' && m.state !== 'deleting')
+			items.push({
+				label: 'Move to another node…',
+				aside: 'migrate VM',
+				disabled: nodeOffline,
+				run: () => (moveOpen = true)
+			});
 		if (canMakeImage)
 			items.push({
 				label: 'Make base image…',
@@ -370,6 +384,14 @@
 								{/if}
 								{#if m.imported}<span class="chip">Imported</span>{/if}
 								{#if m.shared}<span class="chip">Shared</span>{/if}
+								{#if mountedMedia.length > 0}
+									<span
+										class="chip"
+										title={mountedMedia.map((s) => s.image_name ?? s.target_dev).join(', ')}
+									>
+										<Icon name="images" size={12} />ISO attached
+									</span>
+								{/if}
 								{#if m.forked_from_machine_id || m.forked_from_machine_name}
 									<span class="xs muted">
 										Forked from
@@ -531,6 +553,18 @@
 				{#if m.state === 'running'}
 					<HitlBanner machineId={m.id} machineName={m.name} canAct={canUse} />
 				{/if}
+				{#if showIsoGuide}
+					<div class="note info" role="note">
+						<Icon name="info" />
+						<span>
+							<b class="semi">
+								Installing from {mountedMedia[0]?.image_name ?? 'the attached ISO'}.
+							</b>
+							Open the console to install the OS, eject the ISO under Optical drive so restarts boot from
+							disk, then optionally save it with <b class="semi">Make base image…</b> under More actions.
+						</span>
+					</div>
+				{/if}
 				{#if busy && !creating}
 					<div
 						class="card"
@@ -646,6 +680,10 @@
 				/>{/if}
 			{#if canManage && archived}<RestoreDialog bind:open={restoreOpen} {m} />{/if}
 			{#if canManage && !archived && !m.imported}<ResizeDialog bind:open={resizeOpen} {m} />{/if}
+			{#if canManage && !archived && !creating && !m.imported}<MoveMachineDialog
+					bind:open={moveOpen}
+					{m}
+				/>{/if}
 			{#if canUse && !archived && !creating}<CloneDialog
 					bind:open={cloneOpen}
 					{m}

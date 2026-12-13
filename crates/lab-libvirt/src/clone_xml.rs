@@ -3,8 +3,8 @@
 //! Takes an inactive source domain XML document and produces an independent target domain XML
 //! with fresh identity (name, UUID, Testlab metadata stamp, VNC password), fresh QEMU/KVM unicast
 //! MAC addresses (avoiding DHCP/ARP collisions per ADR-0005), stripped network filters/link states,
-//! stripped parent-directory media/missing ISOs, stripped QGA socket paths, and updated disk/NVRAM
-//! paths.
+//! stripped CD-ROM media sources (so forked machines start with empty trays), stripped QGA socket
+//! paths, and updated disk/NVRAM paths.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -138,12 +138,12 @@ pub fn fresh_kvm_mac(avoid: &[String]) -> String {
 /// Rewrite an inactive source domain XML document into a completely independent forked domain:
 /// fresh name, fresh UUID, fresh Testlab metadata stamp, fresh VNC password, fresh QEMU/KVM
 /// unicast MAC addresses (avoiding DHCP/ARP collisions per ADR-0005), stripped network
-/// filters/link state, stripped parent-directory CD-ROMs and missing ISOs, stripped QGA socket
+/// filters/link state, stripped CD-ROM `<source>` elements (empty trays), stripped QGA socket
 /// paths, and updated disk/NVRAM paths.
 pub fn rewrite_for_clone(
     xml: &str,
     params: &CloneXmlParams<'_>,
-    media_exists: impl Fn(&Path) -> bool,
+    _media_exists: impl Fn(&Path) -> bool,
 ) -> LabResult<String> {
     let doc = roxmltree::Document::parse(xml).map_err(|e| {
         LabError::backend(format!("could not parse domain XML for clone: {e}"), None)
@@ -248,15 +248,11 @@ pub fn rewrite_for_clone(
                 "disk" => {
                     let device = child.attribute("device").unwrap_or("disk");
                     if device == "cdrom" {
-                        if let Some(src) = child
+                        for src in child
                             .children()
-                            .find(|c| c.is_element() && c.has_tag_name("source"))
-                            && let Some(file) = src.attribute("file")
+                            .filter(|c| c.is_element() && c.has_tag_name("source"))
                         {
-                            let fp = Path::new(file);
-                            if fp.starts_with(params.src_dir) || !media_exists(fp) {
-                                edits.push((src.range(), String::new()));
-                            }
+                            edits.push((src.range(), String::new()));
                         }
                     } else if device == "disk" {
                         let mut matched = false;
@@ -639,5 +635,72 @@ mod tests {
             "SPICE password must rotate: {out}"
         );
         assert!(!out.contains("oldsecret"));
+    }
+
+    #[test]
+    fn clone_strips_all_cdrom_sources_including_library_isos() {
+        let src_xml = format!(
+            "<domain type='kvm'>
+  <name>tl-iso-parent</name>
+  <uuid>11111111-1111-1111-1111-111111111111</uuid>
+  <metadata>
+    <testlab:machine xmlns:testlab='{TESTLAB_NS}' os='linux' variant='custom-iso' created='2026-01-01T00:00:00Z' instance='inst-1'/>
+  </metadata>
+  <devices>
+    <disk type='file' device='disk'>
+      <driver name='qemu' type='qcow2'/>
+      <source file='/srv/machines/tl-iso-parent/disk0.qcow2'/>
+      <target dev='vda' bus='virtio'/>
+    </disk>
+    <disk type='file' device='cdrom'>
+      <driver name='qemu' type='raw'/>
+      <source file='/srv/testlab/cache/sha256/debian-13.iso'/>
+      <target dev='sda' bus='sata'/>
+      <readonly/>
+      <boot order='1'/>
+    </disk>
+    <disk type='file' device='cdrom'>
+      <driver name='qemu' type='raw'/>
+      <source file='/srv/testlab/cache/sha256/virtio-win.iso'/>
+      <target dev='sdb' bus='sata'/>
+      <readonly/>
+    </disk>
+  </devices>
+</domain>"
+        );
+        let renames = vec![(
+            PathBuf::from("/srv/machines/tl-iso-parent/disk0.qcow2"),
+            PathBuf::from("/srv/machines/tl-iso-child/disk0.qcow2"),
+        )];
+        let out = rewrite_for_clone(
+            &src_xml,
+            &CloneXmlParams {
+                target_name: "tl-iso-child",
+                uuid: uuid::Uuid::new_v4(),
+                created: "2026-06-01T12:00:00Z",
+                instance: "inst-1",
+                console_password: "newpw123",
+                os_hint: OsFamily::Linux,
+                variant_hint: "custom-iso",
+                base_image: None,
+                src_dir: Path::new("/srv/machines/tl-iso-parent"),
+                disk_renames: &renames,
+                nvram_dest: None,
+                resources: None,
+                network: None,
+            },
+            |_| true,
+        )
+        .unwrap();
+
+        let cdroms = crate::inspect::parse_cdroms(&out).unwrap();
+        assert_eq!(cdroms.len(), 2);
+        assert_eq!(cdroms[0].target_dev, "sda");
+        assert_eq!(cdroms[0].source, None);
+        assert_eq!(cdroms[0].boot_order, Some(1));
+        assert_eq!(cdroms[1].target_dev, "sdb");
+        assert_eq!(cdroms[1].source, None);
+        assert!(!out.contains("debian-13.iso"), "{out}");
+        assert!(!out.contains("virtio-win.iso"), "{out}");
     }
 }

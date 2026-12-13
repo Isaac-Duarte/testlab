@@ -984,6 +984,7 @@ async fn create_fake_build_vm(provider: &FakeProvider, vm_name: &str) {
             base_image: None,
             install_media: vec!["/tmp/fake-win11.iso".into()],
             network: "default".into(),
+            hardware: lab_core::MachineHardwareConfig::default(),
         })
         .await
         .unwrap();

@@ -8,18 +8,19 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use lab_core::{
-    CatalogResponse, ClipboardRequest, ClipboardResponse, CloneMachineRequest, ConsoleRecording,
-    CreateMachineRequest, CreateMachineResponse, CreateMachinesRequest, CreateMachinesResponse,
-    FocusWindowRequest, GuestActRequest, GuestActResponse, GuestActStep, GuestExecRequest,
-    GuestExecResponse, GuestPullFileRequest, GuestPullFileResponse, GuestPushFileRequest,
-    GuestTypeSecretRequest, GuestWaitForRequest, GuestWaitForResponse, HitlApproval, HitlRequest,
-    HostCapacity, Image, InstallPackRequest, Job, JobLogLine, KeepRunningRequest, Machine,
+    AttachMediaRequest, AttachedMedia, CatalogResponse, ClipboardRequest, ClipboardResponse,
+    CloneMachineRequest, ConsoleRecording, CreateMachineRequest, CreateMachineResponse,
+    CreateMachinesRequest, CreateMachinesResponse, EjectMediaRequest, FocusWindowRequest,
+    GuestActRequest, GuestActResponse, GuestActStep, GuestExecRequest, GuestExecResponse,
+    GuestPullFileRequest, GuestPullFileResponse, GuestPushFileRequest, GuestTypeSecretRequest,
+    GuestWaitForRequest, GuestWaitForResponse, HitlApproval, HitlRequest, HostCapacity, Image,
+    InstallPackRequest, Job, JobLogLine, KeepRunningRequest, Machine, MachineMetricsHistory,
     MachinePackDetail, MakeImageRequest, MakeImageResponse, MouseRequest, MouseResponse,
-    NetworkCondition, NetworkOptions, NodeInfo, PackProfile, ResizeMachineRequest,
-    RunPackActionRequest, RunRunbookRequest, RunbookRunResult, RunbookScript, ScreenshotFormat,
-    SendKeysRequest, SendKeysResponse, SetExpiryRequest, Snapshot, SoftwarePack,
-    SoftwarePackSummary, TrajectoryEvent, UiTreeRequest, UiTreeResponse, UnlockGuestResponse,
-    UpdateMachineRequest, User, WaitGuestRequest, WaitGuestResponse,
+    MoveMachineRequest, NetworkCondition, NetworkOptions, NodeInfo, NodeMetricsHistory,
+    PackProfile, ResizeMachineRequest, RunPackActionRequest, RunRunbookRequest, RunbookRunResult,
+    RunbookScript, ScreenshotFormat, SendKeysRequest, SendKeysResponse, SetExpiryRequest, Snapshot,
+    SoftwarePack, SoftwarePackSummary, TrajectoryEvent, UiTreeRequest, UiTreeResponse,
+    UnlockGuestResponse, UpdateMachineRequest, User, WaitGuestRequest, WaitGuestResponse,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -151,6 +152,19 @@ impl<'a, T: ApiTransport + ?Sized> ApiClient<'a, T> {
         self.get("/api/nodes").await
     }
 
+    pub async fn node_metrics(
+        &self,
+        node_id: &str,
+        limit: Option<u32>,
+    ) -> ClientResult<NodeMetricsHistory> {
+        let base = format!("/api/nodes/{}/metrics", encode_segment(node_id));
+        let path = match limit {
+            Some(n) => format!("{base}?limit={n}"),
+            None => base,
+        };
+        self.get(&path).await
+    }
+
     pub async fn catalog(&self) -> ClientResult<CatalogResponse> {
         self.get("/api/catalog").await
     }
@@ -222,6 +236,28 @@ impl<'a, T: ApiTransport + ?Sized> ApiClient<'a, T> {
 
     pub async fn recordings(&self, id: Uuid) -> ClientResult<Vec<ConsoleRecording>> {
         self.get(&format!("/api/machines/{id}/recordings")).await
+    }
+
+    pub async fn machine_metrics(
+        &self,
+        id: Uuid,
+        limit: Option<u32>,
+    ) -> ClientResult<MachineMetricsHistory> {
+        let path = match limit {
+            Some(n) => format!("/api/machines/{id}/metrics?limit={n}"),
+            None => format!("/api/machines/{id}/metrics"),
+        };
+        self.get(&path).await
+    }
+
+    pub async fn move_machine(&self, id: Uuid, req: &MoveMachineRequest) -> ClientResult<Job> {
+        self.send_json(
+            HttpMethod::Post,
+            &format!("/api/machines/{id}/move"),
+            req,
+            None,
+        )
+        .await
     }
 
     pub async fn jobs(&self, machine_id: Option<Uuid>) -> ClientResult<Vec<Job>> {
@@ -338,6 +374,30 @@ impl<'a, T: ApiTransport + ?Sized> ApiClient<'a, T> {
         self.send_json(
             HttpMethod::Post,
             &format!("/api/machines/{id}/clone"),
+            req,
+            None,
+        )
+        .await
+    }
+
+    pub async fn list_media(&self, id: Uuid) -> ClientResult<Vec<AttachedMedia>> {
+        self.get(&format!("/api/machines/{id}/media")).await
+    }
+
+    pub async fn attach_media(&self, id: Uuid, req: &AttachMediaRequest) -> ClientResult<Job> {
+        self.send_json(
+            HttpMethod::Post,
+            &format!("/api/machines/{id}/media"),
+            req,
+            None,
+        )
+        .await
+    }
+
+    pub async fn eject_media(&self, id: Uuid, req: &EjectMediaRequest) -> ClientResult<Machine> {
+        self.send_json(
+            HttpMethod::Post,
+            &format!("/api/machines/{id}/media/eject"),
             req,
             None,
         )

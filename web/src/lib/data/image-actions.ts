@@ -3,6 +3,7 @@ import { goto } from '$app/navigation';
 import { api } from '#lib/api/client.js';
 import type { Image } from '#lib/api/types/Image.js';
 import type { Job } from '#lib/api/types/Job.js';
+import type { OsFamily } from '#lib/api/types/OsFamily.js';
 import { attempt } from './actions.js';
 import { jobs } from './jobs.svelte.js';
 import { keys, queryClient } from './query.js';
@@ -53,6 +54,31 @@ export async function registerImage(catalogId: string, name: string, path: strin
 	return job;
 }
 
+/** Use a custom ISO file already on the host. Verified in place; never moved or deleted. */
+export async function registerCustomIso(opts: {
+	name: string;
+	os: OsFamily;
+	description: string;
+	path: string;
+}): Promise<Job> {
+	const name = opts.name.trim();
+	const description = opts.description.trim();
+	const job = await api.registerImage({
+		path: opts.path.trim(),
+		name,
+		os: opts.os,
+		...(description ? { description } : {})
+	});
+	refreshLibrary();
+	jobs.track(job, {
+		running: `Checking ${name}`,
+		done: `${name} is in the library`,
+		doneBody: 'Verified. Ready to boot in New machine.',
+		failed: `Couldn’t add ${name}`
+	});
+	return job;
+}
+
 /** Build a golden image: an unattended install, about 15 minutes. */
 export async function buildImage(catalogId: string, name: string): Promise<Job | undefined> {
 	const failed = `Couldn’t build the ${name} base image`;
@@ -82,13 +108,14 @@ export async function deleteImage(img: Pick<Image, 'id' | 'name'>): Promise<void
 	toasts.success(`${img.name} was removed from the library`);
 }
 
-/** Rename a custom base image or change its description. Throws so the dialog can show why not. */
+/** Rename a custom base image or custom ISO, or update its description / OS family. */
 export async function updateImage(
 	img: Pick<Image, 'id'>,
 	name: string,
-	description: string
+	description: string,
+	os?: OsFamily
 ): Promise<void> {
-	await api.updateImage(img.id, { name, description });
+	await api.updateImage(img.id, { name, description, ...(os ? { os } : {}) });
 	refreshLibrary();
 	toasts.success('Saved');
 }

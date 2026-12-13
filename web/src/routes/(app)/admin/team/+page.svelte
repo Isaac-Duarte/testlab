@@ -13,13 +13,15 @@
 	import HostCapacitySection from './HostCapacitySection.svelte';
 	import InvitesSection from './InvitesSection.svelte';
 	import PeopleSection from './PeopleSection.svelte';
+	import RetentionSection from './RetentionSection.svelte';
+	import WebhooksSection from './WebhooksSection.svelte';
 
 	const session = getSession();
 	const users = usersQuery();
 	const invites = invitesQuery(() => session.isAdmin);
 
-	type TeamTab = 'people' | 'host' | 'audit';
-	const TABS: readonly TeamTab[] = ['people', 'host', 'audit'];
+	type TeamTab = 'people' | 'host' | 'alerts' | 'audit';
+	const TABS: readonly TeamTab[] = ['people', 'host', 'alerts', 'audit'];
 
 	const activeTab = $derived.by<TeamTab>(() => {
 		const raw = page.url.searchParams.get('tab') as TeamTab | null;
@@ -70,6 +72,7 @@
 						{/if}
 					</Tabs.Trigger>
 					<Tabs.Trigger class="tab" value="host">Host &amp; defaults</Tabs.Trigger>
+					<Tabs.Trigger class="tab" value="alerts">Alerts &amp; retention</Tabs.Trigger>
 					<Tabs.Trigger class="tab" value="audit">Audit log</Tabs.Trigger>
 				</Tabs.List>
 
@@ -91,6 +94,15 @@
 					</div>
 					<div class="reveal-rise" style="--i:2">
 						<TeamDefaults />
+					</div>
+				</Tabs.Content>
+
+				<Tabs.Content value="alerts" class="tab-panel stack g-20">
+					<div class="reveal-rise" style="--i:0">
+						<WebhooksSection />
+					</div>
+					<div class="reveal-rise" style="--i:1">
+						<RetentionSection />
 					</div>
 				</Tabs.Content>
 

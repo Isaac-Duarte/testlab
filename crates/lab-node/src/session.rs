@@ -11,7 +11,10 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures_util::{Sink, SinkExt as _, Stream, StreamExt as _};
-use lab_core::{LabError, LabResult, NodeCapacity, NodeInfo, NodeStatus, OsFamily, ProviderKind};
+use lab_core::{
+    EvictCacheResponse, LabError, LabResult, NodeCapacity, NodeDoctorResponse, NodeInfo,
+    NodeStatus, NodeTransportStats, OsFamily, ProviderKind,
+};
 use time::OffsetDateTime;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -35,6 +38,32 @@ const DATA_QUEUE_CAP: usize = 256;
 const RPC_UPDATES_QUEUE_CAP: usize = 512;
 /// Maximum wait when sending a clean `StreamClose` frame on a potentially wedged socket.
 const STREAM_CLOSE_SEND_TIMEOUT: Duration = Duration::from_secs(2);
+/// Default timeout for remote node diagnostic runs (`NodeRpcOp::Doctor`).
+const DOCTOR_RPC_TIMEOUT: Duration = Duration::from_secs(60);
+/// Default timeout for remote node cache eviction (`NodeRpcOp::EvictCache`).
+const EVICT_CACHE_RPC_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Lifecycle and telemetry events emitted by a [`NodeSession`] for controller observers.
+#[derive(Debug, Clone)]
+pub enum NodeSessionEvent {
+    /// Worker completed `Hello`/`Welcome` and became online.
+    Connected {
+        node_id: String,
+        capacity: NodeCapacity,
+        transport: NodeTransportStats,
+    },
+    /// Worker sent a periodic `Heartbeat` with updated capacity and transport metrics.
+    Heartbeat {
+        node_id: String,
+        capacity: NodeCapacity,
+        transport: NodeTransportStats,
+    },
+    /// Active session ended and the node transitioned to offline.
+    Disconnected { node_id: String, reason: String },
+}
+
+/// Non-blocking observer callback invoked by [`NodeSession`] outside its internal locks.
+pub type NodeSessionEventListener = Arc<dyn Fn(NodeSessionEvent) + Send + Sync>;
 
 /// Server-side configuration for a [`NodeSession`] bound to one authenticated node identity.
 #[derive(Debug, Clone)]
@@ -133,6 +162,7 @@ pub struct NodeSessionSnapshot {
     pub capacity: Option<NodeCapacity>,
     pub capabilities: NodeCapabilities,
     pub effective_max_vms: Option<u32>,
+    pub transport: NodeTransportStats,
 }
 
 /// Streaming callbacks and cooperative cancellation token for a single remote RPC invocation.
@@ -285,6 +315,10 @@ struct SessionState {
     capacity: Option<NodeCapacity>,
     capabilities: NodeCapabilities,
     effective_max_vms: Option<u32>,
+    ws_rtt_ms: Option<u64>,
+    connected_since: Option<OffsetDateTime>,
+    has_ever_connected: bool,
+    reconnect_count: u64,
     active: Option<ActiveSession>,
 }
 
@@ -295,6 +329,7 @@ struct SessionState {
 pub struct NodeSession {
     config: NodeSessionConfig,
     state: RwLock<SessionState>,
+    event_listener: RwLock<Option<NodeSessionEventListener>>,
     next_session_id: AtomicU64,
     next_rpc_id: AtomicU64,
     next_stream_id: AtomicU32,
@@ -320,12 +355,53 @@ impl NodeSession {
                 capacity: None,
                 capabilities: NodeCapabilities::default(),
                 effective_max_vms: initial_max_vms,
+                ws_rtt_ms: None,
+                connected_since: None,
+                has_ever_connected: false,
+                reconnect_count: 0,
                 active: None,
             }),
+            event_listener: RwLock::new(None),
             next_session_id: AtomicU64::new(1),
             next_rpc_id: AtomicU64::new(1),
             next_stream_id: AtomicU32::new(1),
             dropped_rpc_updates: AtomicU64::new(0),
+        }
+    }
+
+    /// Attach or replace the non-blocking observer callback invoked on connect, heartbeat, and
+    /// disconnect transitions (always called with zero internal locks held).
+    pub fn set_event_listener(&self, listener: NodeSessionEventListener) {
+        *write_unpoison(&self.event_listener) = Some(listener);
+    }
+
+    fn emit_event(&self, event: NodeSessionEvent) {
+        let listener = read_unpoison(&self.event_listener).clone();
+        if let Some(cb) = listener {
+            cb(event);
+        }
+    }
+
+    /// Live WebSocket transport health metrics (RTT, connect time, reconnects, active streams).
+    #[must_use]
+    pub fn transport_stats(&self) -> NodeTransportStats {
+        let (ws_rtt_ms, connected_since, reconnect_count, streams) = {
+            let s = read_unpoison(&self.state);
+            (
+                s.ws_rtt_ms,
+                s.connected_since,
+                s.reconnect_count,
+                s.active.as_ref().map(|a| a.streams.clone()),
+            )
+        };
+        let active_streams = streams.map_or(0, |m| {
+            u32::try_from(lock_unpoison(&m).len()).unwrap_or(u32::MAX)
+        });
+        NodeTransportStats {
+            ws_rtt_ms,
+            connected_since,
+            reconnect_count,
+            active_streams,
         }
     }
 
@@ -404,6 +480,82 @@ impl NodeSession {
         }
     }
 
+    /// Run host diagnostics (`NodeRpcOp::Doctor`) on the connected worker node.
+    pub async fn doctor(&self) -> LabResult<NodeDoctorResponse> {
+        self.doctor_with_timeout(DOCTOR_RPC_TIMEOUT).await
+    }
+
+    /// Run host diagnostics (`NodeRpcOp::Doctor`) on the connected worker node with an explicit timeout.
+    pub async fn doctor_with_timeout(&self, timeout: Duration) -> LabResult<NodeDoctorResponse> {
+        match self.call(NodeRpcOp::Doctor, timeout).await? {
+            NodeRpcResult::Doctor(mut report) => {
+                if report.node_id.is_empty() {
+                    report.node_id.clone_from(&self.config.node_id);
+                }
+                Ok(report)
+            }
+            other => Err(LabError::backend(
+                format!(
+                    "Node '{}' returned an unexpected reply to doctor: {:?}",
+                    self.config.node_id, other
+                ),
+                None,
+            )),
+        }
+    }
+
+    /// Evict specific SHA-256 digests and/or all unused cached artifacts (`NodeRpcOp::EvictCache`)
+    /// from this worker's local artifact cache, immediately updating in-memory `cached_images`
+    /// and `cache_used_bytes` on success.
+    pub async fn evict_cache(
+        &self,
+        sha256s: Vec<String>,
+        all_unused: bool,
+    ) -> LabResult<EvictCacheResponse> {
+        self.evict_cache_with_timeout(sha256s, all_unused, EVICT_CACHE_RPC_TIMEOUT)
+            .await
+    }
+
+    /// Evict cached artifacts (`NodeRpcOp::EvictCache`) with an explicit timeout.
+    pub async fn evict_cache_with_timeout(
+        &self,
+        sha256s: Vec<String>,
+        all_unused: bool,
+        timeout: Duration,
+    ) -> LabResult<EvictCacheResponse> {
+        match self
+            .call(
+                NodeRpcOp::EvictCache {
+                    sha256s,
+                    all_unused,
+                },
+                timeout,
+            )
+            .await?
+        {
+            NodeRpcResult::EvictCache(resp) => {
+                if !resp.evicted.is_empty() || resp.freed_bytes > 0 {
+                    let mut st = write_unpoison(&self.state);
+                    if let Some(cap) = st.capacity.as_mut() {
+                        cap.cached_images
+                            .retain(|c| !resp.evicted.iter().any(|e| e.eq_ignore_ascii_case(c)));
+                        if let Some(used) = cap.cache_used_bytes.as_mut() {
+                            *used = used.saturating_sub(resp.freed_bytes);
+                        }
+                    }
+                }
+                Ok(resp)
+            }
+            other => Err(LabError::backend(
+                format!(
+                    "Node '{}' returned an unexpected reply to evict_cache: {:?}",
+                    self.config.node_id, other
+                ),
+                None,
+            )),
+        }
+    }
+
     /// Latest runtime capabilities reported by the node.
     pub fn capabilities(&self) -> NodeCapabilities {
         read_unpoison(&self.state).capabilities.clone()
@@ -411,26 +563,42 @@ impl NodeSession {
 
     /// Full live metadata snapshot for scheduler / `NodeRegistry` inspection.
     pub fn snapshot(&self) -> NodeSessionSnapshot {
-        let s = read_unpoison(&self.state);
-        let capacity = s.capacity.clone().map(|mut c| {
-            if let Some(cap) = s.effective_max_vms {
-                c.max_vms = cap;
-            }
-            c
+        let (snap_base, streams) = {
+            let s = read_unpoison(&self.state);
+            let capacity = s.capacity.clone().map(|mut c| {
+                if let Some(cap) = s.effective_max_vms {
+                    c.max_vms = cap;
+                }
+                c
+            });
+            (
+                NodeSessionSnapshot {
+                    node_id: self.config.node_id.clone(),
+                    node_name: s.name.clone(),
+                    provider: s.provider,
+                    arch: s.arch.clone(),
+                    supported_os: s.supported_os.clone(),
+                    status: s.status,
+                    version: s.version.clone(),
+                    last_seen_at: s.last_seen_at,
+                    capacity,
+                    capabilities: s.capabilities.clone(),
+                    effective_max_vms: s.effective_max_vms,
+                    transport: NodeTransportStats {
+                        ws_rtt_ms: s.ws_rtt_ms,
+                        connected_since: s.connected_since,
+                        reconnect_count: s.reconnect_count,
+                        active_streams: 0,
+                    },
+                },
+                s.active.as_ref().map(|a| a.streams.clone()),
+            )
+        };
+        let mut snap = snap_base;
+        snap.transport.active_streams = streams.map_or(0, |m| {
+            u32::try_from(lock_unpoison(&m).len()).unwrap_or(u32::MAX)
         });
-        NodeSessionSnapshot {
-            node_id: self.config.node_id.clone(),
-            node_name: s.name.clone(),
-            provider: s.provider,
-            arch: s.arch.clone(),
-            supported_os: s.supported_os.clone(),
-            status: s.status,
-            version: s.version.clone(),
-            last_seen_at: s.last_seen_at,
-            capacity,
-            capabilities: s.capabilities.clone(),
-            effective_max_vms: s.effective_max_vms,
-        }
+        snap
     }
 
     /// Public [`NodeInfo`] projection for `GET /api/nodes`.
@@ -453,6 +621,7 @@ impl NodeSession {
             version_status: lab_core::NodeVersionStatus::UpToDate,
             last_seen_at: snap.last_seen_at,
             capacity: snap.capacity,
+            transport: Some(snap.transport),
         }
     }
 
@@ -461,10 +630,16 @@ impl NodeSession {
         let active = {
             let mut st = write_unpoison(&self.state);
             st.status = NodeStatus::Offline;
+            st.connected_since = None;
+            st.ws_rtt_ms = None;
             st.active.take()
         };
         if let Some(session) = active {
             session.fail_all(reason);
+            self.emit_event(NodeSessionEvent::Disconnected {
+                node_id: self.config.node_id.clone(),
+                reason: reason.to_owned(),
+            });
         }
     }
 
@@ -861,8 +1036,9 @@ impl NodeSession {
             credit_window,
         };
 
-        let replaced = {
+        let (replaced, initial_cap, initial_transport) = {
             let mut st = write_unpoison(&self.state);
+            let now = OffsetDateTime::now_utc();
             if !node_name.trim().is_empty() {
                 node_name.trim().clone_into(&mut st.name);
             }
@@ -871,11 +1047,28 @@ impl NodeSession {
             st.supported_os = supported_os;
             st.status = NodeStatus::Online;
             st.version = Some(node_version.clone());
-            st.last_seen_at = Some(OffsetDateTime::now_utc());
-            st.capacity = Some(capacity);
+            st.last_seen_at = Some(now);
+            st.connected_since = Some(now);
+            st.ws_rtt_ms = None;
+            if st.has_ever_connected {
+                st.reconnect_count = st.reconnect_count.saturating_add(1);
+            } else {
+                st.has_ever_connected = true;
+            }
+            st.capacity = Some(capacity.clone());
             st.capabilities = capabilities;
             st.effective_max_vms = effective_max_vms;
-            st.active.replace(session.clone())
+            let mut reported_cap = capacity;
+            if let Some(cap) = effective_max_vms {
+                reported_cap.max_vms = cap;
+            }
+            let transport = NodeTransportStats {
+                ws_rtt_ms: st.ws_rtt_ms,
+                connected_since: st.connected_since,
+                reconnect_count: st.reconnect_count,
+                active_streams: 0,
+            };
+            (st.active.replace(session.clone()), reported_cap, transport)
         };
         if let Some(old) = replaced {
             tracing::info!(
@@ -886,6 +1079,11 @@ impl NodeSession {
             );
             old.fail_all("Worker node reconnected on a new session");
         }
+        self.emit_event(NodeSessionEvent::Connected {
+            node_id: self.config.node_id.clone(),
+            capacity: initial_cap,
+            transport: initial_transport,
+        });
         tracing::info!(
             node_id = %self.config.node_id,
             ?provider,
@@ -918,8 +1116,11 @@ impl NodeSession {
         let reader_fut = async {
             let mut last_activity = Instant::now();
             let tick = (liveness / 3).max(Duration::from_millis(50));
-            let mut liveness_timer = tokio::time::interval(tick);
+            let mut liveness_timer =
+                tokio::time::interval_at(tokio::time::Instant::now() + tick, tick);
             liveness_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut ping_seq: u64 = 0;
+            let mut pending_ping: Option<(u64, Instant)> = None;
 
             loop {
                 tokio::select! {
@@ -935,6 +1136,14 @@ impl NodeSession {
                                 format!("liveness timeout ({}s without frames)", liveness.as_secs()),
                                 Some("liveness timeout".to_owned()),
                             );
+                        }
+                        // Send a tagged Ping to measure WebSocket RTT without blocking reader_fut.
+                        if pending_ping.is_none_or(|(_, sent_at)| sent_at.elapsed() >= tick) {
+                            ping_seq = ping_seq.wrapping_add(1);
+                            let payload = Bytes::copy_from_slice(&ping_seq.to_be_bytes());
+                            if control_tx.try_send(WsFrame::Ping(payload)).is_ok() {
+                                pending_ping = Some((ping_seq, Instant::now()));
+                            }
                         }
                     }
                     incoming = ws_stream.next() => {
@@ -964,7 +1173,17 @@ impl NodeSession {
                                             }
                                         }
                                     }
-                                    WsFrame::Pong(_) => {}
+                                    WsFrame::Pong(payload) => {
+                                        if let Some((expected_seq, sent_at)) = pending_ping
+                                            && payload.len() == 8
+                                            && payload.as_ref() == expected_seq.to_be_bytes()
+                                        {
+                                            let rtt_ms = u64::try_from(sent_at.elapsed().as_millis())
+                                                .unwrap_or(u64::MAX);
+                                            pending_ping = None;
+                                            self.record_rtt(session_id, rtt_ms);
+                                        }
+                                    }
                                     WsFrame::Close(reason) => {
                                         break (
                                             format!(
@@ -1007,20 +1226,33 @@ impl NodeSession {
             "Node '{}' disconnected: {disconnect_reason}",
             self.config.node_id
         ));
-        let mut st = write_unpoison(&self.state);
-        if st
-            .active
-            .as_ref()
-            .is_some_and(|a| a.session_id == session_id)
-        {
-            st.active = None;
-            st.status = NodeStatus::Offline;
-            tracing::warn!(
-                node_id = %self.config.node_id,
-                session_id,
-                reason = %disconnect_reason,
-                "worker node offline"
-            );
+        let transitioned_offline = {
+            let mut st = write_unpoison(&self.state);
+            if st
+                .active
+                .as_ref()
+                .is_some_and(|a| a.session_id == session_id)
+            {
+                st.active = None;
+                st.status = NodeStatus::Offline;
+                st.connected_since = None;
+                st.ws_rtt_ms = None;
+                tracing::warn!(
+                    node_id = %self.config.node_id,
+                    session_id,
+                    reason = %disconnect_reason,
+                    "worker node offline"
+                );
+                true
+            } else {
+                false
+            }
+        };
+        if transitioned_offline {
+            self.emit_event(NodeSessionEvent::Disconnected {
+                node_id: self.config.node_id.clone(),
+                reason: disconnect_reason,
+            });
         }
         Ok(())
     }
@@ -1044,6 +1276,16 @@ impl NodeSession {
         }
     }
 
+    fn record_rtt(&self, session_id: u64, rtt_ms: u64) {
+        let mut s = write_unpoison(&self.state);
+        if s.active
+            .as_ref()
+            .is_some_and(|a| a.session_id == session_id)
+        {
+            s.ws_rtt_ms = Some(rtt_ms);
+        }
+    }
+
     /// Synchronous, non-blocking inbound text frame handler called from `reader_fut`.
     fn handle_text(&self, session: &ActiveSession, session_id: u64, text: &str) {
         let msg = match serde_json::from_str::<NodeMessage>(text) {
@@ -1058,15 +1300,41 @@ impl NodeSession {
                 capacity,
                 capabilities,
             } => {
-                let mut st = write_unpoison(&self.state);
-                if st
-                    .active
-                    .as_ref()
-                    .is_some_and(|a| a.session_id == session_id)
-                {
-                    st.capacity = Some(capacity);
-                    st.capabilities = capabilities;
-                    st.last_seen_at = Some(OffsetDateTime::now_utc());
+                let emitted = {
+                    let mut st = write_unpoison(&self.state);
+                    if st
+                        .active
+                        .as_ref()
+                        .is_some_and(|a| a.session_id == session_id)
+                    {
+                        st.capacity = Some(capacity.clone());
+                        st.capabilities = capabilities;
+                        st.last_seen_at = Some(OffsetDateTime::now_utc());
+                        let mut reported_cap = capacity;
+                        if let Some(cap) = st.effective_max_vms {
+                            reported_cap.max_vms = cap;
+                        }
+                        Some((
+                            reported_cap,
+                            NodeTransportStats {
+                                ws_rtt_ms: st.ws_rtt_ms,
+                                connected_since: st.connected_since,
+                                reconnect_count: st.reconnect_count,
+                                active_streams: 0,
+                            },
+                        ))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((reported_cap, mut transport)) = emitted {
+                    transport.active_streams =
+                        u32::try_from(lock_unpoison(&session.streams).len()).unwrap_or(u32::MAX);
+                    self.emit_event(NodeSessionEvent::Heartbeat {
+                        node_id: self.config.node_id.clone(),
+                        capacity: reported_cap,
+                        transport,
+                    });
                 }
             }
             NodeMessage::RpcProgress { id, progress } => {
@@ -1735,6 +2003,7 @@ mod tests {
                 max_vms: 4,
                 running_vms: 0,
                 cached_images: vec![sha_keep.clone(), sha_evict.clone()],
+                ..NodeCapacity::default()
             });
         }
 
@@ -1779,5 +2048,234 @@ mod tests {
         );
         assert!(res_evict.unwrap());
         assert_eq!(ns.capacity().unwrap().cached_images, vec![sha_keep]);
+    }
+
+    #[tokio::test]
+    async fn doctor_and_evict_cache_rpcs_roundtrip_and_update_cache_state() {
+        let (ns, active, mut control_rx, _data_rx) = make_active_session(16, 16, 64);
+        let sha_keep = "a".repeat(64);
+        let sha_evict = "b".repeat(64);
+        {
+            let mut st = write_unpoison(&ns.state);
+            st.capacity = Some(NodeCapacity {
+                hostname: "node-1".into(),
+                cached_images: vec![sha_keep.clone(), sha_evict.clone()],
+                cache_used_bytes: Some(1_000),
+                ..NodeCapacity::default()
+            });
+        }
+
+        let ns_ref = &ns;
+        let active_ref = &active;
+        let (doc_res, ()) = tokio::join!(ns_ref.doctor(), async {
+            let WsFrame::Text(txt) = control_rx.recv().await.unwrap() else {
+                panic!("expected RpcRequest");
+            };
+            let NodeMessage::RpcRequest { id, op, .. } = serde_json::from_str(&txt).unwrap() else {
+                panic!("expected RpcRequest");
+            };
+            assert!(matches!(op, NodeRpcOp::Doctor));
+            let slot = lock_unpoison(&active_ref.pending_rpcs).remove(&id).unwrap();
+            let _ = slot
+                .reply_tx
+                .send(Ok(NodeRpcResult::Doctor(NodeDoctorResponse {
+                    node_id: String::new(),
+                    checks: vec![],
+                    summary: "All 0 checks passed.".into(),
+                    exit_code: 0,
+                    checked_at: OffsetDateTime::UNIX_EPOCH,
+                })));
+        });
+        let report = doc_res.unwrap();
+        assert_eq!(report.node_id, "node-1");
+        assert_eq!(report.exit_code, 0);
+
+        let (evict_res, ()) =
+            tokio::join!(ns_ref.evict_cache(vec![sha_evict.clone()], false), async {
+                let WsFrame::Text(txt) = control_rx.recv().await.unwrap() else {
+                    panic!("expected RpcRequest");
+                };
+                let NodeMessage::RpcRequest { id, op, .. } = serde_json::from_str(&txt).unwrap()
+                else {
+                    panic!("expected RpcRequest");
+                };
+                assert!(matches!(
+                    op,
+                    NodeRpcOp::EvictCache {
+                        ref sha256s,
+                        all_unused: false
+                    } if sha256s == std::slice::from_ref(&sha_evict)
+                ));
+                let slot = lock_unpoison(&active_ref.pending_rpcs).remove(&id).unwrap();
+                let _ = slot
+                    .reply_tx
+                    .send(Ok(NodeRpcResult::EvictCache(EvictCacheResponse {
+                        evicted: vec![sha_evict.clone()],
+                        skipped_in_use: vec![],
+                        freed_bytes: 400,
+                    })));
+            });
+        let evicted = evict_res.unwrap();
+        assert_eq!(evicted.freed_bytes, 400);
+        let cap = ns.capacity().unwrap();
+        assert_eq!(cap.cached_images, vec![sha_keep]);
+        assert_eq!(cap.cache_used_bytes, Some(600));
+    }
+
+    #[tokio::test]
+    async fn transport_stats_tracks_rtt_reconnects_streams_and_events() {
+        // In-memory duplex WsFrame pair.
+        struct ChannelWs {
+            tx: mpsc::UnboundedSender<WsFrame>,
+            rx: mpsc::UnboundedReceiver<WsFrame>,
+        }
+        impl Stream for ChannelWs {
+            type Item = Result<WsFrame, &'static str>;
+            fn poll_next(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Option<Self::Item>> {
+                self.rx.poll_recv(cx).map(|opt| opt.map(Ok))
+            }
+        }
+        impl Sink<WsFrame> for ChannelWs {
+            type Error = &'static str;
+            fn poll_ready(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Result<(), Self::Error>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+            fn start_send(
+                self: std::pin::Pin<&mut Self>,
+                item: WsFrame,
+            ) -> Result<(), Self::Error> {
+                self.tx.send(item).map_err(|_| "closed")
+            }
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Result<(), Self::Error>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+            fn poll_close(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Result<(), Self::Error>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+
+        let events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_cb = events.clone();
+
+        let ns = Arc::new(NodeSession::new(
+            NodeSessionConfig::new("node-obs", "Node Obs", "inst-1")
+                .with_liveness_timeout(Duration::from_millis(180)),
+        ));
+        ns.set_event_listener(Arc::new(move |ev| {
+            let tag = match ev {
+                NodeSessionEvent::Connected { .. } => "connected",
+                NodeSessionEvent::Heartbeat { .. } => "heartbeat",
+                NodeSessionEvent::Disconnected { .. } => "disconnected",
+            };
+            lock_unpoison(&events_cb).push(tag.to_owned());
+        }));
+        let make_pair = || {
+            let (tx1, rx1) = mpsc::unbounded_channel();
+            let (tx2, rx2) = mpsc::unbounded_channel();
+            (
+                ChannelWs { tx: tx1, rx: rx2 },
+                ChannelWs { tx: tx2, rx: rx1 },
+            )
+        };
+
+        let hello = NodeMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            node_id: "node-obs".into(),
+            node_name: "Node Obs".into(),
+            node_version: "0.1.0".into(),
+            provider: ProviderKind::Libvirt,
+            arch: "x86_64".into(),
+            supported_os: vec![OsFamily::Linux],
+            capabilities: NodeCapabilities::default(),
+            capacity: NodeCapacity {
+                hostname: "obs.local".into(),
+                memory_total_mib: 16384,
+                memory_available_mib: 8192,
+                cpu_threads: 8,
+                ..NodeCapacity::default()
+            },
+        };
+
+        // First connection: reconnect_count == 0, RTT measured on Ping/Pong, Heartbeat emitted.
+        let (srv_ws1, mut cli_ws1) = make_pair();
+        let ns1 = ns.clone();
+        let shut1 = CancellationToken::new();
+        let shut1_c = shut1.clone();
+        let t1 = tokio::spawn(async move { ns1.accept_session(srv_ws1, shut1_c).await });
+        cli_ws1
+            .send(WsFrame::Text(serde_json::to_string(&hello).unwrap()))
+            .await
+            .unwrap();
+        let _welcome = cli_ws1.next().await.unwrap().unwrap();
+        assert_eq!(ns.transport_stats().reconnect_count, 0);
+        assert!(ns.transport_stats().connected_since.is_some());
+
+        // Wait for server-initiated Ping and echo Pong back.
+        let ping_frame = tokio::time::timeout(Duration::from_secs(2), cli_ws1.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let WsFrame::Ping(payload) = ping_frame else {
+            panic!("expected Ping, got {ping_frame:?}");
+        };
+        cli_ws1.send(WsFrame::Pong(payload)).await.unwrap();
+
+        let hb = NodeMessage::Heartbeat {
+            capacity: NodeCapacity {
+                hostname: "obs.local".into(),
+                memory_total_mib: 16384,
+                memory_available_mib: 7000,
+                cpu_threads: 8,
+                cpu_usage_pct: Some(42.0),
+                ..NodeCapacity::default()
+            },
+            capabilities: NodeCapabilities::default(),
+        };
+        cli_ws1
+            .send(WsFrame::Text(serde_json::to_string(&hb).unwrap()))
+            .await
+            .unwrap();
+        // Close cleanly so reader_fut processes Pong + Heartbeat before exiting.
+        cli_ws1.send(WsFrame::Close(None)).await.unwrap();
+        t1.await.unwrap().unwrap();
+        assert!(!ns.is_online());
+        assert!(ns.transport_stats().connected_since.is_none());
+
+        // Second connection: reconnect_count increments to 1.
+        let (srv_ws2, mut cli_ws2) = make_pair();
+        let ns2 = ns.clone();
+        let shut2 = CancellationToken::new();
+        let shut2_c = shut2.clone();
+        let t2 = tokio::spawn(async move { ns2.accept_session(srv_ws2, shut2_c).await });
+        cli_ws2
+            .send(WsFrame::Text(serde_json::to_string(&hello).unwrap()))
+            .await
+            .unwrap();
+        let _welcome2 = cli_ws2.next().await.unwrap().unwrap();
+        assert_eq!(ns.transport_stats().reconnect_count, 1);
+        assert!(ns.node_info().transport.is_some());
+        shut2.cancel();
+        t2.await.unwrap().unwrap();
+
+        let recorded = lock_unpoison(&events).clone();
+        assert!(recorded.contains(&"connected".to_owned()), "{recorded:?}");
+        assert!(recorded.contains(&"heartbeat".to_owned()), "{recorded:?}");
+        assert!(
+            recorded.contains(&"disconnected".to_owned()),
+            "{recorded:?}"
+        );
     }
 }

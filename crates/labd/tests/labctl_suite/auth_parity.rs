@@ -18,9 +18,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use clap::{CommandFactory as _, Parser as _};
 use lab_core::{
-    CreatePackProfileRequest, CreatePackRequest, CreateRunbookRequest, ExecOutput, Image,
-    ImageKind, ImageState, PackManifest, PackOsOverrides, ProviderKind, RunbookManifest,
-    TokenScope,
+    CreatePackProfileRequest, CreatePackRequest, CreateRunbookRequest, CustomIsoInfo, ExecOutput,
+    Image, ImageKind, ImageState, OsFamily, PackManifest, PackOsOverrides, ProviderKind,
+    RunbookManifest, TokenScope,
 };
 use labctl::cli::{Cli, run};
 use labd::auth::{AuthMethod, CompositeAuth, CurrentUser};
@@ -170,6 +170,17 @@ async fn every_api_backed_labctl_command_works_with_scoped_bearer_tokens() {
     db::ensure_local_node(&pool, ProviderKind::Libvirt, config.memory_reserve_mib)
         .await
         .unwrap();
+    db::ensure_static_node(
+        &pool,
+        "local-2",
+        "Local 2",
+        ProviderKind::Libvirt,
+        "parity-local-2-token-hash",
+        None,
+        config.memory_reserve_mib,
+    )
+    .await
+    .unwrap();
 
     // First user is Admin (used ONLY to seed test pack/profile/runbook fixtures in-process).
     let (admin, _) = db::upsert_user(&pool, "admin@example.com", "Admin")
@@ -309,11 +320,18 @@ async fn every_api_backed_labctl_command_works_with_scoped_bearer_tokens() {
         }));
     }
 
+    let provider_2 = Arc::new(FakeProvider::new());
     let nodes = Arc::new(NodeRegistry::new());
     nodes.register(Arc::new(NodeHandle::local(
         "local",
         "Local",
         provider.clone() as Arc<dyn lab_core::Provider>,
+        config.memory_reserve_mib,
+    )));
+    nodes.register(Arc::new(NodeHandle::local(
+        "local-2",
+        "Local 2",
+        provider_2 as Arc<dyn lab_core::Provider>,
         config.memory_reserve_mib,
     )));
     let lib = ImageLibrary::new(Catalog::embedded().clone(), dir.path().to_owned());
@@ -354,6 +372,46 @@ async fn every_api_backed_labctl_command_works_with_scoped_bearer_tokens() {
                 error: None,
                 created_at: db::now(),
                 custom: None,
+                custom_iso: None,
+                baked_packs: Vec::new(),
+            },
+            source_url: None,
+            built_from: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Seed a ready custom ISO so `labctl media attach` / `eject` run end-to-end.
+    let iso_dir = dir.path().join("images/iso");
+    std::fs::create_dir_all(&iso_dir).unwrap();
+    let iso_path = iso_dir.join("parity.iso");
+    std::fs::write(&iso_path, b"iso-stub").unwrap();
+    insert_image(
+        &state.db,
+        &ImageRecord {
+            image: Image {
+                id: Uuid::new_v4(),
+                catalog_id: "custom".into(),
+                kind: ImageKind::Iso,
+                name: "Parity ISO".into(),
+                path: iso_path.to_string_lossy().into_owned(),
+                state: ImageState::Ready,
+                size_bytes: Some(8),
+                sha256: Some("00".repeat(32)),
+                managed: true,
+                used_by: 0,
+                used_by_names: vec![],
+                job_id: None,
+                error: None,
+                created_at: db::now(),
+                custom: None,
+                custom_iso: Some(CustomIsoInfo {
+                    description: "Auth parity test ISO".into(),
+                    os: OsFamily::Linux,
+                    created_by: admin.id,
+                    created_by_login: admin.login.clone(),
+                }),
                 baked_packs: Vec::new(),
             },
             source_url: None,
@@ -491,6 +549,7 @@ async fn every_api_backed_labctl_command_works_with_scoped_bearer_tokens() {
         ("nodes", &["nodes"][..]),
         ("node list", &["node", "list"][..]),
         ("node inspect", &["node", "inspect", "local"][..]),
+        ("node metrics", &["node", "metrics", "local"][..]),
         ("catalog", &["catalog"][..]),
         ("images", &["images"][..]),
         ("jobs", &["jobs"][..]),
@@ -518,6 +577,8 @@ async fn every_api_backed_labctl_command_works_with_scoped_bearer_tokens() {
             "parity-vm",
             "--os",
             "ubuntu-24.04-server",
+            "--node",
+            "local",
             "--no-clean-snapshot",
             "--wait",
         ],
@@ -547,6 +608,8 @@ async fn every_api_backed_labctl_command_works_with_scoped_bearer_tokens() {
     // Per-machine `lab:read` commands.
     for (leaf, args) in [
         ("machine", &["machine", "parity-vm"][..]),
+        ("metrics", &["metrics", "parity-vm"][..]),
+        ("media list", &["media", "list", "parity-vm"][..]),
         ("recordings", &["recordings", "parity-vm"][..]),
         (
             "wait-guest",
@@ -583,6 +646,11 @@ async fn every_api_backed_labctl_command_works_with_scoped_bearer_tokens() {
         ("hibernate", &["hibernate", "parity-vm"][..]),
         ("start", &["start", "parity-vm"][..]),
         ("reboot", &["reboot", "parity-vm"][..]),
+        (
+            "media attach",
+            &["media", "attach", "parity-vm", "Parity ISO", "--wait"][..],
+        ),
+        ("media eject", &["media", "eject", "parity-vm"][..]),
     ] {
         let o = run_labctl(&url, &vm_token, args).await;
         assert_ok(leaf, &o, &mut exercised);
@@ -713,6 +781,14 @@ async fn every_api_backed_labctl_command_works_with_scoped_bearer_tokens() {
     )
     .await;
     assert_ok("rename", &o, &mut exercised);
+
+    let o = run_labctl(
+        &url,
+        &vm_token,
+        &["move", "parity-vm-renamed", "--node", "local-2"],
+    )
+    .await;
+    assert_ok("move", &o, &mut exercised);
 
     let o = run_labctl(
         &url,

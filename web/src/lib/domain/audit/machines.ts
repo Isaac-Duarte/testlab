@@ -47,6 +47,26 @@ export function describeMachineAudit({
 				group: 'machines',
 				tone: 'neutral'
 			};
+		case 'machine.media.attach':
+			return {
+				what: 'Attached an ISO',
+				on: name,
+				details: [str(d.image_name) || str(d.image_id), str(d.target_dev)]
+					.filter(Boolean)
+					.join(' · '),
+				group: 'machines',
+				tone: 'neutral'
+			};
+		case 'machine.media.eject':
+			return {
+				what: 'Ejected an ISO',
+				on: name,
+				details: [str(d.image_name) || str(d.image_id), str(d.target_dev)]
+					.filter(Boolean)
+					.join(' · '),
+				group: 'machines',
+				tone: 'neutral'
+			};
 		case 'machine.start':
 			return {
 				what: d.resumed ? 'Resumed machine' : 'Started machine',
@@ -177,6 +197,18 @@ export function describeMachineAudit({
 				group: 'machines',
 				tone: 'ok'
 			};
+		case 'machine.move': {
+			const from = str(d.from_node_name) || str(d.from_node);
+			const to = str(d.to_node_name) || str(d.to_node);
+			const route = from && to ? `${from} to ${to}` : to ? `to ${to}` : '';
+			return {
+				what: 'Moved machine to another node',
+				on: name,
+				details: [route, d.keep_running ? 'kept running' : ''].filter(Boolean).join(', '),
+				group: 'machines',
+				tone: 'neutral'
+			};
+		}
 		case 'machine.import':
 			return {
 				what: 'Found an existing machine',

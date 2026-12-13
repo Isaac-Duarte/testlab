@@ -85,6 +85,7 @@ async fn labd_with_library_as_alice() -> (TestApp, String, tempfile::TempDir) {
                 error: None,
                 created_at: labd::db::now(),
                 custom: None,
+                custom_iso: None,
                 baked_packs: Vec::new(),
             },
             source_url: None,
@@ -326,9 +327,11 @@ async fn handshake_protocol_negotiation_and_tool_schemas() {
     // and explicit MCP 2025-06-18 annotations.
     let list = mcp.request("tools/list", json!({})).await;
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 60);
+    assert_eq!(tools.len(), lab_mcp::schema::tool_definitions().len());
     assert!(tools.iter().any(|t| t["name"] == "list_nodes"));
     assert!(tools.iter().any(|t| t["name"] == "rename_machine"));
+    assert!(tools.iter().any(|t| t["name"] == "attach_media"));
+    assert!(tools.iter().any(|t| t["name"] == "eject_media"));
     assert!(tools.iter().any(|t| t["name"] == "delete_image"));
     assert!(tools.iter().any(|t| t["name"] == "guest_act"));
     assert!(tools.iter().any(|t| t["name"] == "get_trajectory"));
@@ -854,6 +857,11 @@ async fn prefix_isolation_and_imported_machine_refusal() {
             network: None,
             expires_in_days: None,
             base_image_id: None,
+            iso_image_id: None,
+            disk_bus: None,
+            secure_boot: None,
+            tpm: None,
+            attach_virtio_win: None,
             network_condition: None,
             node_id: None,
         })

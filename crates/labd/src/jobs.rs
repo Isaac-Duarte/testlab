@@ -82,6 +82,7 @@ fn job_kind_label(kind: JobKind) -> &'static str {
         JobKind::RunPackAction => "run_pack_action",
         JobKind::RunRunbook => "run_runbook",
         JobKind::Clone => "clone",
+        JobKind::UpdateMedia => "update_media",
     }
 }
 
@@ -145,6 +146,9 @@ pub struct JobSpec {
     pub on_cancel: Option<CancelHook>,
 }
 
+/// Non-blocking callback invoked when a background job reaches terminal [`JobState::Failed`].
+pub type JobFailedListener = Arc<dyn Fn(&Job) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct JobManager {
     db: Db,
@@ -162,6 +166,8 @@ pub struct JobManager {
     shutdown: Arc<OnceLock<CancellationToken>>,
     /// Task tracker owning every job task so shutdown drains active jobs cleanly.
     tracker: Arc<OnceLock<TaskTracker>>,
+    /// Optional non-blocking failure listener (e.g. outbound webhook alerts).
+    on_failed: Arc<OnceLock<JobFailedListener>>,
 }
 
 /// Handed to a job's work function to report progress. Cheap to clone (shared state).
@@ -328,7 +334,13 @@ impl JobManager {
             reconcile,
             shutdown: Arc::new(OnceLock::new()),
             tracker: Arc::new(OnceLock::new()),
+            on_failed: Arc::new(OnceLock::new()),
         }
+    }
+
+    /// Register a non-blocking callback invoked whenever a job finishes in [`JobState::Failed`].
+    pub fn set_on_failed(&self, listener: JobFailedListener) {
+        let _ = self.on_failed.set(listener);
     }
 
     /// Construct a [`JobManager`] already bound to `shutdown` and `tracker`.
@@ -898,6 +910,11 @@ impl JobManager {
                 Ok(false) => {}
                 Err(e) => tracing::warn!(error = %e, "couldn't record activity"),
             }
+        }
+        if done.state == JobState::Failed
+            && let Some(cb) = self.on_failed.get()
+        {
+            cb(&done);
         }
         self.events.send(Event::Job(done));
         self.reconcile.notify_one();

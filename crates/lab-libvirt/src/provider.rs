@@ -12,11 +12,11 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use lab_core::{
-    ArchiveProvider, CloneSpec, ConsoleEndpoint, CreateSpec, CuaProvider, DiscoveredMachine,
-    DisplayGeometry, DomainSample, ExecOutput, GuestActRequest, GuestActResponse, GuestProvider,
-    KeyChordStep, LabError, LabResult, MachineOpsProvider, MachineState, MouseStep,
-    NetworkProvider, OsFamily, Ownership, Provider, ProviderKind, Resources, Snapshot,
-    SnapshotProvider,
+    ArchiveProvider, CdromSlot, CloneSpec, ConsoleEndpoint, CreateSpec, CuaProvider,
+    DiscoveredMachine, DisplayGeometry, DomainSample, ExecOutput, GuestActRequest,
+    GuestActResponse, GuestProvider, KeyChordStep, LabError, LabResult, MachineOpsProvider,
+    MachineState, MediaProvider, MouseStep, NetworkProvider, OsFamily, Ownership, Provider,
+    ProviderKind, Resources, Snapshot, SnapshotProvider,
 };
 use virt::connect::Connect;
 use virt::domain::Domain;
@@ -35,6 +35,7 @@ use crate::guard::{self, Access, DomainClass};
 use crate::input::{self, InputState, LibvirtQmpSink};
 use crate::inspect;
 use crate::lifecycle;
+use crate::media;
 use crate::netcond;
 use crate::qga::DomainAgent;
 use crate::screenshot;
@@ -206,6 +207,15 @@ impl LibvirtProvider {
     /// Per-machine directory (`<machines_dir>/<name>/`) for disk and NVRAM files.
     pub fn machine_dir(&self, name: &str) -> PathBuf {
         self.inner.machine_dir(name)
+    }
+
+    /// Return host paths of all ISOs currently attached to any domain's CD-ROM drives (live or
+    /// persistent) so worker artifact cache LRU eviction never deletes mounted media.
+    pub fn attached_media_paths(&self) -> Vec<PathBuf> {
+        let Ok(conn) = self.inner.conn() else {
+            return Vec::new();
+        };
+        media::attached_media_paths_blocking(&conn)
     }
 
     /// Resolve the authoritative console TCP target for `(backend_ref, protocol)` directly from
@@ -528,6 +538,10 @@ impl Provider for LibvirtProvider {
     }
 
     fn as_network(&self) -> Option<&dyn NetworkProvider> {
+        Some(self)
+    }
+
+    fn as_media(&self) -> Option<&dyn MediaProvider> {
         Some(self)
     }
 }
@@ -890,6 +904,44 @@ impl NetworkProvider for LibvirtProvider {
         let (name, plan) = (backend_ref.to_owned(), plan.clone());
         self.blocking(move |inner, conn| netcond::apply_network_blocking(inner, conn, &name, &plan))
             .await
+    }
+}
+
+#[async_trait]
+impl MediaProvider for LibvirtProvider {
+    async fn list_media(&self, backend_ref: &str) -> LabResult<Vec<CdromSlot>> {
+        let name = backend_ref.to_owned();
+        self.blocking(move |inner, conn| media::list_media_blocking(inner, conn, &name))
+            .await
+    }
+
+    async fn attach_media(
+        &self,
+        backend_ref: &str,
+        iso_path: &str,
+        target_dev: Option<&str>,
+    ) -> LabResult<CdromSlot> {
+        let (name, iso, dev) = (
+            backend_ref.to_owned(),
+            iso_path.to_owned(),
+            target_dev.map(str::to_owned),
+        );
+        self.blocking(move |inner, conn| {
+            media::attach_media_blocking(inner, conn, &name, &iso, dev.as_deref())
+        })
+        .await
+    }
+
+    async fn eject_media(
+        &self,
+        backend_ref: &str,
+        target_dev: Option<&str>,
+    ) -> LabResult<CdromSlot> {
+        let (name, dev) = (backend_ref.to_owned(), target_dev.map(str::to_owned));
+        self.blocking(move |inner, conn| {
+            media::eject_media_blocking(inner, conn, &name, dev.as_deref())
+        })
+        .await
     }
 }
 

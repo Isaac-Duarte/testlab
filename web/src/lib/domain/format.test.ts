@@ -1,5 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import { formatCpuPct, formatRamUsage, retentionText, statsLine } from './format.js';
+import {
+	formatCpuPct,
+	formatDurationShort,
+	formatLoadAvg,
+	formatRamUsage,
+	formatThroughput,
+	retentionText,
+	statsLine
+} from './format.js';
 
 describe('retentionText', () => {
 	it('says years when it is whole years, days otherwise', () => {
@@ -32,5 +40,17 @@ describe('live machine stats formatting', () => {
 		expect(statsLine({ cpu_pct: 50.0, memory_used_mib: null, memory_total_mib: 4096 })).toBe(
 			'CPU 50%'
 		);
+	});
+
+	it('formats throughput, durations, and load averages', () => {
+		expect(formatThroughput(0)).toBe('0 B/s');
+		expect(formatThroughput(420 * 1024)).toBe('420 KB/s');
+		expect(formatThroughput(18.4 * 1024 * 1024)).toBe('18.4 MB/s');
+		expect(formatThroughput(1.5 * 1024 ** 3)).toBe('1.5 GB/s');
+		expect(formatDurationShort(42)).toBe('42s');
+		expect(formatDurationShort(750)).toBe('12m');
+		expect(formatDurationShort(3 * 3600 + 14 * 60)).toBe('3h 14m');
+		expect(formatDurationShort(4 * 86400 + 6 * 3600)).toBe('4d 6h');
+		expect(formatLoadAvg(1.24, 0.98, 0.85)).toBe('1.24 / 0.98 / 0.85');
 	});
 });

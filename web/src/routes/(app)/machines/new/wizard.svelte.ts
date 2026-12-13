@@ -1,9 +1,14 @@
-// Reactive state and submission logic for the 4-step (+ creating) new-machine wizard.
+// Reactive state and submission logic for the new-machine wizard
+// (Catalog OS, Custom base images, and Boot from ISO).
 import { goto } from '$app/navigation';
 import { page } from '$app/state';
+import type { CreateMachineRequest } from '#lib/api/types/CreateMachineRequest.js';
+import type { DiskBus } from '#lib/api/types/DiskBus.js';
+import type { Image } from '#lib/api/types/Image.js';
 import type { Machine } from '#lib/api/types/Machine.js';
 import type { MachinePackInstallSpec } from '#lib/api/types/MachinePackInstallSpec.js';
 import type { NetShaping } from '#lib/api/types/NetShaping.js';
+import type { OsFamily } from '#lib/api/types/OsFamily.js';
 import type { ProviderKind } from '#lib/api/types/ProviderKind.js';
 import type { Resources } from '#lib/api/types/Resources.js';
 import type { SizePreset } from '#lib/api/types/SizePreset.js';
@@ -37,12 +42,15 @@ import {
 	belowMinimum,
 	choicesFrom,
 	firstUsable,
+	groupOf,
+	kindOf,
 	minimumText,
 	presetResources,
 	type OsChoice
 } from '#lib/domain/catalog.js';
 import { createPlan, planIndex, planSentence } from '#lib/domain/create-plan.js';
 import { gb } from '#lib/domain/format.js';
+import { hardwareSummary } from '#lib/domain/images.js';
 import { expiryDaysProblem } from '#lib/domain/lifecycle.js';
 import { batchNames, checkBatchNames, checkMachineName, suggestName } from '#lib/domain/names.js';
 import {
@@ -60,6 +68,15 @@ export interface SelectedPackEntry {
 	profileId: string | undefined;
 }
 
+export type WizardSourceMode = 'catalog' | 'custom_base' | 'iso';
+
+export interface BootableIsoOption {
+	image: Image;
+	os: OsFamily;
+	description: string;
+	isCustom: boolean;
+}
+
 export const BATCH_MAX = 10;
 
 const NONE: OsChoice = {
@@ -75,6 +92,16 @@ const NONE: OsChoice = {
 	unavailable: 'Pick an operating system.'
 };
 
+function slugPrefix(text: string): string {
+	const p = text
+		.split(/[^a-z0-9]+/i)
+		.filter(Boolean)
+		.slice(0, 2)
+		.join('-')
+		.toLowerCase();
+	return p || 'machine';
+}
+
 export class MachineWizard {
 	readonly session = getSession();
 	readonly machines = machinesQuery();
@@ -86,8 +113,15 @@ export class MachineWizard {
 	readonly packProfiles = packProfilesQuery();
 
 	step = $state(1);
+	sourceMode = $state<WizardSourceMode>(page.url.searchParams.get('iso') ? 'iso' : 'catalog');
 	osId = $state('');
 	basePick = $state(page.url.searchParams.get('base') ?? '');
+	isoId = $state(page.url.searchParams.get('iso') ?? '');
+	diskBus = $state<DiskBus>('virtio');
+	secureBoot = $state(false);
+	tpm = $state(false);
+	attachVirtioWin = $state(false);
+	hwOpen = $state(false);
 	nodeId = $state('');
 	preset = $state<SizePreset>('medium');
 	custom = $state({ vcpus: 4, memoryGb: 8, diskGb: 80 });
@@ -112,25 +146,82 @@ export class MachineWizard {
 	created = $state<{ machine: Machine; jobId: string } | null>(null);
 
 	constructor() {
-		// Resolve initial OS: if ?base= points to a custom image, prefer its OS over default.
+		// Resolve initial source/OS from URL params (`?iso=`, `?base=`, `?os=`).
+		let isoParamsApplied = false;
 		$effect(() => {
-			const want = page.url.searchParams.get('base');
-			const img = want ? this.imgs.data?.find((i) => i.id === want && i.custom) : undefined;
-			if (img && this.usableOs.some((c) => c.id === img.catalog_id)) {
-				if (!this.osId) this.osId = img.catalog_id;
-				return;
+			const wantIso = page.url.searchParams.get('iso');
+			if (wantIso && !isoParamsApplied && this.bootableIsos.length > 0) {
+				const found = this.bootableIsos.find((x) => x.image.id === wantIso);
+				if (found) {
+					this.sourceMode = 'iso';
+					this.isoId = found.image.id;
+					isoParamsApplied = true;
+					return;
+				}
 			}
-			if (!this.osId && this.usableOs.length && (!want || this.imgs.data || this.imgs.isError)) {
+
+			const wantBase = page.url.searchParams.get('base');
+			const baseImg = wantBase
+				? this.imgs.data?.find((i) => i.id === wantBase && !!i.custom && i.state === 'ready')
+				: undefined;
+			if (baseImg) {
+				if (this.usableOs.some((c) => c.id === baseImg.catalog_id)) {
+					if (!this.osId) this.osId = baseImg.catalog_id;
+					return;
+				}
+				// Custom base image from an ISO-booted VM (no catalog OS): open Custom base images mode.
+				if (this.cat.data && this.sourceMode === 'catalog') {
+					this.sourceMode = 'custom_base';
+					this.basePick = baseImg.id;
+					return;
+				}
+			}
+
+			if (
+				!this.osId &&
+				this.usableOs.length &&
+				(!wantBase || this.imgs.data || this.imgs.isError)
+			) {
 				this.osId = firstUsable(this.usableOs, page.url.searchParams.get('os'))?.id ?? '';
 			}
 		});
-		// Clear stale basePick, nodeId, and incompatible packs when OS changes.
+
+		// Auto-pick the first ready ISO or custom base when entering those modes with nothing chosen.
+		$effect(() => {
+			if (this.sourceMode === 'iso' && !this.selectedIso && this.bootableIsos.length > 0) {
+				this.isoId = this.bootableIsos[0]!.image.id;
+			}
+			if (
+				this.sourceMode === 'custom_base' &&
+				!this.selectedCustomBase &&
+				this.readyCustomBases.length > 0
+			) {
+				this.basePick = this.readyCustomBases[0]!.id;
+			}
+		});
+
+		// Seed OS-family KVM hardware defaults whenever the selected ISO changes.
+		let lastIsoId = '';
+		$effect(() => {
+			const picked = this.selectedIso;
+			if (!picked || picked.image.id === lastIsoId) return;
+			lastIsoId = picked.image.id;
+			const win = picked.os === 'windows';
+			this.diskBus = win ? 'sata' : 'virtio';
+			this.secureBoot = win;
+			this.tpm = win;
+			this.attachVirtioWin = win && this.virtioWinReady;
+			this.nodeId = '';
+			this.count = 1;
+		});
+
+		// Clear stale basePick, nodeId, and incompatible packs when OS changes in catalog mode.
 		let lastOsId = '';
 		$effect(() => {
 			const cur = this.osId;
 			if (!cur) return;
 			if (lastOsId && cur !== lastOsId) {
-				if (this.basePick) {
+				if (this.sourceMode === 'catalog' && this.basePick) {
 					const match = this.imgs.data?.find((i) => i.id === this.basePick);
 					if (!match || match.catalog_id !== cur) this.basePick = '';
 				}
@@ -141,12 +232,14 @@ export class MachineWizard {
 			}
 			lastOsId = cur;
 		});
+
 		// Keep custom fields seeded from the selected preset so editing starts from its values.
 		$effect(() => {
 			if (this.preset === 'custom') return;
 			const r = presetResources(this.preset, this.os.os, this.cat.data?.presets) as Resources;
 			this.custom = { vcpus: r.vcpus, memoryGb: r.memory_mib / 1024, diskGb: r.disk_gib };
 		});
+
 		// Fall back to the first fitting preset if changing OS makes the current preset too large.
 		$effect(() => {
 			if (
@@ -157,6 +250,7 @@ export class MachineWizard {
 				if (ok) this.preset = ok.p.id;
 			}
 		});
+
 		// Remote macOS (Tart) machines only support normal networking.
 		$effect(() => {
 			if (this.isMac && this.netChoice !== 'normal') {
@@ -168,13 +262,118 @@ export class MachineWizard {
 	choices = $derived(choicesFrom(this.cat.data?.os));
 	usableOs = $derived(this.choices.filter((c) => !c.unavailable));
 	osGroups = $derived(availableGroups(this.choices));
-	os = $derived(this.usableOs.find((c) => c.id === this.osId) ?? NONE);
-	bases = $derived(
-		(this.imgs.data ?? []).filter(
-			(i) => i.custom && i.state === 'ready' && i.catalog_id === this.osId
+
+	readyCustomBases = $derived(
+		(this.imgs.data ?? []).filter((i) => !!i.custom && i.state === 'ready')
+	);
+
+	virtioWinReady = $derived(
+		(this.imgs.data ?? []).some(
+			(i) => i.catalog_id === 'virtio-win' && i.kind === 'iso' && i.state === 'ready'
 		)
 	);
-	base = $derived(this.bases.find((i) => i.id === this.basePick));
+
+	bootableIsos = $derived.by<BootableIsoOption[]>(() => {
+		const imgs = this.imgs.data ?? [];
+		const catalogOsList = this.cat.data?.os ?? [];
+		const custom: BootableIsoOption[] = [];
+		const catalog: BootableIsoOption[] = [];
+		for (const img of imgs) {
+			if (img.kind !== 'iso' || img.state !== 'ready') continue;
+			if (img.custom_iso) {
+				custom.push({
+					image: img,
+					os: img.custom_iso.os,
+					description: img.custom_iso.description,
+					isCustom: true
+				});
+			} else {
+				const catOs = catalogOsList.find((o) => o.id === img.catalog_id);
+				if (catOs && (catOs.os === 'linux' || catOs.os === 'windows')) {
+					catalog.push({
+						image: img,
+						os: catOs.os,
+						description: 'Catalog installer ISO',
+						isCustom: false
+					});
+				}
+			}
+		}
+		return [...custom, ...catalog];
+	});
+
+	isIsoBoot = $derived(this.sourceMode === 'iso');
+
+	selectedIso = $derived(this.bootableIsos.find((x) => x.image.id === this.isoId));
+
+	selectedCustomBase = $derived(this.readyCustomBases.find((i) => i.id === this.basePick));
+
+	bases = $derived(
+		(this.imgs.data ?? []).filter(
+			(i) => !!i.custom && i.state === 'ready' && i.catalog_id === this.osId
+		)
+	);
+
+	base = $derived(
+		this.sourceMode === 'custom_base'
+			? this.selectedCustomBase
+			: this.sourceMode === 'catalog'
+				? this.bases.find((i) => i.id === this.basePick)
+				: undefined
+	);
+
+	os = $derived.by<OsChoice>(() => {
+		if (this.sourceMode === 'iso') {
+			const iso = this.selectedIso;
+			if (!iso) return { ...NONE, unavailable: 'Pick an installer ISO.' };
+			const kind = kindOf(iso.os);
+			return {
+				id: 'custom-iso',
+				os: iso.os,
+				kind,
+				name: iso.image.name,
+				desc: iso.description,
+				group: groupOf(kind),
+				minutes: 1,
+				terminal: false,
+				prefix: slugPrefix(iso.image.name),
+				setup: 'manual'
+			};
+		}
+		if (this.sourceMode === 'custom_base') {
+			const img = this.selectedCustomBase;
+			if (!img?.custom) return { ...NONE, unavailable: 'Pick a base image.' };
+			const catMatch = this.choices.find((c) => c.id === img.catalog_id);
+			const kind = kindOf(img.custom.os);
+			return {
+				id: catMatch ? catMatch.id : 'custom',
+				os: img.custom.os,
+				kind,
+				name: catMatch ? catMatch.name : img.name,
+				desc: img.custom.description,
+				group: groupOf(kind),
+				minutes: img.custom.boot_mode === 'raw' ? 1 : (catMatch?.minutes ?? 2),
+				fromCatalog: catMatch?.fromCatalog,
+				terminal: catMatch?.terminal,
+				prefix: slugPrefix(img.name),
+				setup: 'manual',
+				min: catMatch?.min
+			};
+		}
+		return this.usableOs.find((c) => c.id === this.osId) ?? NONE;
+	});
+
+	isoHardwareSummary = $derived(
+		hardwareSummary(
+			{
+				disk_bus: this.diskBus,
+				secure_boot: this.secureBoot,
+				tpm: this.tpm
+			},
+			this.os.os,
+			this.os.os === 'windows' && this.attachVirtioWin && this.virtioWinReady
+		)
+	);
 
 	nodeOptions = $derived(evaluateNodesForOs(this.cap.data?.nodes ?? [], this.os.os));
 	selectedNode = $derived(
@@ -207,12 +406,18 @@ export class MachineWizard {
 			: {})
 	});
 	n = $derived(
-		Number.isInteger(this.count) && this.count >= 1 && this.count <= BATCH_MAX ? this.count : 1
+		this.isIsoBoot
+			? 1
+			: Number.isInteger(this.count) && this.count >= 1 && this.count <= BATCH_MAX
+				? this.count
+				: 1
 	);
 	countProblem = $derived(
-		Number.isInteger(this.count) && this.count >= 1 && this.count <= BATCH_MAX
+		this.isIsoBoot
 			? ''
-			: `Create 1 to ${BATCH_MAX} at once.`
+			: Number.isInteger(this.count) && this.count >= 1 && this.count <= BATCH_MAX
+				? ''
+				: `Create 1 to ${BATCH_MAX} at once.`
 	);
 
 	customRes = $derived<Resources>({
@@ -304,6 +509,7 @@ export class MachineWizard {
 	};
 
 	softwareSummary = $derived.by(() => {
+		if (this.isIsoBoot) return 'Manual install';
 		if (this.selectedPacks.length === 0) {
 			const bakedCount = this.base?.baked_packs.length ?? 0;
 			if (bakedCount > 0) {
@@ -323,37 +529,58 @@ export class MachineWizard {
 	});
 
 	softwareSidebarLabel = $derived(
-		this.selectedPacks.length === 0
-			? 'None'
-			: this.selectedPacks.length === 1
-				? (this.availablePacks.find((p) => p.id === this.selectedPacks[0]?.packId)?.name ??
-					'1 pack')
-				: `${this.selectedPacks.length} packs`
+		this.isIsoBoot
+			? 'Manual install'
+			: this.selectedPacks.length === 0
+				? 'None'
+				: this.selectedPacks.length === 1
+					? (this.availablePacks.find((p) => p.id === this.selectedPacks[0]?.packId)?.name ??
+						'1 pack')
+					: `${this.selectedPacks.length} packs`
 	);
 
 	diskGib = $derived(Math.max(this.resources.disk_gib, this.base?.custom?.disk_gib ?? 0));
 
-	steps = $derived([
-		{ label: 'System', sub: this.base ? this.base.name : this.os.name },
-		{
+	steps = $derived.by(() => {
+		const systemStep = {
+			label: 'System',
+			sub: this.isIsoBoot
+				? (this.selectedIso?.image.name ?? 'ISO')
+				: this.base
+					? this.base.name
+					: this.os.name
+		};
+		const sizeStep = {
 			label: 'Size',
 			sub:
 				this.preset === 'custom'
 					? `Custom, ${gb(this.resources.memory_mib)}`
 					: `${PRESETS.find((p) => p.id === this.preset)?.name}, ${gb(this.resources.memory_mib)}`
-		},
-		{ label: 'Software', sub: this.softwareSidebarLabel },
-		{
+		};
+		const reviewStep = {
 			label: 'Review and name',
 			sub: this.n > 1 ? `${this.n} × ${this.finalName}` : this.finalName
+		};
+		if (this.isIsoBoot) {
+			return [systemStep, sizeStep, reviewStep];
 		}
-	]);
+		return [
+			systemStep,
+			sizeStep,
+			{ label: 'Software', sub: this.softwareSidebarLabel },
+			reviewStep
+		];
+	});
+
+	stepperCurrent = $derived(this.isIsoBoot && this.step === 4 ? 3 : this.step);
+
 	oneFits = $derived(this.n === 1 ? this.cost.fits : sizeCost(this.resources, this.ctx).fits);
 	packsValid = $derived(
-		!this.selectedPacks.some((s) => {
-			const pack = this.availablePacks.find((p) => p.id === s.packId);
-			return !!pack?.requires_profile && !s.profileId;
-		})
+		this.isIsoBoot ||
+			!this.selectedPacks.some((s) => {
+				const pack = this.availablePacks.find((p) => p.id === s.packId);
+				return !!pack?.requires_profile && !s.profileId;
+			})
 	);
 	canNext = $derived(
 		this.step === 1
@@ -374,8 +601,8 @@ export class MachineWizard {
 	);
 	said = $derived(
 		planSentence([
-			...createPlan(this.os, this.cleanSnap),
-			...(this.selectedPacks.length > 0
+			...createPlan(this.os, this.isIsoBoot ? false : this.cleanSnap, undefined, this.isIsoBoot),
+			...(!this.isIsoBoot && this.selectedPacks.length > 0
 				? [
 						{
 							label: '',
@@ -388,7 +615,9 @@ export class MachineWizard {
 	);
 
 	job = $derived(this.created ? jobs.byId[this.created.jobId] : undefined);
-	plan = $derived(createPlan(this.os, this.cleanSnap, this.job));
+	plan = $derived(
+		createPlan(this.os, this.isIsoBoot ? false : this.cleanSnap, this.job, this.isIsoBoot)
+	);
 	createPct = $derived(
 		this.job?.state === 'succeeded'
 			? 100
@@ -410,11 +639,63 @@ export class MachineWizard {
 					: null
 	);
 
+	setSourceMode = (next: WizardSourceMode) => {
+		if (next === this.sourceMode) return;
+		this.sourceMode = next;
+		this.submitError = null;
+		this.nodeId = '';
+		if (next === 'iso') {
+			this.count = 1;
+			if (!this.selectedIso && this.bootableIsos.length > 0) {
+				this.isoId = this.bootableIsos[0]!.image.id;
+			}
+		} else if (next === 'custom_base') {
+			if (!this.selectedCustomBase && this.readyCustomBases.length > 0) {
+				this.basePick = this.readyCustomBases[0]!.id;
+			}
+		} else if (next === 'catalog') {
+			if (this.basePick) {
+				const match = this.imgs.data?.find((i) => i.id === this.basePick);
+				if (!match || match.catalog_id !== this.osId) this.basePick = '';
+			}
+		}
+	};
+
 	go = (target: number) => {
 		this.step = target;
 		this.submitError = null;
 		queueMicrotask(() => document.getElementById('wizard-step')?.focus());
 	};
+
+	goStepper = (n: number) => {
+		if (this.isIsoBoot && n === 3) {
+			this.go(4);
+			return;
+		}
+		this.go(n);
+	};
+
+	nextStep = () => {
+		if (this.isIsoBoot && this.step === 2) {
+			this.go(4);
+			return;
+		}
+		this.go(this.step + 1);
+	};
+
+	prevStep = () => {
+		if (this.isIsoBoot && this.step === 4) {
+			this.go(2);
+			return;
+		}
+		this.go(this.step - 1);
+	};
+
+	nextStepLabel = $derived(
+		this.isIsoBoot && this.step === 2
+			? 'review and name'
+			: (this.steps[this.stepperCurrent]?.label.toLowerCase() ?? '')
+	);
 
 	submit = async () => {
 		if (this.os.unavailable || !this.packsValid) return;
@@ -425,33 +706,66 @@ export class MachineWizard {
 		}
 		this.submitting = true;
 		this.submitError = null;
-		const packSpecs: MachinePackInstallSpec[] = this.selectedPacks.map((s) => ({
-			pack_id: s.packId,
-			...(s.profileId ? { profile_id: s.profileId } : {}),
-			options: {}
-		}));
-		const req = {
-			name: this.finalName.trim(),
-			os: this.os.os,
-			os_variant: this.os.id,
-			size: this.preset,
-			resources: this.preset === 'custom' ? this.resources : undefined,
-			take_clean_snapshot: this.cleanSnap,
-			network: 'lab',
-			...(this.nodeId ? { node_id: this.nodeId } : {}),
-			...(packSpecs.length > 0 ? { packs: packSpecs } : {}),
-			base_image_id: this.base?.id,
-			...(this.expiryDays !== null ? { expires_in_days: this.expiryDays } : {}),
-			...(!this.isMac && this.netCondition.mode !== 'normal'
-				? { network_condition: $state.snapshot(this.netCondition) }
-				: {})
-		};
+
+		let req: CreateMachineRequest;
+		let effectiveClean = this.cleanSnap;
+
+		if (this.isIsoBoot && this.selectedIso) {
+			effectiveClean = false;
+			req = {
+				name: this.finalName.trim(),
+				os: this.os.os,
+				size: this.preset,
+				resources: this.preset === 'custom' ? this.resources : undefined,
+				take_clean_snapshot: false,
+				network: 'lab',
+				iso_image_id: this.selectedIso.image.id,
+				disk_bus: this.diskBus,
+				secure_boot: this.secureBoot,
+				tpm: this.tpm,
+				...(this.os.os === 'windows'
+					? { attach_virtio_win: this.attachVirtioWin && this.virtioWinReady }
+					: {}),
+				...(this.nodeId ? { node_id: this.nodeId } : {}),
+				...(this.expiryDays !== null ? { expires_in_days: this.expiryDays } : {}),
+				...(this.netCondition.mode !== 'normal'
+					? { network_condition: $state.snapshot(this.netCondition) }
+					: {})
+			};
+		} else {
+			const packSpecs: MachinePackInstallSpec[] = this.selectedPacks.map((s) => ({
+				pack_id: s.packId,
+				...(s.profileId ? { profile_id: s.profileId } : {}),
+				options: {}
+			}));
+			const isCatalogCustomBase =
+				this.sourceMode === 'custom_base' &&
+				this.base &&
+				!this.choices.some((c) => c.id === this.base!.catalog_id);
+			req = {
+				name: this.finalName.trim(),
+				os: this.os.os,
+				...(isCatalogCustomBase ? {} : { os_variant: this.os.id }),
+				size: this.preset,
+				resources: this.preset === 'custom' ? this.resources : undefined,
+				take_clean_snapshot: this.cleanSnap,
+				network: 'lab',
+				...(this.nodeId ? { node_id: this.nodeId } : {}),
+				...(packSpecs.length > 0 ? { packs: packSpecs } : {}),
+				base_image_id: this.base?.id,
+				...(this.expiryDays !== null ? { expires_in_days: this.expiryDays } : {}),
+				...(!this.isMac && this.netCondition.mode !== 'normal'
+					? { network_condition: $state.snapshot(this.netCondition) }
+					: {})
+			};
+		}
+
 		try {
 			if (this.n > 1) {
 				const res = await createMachinesBatch({ machine: req, count: this.n });
 				await goto(`/?batch=${res.machines.map((c) => c.machine.id).join(',')}`);
 			} else {
-				const res = await createMachine(req, this.cleanSnap);
+				const res = await createMachine(req, effectiveClean);
 				this.created = { machine: res.machine, jobId: res.job.id };
 				this.go(5);
 			}

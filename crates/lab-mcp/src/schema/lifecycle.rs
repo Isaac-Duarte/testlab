@@ -1,15 +1,71 @@
 //! VM lifecycle and job cancellation MCP tool definitions.
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::{machine_prop, timeout_prop, wait_prop};
 use crate::protocol::{ToolAnnotations, ToolDefinition};
+
+fn packs_prop() -> Value {
+    json!({
+        "type": "array",
+        "description": "Optional ordered list of software packs to install automatically after initial setup.",
+        "items": {
+            "type": "object",
+            "required": ["pack"],
+            "properties": {
+                "pack": {
+                    "type": "string",
+                    "description": "Software pack slug, name, or UUID."
+                },
+                "profile": {
+                    "type": "string",
+                    "description": "Optional pack profile name, UUID, or prefix."
+                },
+                "options": {
+                    "type": "object",
+                    "description": "Optional install-time option overrides."
+                }
+            },
+            "additionalProperties": false
+        }
+    })
+}
+
+fn network_condition_prop(description: &str) -> Value {
+    json!({
+        "description": description,
+        "oneOf": [
+            { "type": "string" },
+            {
+                "type": "object",
+                "required": ["mode"],
+                "properties": {
+                    "mode": { "type": "string", "enum": ["normal", "offline", "isolated", "slow"] },
+                    "group": { "type": "string" },
+                    "preset": { "type": "string" },
+                    "shaping": {
+                        "type": "object",
+                        "required": ["delay_ms"],
+                        "properties": {
+                            "delay_ms": { "type": "integer", "minimum": 0 },
+                            "jitter_ms": { "type": "integer", "minimum": 0 },
+                            "loss_pct": { "type": "number", "minimum": 0 },
+                            "rate_kbit": { "type": "integer", "minimum": 1 }
+                        },
+                        "additionalProperties": false
+                    }
+                },
+                "additionalProperties": false
+            }
+        ]
+    })
+}
 
 pub(super) fn defs() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition {
             name: "create_machine",
-            description: "Create a new VM from an OS catalog entry or custom base image. Respects the configured machine prefix when set.",
+            description: "Create a new VM from an OS catalog entry, custom base image, or installer ISO. Respects the configured machine prefix when set.",
             input_schema: json!({
                 "type": "object",
                 "required": ["name"],
@@ -20,11 +76,37 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                     },
                     "os_variant": {
                         "type": "string",
-                        "description": "OS catalog id (e.g. 'ubuntu-24.04-server', 'win11-24h2'). Required unless base_image_id is provided."
+                        "description": "OS catalog id (e.g. 'ubuntu-24.04-server', 'win11-24h2'). Required unless base_image_id or iso_image_id is provided."
+                    },
+                    "os": {
+                        "type": "string",
+                        "enum": ["linux", "windows"],
+                        "description": "Optional OS family ('linux' or 'windows'). Used when booting from an ISO without an OS family or overriding the ISO's OS family."
                     },
                     "base_image_id": {
                         "type": "string",
-                        "description": "Optional custom base image name, UUID, or unique id prefix to clone instead of the catalog image."
+                        "description": "Optional custom base image name, UUID, or unique id prefix to clone instead of the catalog image. Mutually exclusive with iso_image_id."
+                    },
+                    "iso_image_id": {
+                        "type": "string",
+                        "description": "Optional ready ISO image name, UUID, or unique id prefix to boot a blank disk for interactive console installation. Mutually exclusive with base_image_id."
+                    },
+                    "disk_bus": {
+                        "type": "string",
+                        "enum": ["virtio", "sata"],
+                        "description": "Primary system disk controller bus ('virtio' or 'sata'). Omit for OS/mode default ('sata' for Windows ISO boot, 'virtio' otherwise)."
+                    },
+                    "secure_boot": {
+                        "type": "boolean",
+                        "description": "UEFI Secure Boot override. Omit for OS default (true for Windows, false for Linux)."
+                    },
+                    "tpm": {
+                        "type": "boolean",
+                        "description": "Emulated TPM 2.0 override. Omit for OS default (true for Windows, false for Linux)."
+                    },
+                    "attach_virtio_win": {
+                        "type": "boolean",
+                        "description": "When booting from iso_image_id, also attach the virtio-win driver ISO as a second optical drive (default: true for Windows when ready, false for Linux)."
                     },
                     "size": {
                         "type": "string",
@@ -46,29 +128,7 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                         "minimum": 8,
                         "description": "Custom disk size in GiB (requires vcpus and memory_mib)."
                     },
-                    "packs": {
-                        "type": "array",
-                        "description": "Optional ordered list of software packs to install automatically after initial setup.",
-                        "items": {
-                            "type": "object",
-                            "required": ["pack"],
-                            "properties": {
-                                "pack": {
-                                    "type": "string",
-                                    "description": "Software pack slug, name, or UUID."
-                                },
-                                "profile": {
-                                    "type": "string",
-                                    "description": "Optional pack profile name, UUID, or prefix."
-                                },
-                                "options": {
-                                    "type": "object",
-                                    "description": "Optional install-time option overrides."
-                                }
-                            },
-                            "additionalProperties": false
-                        }
-                    },
+                    "packs": packs_prop(),
                     "take_clean_snapshot": {
                         "type": "boolean",
                         "default": true,
@@ -84,33 +144,9 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                         "type": "string",
                         "description": "Optional target compute node id to pin placement to (see list_nodes). Omit for automatic scheduling."
                     },
-                    "network_condition": {
-                        "description": "Optional initial network condition applied after setup: either a mode/preset string ('normal', 'offline', 'isolated', 'slow_wan', etc.) or a NetworkCondition object.",
-                        "oneOf": [
-                            { "type": "string" },
-                            {
-                                "type": "object",
-                                "required": ["mode"],
-                                "properties": {
-                                    "mode": { "type": "string", "enum": ["normal", "offline", "isolated", "slow"] },
-                                    "group": { "type": "string" },
-                                    "preset": { "type": "string" },
-                                    "shaping": {
-                                        "type": "object",
-                                        "required": ["delay_ms"],
-                                        "properties": {
-                                            "delay_ms": { "type": "integer", "minimum": 0 },
-                                            "jitter_ms": { "type": "integer", "minimum": 0 },
-                                            "loss_pct": { "type": "number", "minimum": 0 },
-                                            "rate_kbit": { "type": "integer", "minimum": 1 }
-                                        },
-                                        "additionalProperties": false
-                                    }
-                                },
-                                "additionalProperties": false
-                            }
-                        ]
-                    },
+                    "network_condition": network_condition_prop(
+                        "Optional initial network condition applied after setup: either a mode/preset string ('normal', 'offline', 'isolated', 'slow_wan', etc.) or a NetworkCondition object.",
+                    ),
                     "wait": wait_prop(),
                     "timeout_secs": timeout_prop(600)
                 },
@@ -137,11 +173,37 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                     },
                     "os_variant": {
                         "type": "string",
-                        "description": "Catalog OS id (e.g. 'ubuntu-24.04-server', 'win11-24h2'). Optional when base_image_id is provided."
+                        "description": "Catalog OS id (e.g. 'ubuntu-24.04-server', 'win11-24h2'). Optional when base_image_id or iso_image_id is provided."
+                    },
+                    "os": {
+                        "type": "string",
+                        "enum": ["linux", "windows"],
+                        "description": "Optional OS family ('linux' or 'windows'). Used when booting from an ISO without an OS family or overriding the ISO's OS family."
                     },
                     "base_image_id": {
                         "type": "string",
-                        "description": "Custom base image UUID, prefix, or name to clone instead of the catalog image."
+                        "description": "Custom base image UUID, prefix, or name to clone instead of the catalog image. Mutually exclusive with iso_image_id."
+                    },
+                    "iso_image_id": {
+                        "type": "string",
+                        "description": "Ready ISO image name, UUID, or unique id prefix to boot a blank disk for interactive console installation. Mutually exclusive with base_image_id."
+                    },
+                    "disk_bus": {
+                        "type": "string",
+                        "enum": ["virtio", "sata"],
+                        "description": "Primary system disk controller bus ('virtio' or 'sata'). Omit for OS/mode default ('sata' for Windows ISO boot, 'virtio' otherwise)."
+                    },
+                    "secure_boot": {
+                        "type": "boolean",
+                        "description": "UEFI Secure Boot override. Omit for OS default (true for Windows, false for Linux)."
+                    },
+                    "tpm": {
+                        "type": "boolean",
+                        "description": "Emulated TPM 2.0 override. Omit for OS default (true for Windows, false for Linux)."
+                    },
+                    "attach_virtio_win": {
+                        "type": "boolean",
+                        "description": "When booting from iso_image_id, also attach the virtio-win driver ISO as a second optical drive (default: true for Windows when ready, false for Linux)."
                     },
                     "size": {
                         "type": "string",
@@ -163,29 +225,7 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                         "minimum": 8,
                         "description": "Custom disk size in GiB (requires vcpus and memory_mib)."
                     },
-                    "packs": {
-                        "type": "array",
-                        "description": "Optional ordered list of software packs to install automatically after initial setup.",
-                        "items": {
-                            "type": "object",
-                            "required": ["pack"],
-                            "properties": {
-                                "pack": {
-                                    "type": "string",
-                                    "description": "Software pack slug, name, or UUID."
-                                },
-                                "profile": {
-                                    "type": "string",
-                                    "description": "Optional pack profile name, UUID, or prefix."
-                                },
-                                "options": {
-                                    "type": "object",
-                                    "description": "Optional install-time option overrides."
-                                }
-                            },
-                            "additionalProperties": false
-                        }
-                    },
+                    "packs": packs_prop(),
                     "take_clean_snapshot": {
                         "type": "boolean",
                         "default": true,
@@ -201,33 +241,9 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                         "type": "string",
                         "description": "Optional target compute node id to pin the entire batch to (see list_nodes). Omit to spread automatically across eligible nodes."
                     },
-                    "network_condition": {
-                        "description": "Optional initial network condition applied after setup: either a mode/preset string or a NetworkCondition object.",
-                        "oneOf": [
-                            { "type": "string" },
-                            {
-                                "type": "object",
-                                "required": ["mode"],
-                                "properties": {
-                                    "mode": { "type": "string", "enum": ["normal", "offline", "isolated", "slow"] },
-                                    "group": { "type": "string" },
-                                    "preset": { "type": "string" },
-                                    "shaping": {
-                                        "type": "object",
-                                        "required": ["delay_ms"],
-                                        "properties": {
-                                            "delay_ms": { "type": "integer", "minimum": 0 },
-                                            "jitter_ms": { "type": "integer", "minimum": 0 },
-                                            "loss_pct": { "type": "number", "minimum": 0 },
-                                            "rate_kbit": { "type": "integer", "minimum": 1 }
-                                        },
-                                        "additionalProperties": false
-                                    }
-                                },
-                                "additionalProperties": false
-                            }
-                        ]
-                    },
+                    "network_condition": network_condition_prop(
+                        "Optional initial network condition applied after setup: either a mode/preset string or a NetworkCondition object.",
+                    ),
                     "wait": wait_prop(),
                     "timeout_secs": timeout_prop(600)
                 },
@@ -466,6 +482,69 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                 "additionalProperties": false
             }),
             annotations: ToolAnnotations::write("Clone Machine"),
+        },
+        ToolDefinition {
+            name: "move_machine",
+            description: "Move a machine to another compatible online compute node by exporting its disks through central storage and restoring them on the target node.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["machine", "target_node_id"],
+                "properties": {
+                    "machine": machine_prop(),
+                    "target_node_id": {
+                        "type": "string",
+                        "description": "Destination compute node id (see list_nodes)."
+                    },
+                    "keep_running": {
+                        "type": "boolean",
+                        "description": "Whether to start the machine on the destination node once the move completes. Omit to preserve its current running state."
+                    },
+                    "wait": wait_prop(),
+                    "timeout_secs": timeout_prop(600)
+                },
+                "additionalProperties": false
+            }),
+            annotations: ToolAnnotations::write("Move Machine"),
+        },
+        ToolDefinition {
+            name: "attach_media",
+            description: "Insert or swap a ready ISO image into a machine's virtual optical drive (running or stopped).",
+            input_schema: json!({
+                "type": "object",
+                "required": ["machine", "image"],
+                "properties": {
+                    "machine": machine_prop(),
+                    "image": {
+                        "type": "string",
+                        "description": "Ready ISO image name, UUID, or unique UUID prefix (see list_images)."
+                    },
+                    "target_dev": {
+                        "type": "string",
+                        "description": "Optional optical drive target device (e.g. 'sda', 'sdb'). Omit to use the primary optical drive slot."
+                    },
+                    "wait": wait_prop(),
+                    "timeout_secs": timeout_prop(600)
+                },
+                "additionalProperties": false
+            }),
+            annotations: ToolAnnotations::idempotent_write("Attach Media"),
+        },
+        ToolDefinition {
+            name: "eject_media",
+            description: "Eject an inserted ISO image from a machine's virtual optical drive (running or stopped).",
+            input_schema: json!({
+                "type": "object",
+                "required": ["machine"],
+                "properties": {
+                    "machine": machine_prop(),
+                    "target_dev": {
+                        "type": "string",
+                        "description": "Optional optical drive target device (e.g. 'sda', 'sdb'). Omit to eject the first occupied optical drive."
+                    }
+                },
+                "additionalProperties": false
+            }),
+            annotations: ToolAnnotations::idempotent_write("Eject Media"),
         },
         ToolDefinition {
             name: "delete_machine",

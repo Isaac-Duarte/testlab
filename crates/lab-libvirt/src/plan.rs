@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use lab_core::{CreateSpec, LabError, LabResult, OsFamily};
 
 use crate::firmware::{Firmware, FirmwareSet};
-use crate::xml::{DiskBus, DomainPlan, TestlabMeta};
+use crate::xml::{DomainPlan, TestlabMeta};
 
 pub const DISK_FILE: &str = "disk0.qcow2";
 pub const NVRAM_FILE: &str = "VARS.qcow2";
@@ -56,20 +56,17 @@ pub fn plan(i: PlanInputs<'_>) -> LabResult<DomainPlan> {
             Some("Pick a size preset or enter a disk size."),
         ));
     }
-    let (firmware, tpm, hyperv, disk_bus) = match spec.os {
-        OsFamily::Windows => (
-            need(i.firmware.secure.as_ref(), "Secure Boot")?,
-            true,
-            true,
-            DiskBus::Virtio,
-        ),
-        OsFamily::Linux => (
-            need(i.firmware.uefi.as_ref(), "plain")?,
-            false,
-            false,
-            DiskBus::Virtio,
-        ),
-        OsFamily::MacOs => return Err(macos_unsupported()),
+    if spec.os == OsFamily::MacOs {
+        return Err(macos_unsupported());
+    }
+    let hyperv = spec.os == OsFamily::Windows;
+    let secure_boot = spec.hardware.secure_boot.unwrap_or(hyperv);
+    let tpm = spec.hardware.tpm.unwrap_or(hyperv);
+    let disk_bus = spec.hardware.disk_bus;
+    let firmware = if secure_boot {
+        need(i.firmware.secure.as_ref(), "Secure Boot")?
+    } else {
+        need(i.firmware.uefi.as_ref(), "plain")?
     };
     Ok(DomainPlan {
         name: spec.backend_name.clone(),
@@ -106,7 +103,7 @@ mod tests {
     use super::*;
     use crate::inspect::parse_domain;
     use crate::xml::render_domain;
-    use lab_core::Resources;
+    use lab_core::{DiskBus, MachineHardwareConfig, Resources};
     use roxmltree::{Document, Node};
 
     fn fwset() -> FirmwareSet {
@@ -145,6 +142,7 @@ mod tests {
             base_image: base.then(|| "/golden/base.qcow2".into()),
             install_media: vec!["/iso/os.iso".into(), "/iso/virtio-win.iso".into()],
             network: "default".into(),
+            hardware: MachineHardwareConfig::default(),
         }
     }
 
@@ -436,5 +434,93 @@ mod tests {
             find(&doc, &["title"]).unwrap().text(),
             Some("Testlab: x'/><evil a='")
         );
+    }
+
+    #[test]
+    fn hardware_overrides_and_empty_cdrom_tray() {
+        // 1. Windows ISO boot on SATA with Secure Boot & TPM enabled: disk=sda, cd0=sdb (boot 1), cd1=sdc.
+        let mut win_sata = spec(OsFamily::Windows, false);
+        win_sata.hardware = MachineHardwareConfig {
+            disk_bus: DiskBus::Sata,
+            secure_boot: Some(true),
+            tpm: Some(true),
+        };
+        let xml = render(&win_sata);
+        let doc = Document::parse(&xml).unwrap();
+        let disks = all(&doc, "disk");
+        assert_eq!(disks.len(), 3);
+        let tgt = |d: &Node| {
+            let t = d.children().find(|c| c.has_tag_name("target")).unwrap();
+            (
+                t.attribute("dev").unwrap().to_owned(),
+                t.attribute("bus").unwrap().to_owned(),
+            )
+        };
+        let boot = |d: &Node| {
+            d.children()
+                .find(|c| c.has_tag_name("boot"))
+                .and_then(|b| b.attribute("order"))
+                .map(str::to_owned)
+        };
+        assert_eq!(tgt(&disks[0]), ("sda".into(), "sata".into()));
+        assert_eq!(boot(&disks[0]), Some("2".into()));
+        assert_eq!(tgt(&disks[1]), ("sdb".into(), "sata".into()));
+        assert_eq!(boot(&disks[1]), Some("1".into()));
+        assert_eq!(tgt(&disks[2]), ("sdc".into(), "sata".into()));
+        assert_eq!(boot(&disks[2]), None);
+
+        // 2. Windows with Secure Boot and TPM disabled: plain UEFI loader, no <smm>, no <tpm>, still Hyper-V.
+        let mut win_no_sb = spec(OsFamily::Windows, true);
+        win_no_sb.install_media.clear();
+        win_no_sb.hardware = MachineHardwareConfig {
+            disk_bus: DiskBus::Virtio,
+            secure_boot: Some(false),
+            tpm: Some(false),
+        };
+        let xml2 = render(&win_no_sb);
+        let doc2 = Document::parse(&xml2).unwrap();
+        assert_eq!(
+            find(&doc2, &["os", "loader"]).unwrap().text(),
+            Some("/fw/OVMF_CODE.4m.fd")
+        );
+        assert!(find(&doc2, &["features", "smm"]).is_none());
+        assert!(find(&doc2, &["devices", "tpm"]).is_none());
+        assert!(find(&doc2, &["features", "hyperv"]).is_some());
+        // Empty install_media still emits 1 empty SATA CD-ROM tray at sda.
+        let disks2 = all(&doc2, "disk");
+        assert_eq!(disks2.len(), 2);
+        assert_eq!(tgt(&disks2[0]), ("vda".into(), "virtio".into()));
+        assert_eq!(boot(&disks2[0]), Some("1".into()));
+        assert_eq!(disks2[1].attribute("device"), Some("cdrom"));
+        assert_eq!(tgt(&disks2[1]), ("sda".into(), "sata".into()));
+        assert!(
+            disks2[1]
+                .children()
+                .all(|c| !c.has_tag_name("source") && !c.has_tag_name("boot"))
+        );
+
+        // 3. Linux with Secure Boot + TPM + SATA and empty install_media -> empty tray at sdb.
+        let mut linux_sata = spec(OsFamily::Linux, true);
+        linux_sata.install_media.clear();
+        linux_sata.hardware = MachineHardwareConfig {
+            disk_bus: DiskBus::Sata,
+            secure_boot: Some(true),
+            tpm: Some(true),
+        };
+        let xml3 = render(&linux_sata);
+        let doc3 = Document::parse(&xml3).unwrap();
+        assert_eq!(
+            find(&doc3, &["os", "loader"]).unwrap().text(),
+            Some("/fw/OVMF_CODE.secboot.4m.fd")
+        );
+        assert!(find(&doc3, &["features", "smm"]).is_some());
+        assert!(find(&doc3, &["devices", "tpm"]).is_some());
+        assert!(find(&doc3, &["features", "hyperv"]).is_none());
+        let disks3 = all(&doc3, "disk");
+        assert_eq!(disks3.len(), 2);
+        assert_eq!(tgt(&disks3[0]), ("sda".into(), "sata".into()));
+        assert_eq!(tgt(&disks3[1]), ("sdb".into(), "sata".into()));
+        assert_eq!(disks3[1].attribute("device"), Some("cdrom"));
+        assert!(disks3[1].children().all(|c| !c.has_tag_name("source")));
     }
 }

@@ -25,6 +25,62 @@ const KVM_MIN_DISK_MARGIN_GIB: u64 = 2;
 
 /// Primary score boost awarded when a candidate node already has the requested image cached.
 const CACHED_IMAGE_SCORE_BOOST: f64 = 1000.0;
+/// Penalty applied when a node is CPU-, load-, or I/O-saturated so new VMs avoid piling onto
+/// pegged hosts even when that host has the image cached.
+const SATURATED_NODE_PENALTY: f64 = 1500.0;
+/// Host CPU utilization threshold (%) considered saturated.
+const SATURATED_CPU_PCT: f64 = 85.0;
+/// Host 1-minute load average per logical CPU thread considered saturated.
+const SATURATED_LOAD_PER_THREAD: f64 = 1.5;
+/// Host I/O pressure (`avg10` %) considered saturated.
+const SATURATED_IO_PRESSURE_PCT: f64 = 50.0;
+
+/// Compute the placement score penalty from live node CPU, load, and I/O telemetry.
+///
+/// Healthy nodes receive a small smooth penalty (`0.0..=1.2`) that blends naturally with free
+/// RAM ratio while preserving cache affinity (`+1000.0`). Pegged/saturated hosts (`>= 85%` CPU,
+/// `>= 1.5` load per thread, or `>= 50%` I/O pressure) incur [`SATURATED_NODE_PENALTY`] so the
+/// scheduler steers new VMs onto healthy peers instead of piling onto an overloaded host.
+#[must_use]
+pub(crate) fn perf_penalty(
+    cpu_usage_pct: Option<f32>,
+    load_avg_1m: Option<f32>,
+    cpu_threads: u32,
+    io_pressure_pct: Option<f32>,
+) -> f64 {
+    let mut penalty = 0.0;
+    let mut saturated = false;
+
+    if let Some(cpu) = cpu_usage_pct.map(f64::from).filter(|v| v.is_finite()) {
+        let clamped = cpu.clamp(0.0, 100.0);
+        penalty += 0.50 * (clamped / 100.0);
+        if clamped >= SATURATED_CPU_PCT {
+            saturated = true;
+        }
+    }
+
+    if let Some(load) = load_avg_1m.map(f64::from).filter(|v| v.is_finite()) {
+        let ratio = (load.max(0.0) / f64::from(cpu_threads.max(1))).min(4.0);
+        penalty += 0.35 * ratio.min(1.0);
+        if ratio >= SATURATED_LOAD_PER_THREAD {
+            saturated = true;
+        }
+    }
+
+    if let Some(io) = io_pressure_pct.map(f64::from).filter(|v| v.is_finite()) {
+        let clamped = io.clamp(0.0, 100.0);
+        penalty += 0.35 * (clamped / 100.0);
+        if clamped >= SATURATED_IO_PRESSURE_PCT {
+            saturated = true;
+        }
+    }
+
+    if saturated {
+        penalty += SATURATED_NODE_PENALTY;
+    }
+
+    penalty
+}
 
 /// One machine's scheduled placement result.
 #[derive(Clone)]
@@ -57,6 +113,10 @@ struct NodeBudget {
     mem_avail_mib: u64,
     reserve_mib: u64,
     disk_free_gib: u64,
+    cpu_threads: u32,
+    cpu_usage_pct: Option<f32>,
+    load_avg_1m: Option<f32>,
+    io_pressure_pct: Option<f32>,
     running_vms: u32,
     effective_max_vms: Option<u32>,
     cached_images: Vec<String>,
@@ -118,6 +178,10 @@ impl NodeBudget {
                 mem_avail_mib: cap.memory_available_mib,
                 reserve_mib,
                 disk_free_gib: cap.disk_free_gib,
+                cpu_threads: cap.cpu_threads,
+                cpu_usage_pct: cap.cpu_usage_pct,
+                load_avg_1m: cap.load_avg_1m,
+                io_pressure_pct: cap.io_pressure_pct,
                 running_vms: cap.running_vms,
                 effective_max_vms,
                 cached_images: cap.cached_images,
@@ -148,6 +212,10 @@ impl NodeBudget {
                 mem_avail_mib: host_cap.memory_available_mib,
                 reserve_mib,
                 disk_free_gib: host_cap.disk_free_gib,
+                cpu_threads: host_cap.cpu_threads,
+                cpu_usage_pct: None,
+                load_avg_1m: None,
+                io_pressure_pct: None,
                 running_vms: 0,
                 effective_max_vms,
                 cached_images: Vec::new(),
@@ -258,7 +326,13 @@ impl NodeBudget {
             0.0
         };
         let ram_ratio = usable_mib as f64 / self.mem_total_mib.max(1) as f64;
-        cache_bonus + ram_ratio
+        let load_penalty = perf_penalty(
+            self.cpu_usage_pct,
+            self.load_avg_1m,
+            self.cpu_threads,
+            self.io_pressure_pct,
+        );
+        cache_bonus + ram_ratio - load_penalty
     }
 
     fn commit_virtual(&mut self, need_mib: u64, add_slots: u32, disk_gib: u64) {
@@ -630,4 +704,162 @@ pub fn select_schedulable_node_for_provider(
                 Some("Undrain a compute node before starting a build or restore."),
             )
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::FakeProvider;
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test fixture builder for NodeBudget performance scoring tests"
+    )]
+    fn budget_with_perf(
+        id: &str,
+        mem_total_mib: u64,
+        mem_avail_mib: u64,
+        cached_images: Vec<String>,
+        cpu_threads: u32,
+        cpu_usage_pct: Option<f32>,
+        load_avg_1m: Option<f32>,
+        io_pressure_pct: Option<f32>,
+    ) -> NodeBudget {
+        NodeBudget {
+            handle: Arc::new(NodeHandle::local(id, id, Arc::new(FakeProvider::new()), 0)),
+            has_reported_capacity: true,
+            mem_total_mib,
+            mem_avail_mib,
+            reserve_mib: 0,
+            disk_free_gib: 500,
+            cpu_threads,
+            cpu_usage_pct,
+            load_avg_1m,
+            io_pressure_pct,
+            running_vms: 0,
+            effective_max_vms: None,
+            cached_images,
+            db_active_on_node: 0,
+            db_pending_mib: 0,
+            virtual_pending_mib: 0,
+            virtual_pending_slots: 0,
+            virtual_pending_disk_gib: 0,
+            cache_warmed_in_batch: false,
+        }
+    }
+
+    #[test]
+    fn perf_penalty_is_zero_when_telemetry_absent_or_non_finite() {
+        assert!((perf_penalty(None, None, 16, None) - 0.0).abs() < f64::EPSILON);
+        assert!(
+            (perf_penalty(
+                Some(f32::NAN),
+                Some(f32::INFINITY),
+                16,
+                Some(f32::NEG_INFINITY)
+            ) - 0.0)
+                .abs()
+                < f64::EPSILON
+        );
+    }
+
+    #[test]
+    fn scheduler_prefers_less_loaded_node_with_equal_ram_and_cache() {
+        let idle = budget_with_perf(
+            "node-idle",
+            65_536,
+            48_000,
+            vec!["sha-img".into()],
+            16,
+            Some(10.0),
+            Some(1.0),
+            Some(0.5),
+        );
+        let busy = budget_with_perf(
+            "node-busy",
+            65_536,
+            48_000,
+            vec!["sha-img".into()],
+            16,
+            Some(75.0),
+            Some(12.0),
+            Some(20.0),
+        );
+        let keys = vec!["sha-img".to_owned()];
+        assert!(idle.score(48_000, &keys) > busy.score(48_000, &keys));
+    }
+
+    #[test]
+    fn scheduler_keeps_cache_affinity_for_healthy_moderately_loaded_node() {
+        let cached_moderate = budget_with_perf(
+            "node-cached",
+            65_536,
+            40_000,
+            vec!["sha-img".into()],
+            16,
+            Some(55.0),
+            Some(6.0),
+            Some(5.0),
+        );
+        let uncached_idle = budget_with_perf(
+            "node-uncached",
+            65_536,
+            60_000,
+            vec![],
+            16,
+            Some(5.0),
+            Some(0.5),
+            Some(0.0),
+        );
+        let keys = vec!["sha-img".to_owned()];
+        assert!(cached_moderate.score(40_000, &keys) > uncached_idle.score(60_000, &keys));
+    }
+
+    #[test]
+    fn scheduler_avoids_pegged_cpu_load_or_io_saturated_node_even_when_cached() {
+        let keys = vec!["sha-img".to_owned()];
+        let uncached_idle = budget_with_perf(
+            "node-idle",
+            65_536,
+            48_000,
+            vec![],
+            16,
+            Some(10.0),
+            Some(1.0),
+            Some(0.0),
+        );
+        let cpu_pegged = budget_with_perf(
+            "node-cpu",
+            65_536,
+            48_000,
+            vec!["sha-img".into()],
+            16,
+            Some(92.0),
+            Some(4.0),
+            Some(0.0),
+        );
+        let load_pegged = budget_with_perf(
+            "node-load",
+            65_536,
+            48_000,
+            vec!["sha-img".into()],
+            8,
+            Some(40.0),
+            Some(16.0),
+            Some(0.0),
+        );
+        let io_pegged = budget_with_perf(
+            "node-io",
+            65_536,
+            48_000,
+            vec!["sha-img".into()],
+            16,
+            Some(30.0),
+            Some(2.0),
+            Some(60.0),
+        );
+        assert!(uncached_idle.score(48_000, &keys) > cpu_pegged.score(48_000, &keys));
+        assert!(uncached_idle.score(48_000, &keys) > load_pegged.score(48_000, &keys));
+        assert!(uncached_idle.score(48_000, &keys) > io_pegged.score(48_000, &keys));
+    }
 }

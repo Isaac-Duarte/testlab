@@ -17,6 +17,10 @@ type Choice = Pick<OsChoice, 'kind' | 'name'> | undefined;
 function known(choice: Choice): Record<string, Omit<PlanStep, 'label'>> {
 	const sys = choice?.name ?? 'system';
 	return {
+		'Creating blank disk': {
+			help: 'Creates a blank virtual disk and attaches the installer ISO.',
+			does: 'creates a blank disk and attaches the ISO'
+		},
 		'Copying the image': {
 			help: `Copies the ${sys} image from the image library.`,
 			does: `copies the ${sys} image`
@@ -38,7 +42,10 @@ function known(choice: Choice): Record<string, Omit<PlanStep, 'label'>> {
 }
 
 /** The labels labd will use for this choice (mirrors `create_steps`). */
-export function expectedSteps(choice: Choice, clean: boolean): string[] {
+export function expectedSteps(choice: Choice, clean: boolean, isoBoot = false): string[] {
+	if (isoBoot) {
+		return ['Creating blank disk', 'Starting the machine'];
+	}
 	const steps = [
 		'Copying the image',
 		'Starting the machine',
@@ -53,9 +60,14 @@ export function expectedSteps(choice: Choice, clean: boolean): string[] {
 }
 
 /** The plan: the job's own steps when it has them, else what labd will do. */
-export function createPlan(choice: Choice, clean: boolean, job?: Pick<Job, 'steps'>): PlanStep[] {
+export function createPlan(
+	choice: Choice,
+	clean: boolean,
+	job?: Pick<Job, 'steps'>,
+	isoBoot = false
+): PlanStep[] {
 	const words = known(choice);
-	const labels = job?.steps?.length ? job.steps : expectedSteps(choice, clean);
+	const labels = job?.steps?.length ? job.steps : expectedSteps(choice, clean, isoBoot);
 	return labels.map((label) => ({
 		label,
 		...(words[label] ?? { help: '', does: label.charAt(0).toLowerCase() + label.slice(1) })

@@ -107,15 +107,19 @@ pub enum Command {
         machine: String,
     },
     /// Create a machine, or several at once with --count (named NAME-1 to NAME-N; quota
-    /// and host RAM are checked for all of them first). Example:
-    /// `labctl create test-vm --os ubuntu-24.04-server --count 3 --net offline --wait`.
+    /// and host RAM are checked for all of them first). Examples:
+    /// `labctl create test-vm --os ubuntu-24.04-server --count 3 --net offline --wait`,
+    /// `labctl create win-iso --iso "Windows 11" --disk-bus sata --wait`.
     Create {
         /// Machine name (with --count: the base of the names).
         name: String,
         /// Catalog id of the OS, e.g. ubuntu-24.04-server or win11-24h2 (see `labctl
-        /// catalog`). Optional with --image.
+        /// catalog`). Optional with --image or --iso.
         #[arg(long)]
         os: Option<String>,
+        /// OS family for ISO boot (`linux` or `windows`; defaults to the ISO's OS when known).
+        #[arg(long, value_parser = ["linux", "windows"])]
+        os_family: Option<String>,
         /// Size preset: small, medium, or large (defaults to the smallest preset that fits the OS;
         /// see `labctl catalog`).
         #[arg(long, value_parser = ["small", "medium", "large"])]
@@ -129,9 +133,30 @@ pub enum Command {
         /// Custom size: disk in GiB.
         #[arg(long, requires = "cpus")]
         disk_gib: Option<u64>,
-        /// A base image made from a machine (name or id, see `labctl images`).
-        #[arg(long)]
+        /// A custom base image made from a machine (name or id, see `labctl images`).
+        /// Mutually exclusive with --iso.
+        #[arg(long, visible_alias = "base-image", conflicts_with = "iso")]
         image: Option<String>,
+        /// Boot a blank disk from a ready ISO image (name, id, or id prefix; see `labctl images`).
+        /// Mutually exclusive with --image.
+        #[arg(long, value_name = "NAME_OR_ID", conflicts_with = "image")]
+        iso: Option<String>,
+        /// Primary system disk controller bus (`virtio` or `sata`; defaults to `sata` for
+        /// Windows ISO boot and `virtio` otherwise).
+        #[arg(long, value_parser = ["virtio", "sata"])]
+        disk_bus: Option<String>,
+        /// Override UEFI Secure Boot (`true` or `false`; omit for OS default).
+        #[arg(long, value_name = "BOOL")]
+        secure_boot: Option<bool>,
+        /// Override emulated TPM 2.0 (`true` or `false`; omit for OS default).
+        #[arg(long, value_name = "BOOL")]
+        tpm: Option<bool>,
+        /// Attach the `virtio-win` driver ISO as a second optical drive when booting from an ISO.
+        #[arg(long, conflicts_with = "no_virtio_win")]
+        attach_virtio_win: bool,
+        /// Do not auto-attach the `virtio-win` driver ISO when booting a Windows ISO.
+        #[arg(long, conflicts_with = "attach_virtio_win")]
+        no_virtio_win: bool,
         /// Install one or more software packs after setup (repeatable: `--pack slug` or
         /// `--pack slug:profile`).
         #[arg(long = "pack", value_name = "SLUG[:PROFILE]")]
@@ -268,9 +293,10 @@ pub enum Command {
         #[arg(long)]
         wait: bool,
     },
-    /// Make a base image from a Windows or Linux machine (its owner or an admin). The machine
-    /// is generalized (sysprep on Windows, cloud-init on Linux) under a safety snapshot and put
-    /// back as it was; the new image shows up in `labctl images` and the New machine wizard.
+    /// Save a Windows or Linux machine as a reusable custom base image (owner or admin).
+    /// By default (`--mode auto`), catalog machines are generalized (Sysprep on Windows,
+    /// cloud-init on Linux) under a safety snapshot and restored, while ISO-booted or raw
+    /// machines copy their disk as-is; the new image shows up in `labctl images`.
     MakeImage {
         /// Machine name, id, or id prefix.
         machine: String,
@@ -279,9 +305,18 @@ pub enum Command {
         /// Optional description.
         #[arg(long, short, default_value = "")]
         description: String,
+        /// Preparation mode: `auto` (default), `generalize` (Sysprep / cloud-init), or `raw`
+        /// (copy disk as-is).
+        #[arg(long, default_value = "auto", value_parser = ["auto", "generalize", "raw"])]
+        mode: String,
         /// Wait for the image to be ready.
         #[arg(long)]
         wait: bool,
+    },
+    /// Manage virtual optical drives (CD-ROM / ISO media) on a machine (`list`, `attach`, `eject`).
+    Media {
+        #[command(subcommand)]
+        command: MediaCommand,
     },
     /// Delete a machine with its disks and snapshots (owner or admin). Asks you to type the
     /// machine's name unless --yes is given; without a terminal, --yes is required.
@@ -325,6 +360,29 @@ pub enum Command {
         /// Machine name, id, or id prefix.
         machine: String,
     },
+    /// Show recent CPU, RAM, and host disk usage samples for a machine.
+    Metrics {
+        /// Machine name, id, or id prefix.
+        machine: String,
+        /// Maximum number of samples to return (1-360, newest samples).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=360))]
+        limit: Option<u32>,
+    },
+    /// Move a machine to another compatible compute node (exports disk, imports on target, removes source).
+    /// Waits for the migration job to finish by default; pass `--no-wait` to return immediately.
+    Move {
+        /// Machine name, id, or id prefix.
+        machine: String,
+        /// Target compute node id (as shown by `labctl node list`).
+        #[arg(long)]
+        node: String,
+        /// Keep the machine running on the target node after transfer (defaults to preserving prior run state).
+        #[arg(long)]
+        keep_running: bool,
+        /// Queue the move job and exit immediately instead of waiting for completion.
+        #[arg(long)]
+        no_wait: bool,
+    },
     /// Take a snapshot of a machine.
     Snapshot {
         /// Machine name, id, or id prefix.
@@ -358,7 +416,7 @@ pub enum Command {
     Capacity,
     /// Compute nodes: status, RAM, disk, and VM slots (alias for `labctl node list`).
     Nodes,
-    /// Inspect distributed compute nodes (`list`, `inspect`).
+    /// Inspect distributed compute nodes (`list`, `inspect`, `metrics`).
     Node {
         #[command(subcommand)]
         command: NodeCommand,
@@ -767,6 +825,37 @@ pub enum RunbookCommand {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum MediaCommand {
+    /// List virtual optical drive slots and mounted ISOs on a machine.
+    List {
+        /// Machine name, id, or id prefix.
+        machine: String,
+    },
+    /// Insert or swap a ready ISO image into a machine's virtual optical drive (running or stopped).
+    Attach {
+        /// Machine name, id, or id prefix.
+        machine: String,
+        /// Ready ISO image name, id, or id prefix (see `labctl images`).
+        iso: String,
+        /// Optional optical drive target device (e.g. `sda`, `sdb`). Omit for the primary slot.
+        #[arg(long)]
+        dev: Option<String>,
+        /// Wait for the attach job to finish.
+        #[arg(long)]
+        wait: bool,
+    },
+    /// Eject an inserted ISO image from a machine's virtual optical drive (running or stopped).
+    Eject {
+        /// Machine name, id, or id prefix.
+        machine: String,
+        /// Optional optical drive target device (e.g. `sda`, `sdb`). Omit to eject the first
+        /// occupied drive.
+        #[arg(long)]
+        dev: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 pub enum NodeCommand {
     /// List all registered compute nodes.
     List,
@@ -774,6 +863,14 @@ pub enum NodeCommand {
     Inspect {
         /// Compute node id (as shown by `labctl node list`).
         id: String,
+    },
+    /// Show recent host CPU, load, RAM, disk, I/O, and WebSocket RTT samples for a compute node.
+    Metrics {
+        /// Compute node id (as shown by `labctl node list`).
+        id: String,
+        /// Maximum number of samples to return (1-360, newest samples).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=360))]
+        limit: Option<u32>,
     },
 }
 
@@ -857,5 +954,135 @@ mod tests {
         // Invalid --size preset is rejected by clap.
         assert!(Cli::try_parse_from(["labctl", "resize", "web-1", "--size", "xlarge"]).is_err());
         assert!(Cli::try_parse_from(["labctl", "resize", "web-1", "--size", "custom"]).is_err());
+    }
+
+    #[test]
+    fn iso_create_make_image_mode_and_media_arg_parsing() {
+        let cli = Cli::try_parse_from([
+            "labctl",
+            "create",
+            "win-iso",
+            "--iso",
+            "Windows 11",
+            "--os-family",
+            "windows",
+            "--disk-bus",
+            "sata",
+            "--secure-boot",
+            "true",
+            "--tpm",
+            "false",
+            "--attach-virtio-win",
+            "--wait",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Create {
+                name,
+                os,
+                os_family,
+                iso,
+                disk_bus,
+                secure_boot,
+                tpm,
+                attach_virtio_win,
+                no_virtio_win,
+                wait,
+                ..
+            } => {
+                assert_eq!(name, "win-iso");
+                assert!(os.is_none());
+                assert_eq!(os_family.as_deref(), Some("windows"));
+                assert_eq!(iso.as_deref(), Some("Windows 11"));
+                assert_eq!(disk_bus.as_deref(), Some("sata"));
+                assert_eq!(secure_boot, Some(true));
+                assert_eq!(tpm, Some(false));
+                assert!(attach_virtio_win);
+                assert!(!no_virtio_win);
+                assert!(wait);
+            }
+            other => panic!("expected Create, got {other:?}"),
+        }
+
+        // --base-image alias works cleanly and conflicts with --iso.
+        let cli =
+            Cli::try_parse_from(["labctl", "create", "c1", "--base-image", "Debian 13"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Create {
+                image: Some(_),
+                iso: None,
+                ..
+            }
+        ));
+        assert!(
+            Cli::try_parse_from([
+                "labctl",
+                "create",
+                "bad",
+                "--iso",
+                "a.iso",
+                "--base-image",
+                "b"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "labctl",
+                "create",
+                "bad",
+                "--iso",
+                "a.iso",
+                "--attach-virtio-win",
+                "--no-virtio-win"
+            ])
+            .is_err()
+        );
+
+        // make-image --mode parses auto/generalize/raw and rejects unknown values.
+        let cli =
+            Cli::try_parse_from(["labctl", "make-image", "vm1", "Img", "--mode", "raw"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::MakeImage { mode, .. } if mode == "raw"
+        ));
+        assert!(
+            Cli::try_parse_from(["labctl", "make-image", "vm1", "Img", "--mode", "bogus"]).is_err()
+        );
+
+        // media list / attach / eject.
+        let cli = Cli::try_parse_from(["labctl", "media", "list", "vm1"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Media {
+                command: MediaCommand::List { machine }
+            } if machine == "vm1"
+        ));
+        let cli = Cli::try_parse_from([
+            "labctl", "media", "attach", "vm1", "Alpine", "--dev", "sdb", "--wait",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Media {
+                command: MediaCommand::Attach {
+                    machine,
+                    iso,
+                    dev: Some(dev),
+                    wait: true
+                }
+            } if machine == "vm1" && iso == "Alpine" && dev == "sdb"
+        ));
+        let cli = Cli::try_parse_from(["labctl", "media", "eject", "vm1", "--dev", "sda"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Media {
+                command: MediaCommand::Eject {
+                    machine,
+                    dev: Some(dev)
+                }
+            } if machine == "vm1" && dev == "sda"
+        ));
     }
 }

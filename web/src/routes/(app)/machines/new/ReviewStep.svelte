@@ -6,10 +6,12 @@
 	import type { Cost } from '#lib/domain/capacity.js';
 	import { readyIn, type OsChoice } from '#lib/domain/catalog.js';
 	import { gb } from '#lib/domain/format.js';
+	import { osFamilyLabel } from '#lib/domain/images.js';
 	import type { NameCheck } from '#lib/domain/names.js';
 	import type { NetChoice } from '#lib/domain/network.js';
 	import ErrorNote from '#lib/ui/ErrorNote.svelte';
 	import Icon from '#lib/ui/Icon.svelte';
+	import type { BootableIsoOption } from './wizard.svelte.js';
 
 	let {
 		finalName,
@@ -22,6 +24,9 @@
 		countProblem,
 		os,
 		base,
+		isIsoBoot = false,
+		selectedIso = undefined,
+		isoHardwareSummary = '',
 		resources,
 		diskGib,
 		netChoice,
@@ -49,6 +54,9 @@
 		countProblem: string;
 		os: OsChoice;
 		base: Image | undefined;
+		isIsoBoot?: boolean;
+		selectedIso?: BootableIsoOption;
+		isoHardwareSummary?: string;
 		resources: Resources;
 		diskGib: number;
 		netChoice: NetChoice;
@@ -70,9 +78,23 @@
 	const rows = $derived([
 		{
 			k: 'Operating system',
-			v: base ? `${os.name}, from the base image ${base.name}` : os.name,
+			v:
+				isIsoBoot && selectedIso
+					? `Boot from ISO: ${selectedIso.image.name} (${osFamilyLabel(selectedIso.os)})`
+					: base
+						? `${os.name}, from the base image ${base.name}`
+						: os.name,
 			step: 1
 		},
+		...(isIsoBoot
+			? [
+					{
+						k: 'Hardware',
+						v: isoHardwareSummary,
+						step: 1
+					}
+				]
+			: []),
 		{
 			k: 'Size',
 			v: `${gb(resources.memory_mib)} RAM, ${resources.vcpus} vCPU, disk up to ${diskGib} GB${n > 1 ? ', each' : ''}`,
@@ -88,16 +110,20 @@
 			v: `${netChoice === 'normal' ? 'Normal network' : `Network: ${netText}`}, ${expiryDays === null ? 'kept until you delete it' : keptText}`,
 			step: 2
 		},
-		{ k: 'Software packs', v: softwareSummary, step: 3 },
-		{
-			k: 'Clean snapshot',
-			v: cleanSnap
-				? hasSelectedPacks
-					? 'Before software packs install'
-					: 'When it’s ready'
-				: 'Not taken',
-			step: 3
-		}
+		...(isIsoBoot
+			? []
+			: [
+					{ k: 'Software packs', v: softwareSummary, step: 3 },
+					{
+						k: 'Clean snapshot',
+						v: cleanSnap
+							? hasSelectedPacks
+								? 'Before software packs install'
+								: 'When it’s ready'
+							: 'Not taken',
+						step: 3
+					}
+				])
 	]);
 </script>
 
@@ -146,14 +172,17 @@
 			class="input num {countProblem ? 'bad' : ''}"
 			type="number"
 			min="1"
-			max={batchMax}
+			max={isIsoBoot ? 1 : batchMax}
 			step="1"
+			disabled={isIsoBoot}
 			bind:value={count}
 			aria-invalid={!!countProblem || undefined}
 			aria-describedby="count-help"
 		/>
 		<span id="count-help" class="help {countProblem ? 'err' : ''}">
-			{countProblem || (n > 1 ? `${n} identical machines` : `Up to ${batchMax} at once`)}
+			{isIsoBoot
+				? 'One at a time for ISO installs'
+				: countProblem || (n > 1 ? `${n} identical machines` : `Up to ${batchMax} at once`)}
 		</span>
 	</div>
 </div>
@@ -180,10 +209,17 @@
 <div class="note">
 	<span>
 		<b class="semi">What happens next:</b>
-		{said ? `${said.charAt(0).toUpperCase()}${said.slice(1)}. ` : ''}{readyIn(
-			os.minutes,
-			os.fromCatalog
-		)}{os.os === 'windows' ? ', including one automatic restart' : ''}; you can close this tab.
+		{#if isIsoBoot && selectedIso}
+			Creates a blank {diskGib} GB disk, attaches {selectedIso.image.name}, and starts the machine.
+			Open the console to install the OS.
+		{:else}
+			{said ? `${said.charAt(0).toUpperCase()}${said.slice(1)}. ` : ''}{readyIn(
+				os.minutes,
+				os.fromCatalog
+			)}{os.os === 'windows' && base?.custom?.boot_mode !== 'raw'
+				? ', including one automatic restart'
+				: ''}; you can close this tab.
+		{/if}
 	</span>
 </div>
 

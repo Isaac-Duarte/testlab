@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use async_trait::async_trait;
 use lab_core::NodeCapacity;
 
+use crate::node::host_metrics::MacPerfSampler;
+
 /// Abstraction over reading the Mac node's live CPU, RAM, and disk metrics.
 #[async_trait]
 pub trait HostMetrics: Send + Sync {
@@ -20,11 +22,12 @@ pub trait HostMetrics: Send + Sync {
     ) -> NodeCapacity;
 }
 
-/// Live macOS host probe backed by BSD utilities (`hostname`, `sysctl`, `pagesize`, `vm_stat`)
-/// and POSIX `rustix::fs::statvfs` for filesystem capacity.
+/// Live macOS host probe backed by BSD utilities (`hostname`, `sysctl`, `pagesize`, `vm_stat`,
+/// `top`, `memory_pressure`) and POSIX `rustix::fs::statvfs` for filesystem capacity.
 pub struct MacOsMetrics {
     pub memory_reserve_mib: u64,
     pub tart_home: PathBuf,
+    perf: MacPerfSampler,
 }
 
 impl MacOsMetrics {
@@ -32,9 +35,11 @@ impl MacOsMetrics {
     pub fn new(memory_reserve_mib: u64) -> Self {
         let tart_home =
             crate::node::config::resolve_tart_home_env().unwrap_or_else(|| PathBuf::from("/"));
+        let perf = MacPerfSampler::new(&tart_home);
         Self {
             memory_reserve_mib,
             tart_home,
+            perf,
         }
     }
 }
@@ -48,13 +53,14 @@ impl HostMetrics for MacOsMetrics {
         cached_images: Vec<String>,
     ) -> NodeCapacity {
         let tart_home = self.tart_home.clone();
-        let (hostname_out, cpu_out, mem_out, page_out, vm_stat_out, disk_res) = tokio::join!(
+        let (hostname_out, cpu_out, mem_out, page_out, vm_stat_out, disk_res, perf_sample) = tokio::join!(
             run_stdout("hostname", &[]),
             run_stdout("sysctl", &["-n", "hw.logicalcpu"]),
             run_stdout("sysctl", &["-n", "hw.memsize"]),
             run_stdout("pagesize", &[]),
             run_stdout("vm_stat", &[]),
             tokio::task::spawn_blocking(move || probe_disk_gib(&tart_home)),
+            self.perf.sample(),
         );
 
         let hostname = hostname_out
@@ -94,6 +100,15 @@ impl HostMetrics for MacOsMetrics {
             max_vms,
             running_vms,
             cached_images,
+            cpu_usage_pct: perf_sample.cpu_usage_pct,
+            load_avg_1m: perf_sample.load_avg_1m,
+            load_avg_5m: perf_sample.load_avg_5m,
+            load_avg_15m: perf_sample.load_avg_15m,
+            swap_total_mib: perf_sample.swap_total_mib,
+            swap_used_mib: perf_sample.swap_used_mib,
+            mem_pressure_pct: perf_sample.mem_pressure_pct,
+            cache_used_bytes: Some(perf_sample.cache_used_bytes),
+            ..NodeCapacity::default()
         }
     }
 }

@@ -75,8 +75,9 @@ pub use packs::*;
 #[cfg(feature = "png")]
 pub use png::{downscale_rgb8_area, encode_rgb8_png, scaled_dimensions};
 pub use provider::{
-    ArchiveProvider, CloneSpec, ConsoleEndpoint, ConsoleScope, CreateSpec, CuaProvider,
+    ArchiveProvider, CdromSlot, CloneSpec, ConsoleEndpoint, ConsoleScope, CreateSpec, CuaProvider,
     DiscoveredMachine, DomainSample, ExecOutput, GuestProvider, MachineExport, MachineOpsProvider,
-    NetworkPlan, NetworkProvider, NicInfo, Ownership, ProgressFn, Provider, SnapshotProvider,
+    MediaProvider, NetworkPlan, NetworkProvider, NicInfo, Ownership, ProgressFn, Provider,
+    SnapshotProvider,
 };
 pub use storage::*;

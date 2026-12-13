@@ -7,9 +7,14 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use lab_core::{ApiError, Job, NodeInfo, PackProfile};
+use lab_core::{
+    ApiError, AttachMediaRequest, AttachedMedia, EjectMediaRequest, Job, Machine,
+    MachineMetricsHistory, MoveMachineRequest, NodeInfo, NodeMetricsHistory, PackProfile,
+};
 pub use lab_mcp::error::{ClientError, ClientResult};
-pub use lab_mcp::helpers::{encode_segment, is_finished, resolve_image, resolve_machine};
+pub use lab_mcp::helpers::{
+    encode_segment, is_finished, resolve_image, resolve_image_by_kind, resolve_machine,
+};
 use lab_mcp::{ApiClient, ApiTransport, BinaryResponse, HttpMethod};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -308,6 +313,62 @@ impl Client {
             .await
     }
 
+    /// Fetch recent host telemetry history for one compute node (`GET /api/nodes/{id}/metrics`).
+    pub async fn node_metrics(
+        &self,
+        id: &str,
+        limit: Option<u32>,
+    ) -> ClientResult<(NodeMetricsHistory, Value)> {
+        let encoded = encode_segment(id);
+        let path = match limit {
+            Some(n) => format!("/api/nodes/{encoded}/metrics?limit={n}"),
+            None => format!("/api/nodes/{encoded}/metrics"),
+        };
+        self.get(&path).await
+    }
+
+    /// Fetch recent resource telemetry history for one machine (`GET /api/machines/{id}/metrics`).
+    pub async fn machine_metrics(
+        &self,
+        id: Uuid,
+        limit: Option<u32>,
+    ) -> ClientResult<(MachineMetricsHistory, Value)> {
+        let path = match limit {
+            Some(n) => format!("/api/machines/{id}/metrics?limit={n}"),
+            None => format!("/api/machines/{id}/metrics"),
+        };
+        self.get(&path).await
+    }
+
+    /// Submit a cross-node migration job for a machine (`POST /api/machines/{id}/move`).
+    pub async fn move_machine(&self, id: Uuid, req: &MoveMachineRequest) -> ClientResult<Job> {
+        let body = serde_json::to_value(req)
+            .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))?;
+        let (job, _) = self
+            .call(
+                reqwest::Method::POST,
+                &format!("/api/machines/{id}/move"),
+                Some(body),
+            )
+            .await?;
+        Ok(job)
+    }
+
+    /// List virtual optical drives and mounted ISOs on a machine (`GET /api/machines/{id}/media`).
+    pub async fn list_media(&self, id: Uuid) -> ClientResult<Vec<AttachedMedia>> {
+        self.api().list_media(id).await
+    }
+
+    /// Insert or swap a ready ISO into a machine's optical drive (`POST /api/machines/{id}/media`).
+    pub async fn attach_media(&self, id: Uuid, req: &AttachMediaRequest) -> ClientResult<Job> {
+        self.api().attach_media(id, req).await
+    }
+
+    /// Eject an ISO from a machine's optical drive (`POST /api/machines/{id}/media/eject`).
+    pub async fn eject_media(&self, id: Uuid, req: &EjectMediaRequest) -> ClientResult<Machine> {
+        self.api().eject_media(id, req).await
+    }
+
     /// Poll a job until it finishes (or `timeout` passes), retrying transient gateway/network blips.
     pub async fn wait_job(&self, id: Uuid, timeout: Duration) -> ClientResult<Job> {
         const MAX_CONSECUTIVE_TRANSIENT: u32 = 5;
@@ -436,6 +497,9 @@ pub(crate) mod tests {
             forked_from_machine_id: None,
             forked_from_machine_name: None,
             forked_from_snapshot: None,
+            iso_boot: false,
+            attached_media: Vec::new(),
+            hardware: None,
         }
     }
 
@@ -483,6 +547,7 @@ pub(crate) mod tests {
             error: None,
             created_at: time::OffsetDateTime::UNIX_EPOCH,
             custom: None,
+            custom_iso: None,
             baked_packs: Vec::new(),
         }
     }
@@ -973,6 +1038,131 @@ seHYILQzmBGncHf8j/o=
             .unwrap_err();
         assert!(matches!(err, ClientError::Api { status: 404, .. }));
         assert_eq!(missing_attempts.load(Ordering::SeqCst), 1);
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn media_http_methods_hit_expected_routes_and_payloads() {
+        use std::sync::{Arc, Mutex};
+
+        use axum::extract::{Path, State};
+        use axum::http::StatusCode;
+        use axum::routing::{get, post};
+        use axum::{Json, Router};
+        use lab_core::{JobKind, JobState};
+
+        let mid = Uuid::new_v4();
+        let iso_id = Uuid::new_v4();
+        let jid = Uuid::new_v4();
+        let captured_attach: Arc<Mutex<Option<AttachMediaRequest>>> = Arc::new(Mutex::new(None));
+        let captured_eject: Arc<Mutex<Option<EjectMediaRequest>>> = Arc::new(Mutex::new(None));
+        let attach_state = Arc::clone(&captured_attach);
+        let eject_state = Arc::clone(&captured_eject);
+        let ret_machine = machine("iso-vm", &mid.to_string());
+
+        let app = Router::new()
+            .route(
+                "/api/machines/{id}/media",
+                get(move |Path(id): Path<Uuid>| async move {
+                    assert_eq!(id, mid);
+                    Json(vec![AttachedMedia {
+                        target_dev: "sda".into(),
+                        image_id: Some(iso_id),
+                        image_name: Some("Alpine 3.21".into()),
+                        boot_order: Some(1),
+                    }])
+                })
+                .post(
+                    move |Path(id): Path<Uuid>,
+                          State(cap): State<Arc<Mutex<Option<AttachMediaRequest>>>>,
+                          Json(req): Json<AttachMediaRequest>| async move {
+                        assert_eq!(id, mid);
+                        *cap.lock().unwrap() = Some(req);
+                        (
+                            StatusCode::ACCEPTED,
+                            Json(Job {
+                                id: jid,
+                                kind: JobKind::UpdateMedia,
+                                state: JobState::Queued,
+                                machine_id: Some(id),
+                                machine_name: None,
+                                machine_imported: None,
+                                user_id: Uuid::nil(),
+                                message: "Attaching ISO".into(),
+                                progress: None,
+                                eta_seconds: None,
+                                step_index: None,
+                                step_count: None,
+                                step_label: None,
+                                steps: vec![],
+                                error: None,
+                                created_at: time::OffsetDateTime::UNIX_EPOCH,
+                                updated_at: time::OffsetDateTime::UNIX_EPOCH,
+                            }),
+                        )
+                    },
+                )
+                .with_state(attach_state),
+            )
+            .route(
+                "/api/machines/{id}/media/eject",
+                post(
+                    move |Path(id): Path<Uuid>,
+                          State(cap): State<Arc<Mutex<Option<EjectMediaRequest>>>>,
+                          Json(req): Json<EjectMediaRequest>| {
+                        let m = ret_machine.clone();
+                        async move {
+                            assert_eq!(id, mid);
+                            *cap.lock().unwrap() = Some(req);
+                            Json(m)
+                        }
+                    },
+                )
+                .with_state(eject_state),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = Client::new(&format!("http://{addr}")).unwrap();
+
+        let slots = client.list_media(mid).await.unwrap();
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots[0].target_dev, "sda");
+        assert_eq!(slots[0].image_id, Some(iso_id));
+
+        let job = client
+            .attach_media(
+                mid,
+                &AttachMediaRequest {
+                    image_id: iso_id,
+                    target_dev: Some("sdb".into()),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(job.id, jid);
+        assert_eq!(job.kind, JobKind::UpdateMedia);
+        let seen_attach = captured_attach.lock().unwrap().take().unwrap();
+        assert_eq!(seen_attach.image_id, iso_id);
+        assert_eq!(seen_attach.target_dev.as_deref(), Some("sdb"));
+
+        let updated = client
+            .eject_media(
+                mid,
+                &EjectMediaRequest {
+                    target_dev: Some("sda".into()),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated.id, mid);
+        let seen_eject = captured_eject.lock().unwrap().take().unwrap();
+        assert_eq!(seen_eject.target_dev.as_deref(), Some("sda"));
 
         srv.abort();
     }

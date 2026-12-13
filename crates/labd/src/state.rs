@@ -37,6 +37,8 @@ use crate::providers::NodeRegistry;
 use crate::ratelimit::RateLimiters;
 use crate::secrets::SecretBox;
 use crate::storage::{RealFs, Storage};
+use crate::telemetry::TelemetryStore;
+use crate::webhooks::WebhookDispatcher;
 
 pub struct Inner {
     pub config: Config,
@@ -76,6 +78,10 @@ pub struct Inner {
     pub uploads: Arc<UploadManager>,
     /// Expiry and idle auto-stop: settings, console sessions, clocks.
     pub lifecycle: crate::lifecycle::Lifecycle,
+    /// Bounded in-memory telemetry history ring buffers for nodes and running machines.
+    pub telemetry: Arc<TelemetryStore>,
+    /// Bounded async outbound webhook dispatcher (Slack, Discord, signed generic JSON).
+    pub webhooks: WebhookDispatcher,
     /// Network conditions: what was applied, one apply at a time per machine.
     pub net: crate::netcond::NetState,
     /// Per-machine monotonic accessibility-tree epoch store for `target_ref` resolution.
@@ -137,6 +143,7 @@ pub struct StartupBackends {
     artifacts: Arc<dyn ArtifactStore>,
     trusted_proxies: Vec<ipnet::IpNet>,
     oidc: Option<Arc<OidcAuth>>,
+    webhooks: WebhookDispatcher,
 }
 
 impl StartupBackends {
@@ -168,11 +175,15 @@ impl StartupBackends {
             })
             .transpose()
             .context("failed to initialize configured [auth.oidc] client")?;
+        let webhooks = WebhookDispatcher::new().map_err(|e| {
+            anyhow::anyhow!("failed to initialize outbound webhook dispatcher: {e}")
+        })?;
         Ok(Self {
             storage,
             artifacts,
             trusted_proxies,
             oidc,
+            webhooks,
         })
     }
 }
@@ -194,12 +205,200 @@ impl AppState {
     pub fn from_parts(d: Deps, backends: StartupBackends) -> Self {
         let events = EventBus::default();
         let reconcile = Arc::new(Notify::new());
+        let shutdown = CancellationToken::new();
+        let tracker = TaskTracker::new();
+        let telemetry = Arc::new(TelemetryStore::new());
+        let lifecycle = crate::lifecycle::Lifecycle::new();
+        {
+            let telemetry_stats = telemetry.clone();
+            lifecycle.set_stats_listener(Arc::new(move |machine_id, ts, stats| {
+                telemetry_stats.record_machine_at(machine_id, stats, ts);
+            }));
+            let telemetry_prune = telemetry.clone();
+            lifecycle.set_prune_listener(Arc::new(move |keep| {
+                telemetry_prune.retain_machines(keep);
+            }));
+        }
+
         let jobs = JobManager::new(
             d.db.clone(),
             events.clone(),
             d.config.job_workers,
             reconcile.clone(),
         );
+        {
+            let wh = backends.webhooks.clone();
+            let db = d.db.clone();
+            let secrets = d.secrets.clone();
+            let shut = shutdown.clone();
+            let trk = tracker.clone();
+            jobs.set_on_failed(Arc::new(move |job| {
+                let err_msg = job
+                    .error
+                    .as_ref()
+                    .map_or_else(|| job.message.clone(), |e| e.message.clone());
+                let title = match &job.machine_name {
+                    Some(name) => format!("Job failed on {name}"),
+                    None => format!("Job failed ({:?})", job.kind),
+                };
+                wh.emit_with(
+                    db.clone(),
+                    secrets.clone(),
+                    shut.clone(),
+                    &trk,
+                    lab_core::WebhookEventKind::JobFailed,
+                    title,
+                    err_msg,
+                    serde_json::json!({
+                        "job_id": job.id,
+                        "kind": job.kind,
+                        "machine_id": job.machine_id,
+                        "machine_name": job.machine_name,
+                    }),
+                );
+            }));
+        }
+
+        {
+            let nodes_weak = Arc::downgrade(&d.nodes);
+            let events_cb = events.clone();
+            let telemetry_cb = telemetry.clone();
+            let wh = backends.webhooks.clone();
+            let db = d.db.clone();
+            let secrets = d.secrets.clone();
+            let shut = shutdown.clone();
+            let trk = tracker.clone();
+            d.nodes.set_event_listener(Arc::new(move |ev| match ev {
+                lab_node::NodeSessionEvent::Connected {
+                    node_id,
+                    capacity,
+                    transport,
+                } => {
+                    telemetry_cb.record_node(&node_id, &capacity, Some(&transport));
+                    if let Some(handle) = nodes_weak.upgrade().and_then(|n| n.get(&node_id)) {
+                        let info = handle.node_info();
+                        let display = info.name.clone();
+                        events_cb.send(crate::events::Event::Node(info));
+                        wh.emit_with(
+                            db.clone(),
+                            secrets.clone(),
+                            shut.clone(),
+                            &trk,
+                            lab_core::WebhookEventKind::NodeOnline,
+                            format!("Compute node '{display}' online"),
+                            format!("Worker node '{display}' ({node_id}) connected."),
+                            serde_json::json!({
+                                "node_id": node_id,
+                                "node_name": display,
+                            }),
+                        );
+                    }
+                }
+                lab_node::NodeSessionEvent::Heartbeat {
+                    node_id,
+                    capacity,
+                    transport,
+                } => {
+                    telemetry_cb.record_node(&node_id, &capacity, Some(&transport));
+                    let display =
+                        if let Some(handle) = nodes_weak.upgrade().and_then(|n| n.get(&node_id)) {
+                            let info = handle.node_info();
+                            let name = info.name.clone();
+                            events_cb.send(crate::events::Event::Node(info));
+                            name
+                        } else {
+                            node_id.clone()
+                        };
+
+                    if capacity.disk_total_gib > 0
+                        && capacity.disk_free_gib.saturating_mul(100) / capacity.disk_total_gib < 15
+                    {
+                        let key = format!("node_disk_low:{node_id}");
+                        if wh.should_emit_deduped(&key, std::time::Instant::now()) {
+                            let free_pct = capacity.disk_free_gib.saturating_mul(100)
+                                / capacity.disk_total_gib;
+                            wh.emit_with(
+                                db.clone(),
+                                secrets.clone(),
+                                shut.clone(),
+                                &trk,
+                                lab_core::WebhookEventKind::NodeDiskLow,
+                                format!("Low disk space on '{display}'"),
+                                format!(
+                                    "Node '{display}' has {} GiB free of {} GiB ({free_pct}% free).",
+                                    capacity.disk_free_gib, capacity.disk_total_gib
+                                ),
+                                serde_json::json!({
+                                    "node_id": node_id,
+                                    "node_name": display,
+                                    "disk_free_gib": capacity.disk_free_gib,
+                                    "disk_total_gib": capacity.disk_total_gib,
+                                    "free_pct": free_pct,
+                                }),
+                            );
+                        }
+                    }
+
+                    let cpu_high = capacity
+                        .cpu_usage_pct
+                        .is_some_and(|c| c.is_finite() && c >= 90.0);
+                    let load_high = capacity.load_avg_1m.is_some_and(|l| {
+                        l.is_finite()
+                            && f64::from(l) / f64::from(capacity.cpu_threads.max(1)) >= 1.5
+                    });
+                    if cpu_high || load_high {
+                        let key = format!("node_high_load:{node_id}");
+                        if wh.should_emit_deduped(&key, std::time::Instant::now()) {
+                            wh.emit_with(
+                                db.clone(),
+                                secrets.clone(),
+                                shut.clone(),
+                                &trk,
+                                lab_core::WebhookEventKind::NodeHighLoad,
+                                format!("High load on '{display}'"),
+                                format!(
+                                    "Node '{display}' reported high host load (CPU: {:?}%, load 1m: {:?}, threads: {}).",
+                                    capacity.cpu_usage_pct, capacity.load_avg_1m, capacity.cpu_threads
+                                ),
+                                serde_json::json!({
+                                    "node_id": node_id,
+                                    "node_name": display,
+                                    "cpu_usage_pct": capacity.cpu_usage_pct,
+                                    "load_avg_1m": capacity.load_avg_1m,
+                                    "cpu_threads": capacity.cpu_threads,
+                                }),
+                            );
+                        }
+                    }
+                }
+                lab_node::NodeSessionEvent::Disconnected { node_id, reason } => {
+                    let display =
+                        if let Some(handle) = nodes_weak.upgrade().and_then(|n| n.get(&node_id)) {
+                            let info = handle.node_info();
+                            let name = info.name.clone();
+                            events_cb.send(crate::events::Event::Node(info));
+                            name
+                        } else {
+                            node_id.clone()
+                        };
+                    wh.emit_with(
+                        db.clone(),
+                        secrets.clone(),
+                        shut.clone(),
+                        &trk,
+                        lab_core::WebhookEventKind::NodeOffline,
+                        format!("Compute node '{display}' offline"),
+                        format!("Worker node '{display}' ({node_id}) disconnected: {reason}"),
+                        serde_json::json!({
+                            "node_id": node_id,
+                            "node_name": display,
+                            "reason": reason,
+                        }),
+                    );
+                }
+            }));
+        }
+
         let uploads = Arc::new(UploadManager::new());
         Self(Arc::new(Inner {
             storage: backends.storage,
@@ -217,13 +416,15 @@ impl AppState {
             reconcile,
             reconcile_lock: tokio::sync::Mutex::new(()),
             scheduler_lock: tokio::sync::Mutex::new(()),
-            shutdown: CancellationToken::new(),
-            tracker: TaskTracker::new(),
+            shutdown,
+            tracker,
             consoles: ConsoleTickets::default(),
             active_consoles: ActiveConsoles::default(),
             hitl: crate::services::hitl::HitlManager::default(),
             trajectory: crate::services::trajectory::TrajectoryManager::default(),
-            lifecycle: crate::lifecycle::Lifecycle::new(),
+            lifecycle,
+            telemetry,
+            webhooks: backends.webhooks,
             net: crate::netcond::NetState::default(),
             ui_epochs: crate::services::guest::ui_tree::epoch::UiEpochStore::default(),
             display_geometry_cache: crate::services::guest::input::DisplayGeometryCache::default(),

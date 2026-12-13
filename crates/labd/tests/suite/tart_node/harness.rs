@@ -43,6 +43,7 @@ pub(super) fn default_mac_capacity(max_vms: u32, running_vms: u32) -> NodeCapaci
         max_vms,
         running_vms,
         cached_images: vec!["ghcr.io/cirruslabs/macos-tahoe-base:latest".into()],
+        ..NodeCapacity::default()
     }
 }
 
@@ -58,6 +59,7 @@ pub(super) fn default_tart_capabilities() -> NodeCapabilities {
         flatten_disk: false,
         archive_export: false,
         domain_stats: false,
+        cdrom_media: false,
     }
 }
 

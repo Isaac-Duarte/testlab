@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use lab_core::{JobState, MakeImageRequest};
+use lab_core::{ImageKind, JobState, MakeImageMode, MakeImageRequest};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -12,7 +12,7 @@ use super::{
     wait_timeout,
 };
 use crate::McpConfig;
-use crate::helpers::resolve_image;
+use crate::helpers::resolve_image_by_kind;
 use crate::protocol::{CallToolResult, ProgressSink};
 use crate::transport::{ApiClient, ApiTransport};
 
@@ -231,6 +231,8 @@ struct MakeBaseImageArgs {
     name: String,
     #[serde(default)]
     description: String,
+    #[serde(default)]
+    mode: MakeImageMode,
     #[serde(default = "default_true")]
     wait: bool,
     timeout_secs: Option<u64>,
@@ -257,6 +259,7 @@ pub(super) async fn make_base_image<T: ApiTransport + ?Sized>(
     let req = MakeImageRequest {
         name: args.name,
         description: args.description,
+        mode: args.mode,
     };
     let resp = match client.make_image(m.id, &req).await {
         Ok(v) => v,
@@ -306,7 +309,7 @@ pub(super) async fn delete_image<T: ApiTransport + ?Sized>(
         Ok(v) => v,
         Err(e) => return CallToolResult::from_client_error(&e),
     };
-    let img = match resolve_image(&images, query) {
+    let img = match resolve_image_by_kind(&images, query, ImageKind::Golden) {
         Ok(i) => i,
         Err(e) => return CallToolResult::from_client_error(&e),
     };

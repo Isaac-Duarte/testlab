@@ -77,6 +77,7 @@ pub fn required_scope(tool_name: &str) -> Option<TokenScope> {
         // Discovery & Jobs + Read-only
         "host_capacity"
         | "list_nodes"
+        | "get_node_metrics"
         | "list_catalog"
         | "list_images"
         | "list_packs"
@@ -84,6 +85,7 @@ pub fn required_scope(tool_name: &str) -> Option<TokenScope> {
         | "list_runbooks"
         | "list_machines"
         | "get_machine"
+        | "get_machine_metrics"
         | "list_recordings"
         | "get_job"
         | "get_job_logs"
@@ -101,6 +103,9 @@ pub fn required_scope(tool_name: &str) -> Option<TokenScope> {
         | "restart_machine"
         | "resize_machine"
         | "clone_machine"
+        | "move_machine"
+        | "attach_media"
+        | "eject_media"
         | "delete_machine"
         | "set_expiry"
         | "keep_running"
@@ -153,6 +158,8 @@ pub fn is_long_running_tool(tool_name: &str) -> bool {
             | "restart_machine"
             | "resize_machine"
             | "clone_machine"
+            | "move_machine"
+            | "attach_media"
             | "delete_machine"
             | "create_snapshot"
             | "revert_snapshot"
@@ -200,7 +207,7 @@ pub fn tool_definitions_for_profile(
 
 /// Return every tool advertised by the Testlab MCP server under [`McpProfile::Full`].
 pub fn tool_definitions() -> Vec<ToolDefinition> {
-    let mut defs = Vec::with_capacity(60);
+    let mut defs = Vec::with_capacity(65);
     defs.extend(discovery::defs());
     defs.extend(lifecycle::defs());
     defs.extend(snapshots_and_net::defs());
@@ -222,7 +229,7 @@ mod tests {
     #[test]
     fn every_defined_tool_has_scope_unique_name_and_truthful_annotations() {
         let defs = tool_definitions();
-        assert_eq!(defs.len(), 60);
+        assert_eq!(defs.len(), 65);
 
         let mut seen = HashSet::new();
         for d in &defs {
@@ -311,7 +318,7 @@ mod tests {
         }
 
         let read_only = tool_definitions_for(Some(&[TokenScope::Read]));
-        assert_eq!(read_only.len(), 17);
+        assert_eq!(read_only.len(), 19);
         assert!(
             read_only
                 .iter()
@@ -398,7 +405,7 @@ mod tests {
             );
         }
 
-        assert_eq!(full.len(), 60);
+        assert_eq!(full.len(), 65);
         assert_eq!(cua.len(), CUA_PROFILE_TOOLS.len());
         assert!((16..=20).contains(&cua.len()), "cua len = {}", cua.len());
         assert_eq!(infra.len(), INFRA_PROFILE_TOOLS.len());
@@ -411,9 +418,14 @@ mod tests {
         assert!(!cua.iter().any(|d| d.name == "list_nodes"));
         assert!(!cua.iter().any(|d| d.name == "install_pack"));
 
-        // Infra includes lifecycle/packs/nodes/images and excludes interactive GUI tools.
+        // Infra includes lifecycle/packs/nodes/images/media and excludes interactive GUI tools.
         assert!(infra.iter().any(|d| d.name == "create_machine"));
+        assert!(infra.iter().any(|d| d.name == "move_machine"));
+        assert!(infra.iter().any(|d| d.name == "attach_media"));
+        assert!(infra.iter().any(|d| d.name == "eject_media"));
         assert!(infra.iter().any(|d| d.name == "list_nodes"));
+        assert!(infra.iter().any(|d| d.name == "get_node_metrics"));
+        assert!(infra.iter().any(|d| d.name == "get_machine_metrics"));
         assert!(infra.iter().any(|d| d.name == "install_pack"));
         assert!(!infra.iter().any(|d| d.name == "guest_mouse"));
         assert!(!infra.iter().any(|d| d.name == "guest_act"));

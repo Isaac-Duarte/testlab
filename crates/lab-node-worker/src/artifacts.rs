@@ -9,7 +9,10 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use lab_core::node::UploadPurpose;
-use lab_core::{CreateSpec, LabError, LabResult, MachineExport, Provider};
+use lab_core::{
+    CdromSlot, CreateSpec, EvictCacheResponse, LabError, LabResult, MachineExport,
+    NodeDoctorResponse, Provider,
+};
 use lab_node_proto::fsutil::part_path_for;
 use lab_node_proto::protocol::{
     ArtifactRef, ImageRef, RemoteCreateSpec, RpcError, UploadGrant, UploadedArtifact,
@@ -241,6 +244,34 @@ impl NodeHooks for ArtifactNodeHooks {
         Ok(res.absent_after())
     }
 
+    async fn doctor(&self, ctx: &RpcContext) -> Result<NodeDoctorResponse, RpcError> {
+        self.inner.doctor(ctx).await
+    }
+
+    async fn evict_cache(
+        &self,
+        sha256s: &[String],
+        all_unused: bool,
+        _ctx: &RpcContext,
+    ) -> Result<EvictCacheResponse, RpcError> {
+        let scanner = self.backing_scanner.clone();
+        let res = self
+            .cache
+            .evict_entries(sha256s, all_unused, move || scanner())
+            .await
+            .map_err(RpcError::from)?;
+        if !res.evicted.is_empty() || !res.skipped_in_use.is_empty() {
+            tracing::info!(
+                evicted = res.evicted.len(),
+                skipped_in_use = res.skipped_in_use.len(),
+                freed_mib = res.freed_bytes / (1024 * 1024),
+                all_unused,
+                "completed remote artifact cache eviction"
+            );
+        }
+        Ok(res)
+    }
+
     async fn create_remote(
         &self,
         spec: &RemoteCreateSpec,
@@ -380,6 +411,7 @@ impl NodeHooks for ArtifactNodeHooks {
             base_image,
             install_media,
             network: spec.network.clone(),
+            hardware: spec.hardware.clone(),
         };
 
         // Run `provider.create` in a child task selected against `ctx.cancel_token()` so
@@ -449,6 +481,73 @@ impl NodeHooks for ArtifactNodeHooks {
                 Err(RpcError::from(e))
             }
         }
+    }
+
+    async fn attach_media_remote(
+        &self,
+        backend_ref: &str,
+        media: &ImageRef,
+        target_dev: Option<&str>,
+        ctx: &RpcContext,
+    ) -> Result<Option<CdromSlot>, RpcError> {
+        if ctx.cancel_token().is_cancelled() {
+            return Err(RpcError::cancelled("Media attach cancelled"));
+        }
+
+        let observer = TransferObserver::from_rpc_ctx(ctx);
+        let mut held_lock = None;
+        let iso_path = match media {
+            ImageRef::LocalPath { path } => path.clone(),
+            ImageRef::Oci { .. } => {
+                return Err(RpcError::unsupported(
+                    "Attaching an OCI image as optical media",
+                    Some("Attach an ISO artifact or local ISO file instead."),
+                ));
+            }
+            ImageRef::Artifact {
+                sha256,
+                size_bytes,
+                format,
+                ..
+            } => {
+                let norm = normalize_sha256(sha256).map_err(RpcError::from)?;
+                let lock = self
+                    .cache
+                    .lock_sha256(&norm)
+                    .await
+                    .map_err(RpcError::from)?;
+                let path = self
+                    .cache
+                    .ensure_artifact_with_lock(
+                        &lock,
+                        &self.clients,
+                        &norm,
+                        format,
+                        *size_bytes,
+                        &observer.scaled(0.0, 0.9),
+                        ctx.cancel_token(),
+                    )
+                    .await
+                    .map_err(RpcError::from)?;
+                held_lock = Some(lock);
+                path.to_string_lossy().into_owned()
+            }
+        };
+
+        if ctx.cancel_token().is_cancelled() {
+            return Err(RpcError::cancelled("Media attach cancelled"));
+        }
+
+        let media_provider = self.provider.require_media().map_err(RpcError::from)?;
+        let slot = media_provider
+            .attach_media(backend_ref, &iso_path, target_dev)
+            .await
+            .map_err(RpcError::from)?;
+        drop(held_lock);
+
+        self.maybe_evict().await;
+        observer.progress(1.0);
+        Ok(Some(slot))
     }
 
     async fn flatten_and_upload(
@@ -752,8 +851,8 @@ mod tests {
         CompleteUploadRequest, StartUploadRequest, StartUploadResponse, UploadMode,
     };
     use lab_core::{
-        ArchiveProvider, ConsoleEndpoint, DiscoveredMachine, MachineState, OsFamily, ProgressFn,
-        ProviderKind, Resources,
+        ArchiveProvider, ConsoleEndpoint, DiscoveredMachine, DiskBus, MachineHardwareConfig,
+        MachineState, MediaProvider, OsFamily, ProgressFn, ProviderKind, Resources,
     };
     use lab_node_proto::protocol::{NodeMessage, NodeRpcOp, NodeRpcResult, SeedSpec, WsFrame};
     use serde::Deserialize;
@@ -790,6 +889,7 @@ mod tests {
     struct FakeProvider {
         created: Mutex<Vec<CreateSpec>>,
         imported: Mutex<Vec<RecordedImport>>,
+        media: Mutex<std::collections::HashMap<String, Vec<CdromSlot>>>,
     }
 
     #[async_trait]
@@ -827,6 +927,67 @@ mod tests {
         }
         fn as_archive(&self) -> Option<&dyn ArchiveProvider> {
             Some(self)
+        }
+        fn as_media(&self) -> Option<&dyn MediaProvider> {
+            Some(self)
+        }
+    }
+
+    #[async_trait]
+    impl MediaProvider for FakeProvider {
+        async fn list_media(&self, backend_ref: &str) -> LabResult<Vec<CdromSlot>> {
+            Ok(self
+                .media
+                .lock()
+                .unwrap()
+                .get(backend_ref)
+                .cloned()
+                .unwrap_or_default())
+        }
+
+        async fn attach_media(
+            &self,
+            backend_ref: &str,
+            iso_path: &str,
+            target_dev: Option<&str>,
+        ) -> LabResult<CdromSlot> {
+            let dev = target_dev.unwrap_or("sda").to_owned();
+            let slot = CdromSlot {
+                target_dev: dev.clone(),
+                source_path: Some(iso_path.to_owned()),
+                boot_order: Some(1),
+            };
+            let mut map = self.media.lock().unwrap();
+            let slots = map.entry(backend_ref.to_owned()).or_default();
+            if let Some(existing) = slots.iter_mut().find(|s| s.target_dev == dev) {
+                *existing = slot.clone();
+            } else {
+                slots.push(slot.clone());
+            }
+            Ok(slot)
+        }
+
+        async fn eject_media(
+            &self,
+            backend_ref: &str,
+            target_dev: Option<&str>,
+        ) -> LabResult<CdromSlot> {
+            let mut map = self.media.lock().unwrap();
+            let slots = map.entry(backend_ref.to_owned()).or_default();
+            let idx = match target_dev {
+                Some(dev) => slots.iter().position(|s| s.target_dev == dev),
+                None => slots.iter().position(|s| s.source_path.is_some()),
+            }
+            .unwrap_or(0);
+            if slots.is_empty() {
+                slots.push(CdromSlot {
+                    target_dev: target_dev.unwrap_or("sda").to_owned(),
+                    source_path: None,
+                    boot_order: None,
+                });
+            }
+            slots[idx].source_path = None;
+            Ok(slots[idx].clone())
         }
     }
 
@@ -905,6 +1066,7 @@ mod tests {
                 max_vms: 0,
                 running_vms: 0,
                 cached_images: vec![],
+                ..lab_core::NodeCapacity::default()
             }
         }
     }
@@ -1146,6 +1308,11 @@ mod tests {
                         files: vec![("user-data".into(), b"secret-pw".to_vec())],
                     }),
                     network: "default".into(),
+                    hardware: MachineHardwareConfig {
+                        disk_bus: DiskBus::Sata,
+                        secure_boot: Some(false),
+                        tpm: Some(true),
+                    },
                 },
             },
         )
@@ -1164,6 +1331,9 @@ mod tests {
             );
             assert_eq!(created[0].install_media.len(), 1);
             assert!(created[0].install_media[0].ends_with("tl-demo-1/seed.iso"));
+            assert_eq!(created[0].hardware.disk_bus, DiskBus::Sata);
+            assert_eq!(created[0].hardware.secure_boot, Some(false));
+            assert_eq!(created[0].hardware.tpm, Some(true));
         }
 
         // 4. FlattenAndUpload flattens, uploads, and warms cache.
@@ -1393,6 +1563,7 @@ mod tests {
                         ],
                     }),
                     network: "default".into(),
+                    hardware: MachineHardwareConfig::default(),
                 },
             },
         )
@@ -1564,6 +1735,7 @@ mod tests {
             ],
             network: "default".into(),
             seed: None,
+            hardware: MachineHardwareConfig::default(),
         };
         let dup_res = tokio::time::timeout(
             Duration::from_secs(5),
@@ -1588,6 +1760,7 @@ mod tests {
             install_media: vec![make_art(&sha_b, img_b.len(), "iso")],
             network: "default".into(),
             seed: None,
+            hardware: MachineHardwareConfig::default(),
         };
         let spec_ba = RemoteCreateSpec {
             backend_name: "tl-ba".into(),
@@ -1602,6 +1775,7 @@ mod tests {
             install_media: vec![make_art(&sha_a, img_a.len(), "qcow2")],
             network: "default".into(),
             seed: None,
+            hardware: MachineHardwareConfig::default(),
         };
 
         let (r1, r2) = tokio::time::timeout(Duration::from_secs(5), async {
@@ -1636,6 +1810,7 @@ mod tests {
                 volume_label: "CIDATA".into(),
                 files: vec![("user-data".into(), b"#cloud-config\n".to_vec())],
             }),
+            hardware: MachineHardwareConfig::default(),
         };
         let dup_seed_err = session
             .call(
@@ -1816,6 +1991,7 @@ mod tests {
                 volume_label: "CIDATA".into(),
                 files: vec![("user-data".into(), b"#cloud-config\n".to_vec())],
             }),
+            hardware: MachineHardwareConfig::default(),
         };
 
         let (tx, _rx) = mpsc::channel(16);
@@ -1861,5 +2037,154 @@ mod tests {
             !seed_path.exists(),
             "rollback task must remove seed.iso for cancelled create"
         );
+    }
+
+    #[tokio::test]
+    async fn attach_media_remote_pulls_iso_artifact_and_dispatches_media_rpcs() {
+        let iso_bytes = b"custom-installer-iso-image-payload".to_vec();
+        let iso_sha = hex::encode(Sha256::digest(&iso_bytes));
+
+        let ctrl_state = MockControllerState {
+            artifacts: Arc::new(Mutex::new(std::collections::HashMap::from([(
+                iso_sha.clone(),
+                iso_bytes.clone(),
+            )]))),
+            uploads: Arc::new(Mutex::new(std::collections::HashMap::new())),
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new()
+            .route("/api/node/artifacts/{sha}", get(mock_get_artifact))
+            .with_state(ctrl_state);
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let provider = Arc::new(FakeProvider::default());
+        let clients = Arc::new(
+            ArtifactHttpClients::new(ArtifactClientConfig::new(&base, "labnode_media_tok"))
+                .unwrap(),
+        );
+        let cache = Arc::new(NodeArtifactCache::new(ArtifactCacheConfig::new(tmp.path())));
+        let hooks = Arc::new(ArtifactNodeHooks::new(
+            Arc::new(DefaultNodeHooks),
+            provider.clone(),
+            clients,
+            cache.clone(),
+            tmp.path().join("machines"),
+            tmp.path().join("staging"),
+            None,
+            Arc::new(|| Ok((HashSet::new(), HashSet::new()))),
+        ));
+
+        let client_cfg = NodeClientConfig::new(
+            format!("{base}/api/node/ws"),
+            "kvm-media",
+            "KVM Media",
+            "labnode_media_tok",
+            vec![OsFamily::Linux],
+        );
+        let client = NodeClient::new(
+            client_cfg,
+            provider.clone(),
+            Arc::new(DummyMetrics),
+            Arc::new(ProviderConsoleDialer::new(provider.clone())),
+        )
+        .with_hooks(hooks);
+
+        let (srv_to_node_tx, srv_to_node_rx) = mpsc::channel::<Result<WsFrame, String>>(64);
+        let (node_to_srv_tx, mut node_to_srv_rx) = mpsc::channel::<WsFrame>(64);
+        let ws = ChannelWs {
+            rx: srv_to_node_rx,
+            tx: node_to_srv_tx,
+        };
+        let shutdown = CancellationToken::new();
+        let run_shutdown = shutdown.clone();
+        let client_task = tokio::spawn(async move { client.run_session(ws, run_shutdown).await });
+
+        // Handshake
+        let _hello = node_to_srv_rx.recv().await.unwrap();
+        srv_to_node_tx
+            .send(Ok(WsFrame::Text(
+                serde_json::to_string(&NodeMessage::Welcome {
+                    protocol_version: 2,
+                    labd_instance_id: "inst-media".into(),
+                    effective_max_vms: None,
+                    memory_reserve_mib: 2048,
+                    artifact_chunk_bytes: 64 * 1024,
+                    artifact_storage_origin: None,
+                })
+                .unwrap(),
+            )))
+            .await
+            .unwrap();
+
+        // 1. AttachMedia with ImageRef::Artifact pulls ISO into cache and attaches cached path.
+        let attached = call_rpc(
+            &srv_to_node_tx,
+            &mut node_to_srv_rx,
+            10,
+            NodeRpcOp::AttachMedia {
+                backend_ref: "tl-iso-vm".into(),
+                media: ImageRef::Artifact {
+                    image_id: Uuid::new_v4(),
+                    sha256: iso_sha.clone(),
+                    size_bytes: iso_bytes.len() as u64,
+                    format: "iso".into(),
+                },
+                target_dev: Some("sdb".into()),
+            },
+        )
+        .await
+        .unwrap();
+        let NodeRpcResult::MediaSlot(slot) = attached else {
+            panic!("expected MediaSlot, got {attached:?}");
+        };
+        let expected_cached = cache.artifact_path(&iso_sha, "iso").unwrap();
+        assert!(expected_cached.is_file());
+        assert_eq!(slot.target_dev, "sdb");
+        assert_eq!(
+            slot.source_path.as_deref(),
+            Some(expected_cached.to_string_lossy().as_ref())
+        );
+
+        // 2. ListMedia returns the attached slot.
+        let listed = call_rpc(
+            &srv_to_node_tx,
+            &mut node_to_srv_rx,
+            11,
+            NodeRpcOp::ListMedia {
+                backend_ref: "tl-iso-vm".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let NodeRpcResult::MediaSlots(slots) = listed else {
+            panic!("expected MediaSlots, got {listed:?}");
+        };
+        assert_eq!(slots, vec![slot]);
+
+        // 3. EjectMedia clears the tray.
+        let ejected = call_rpc(
+            &srv_to_node_tx,
+            &mut node_to_srv_rx,
+            12,
+            NodeRpcOp::EjectMedia {
+                backend_ref: "tl-iso-vm".into(),
+                target_dev: Some("sdb".into()),
+            },
+        )
+        .await
+        .unwrap();
+        let NodeRpcResult::MediaSlot(empty) = ejected else {
+            panic!("expected MediaSlot, got {ejected:?}");
+        };
+        assert_eq!(empty.target_dev, "sdb");
+        assert_eq!(empty.source_path, None);
+
+        shutdown.cancel();
+        let _ = client_task.await;
     }
 }

@@ -522,6 +522,9 @@ pub fn sample_machine(owner_id: Uuid, owner_login: &str, node_id: &str, name: &s
         forked_from_machine_id: None,
         forked_from_machine_name: None,
         forked_from_snapshot: None,
+        iso_boot: false,
+        attached_media: Vec::new(),
+        hardware: None,
     }
 }
 
@@ -589,6 +592,7 @@ pub fn node_capacity(
         max_vms: 0,
         running_vms: 0,
         cached_images,
+        ..NodeCapacity::default()
     }
 }
 

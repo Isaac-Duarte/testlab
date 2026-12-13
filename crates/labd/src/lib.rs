@@ -34,6 +34,8 @@ pub mod spa;
 pub mod ssrf;
 pub mod state;
 pub mod storage;
+pub mod telemetry;
+pub mod webhooks;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
@@ -62,8 +64,12 @@ pub fn write_unpoison<T>(m: &std::sync::RwLock<T>) -> std::sync::RwLockWriteGuar
 pub fn app(state: AppState) -> Router {
     use axum::middleware::from_fn_with_state;
     use axum::routing::get;
+    let metrics = Router::new()
+        .route("/metrics", get(api::telemetry::prometheus_metrics))
+        .route_layer(from_fn_with_state(state.clone(), auth::require_user));
     Router::new()
         .nest("/api", api::router(state.clone()))
+        .merge(metrics)
         .merge(api::mcp::router(state.clone()))
         .route("/docs", get(docs::redirect_root))
         .route("/docs/", get(docs::index))

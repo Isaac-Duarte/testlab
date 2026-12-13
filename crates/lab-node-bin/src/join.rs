@@ -69,6 +69,7 @@ pub fn local_capabilities() -> NodeCapabilities {
             flatten_disk: true,
             archive_export: true,
             domain_stats: true,
+            cdrom_media: true,
         }
     }
     #[cfg(target_os = "macos")]
@@ -415,6 +416,7 @@ pub async fn verify_live_ws_handshake(
             max_vms: max_vms.unwrap_or(0),
             running_vms: 0,
             cached_images: Vec::new(),
+            ..NodeCapacity::default()
         },
     };
     let hello_text = serde_json::to_string(&hello)?;

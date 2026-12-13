@@ -147,7 +147,7 @@ fn noop_transport() -> MockTransport {
 async fn initialize_returns_cua_guidance_and_profile_filtering_works() {
     let transport = noop_transport();
 
-    // Full profile (default): 60 tools + CUA workflow instructions.
+    // Full profile (default): 65 tools + CUA workflow instructions.
     let full_cfg = McpConfig::default();
     let init = rpc(
         &transport,
@@ -165,7 +165,7 @@ async fn initialize_returns_cua_guidance_and_profile_filtering_works() {
 
     let full_tools = rpc(&transport, &full_cfg, "tools/list", json!({})).await;
     let full_arr = full_tools["tools"].as_array().unwrap();
-    assert_eq!(full_arr.len(), 60);
+    assert_eq!(full_arr.len(), 65);
 
     // Check camelCase ToolAnnotations serialization on wire JSON.
     let mouse_def = full_arr
@@ -198,11 +198,13 @@ async fn initialize_returns_cua_guidance_and_profile_filtering_works() {
     assert!(cua_arr.iter().any(|t| t["name"] == "guest_act"));
     assert!(!cua_arr.iter().any(|t| t["name"] == "install_pack"));
 
-    // Infra profile filters tools/list to lifecycle/packs/nodes/images.
+    // Infra profile filters tools/list to lifecycle/packs/nodes/images/media.
     let infra_cfg = McpConfig::default().with_profile(McpProfile::Infra);
     let infra_tools = rpc(&transport, &infra_cfg, "tools/list", json!({})).await;
     let infra_arr = infra_tools["tools"].as_array().unwrap();
     assert!(infra_arr.iter().any(|t| t["name"] == "create_machine"));
+    assert!(infra_arr.iter().any(|t| t["name"] == "attach_media"));
+    assert!(infra_arr.iter().any(|t| t["name"] == "eject_media"));
     assert!(infra_arr.iter().any(|t| t["name"] == "list_nodes"));
     assert!(!infra_arr.iter().any(|t| t["name"] == "guest_act"));
 }
@@ -2287,4 +2289,679 @@ async fn delete_image_enforces_custom_only_and_prefix_and_sends_delete() {
     assert_eq!(parsed["deleted"], true);
     assert_eq!(parsed["id"], prefixed_custom_id.to_string());
     assert_eq!(parsed["name"], "ai-custom-base");
+}
+
+#[tokio::test]
+async fn create_machine_iso_boot_and_hardware_payload() {
+    let iso_id = Uuid::new_v4();
+    let golden_same_name_id = Uuid::new_v4();
+    let machine_id = Uuid::new_v4();
+    let job_id = Uuid::new_v4();
+    let captured_body: std::sync::Arc<Mutex<Option<Value>>> = std::sync::Arc::new(Mutex::new(None));
+    let captured_clone = captured_body.clone();
+
+    let images_json = json!([
+        {
+            "id": iso_id,
+            "catalog_id": "custom",
+            "kind": "iso",
+            "name": "Debian 13",
+            "path": "/var/lib/testlab/images/debian-13.iso",
+            "state": "ready",
+            "size_bytes": 650_000_000,
+            "sha256": "abc123",
+            "managed": true,
+            "used_by": 0,
+            "used_by_names": [],
+            "job_id": null,
+            "error": null,
+            "created_at": "2026-01-01T00:00:00Z",
+            "custom_iso": {
+                "description": "Debian netinst",
+                "os": "linux",
+                "created_by": Uuid::nil(),
+                "created_by_login": "alice@example.com"
+            },
+            "baked_packs": []
+        },
+        {
+            "id": golden_same_name_id,
+            "catalog_id": "custom",
+            "kind": "golden",
+            "name": "Debian 13",
+            "path": "/var/lib/testlab/images/debian-13.qcow2",
+            "state": "ready",
+            "size_bytes": 4_000_000_000_u64,
+            "sha256": "def456",
+            "managed": true,
+            "used_by": 0,
+            "used_by_names": [],
+            "job_id": null,
+            "error": null,
+            "created_at": "2026-01-01T00:00:00Z",
+            "custom": {
+                "description": "Installed Debian 13",
+                "os": "linux",
+                "created_by": Uuid::nil(),
+                "created_by_login": "alice@example.com",
+                "source_machine_id": Uuid::nil(),
+                "source_machine_name": "deb-src",
+                "disk_gib": 40,
+                "boot_mode": "raw"
+            },
+            "baked_packs": []
+        }
+    ]);
+    let catalog_json = json!({
+        "os": [],
+        "presets": [
+            { "id": "small", "os": "linux", "vcpus": 2, "memory_mib": 2048, "disk_gib": 24 },
+            { "id": "medium", "os": "linux", "vcpus": 4, "memory_mib": 4096, "disk_gib": 40 },
+            { "id": "large", "os": "linux", "vcpus": 8, "memory_mib": 16384, "disk_gib": 80 }
+        ],
+        "media": []
+    });
+    let created_machine = sample_machine(machine_id, "deb-install");
+
+    let transport = MockTransport::new(
+        Box::new(move |method, path, body| match (method, path) {
+            (HttpMethod::Get, "/api/images") => Ok(images_json.clone()),
+            (HttpMethod::Get, "/api/catalog") => Ok(catalog_json.clone()),
+            (HttpMethod::Post, "/api/machines") => {
+                *captured_clone.lock().unwrap() = body.cloned();
+                Ok(json!({
+                    "machine": created_machine,
+                    "job": {
+                        "id": job_id,
+                        "kind": "create_machine",
+                        "state": "queued",
+                        "machine_id": machine_id,
+                        "user_id": Uuid::nil(),
+                        "message": "Queued",
+                        "created_at": "2026-01-01T00:00:00Z",
+                        "updated_at": "2026-01-01T00:00:00Z"
+                    }
+                }))
+            }
+            _ => Err(ClientError::local(
+                format!("unexpected call: {method:?} {path}"),
+                None,
+            )),
+        }),
+        Box::new(|_| unreachable!()),
+    );
+
+    let cfg = McpConfig::default();
+
+    // 1. ISO boot resolves the ISO even though a custom base image shares the name "Debian 13",
+    //    allows omitting os_variant, and forwards all hardware/ISO fields.
+    let res = call_tool(
+        &transport,
+        &cfg,
+        "create_machine",
+        json!({
+            "name": "deb-install",
+            "iso_image_id": "Debian 13",
+            "disk_bus": "sata",
+            "secure_boot": true,
+            "tpm": true,
+            "attach_virtio_win": false,
+            "wait": false
+        }),
+    )
+    .await;
+    assert!(!res.is_error, "{res:?}");
+    let body = captured_body.lock().unwrap().take().unwrap();
+    assert_eq!(body["name"], "deb-install");
+    assert_eq!(body["os"], "linux");
+    assert_eq!(body["os_variant"], "custom-iso");
+    assert_eq!(body["iso_image_id"], iso_id.to_string());
+    assert!(body.get("base_image_id").is_none() || body["base_image_id"].is_null());
+    assert_eq!(body["disk_bus"], "sata");
+    assert_eq!(body["secure_boot"], true);
+    assert_eq!(body["tpm"], true);
+    assert_eq!(body["attach_virtio_win"], false);
+
+    // 2. Cloning the raw custom base image ("catalog_id": "custom") resolves the golden image
+    //    and picks 'medium' (40 GiB) to fit custom.disk_gib = 40 without needing os_variant.
+    let res = call_tool(
+        &transport,
+        &cfg,
+        "create_machine",
+        json!({
+            "name": "deb-clone",
+            "base_image_id": "Debian 13",
+            "wait": false
+        }),
+    )
+    .await;
+    assert!(!res.is_error, "{res:?}");
+    let body = captured_body.lock().unwrap().take().unwrap();
+    assert_eq!(body["os"], "linux");
+    assert_eq!(body["os_variant"], "custom");
+    assert_eq!(body["base_image_id"], golden_same_name_id.to_string());
+    assert_eq!(body["size"], "medium");
+
+    // 3. Rejects passing both base_image_id and iso_image_id, or packs with iso_image_id.
+    let both = call_tool(
+        &transport,
+        &cfg,
+        "create_machine",
+        json!({
+            "name": "bad-both",
+            "base_image_id": "Debian 13",
+            "iso_image_id": "Debian 13",
+            "wait": false
+        }),
+    )
+    .await;
+    assert!(both.is_error);
+
+    let with_packs = call_tool(
+        &transport,
+        &cfg,
+        "create_machine",
+        json!({
+            "name": "bad-packs",
+            "iso_image_id": "Debian 13",
+            "packs": [{ "pack": "demo" }],
+            "wait": false
+        }),
+    )
+    .await;
+    assert!(with_packs.is_error);
+}
+
+#[tokio::test]
+async fn make_base_image_forwards_mode_field() {
+    let mid = Uuid::new_v4();
+    let img_id = Uuid::new_v4();
+    let jid = Uuid::new_v4();
+    let machine = sample_machine(mid, "iso-vm");
+    let captured_modes: std::sync::Arc<Mutex<Vec<Value>>> = std::sync::Arc::new(Mutex::new(vec![]));
+    let modes_clone = captured_modes.clone();
+
+    let transport = MockTransport::new(
+        Box::new(move |method, path, body| match (method, path) {
+            (HttpMethod::Get, p) if p.starts_with("/api/machines") => {
+                Ok(serde_json::to_value(vec![machine.clone()]).unwrap())
+            }
+            (HttpMethod::Post, p) if p == format!("/api/machines/{mid}/make-image") => {
+                modes_clone
+                    .lock()
+                    .unwrap()
+                    .push(body.cloned().unwrap_or(Value::Null));
+                Ok(json!({
+                    "image": {
+                        "id": img_id,
+                        "catalog_id": "custom",
+                        "kind": "golden",
+                        "name": "Saved Raw",
+                        "path": "/var/lib/testlab/images/saved.qcow2",
+                        "state": "pending",
+                        "size_bytes": null,
+                        "sha256": null,
+                        "managed": true,
+                        "used_by": 0,
+                        "used_by_names": [],
+                        "job_id": jid,
+                        "error": null,
+                        "created_at": "2026-01-01T00:00:00Z",
+                        "baked_packs": []
+                    },
+                    "job": {
+                        "id": jid,
+                        "kind": "make_image",
+                        "state": "queued",
+                        "machine_id": mid,
+                        "user_id": Uuid::nil(),
+                        "message": "Queued",
+                        "created_at": "2026-01-01T00:00:00Z",
+                        "updated_at": "2026-01-01T00:00:00Z"
+                    }
+                }))
+            }
+            _ => Err(ClientError::local(
+                format!("unexpected call: {method:?} {path}"),
+                None,
+            )),
+        }),
+        Box::new(|_| unreachable!()),
+    );
+
+    let cfg = McpConfig::default();
+
+    // Explicit mode='raw'.
+    let res = call_tool(
+        &transport,
+        &cfg,
+        "make_base_image",
+        json!({
+            "machine": "iso-vm",
+            "name": "Saved Raw",
+            "mode": "raw",
+            "wait": false
+        }),
+    )
+    .await;
+    assert!(!res.is_error, "{res:?}");
+
+    // Omitted mode defaults to 'auto'.
+    let res = call_tool(
+        &transport,
+        &cfg,
+        "make_base_image",
+        json!({
+            "machine": "iso-vm",
+            "name": "Saved Auto",
+            "wait": false
+        }),
+    )
+    .await;
+    assert!(!res.is_error, "{res:?}");
+
+    let bodies = captured_modes.lock().unwrap();
+    assert_eq!(bodies.len(), 2);
+    assert_eq!(bodies[0]["mode"], "raw");
+    assert_eq!(bodies[1]["mode"], "auto");
+}
+
+#[tokio::test]
+async fn attach_media_and_eject_media_dispatch_and_validate() {
+    let mid = Uuid::new_v4();
+    let iso_id = Uuid::new_v4();
+    let golden_id = Uuid::new_v4();
+    let jid = Uuid::new_v4();
+    let machine = sample_machine(mid, "ai-vm");
+    let mut attached_machine = machine.clone();
+    attached_machine.attached_media = vec![lab_core::AttachedMedia {
+        target_dev: "sda".into(),
+        image_id: Some(iso_id),
+        image_name: Some("Alpine 3.21".into()),
+        boot_order: Some(1),
+    }];
+    let attached_machine_for_get = attached_machine.clone();
+    let ejected_machine = machine.clone();
+
+    let captured_attach: std::sync::Arc<Mutex<Option<Value>>> =
+        std::sync::Arc::new(Mutex::new(None));
+    let captured_eject: std::sync::Arc<Mutex<Option<Value>>> =
+        std::sync::Arc::new(Mutex::new(None));
+    let attach_clone = captured_attach.clone();
+    let eject_clone = captured_eject.clone();
+
+    let images_json = json!([
+        {
+            "id": iso_id,
+            "catalog_id": "custom",
+            "kind": "iso",
+            "name": "Alpine 3.21",
+            "path": "/var/lib/testlab/images/alpine.iso",
+            "state": "ready",
+            "size_bytes": 200_000_000,
+            "sha256": "111",
+            "managed": true,
+            "used_by": 0,
+            "used_by_names": [],
+            "job_id": null,
+            "error": null,
+            "created_at": "2026-01-01T00:00:00Z",
+            "custom_iso": {
+                "description": "",
+                "os": "linux",
+                "created_by": Uuid::nil(),
+                "created_by_login": "alice@example.com"
+            },
+            "baked_packs": []
+        },
+        {
+            "id": golden_id,
+            "catalog_id": "ubuntu-24.04-server",
+            "kind": "golden",
+            "name": "Ubuntu Base",
+            "path": "/var/lib/testlab/images/ubuntu.qcow2",
+            "state": "ready",
+            "size_bytes": 1024,
+            "sha256": null,
+            "managed": true,
+            "used_by": 0,
+            "used_by_names": [],
+            "job_id": null,
+            "error": null,
+            "created_at": "2026-01-01T00:00:00Z",
+            "baked_packs": []
+        }
+    ]);
+
+    let transport = MockTransport::new(
+        Box::new(move |method, path, body| match (method, path) {
+            (HttpMethod::Get, p) if p.starts_with("/api/machines?") => {
+                Ok(serde_json::to_value(vec![machine.clone()]).unwrap())
+            }
+            (HttpMethod::Get, p) if p == format!("/api/machines/{mid}") => {
+                Ok(serde_json::to_value(&attached_machine_for_get).unwrap())
+            }
+            (HttpMethod::Get, "/api/images") => Ok(images_json.clone()),
+            (HttpMethod::Post, p) if p == format!("/api/machines/{mid}/media") => {
+                *attach_clone.lock().unwrap() = body.cloned();
+                Ok(json!({
+                    "id": jid,
+                    "kind": "update_media",
+                    "state": "queued",
+                    "machine_id": mid,
+                    "user_id": Uuid::nil(),
+                    "message": "Attaching ISO",
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "updated_at": "2026-01-01T00:00:00Z"
+                }))
+            }
+            (HttpMethod::Get, p) if p == format!("/api/jobs/{jid}") => Ok(json!({
+                "id": jid,
+                "kind": "update_media",
+                "state": "succeeded",
+                "machine_id": mid,
+                "user_id": Uuid::nil(),
+                "message": "Attached",
+                "progress": 1.0,
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:00Z"
+            })),
+            (HttpMethod::Get, p) if p.starts_with(&format!("/api/jobs/{jid}/log")) => Ok(json!([])),
+            (HttpMethod::Post, p) if p == format!("/api/machines/{mid}/media/eject") => {
+                *eject_clone.lock().unwrap() = body.cloned();
+                Ok(serde_json::to_value(&ejected_machine).unwrap())
+            }
+            _ => Err(ClientError::local(
+                format!("unexpected call: {method:?} {path}"),
+                None,
+            )),
+        }),
+        Box::new(|_| unreachable!()),
+    );
+
+    let cfg = McpConfig::new(Some("ai-".into())).unwrap();
+
+    // 1. Read-only token is refused on both attach_media and eject_media.
+    let ro_cfg = cfg.clone().with_allowed_scopes(vec![TokenScope::Read]);
+    let denied = call_tool(
+        &transport,
+        &ro_cfg,
+        "attach_media",
+        json!({ "machine": "ai-vm", "image": "Alpine 3.21" }),
+    )
+    .await;
+    assert!(denied.is_error);
+    let denied = call_tool(
+        &transport,
+        &ro_cfg,
+        "eject_media",
+        json!({ "machine": "ai-vm" }),
+    )
+    .await;
+    assert!(denied.is_error);
+
+    // 2. Passing a golden base image to attach_media is rejected locally.
+    let wrong_kind = call_tool(
+        &transport,
+        &cfg,
+        "attach_media",
+        json!({ "machine": "ai-vm", "image": "Ubuntu Base" }),
+    )
+    .await;
+    assert!(wrong_kind.is_error);
+
+    // 3. attach_media resolves ISO by name, posts image_id + target_dev, polls UpdateMedia job,
+    //    and returns refreshed machine with attached_media.
+    let res = call_tool(
+        &transport,
+        &cfg,
+        "attach_media",
+        json!({
+            "machine": "ai-vm",
+            "image": "Alpine 3.21",
+            "target_dev": "sda",
+            "wait": true
+        }),
+    )
+    .await;
+    assert!(!res.is_error, "{res:?}");
+    let attach_req = captured_attach.lock().unwrap().take().unwrap();
+    assert_eq!(attach_req["image_id"], iso_id.to_string());
+    assert_eq!(attach_req["target_dev"], "sda");
+    let ContentBlock::Text { text } = &res.content[0] else {
+        panic!("expected text content block");
+    };
+    let parsed: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(parsed["job"]["kind"], "update_media");
+    assert_eq!(parsed["job"]["state"], "succeeded");
+    assert_eq!(parsed["machine"]["attached_media"][0]["target_dev"], "sda");
+
+    // 4. eject_media sends optional target_dev and returns updated Machine.
+    let res = call_tool(
+        &transport,
+        &cfg,
+        "eject_media",
+        json!({
+            "machine": "ai-vm",
+            "target_dev": "sda"
+        }),
+    )
+    .await;
+    assert!(!res.is_error, "{res:?}");
+    let eject_req = captured_eject.lock().unwrap().take().unwrap();
+    assert_eq!(eject_req["target_dev"], "sda");
+    let ContentBlock::Text { text } = &res.content[0] else {
+        panic!("expected text content block");
+    };
+    let parsed: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(parsed["id"], mid.to_string());
+}
+
+#[tokio::test]
+async fn metrics_and_move_machine_enforce_scopes_prefix_and_job_polling() {
+    let mid = Uuid::new_v4();
+    let other_mid = Uuid::new_v4();
+    let move_job_id = Uuid::new_v4();
+    let machine_in_prefix = sample_machine(mid, "ai-vm");
+    let machine_out_prefix = sample_machine(other_mid, "prod-vm");
+    let mut moved_machine = sample_machine(mid, "ai-vm");
+    moved_machine.node_id = "kvm-2".into();
+    moved_machine.node_name = "KVM 2".into();
+
+    let captured_move: std::sync::Arc<Mutex<Option<Value>>> = std::sync::Arc::new(Mutex::new(None));
+    let captured_move_clone = std::sync::Arc::clone(&captured_move);
+
+    let m_in_clone = machine_in_prefix.clone();
+    let m_out_clone = machine_out_prefix.clone();
+    let moved_clone = moved_machine.clone();
+    let transport = MockTransport::new(
+        Box::new(move |method, path, body| {
+            if method == HttpMethod::Get && path.starts_with("/api/machines?") {
+                return Ok(
+                    serde_json::to_value(vec![m_in_clone.clone(), m_out_clone.clone()]).unwrap(),
+                );
+            }
+            if method == HttpMethod::Get && path == format!("/api/machines/{mid}") {
+                return Ok(serde_json::to_value(&moved_clone).unwrap());
+            }
+            if method == HttpMethod::Get && path == "/api/nodes/kvm-1/metrics?limit=60" {
+                return Ok(json!({
+                    "node_id": "kvm-1",
+                    "points": [{
+                        "ts": "2026-01-01T00:00:00Z",
+                        "cpu_usage_pct": 24.5,
+                        "load_avg_1m": 1.2,
+                        "memory_used_mib": 8192,
+                        "memory_total_mib": 32768,
+                        "disk_used_gib": 120,
+                        "disk_total_gib": 500,
+                        "running_vms": 2,
+                        "ws_rtt_ms": 4
+                    }]
+                }));
+            }
+            if method == HttpMethod::Get && path == format!("/api/machines/{mid}/metrics?limit=30")
+            {
+                return Ok(json!({
+                    "machine_id": mid,
+                    "points": [{
+                        "ts": "2026-01-01T00:00:00Z",
+                        "cpu_pct": 12.5,
+                        "memory_used_mib": 1024,
+                        "memory_total_mib": 4096,
+                        "disk_used_bytes": 5_368_709_120_u64
+                    }]
+                }));
+            }
+            if method == HttpMethod::Post && path == format!("/api/machines/{mid}/move") {
+                *captured_move_clone.lock().unwrap() = body.cloned();
+                return Ok(json!({
+                    "id": move_job_id,
+                    "kind": "restore_machine",
+                    "state": "succeeded",
+                    "machine_id": mid,
+                    "user_id": Uuid::nil(),
+                    "message": "Moved to kvm-2",
+                    "progress": 1.0,
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "updated_at": "2026-01-01T00:00:10Z"
+                }));
+            }
+            if method == HttpMethod::Get && path == format!("/api/jobs/{move_job_id}") {
+                return Ok(json!({
+                    "id": move_job_id,
+                    "kind": "restore_machine",
+                    "state": "succeeded",
+                    "machine_id": mid,
+                    "user_id": Uuid::nil(),
+                    "message": "Moved to kvm-2",
+                    "progress": 1.0,
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "updated_at": "2026-01-01T00:00:10Z"
+                }));
+            }
+            if method == HttpMethod::Get
+                && path.starts_with(&format!("/api/jobs/{move_job_id}/log"))
+            {
+                return Ok(json!([
+                    { "at": "2026-01-01T00:00:05Z", "message": "Restored on kvm-2" }
+                ]));
+            }
+            panic!("unexpected call: {method:?} {path}");
+        }),
+        Box::new(|_| unreachable!()),
+    );
+
+    let ro_cfg = McpConfig::new(Some("ai-".into()))
+        .unwrap()
+        .with_allowed_scopes(vec![TokenScope::Read]);
+    let vm_cfg = McpConfig::new(Some("ai-".into()))
+        .unwrap()
+        .with_allowed_scopes(vec![TokenScope::Read, TokenScope::Vm]);
+
+    // 1. Read-only token can call get_node_metrics & get_machine_metrics, but NOT move_machine.
+    let node_res = call_tool(
+        &transport,
+        &ro_cfg,
+        "get_node_metrics",
+        json!({ "node_id": "kvm-1", "limit": 60 }),
+    )
+    .await;
+    assert!(!node_res.is_error, "{node_res:?}");
+    let ContentBlock::Text { text } = &node_res.content[0] else {
+        panic!("expected text block");
+    };
+    let parsed: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(parsed["node_id"], "kvm-1");
+    assert_eq!(parsed["points"][0]["ws_rtt_ms"], 4);
+
+    let mach_res = call_tool(
+        &transport,
+        &ro_cfg,
+        "get_machine_metrics",
+        json!({ "machine": "ai-vm", "limit": 30 }),
+    )
+    .await;
+    assert!(!mach_res.is_error, "{mach_res:?}");
+    let ContentBlock::Text { text } = &mach_res.content[0] else {
+        panic!("expected text block");
+    };
+    let parsed: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(parsed["machine_id"], mid.to_string());
+    assert_eq!(parsed["points"][0]["disk_used_bytes"], 5_368_709_120_u64);
+
+    // 2. Prefix isolation blocks out-of-prefix machine for get_machine_metrics and move_machine.
+    let refused_metrics = call_tool(
+        &transport,
+        &ro_cfg,
+        "get_machine_metrics",
+        json!({ "machine": "prod-vm" }),
+    )
+    .await;
+    assert!(refused_metrics.is_error);
+    let refused_move = call_tool(
+        &transport,
+        &vm_cfg,
+        "move_machine",
+        json!({ "machine": "prod-vm", "target_node_id": "kvm-2" }),
+    )
+    .await;
+    assert!(refused_move.is_error);
+
+    // 3. Scope check blocks move_machine under Read-only token.
+    let denied_move = call_tool(
+        &transport,
+        &ro_cfg,
+        "move_machine",
+        json!({ "machine": "ai-vm", "target_node_id": "kvm-2" }),
+    )
+    .await;
+    assert!(denied_move.is_error);
+
+    // 4. Out-of-range limit and empty target_node_id fail locally.
+    assert!(
+        call_tool(
+            &transport,
+            &ro_cfg,
+            "get_node_metrics",
+            json!({ "node_id": "kvm-1", "limit": 0 }),
+        )
+        .await
+        .is_error
+    );
+    assert!(
+        call_tool(
+            &transport,
+            &vm_cfg,
+            "move_machine",
+            json!({ "machine": "ai-vm", "target_node_id": "   " }),
+        )
+        .await
+        .is_error
+    );
+
+    // 5. move_machine posts MoveMachineRequest, polls job, and returns refreshed machine + logs.
+    let move_res = call_tool(
+        &transport,
+        &vm_cfg,
+        "move_machine",
+        json!({
+            "machine": "ai-vm",
+            "target_node_id": "kvm-2",
+            "keep_running": true,
+            "wait": true
+        }),
+    )
+    .await;
+    assert!(!move_res.is_error, "{move_res:?}");
+    let body = captured_move.lock().unwrap().take().unwrap();
+    assert_eq!(body["target_node_id"], "kvm-2");
+    assert_eq!(body["keep_running"], true);
+    let ContentBlock::Text { text } = &move_res.content[0] else {
+        panic!("expected text block");
+    };
+    let parsed: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(parsed["job"]["state"], "succeeded");
+    assert_eq!(parsed["machine"]["node_id"], "kvm-2");
+    assert_eq!(parsed["logs"][0]["message"], "Restored on kvm-2");
 }

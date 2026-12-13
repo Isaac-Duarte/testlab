@@ -35,6 +35,22 @@ pub struct CreateSpec {
     pub install_media: Vec<String>,
     /// libvirt network / docker network name.
     pub network: String,
+    /// Optional KVM hardware overrides (disk bus, Secure Boot, TPM).
+    #[serde(default)]
+    pub hardware: crate::MachineHardwareConfig,
+}
+
+/// Information about a single virtual optical drive (CD-ROM) slot on a hypervisor domain.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CdromSlot {
+    /// Target device name (e.g. `"sda"`, `"sdb"`).
+    pub target_dev: String,
+    /// Currently inserted host file path, or `None` if the tray is empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_path: Option<String>,
+    /// Firmware boot order if configured on this drive (e.g. `Some(1)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_order: Option<u32>,
 }
 
 /// Everything a provider needs to fork/clone an existing machine or one of its snapshots.
@@ -95,7 +111,7 @@ pub struct ExecOutput {
     pub stderr: String,
 }
 
-/// Point-in-time CPU and memory reading for a running backend machine.
+/// Point-in-time CPU, memory, and disk usage reading for a running backend machine.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DomainSample {
     /// Cumulative guest CPU time in nanoseconds.
@@ -106,6 +122,9 @@ pub struct DomainSample {
     pub memory_used_mib: Option<u64>,
     /// Guest allocated RAM in MiB.
     pub memory_total_mib: u64,
+    /// Host disk space used by the machine's own disks in bytes (`None` if unavailable).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_used_bytes: Option<u64>,
 }
 
 /// Core machine backend contract.
@@ -175,6 +194,11 @@ pub trait Provider: Send + Sync {
 
     /// Host-side NIC inspection and network conditioning capability ([`NetworkProvider`]).
     fn as_network(&self) -> Option<&dyn NetworkProvider> {
+        None
+    }
+
+    /// Virtual optical media (CD-ROM) attach/eject capability ([`MediaProvider`]).
+    fn as_media(&self) -> Option<&dyn MediaProvider> {
         None
     }
 }
@@ -398,6 +422,32 @@ pub trait NetworkProvider: Send + Sync {
     async fn apply_network(&self, backend_ref: &str, plan: &NetworkPlan) -> LabResult<NicInfo>;
 }
 
+/// Optional virtual optical media (CD-ROM) management capability for a [`Provider`].
+#[async_trait]
+pub trait MediaProvider: Send + Sync {
+    /// List virtual optical drive slots currently defined on `backend_ref`.
+    async fn list_media(&self, backend_ref: &str) -> LabResult<Vec<CdromSlot>>;
+
+    /// Insert or swap an ISO file at `iso_path` into a CD-ROM slot on `backend_ref` (running or
+    /// stopped). When `target_dev` is `None`, uses the primary CD-ROM slot. Returns the updated
+    /// [`CdromSlot`].
+    async fn attach_media(
+        &self,
+        backend_ref: &str,
+        iso_path: &str,
+        target_dev: Option<&str>,
+    ) -> LabResult<CdromSlot>;
+
+    /// Eject media from a CD-ROM slot on `backend_ref` (running or stopped). When `target_dev`
+    /// is `None`, ejects the first occupied CD-ROM slot (or slot 0). Returns the updated
+    /// [`CdromSlot`].
+    async fn eject_media(
+        &self,
+        backend_ref: &str,
+        target_dev: Option<&str>,
+    ) -> LabResult<CdromSlot>;
+}
+
 impl dyn Provider + '_ {
     /// Require snapshot support on this provider or return [`crate::LabError::Unsupported`].
     pub fn require_snapshots(&self) -> LabResult<&dyn SnapshotProvider> {
@@ -434,6 +484,12 @@ impl dyn Provider + '_ {
     pub fn require_network(&self) -> LabResult<&dyn NetworkProvider> {
         self.as_network()
             .ok_or_else(|| crate::LabError::unsupported("Network conditions"))
+    }
+
+    /// Require virtual optical media (CD-ROM) support or return [`crate::LabError::Unsupported`].
+    pub fn require_media(&self) -> LabResult<&dyn MediaProvider> {
+        self.as_media()
+            .ok_or_else(|| crate::LabError::unsupported("Optical media (CD-ROM) management"))
     }
 
     /// Apply `plan` when the backend implements [`NetworkProvider`], or treat a
@@ -648,6 +704,7 @@ mod default_cua_tests {
         assert!(p.as_cua().is_none());
         assert!(p.as_archive().is_none());
         assert!(p.as_network().is_none());
+        assert!(p.as_media().is_none());
 
         assert_eq!(p.require_snapshots().err().unwrap().code(), "unsupported");
         assert_eq!(p.require_machine_ops().err().unwrap().code(), "unsupported");
@@ -655,6 +712,7 @@ mod default_cua_tests {
         assert_eq!(p.require_cua().err().unwrap().code(), "unsupported");
         assert_eq!(p.require_archive().err().unwrap().code(), "unsupported");
         assert_eq!(p.require_network().err().unwrap().code(), "unsupported");
+        assert_eq!(p.require_media().err().unwrap().code(), "unsupported");
 
         assert_eq!(
             block_on_ready(p.apply_network_or_normal("vm1", &NetworkPlan::normal())).unwrap(),

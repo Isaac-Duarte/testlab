@@ -733,6 +733,7 @@ async fn guest_cpu_activity_delays_idle_stop_and_quiet_guest_stops() {
             vcpus: 2,
             memory_used_mib: Some(1024),
             memory_total_mib: 2048,
+            disk_used_bytes: None,
         },
     );
     app.provider.set_domain_sample(
@@ -742,6 +743,7 @@ async fn guest_cpu_activity_delays_idle_stop_and_quiet_guest_stops() {
             vcpus: 2,
             memory_used_mib: Some(512),
             memory_total_mib: 2048,
+            disk_used_bytes: None,
         },
     );
     let r = lifecycle::sweep(&app.state, t0).await.unwrap();
@@ -762,6 +764,7 @@ async fn guest_cpu_activity_delays_idle_stop_and_quiet_guest_stops() {
             vcpus: 2,
             memory_used_mib: Some(1536),
             memory_total_mib: 2048,
+            disk_used_bytes: None,
         },
     );
     app.provider.set_domain_sample(
@@ -771,6 +774,7 @@ async fn guest_cpu_activity_delays_idle_stop_and_quiet_guest_stops() {
             vcpus: 2,
             memory_used_mib: Some(512),
             memory_total_mib: 2048,
+            disk_used_bytes: None,
         },
     );
     let r = lifecycle::sweep(&app.state, t1).await.unwrap();
@@ -791,6 +795,7 @@ async fn guest_cpu_activity_delays_idle_stop_and_quiet_guest_stops() {
             vcpus: 2,
             memory_used_mib: Some(1024),
             memory_total_mib: 2048,
+            disk_used_bytes: None,
         },
     );
     app.provider.set_domain_sample(
@@ -800,6 +805,7 @@ async fn guest_cpu_activity_delays_idle_stop_and_quiet_guest_stops() {
             vcpus: 2,
             memory_used_mib: Some(512),
             memory_total_mib: 2048,
+            disk_used_bytes: None,
         },
     );
     let r = lifecycle::sweep(&app.state, t2).await.unwrap();
@@ -854,6 +860,7 @@ async fn api_machines_attaches_live_stats_for_running_and_omits_for_stopped() {
             vcpus: 2,
             memory_used_mib: Some(1500),
             memory_total_mib: 4096,
+            disk_used_bytes: None,
         },
     );
     app.provider.set_domain_sample(
@@ -863,6 +870,7 @@ async fn api_machines_attaches_live_stats_for_running_and_omits_for_stopped() {
             vcpus: 2,
             memory_used_mib: Some(500),
             memory_total_mib: 4096,
+            disk_used_bytes: None,
         },
     );
     lifecycle::sample_stats(&app.state, t0).await.unwrap();
@@ -876,6 +884,7 @@ async fn api_machines_attaches_live_stats_for_running_and_omits_for_stopped() {
             vcpus: 2,
             memory_used_mib: Some(2048),
             memory_total_mib: 4096,
+            disk_used_bytes: None,
         },
     );
     lifecycle::sample_stats(&app.state, t1).await.unwrap();
@@ -925,6 +934,7 @@ async fn cpu_counter_reset_after_reboot_resets_baseline_safely() {
             vcpus: 2,
             memory_used_mib: None,
             memory_total_mib: 2048,
+            disk_used_bytes: None,
         },
     );
     lifecycle::sweep(&app.state, t0).await.unwrap();
@@ -938,6 +948,7 @@ async fn cpu_counter_reset_after_reboot_resets_baseline_safely() {
             vcpus: 2,
             memory_used_mib: None,
             memory_total_mib: 2048,
+            disk_used_bytes: None,
         },
     );
     lifecycle::sweep(&app.state, t1).await.unwrap();
@@ -955,6 +966,7 @@ async fn cpu_counter_reset_after_reboot_resets_baseline_safely() {
             vcpus: 2,
             memory_used_mib: None,
             memory_total_mib: 2048,
+            disk_used_bytes: None,
         },
     );
     lifecycle::sweep(&app.state, t2).await.unwrap();

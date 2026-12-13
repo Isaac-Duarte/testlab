@@ -1,4 +1,8 @@
 // Pure helpers for multi-node fleet management, version skew badges, capabilities, and placement.
+import type { ComponentStatus } from '#lib/api/types/ComponentStatus.js';
+import type { DoctorCheckStatus } from '#lib/api/types/DoctorCheckStatus.js';
+import type { Image } from '#lib/api/types/Image.js';
+import type { Machine } from '#lib/api/types/Machine.js';
 import type { NodeCapabilities } from '#lib/api/types/NodeCapabilities.js';
 import type { NodeInfo } from '#lib/api/types/NodeInfo.js';
 import type { NodeJoinTokenInfo } from '#lib/api/types/NodeJoinTokenInfo.js';
@@ -124,4 +128,88 @@ export function parseNodeLabels(raw: string): string[] {
 		}
 	}
 	return out;
+}
+
+export interface ResolvedCachedImage {
+	raw: string;
+	label: string;
+	shortHash: string | null;
+	known: boolean;
+}
+
+const HEX_SHA256 = /^[0-9a-f]{64}$/i;
+
+/** Resolve a node's `cached_images` entry (SHA-256 digest or OCI ref) against the image library. */
+export function resolveCachedImageName(
+	entry: string,
+	images: readonly Image[]
+): ResolvedCachedImage {
+	const needle = entry.trim().toLowerCase();
+	const match = images.find(
+		(img) =>
+			(img.sha256 && img.sha256.toLowerCase() === needle) ||
+			img.id.toLowerCase() === needle ||
+			img.catalog_id.toLowerCase() === needle
+	);
+	if (match) {
+		return {
+			raw: entry,
+			label: match.name,
+			shortHash: HEX_SHA256.test(needle) ? needle.slice(0, 12) : null,
+			known: true
+		};
+	}
+	if (HEX_SHA256.test(needle)) {
+		return {
+			raw: entry,
+			label: needle.slice(0, 12),
+			shortHash: needle.slice(0, 12),
+			known: false
+		};
+	}
+	return {
+		raw: entry,
+		label: entry,
+		shortHash: null,
+		known: false
+	};
+}
+
+/** Return online, compatible destination nodes for moving a machine. */
+export function eligibleMoveTargets(
+	nodes: readonly NodeInfo[],
+	m: Pick<Machine, 'node_id' | 'provider' | 'os'>
+): NodeInfo[] {
+	return nodes.filter(
+		(n) =>
+			n.id !== m.node_id &&
+			n.status === 'online' &&
+			!n.draining &&
+			n.schedulable &&
+			n.provider === m.provider &&
+			n.supported_os.includes(m.os) &&
+			n.version_status !== 'incompatible'
+	);
+}
+
+export function componentStatusLook(status: ComponentStatus): StatusLook {
+	switch (status) {
+		case 'ok':
+			return { tone: 'run', shape: 'circle', label: 'Healthy' };
+		case 'degraded':
+			return { tone: 'busy', shape: 'triangle', label: 'Degraded' };
+		case 'down':
+			return { tone: 'err', shape: 'square', label: 'Down' };
+	}
+}
+
+export function doctorStatusLook(status: DoctorCheckStatus): StatusLook {
+	switch (status) {
+		case 'pass':
+			return { tone: 'run', shape: 'circle', label: 'Pass' };
+		case 'warn':
+			return { tone: 'busy', shape: 'triangle', label: 'Warn' };
+		case 'fail':
+			return { tone: 'err', shape: 'square', label: 'Fail' };
+	}
 }

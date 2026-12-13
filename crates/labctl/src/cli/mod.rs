@@ -13,7 +13,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 pub use args::{
-    Cli, Command, NodeCommand, PackCommand, PackProfileCommand, RunbookCommand, SoftwareCommand,
+    Cli, Command, MediaCommand, NodeCommand, PackCommand, PackProfileCommand, RunbookCommand,
+    SoftwareCommand,
 };
 pub use commands::guest::{
     CpEndpoint, CpPlan, default_screenshot_filename, map_guest_exit_code, parse_cp_endpoint,

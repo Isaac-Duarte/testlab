@@ -1,8 +1,10 @@
 import { QueryClient } from '@tanstack/query-core';
 import { describe, expect, it, vi } from 'vitest';
+import type { HostCapacity } from '#lib/api/types/HostCapacity.js';
 import type { JobsPage } from '#lib/api/types/JobsPage.js';
 import type { Machine } from '#lib/api/types/Machine.js';
-import { job, machine } from '#lib/test-fixtures.js';
+import type { NodeInfo } from '#lib/api/types/NodeInfo.js';
+import { capacity, job, machine, node } from '#lib/test-fixtures.js';
 import { applyEvent, isNewerJob, parseEvent, removeById, upsertById } from './apply-event.js';
 import { keys } from './query.js';
 
@@ -207,6 +209,19 @@ describe('applyEvent', () => {
 		expect(inv).not.toHaveBeenCalledWith({ queryKey: keys.images });
 		applyEvent(qc, { type: 'job', data: job({ kind: 'create_machine', state: 'succeeded' }) });
 		expect(inv).toHaveBeenCalledWith({ queryKey: keys.images });
+	});
+
+	it('node: patches keys.nodes and HostCapacity.nodes and refreshes capacity', () => {
+		const qc = client();
+		const initial = node({ id: 'kvm-1', name: 'KVM-1', status: 'online' });
+		qc.setQueryData<NodeInfo[]>(keys.nodes, [initial]);
+		qc.setQueryData<HostCapacity>(keys.capacity, capacity({ nodes: [initial] }));
+		const inv = vi.spyOn(qc, 'invalidateQueries');
+		const updated = node({ id: 'kvm-1', name: 'KVM-1', draining: true });
+		applyEvent(qc, { type: 'node', data: updated });
+		expect(qc.getQueryData<NodeInfo[]>(keys.nodes)?.[0]?.draining).toBe(true);
+		expect(qc.getQueryData<HostCapacity>(keys.capacity)?.nodes[0]?.draining).toBe(true);
+		expect(inv).toHaveBeenCalledWith({ queryKey: keys.capacity });
 	});
 
 	it('resync: refetches everything and tells the sink', () => {

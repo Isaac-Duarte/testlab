@@ -1,3 +1,4 @@
+import { fileSize } from '../images.js';
 import { duration, str } from './formatters.js';
 import type { AuditContext, AuditLine } from './types.js';
 
@@ -38,11 +39,21 @@ export function describeImageAudit({ entry: a, detail: d, name }: AuditContext):
 		case 'image.register':
 			return {
 				what: 'Added an image file from the host',
-				on: str(a.target_id),
+				on: str(d.name) || str(a.target_id),
 				details: str(d.path),
 				group: 'admin',
 				tone: 'admin'
 			};
+		case 'image.iso.upload': {
+			const bytes = typeof d.size_bytes === 'number' ? fileSize(d.size_bytes) : '';
+			return {
+				what: 'Uploaded an ISO image',
+				on: str(d.name) || str(a.target_id),
+				details: bytes || str(d.path),
+				group: 'admin',
+				tone: 'admin'
+			};
+		}
 		case 'image.build':
 			return {
 				what: 'Started building a base image',

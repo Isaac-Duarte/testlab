@@ -1,12 +1,12 @@
 //! Race-free LRU cache eviction for golden/ISO and software pack artifact caches.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use lab_core::{LabError, LabResult};
+use lab_core::{EvictCacheResponse, LabError, LabResult};
 
 use super::NodeArtifactCache;
 use super::local::normalize_sha256;
@@ -202,6 +202,126 @@ impl NodeArtifactCache {
             }
         }
         Ok(result)
+    }
+
+    /// Race-free batch eviction for `NodeRpcOp::EvictCache` over `<data_dir>/cache/sha256/`.
+    ///
+    /// - Validates every digest in `sha256s` upfront via [`normalize_sha256`].
+    /// - When `all_unused` is `true`, considers all currently cached SHA-256 entries in addition
+    ///   to `sha256s`.
+    /// - Acquires the per-`sha256` single-flight lock (non-blocking) and checks active backing
+    ///   chains both before and under the lock; locked or referenced entries are never deleted
+    ///   and are reported in [`EvictCacheResponse::skipped_in_use`].
+    pub async fn evict_entries<F>(
+        &self,
+        sha256s: &[String],
+        all_unused: bool,
+        scan_active_backing: F,
+    ) -> LabResult<EvictCacheResponse>
+    where
+        F: Fn() -> LabResult<(HashSet<PathBuf>, HashSet<String>)> + Send + Sync + 'static,
+    {
+        let mut requested = BTreeSet::new();
+        for raw in sha256s {
+            requested.insert(normalize_sha256(raw)?);
+        }
+        if !all_unused && requested.is_empty() {
+            return Ok(EvictCacheResponse::default());
+        }
+
+        let cache_dir = self.cache_dir.clone();
+        let entries = tokio::task::spawn_blocking(move || list_cache_entries(&cache_dir))
+            .await
+            .map_err(|e| LabError::backend(format!("cache listing task panicked: {e}"), None))??;
+
+        let mut by_sha: BTreeMap<String, Vec<CacheEntry>> = BTreeMap::new();
+        for entry in entries {
+            by_sha.entry(entry.sha256.clone()).or_default().push(entry);
+        }
+
+        let mut targets = BTreeSet::new();
+        if all_unused {
+            for sha in by_sha.keys() {
+                targets.insert(sha.clone());
+            }
+        }
+        for sha in requested {
+            if by_sha.contains_key(&sha) {
+                targets.insert(sha);
+            }
+        }
+        if targets.is_empty() {
+            return Ok(EvictCacheResponse::default());
+        }
+
+        let scan = Arc::new(scan_active_backing);
+        let initial_scan = Arc::clone(&scan);
+        let (initial_paths, initial_shas) = tokio::task::spawn_blocking(move || initial_scan())
+            .await
+            .map_err(|e| {
+                LabError::backend(format!("backing-file scan task panicked: {e}"), None)
+            })??;
+
+        let mut response = EvictCacheResponse::default();
+        for sha in targets {
+            let Some(files) = by_sha.remove(&sha) else {
+                continue;
+            };
+            let Some(_guard) = self.locks.try_lock(&sha) else {
+                response.skipped_in_use.push(sha);
+                continue;
+            };
+
+            if files
+                .iter()
+                .any(|entry| is_referenced(entry, &initial_paths, &initial_shas))
+            {
+                response.skipped_in_use.push(sha);
+                continue;
+            }
+
+            // Re-scan active backing files under the per-sha256 lock to close any TOCTOU window
+            // with a concurrent VM create.
+            let rescan = Arc::clone(&scan);
+            let (fresh_paths, fresh_shas) = tokio::task::spawn_blocking(move || rescan())
+                .await
+                .map_err(|e| {
+                LabError::backend(format!("backing-file rescan task panicked: {e}"), None)
+            })??;
+            if files
+                .iter()
+                .any(|entry| is_referenced(entry, &fresh_paths, &fresh_shas))
+            {
+                response.skipped_in_use.push(sha);
+                continue;
+            }
+
+            let mut removed_any = false;
+            for entry in files {
+                match tokio::fs::remove_file(&entry.path).await {
+                    Ok(()) => {
+                        response.freed_bytes =
+                            response.freed_bytes.saturating_add(entry.size_bytes);
+                        removed_any = true;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(LabError::backend(
+                            format!(
+                                "failed to evict cached artifact {}: {e}",
+                                entry.path.display()
+                            ),
+                            None,
+                        ));
+                    }
+                }
+            }
+            if removed_any {
+                response.evicted.push(sha);
+            }
+        }
+
+        Ok(response)
     }
 
     /// Evict oldest entries from `<data_dir>/cache/packs/sha256/` until total size `<= max_bytes`.

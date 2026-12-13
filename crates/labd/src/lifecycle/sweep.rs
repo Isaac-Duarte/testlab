@@ -58,15 +58,18 @@ pub async fn sample_stats(st: &AppState, now: Now) -> LabResult<()> {
         ids.insert(m.id);
         if m.state == MachineState::Running {
             if let Some(&sample) = samples.get(&(mw.node_id.clone(), m.backend_ref.clone())) {
-                st.lifecycle.record_live_sample(m.id, now.mono, sample);
+                let _ = st.lifecycle.record_live_sample(m.id, now, sample);
             }
         } else {
             st.lifecycle.clear_stats(m.id);
         }
     }
-    let mut s = crate::lock_unpoison(&st.lifecycle.stats);
-    s.live_prev.retain(|id, _| ids.contains(id));
-    s.current.retain(|id, _| ids.contains(id));
+    {
+        let mut s = crate::lock_unpoison(&st.lifecycle.stats);
+        s.live_prev.retain(|id, _| ids.contains(id));
+        s.current.retain(|id, _| ids.contains(id));
+    }
+    st.lifecycle.notify_prune_machines(&ids);
     Ok(())
 }
 
@@ -132,7 +135,7 @@ pub async fn sweep(st: &AppState, now: Now) -> LabResult<Report> {
         let is_ours = !was_adopted(&m) && ours.contains(&key);
         if m.state == MachineState::Running {
             if let Some(&sample) = samples.get(&key) {
-                st.lifecycle.record_live_sample(m.id, now.mono, sample);
+                let _ = st.lifecycle.record_live_sample(m.id, now, sample);
                 if is_ours {
                     st.lifecycle.record_sweep_sample(m.id, now, sample);
                 }
@@ -160,6 +163,14 @@ pub async fn sweep(st: &AppState, now: Now) -> LabResult<Report> {
         Err(e) if is_db_busy(&e) => return Err(e),
         Err(e) => tracing::warn!(error = %e, "lifecycle: pruning the audit log failed"),
     }
+    match super::retention::prune_retention(st, now.wall).await {
+        Ok(r) if !r.is_empty() => {
+            tracing::info!(?r, "lifecycle: retention sweep pruned stale records");
+        }
+        Ok(_) => {}
+        Err(e) if is_db_busy(&e) => return Err(e),
+        Err(e) => tracing::warn!(error = %e, "lifecycle: retention sweep failed"),
+    }
     // Forget machines that are gone.
     {
         let ids: HashSet<Uuid> = db::list_machines(&st.db)
@@ -175,6 +186,8 @@ pub async fn sweep(st: &AppState, now: Now) -> LabResult<Report> {
         s.current.retain(|id, _| ids.contains(id));
         s.sweep_prev.retain(|id, _| ids.contains(id));
         s.guest_activity.retain(|id, _| ids.contains(id));
+        drop(s);
+        st.lifecycle.notify_prune_machines(&ids);
     }
     Ok(report)
 }
@@ -221,6 +234,24 @@ async fn expiry(
         if let Some(fresh) = db::get_machine(&st.db, m.id).await? {
             st.events.send(Event::Machine(fresh));
         }
+        st.webhooks.emit_deduped(
+            st,
+            &format!("machine_expiring:{}", m.id),
+            lab_core::WebhookEventKind::MachineExpiring,
+            format!("Machine '{}' expiring soon", m.name),
+            format!(
+                "Machine '{}' (owner: {}) is scheduled for automatic deletion at {}.",
+                m.name,
+                m.owner_login,
+                db::fmt_ts(at)
+            ),
+            serde_json::json!({
+                "machine_id": m.id,
+                "machine_name": m.name,
+                "owner": m.owner_login,
+                "expires_at": db::fmt_ts(at),
+            }),
+        );
         report.warned.push(m.id);
     }
     if at > now.wall {

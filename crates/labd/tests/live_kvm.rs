@@ -348,6 +348,7 @@ impl LiveCluster {
                     error: None,
                     created_at: labd::db::now(),
                     custom: None,
+                    custom_iso: None,
                     baked_packs: vec![],
                 },
                 source_url: None,

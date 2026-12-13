@@ -825,3 +825,82 @@ async fn download_retries_on_429_with_retry_after() {
     assert_eq!(hits.load(Ordering::SeqCst), 2);
     assert_eq!(std::fs::read(&dest).unwrap(), payload);
 }
+
+#[tokio::test]
+async fn evict_entries_supports_all_unused_and_targeted_and_skips_in_use_or_locked() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = NodeArtifactCache::new(ArtifactCacheConfig::new(tmp.path()));
+    std::fs::create_dir_all(cache.cache_dir()).unwrap();
+
+    let sha_unused_1 = "1".repeat(64);
+    let sha_unused_2 = "2".repeat(64);
+    let sha_ref = "3".repeat(64);
+    let sha_busy = "4".repeat(64);
+    let sha_missing = "5".repeat(64);
+
+    let p1 = cache.artifact_path(&sha_unused_1, "qcow2").unwrap();
+    let p2 = cache.artifact_path(&sha_unused_2, "iso").unwrap();
+    let p_ref = cache.artifact_path(&sha_ref, "qcow2").unwrap();
+    let p_busy = cache.artifact_path(&sha_busy, "qcow2").unwrap();
+    std::fs::write(&p1, [1u8; 1024]).unwrap();
+    std::fs::write(&p2, [2u8; 2048]).unwrap();
+    std::fs::write(&p_ref, [3u8; 4096]).unwrap();
+    std::fs::write(&p_busy, [4u8; 4096]).unwrap();
+
+    // Invalid digest is rejected upfront before mutating anything.
+    assert!(
+        cache
+            .evict_entries(&["not-a-sha".into()], false, || Ok((
+                HashSet::new(),
+                HashSet::new()
+            )))
+            .await
+            .is_err()
+    );
+
+    // Hold lock on sha_busy and mark p_ref as an active backing file.
+    let _busy_guard = cache.lock_sha256(&sha_busy).await.unwrap();
+    let ref_path = p_ref.clone();
+
+    // Targeted eviction of sha_unused_1 + sha_ref + sha_missing:
+    let targeted = cache
+        .evict_entries(
+            &[
+                sha_unused_1.to_uppercase(),
+                sha_ref.clone(),
+                sha_missing.clone(),
+            ],
+            false,
+            move || {
+                let mut paths = HashSet::new();
+                paths.insert(ref_path.clone());
+                Ok((paths, HashSet::new()))
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(targeted.evicted, vec![sha_unused_1.clone()]);
+    assert_eq!(targeted.skipped_in_use, vec![sha_ref.clone()]);
+    assert_eq!(targeted.freed_bytes, 1024);
+    assert!(!p1.exists());
+    assert!(p2.exists());
+    assert!(p_ref.exists());
+    assert!(p_busy.exists());
+
+    // `all_unused = true` evicts remaining unused sha_unused_2 while skipping sha_ref & sha_busy.
+    let ref_path = p_ref.clone();
+    let all_unused = cache
+        .evict_entries(&[], true, move || {
+            let mut paths = HashSet::new();
+            paths.insert(ref_path.clone());
+            Ok((paths, HashSet::new()))
+        })
+        .await
+        .unwrap();
+    assert_eq!(all_unused.evicted, vec![sha_unused_2]);
+    assert_eq!(all_unused.skipped_in_use, vec![sha_ref, sha_busy]);
+    assert_eq!(all_unused.freed_bytes, 2048);
+    assert!(!p2.exists());
+    assert!(p_ref.exists());
+    assert!(p_busy.exists());
+}

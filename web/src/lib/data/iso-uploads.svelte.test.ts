@@ -309,4 +309,41 @@ describe('isoUploads store', () => {
 			uploadProgressRatio({ loaded: 100, total: 100, part: 2, totalParts: 2, phase: 'completing' })
 		).toBeNull();
 	});
+
+	it('supports custom ISO uploads without catalogId and exposes them via customEntries', async () => {
+		const { uploader, calls } = createMockUploader();
+		const uploadFn = uploader as unknown as typeof import('#lib/api/uploads.js').uploadArtifact;
+
+		const done = isoUploads.start({
+			name: 'Fedora 42',
+			os: 'linux',
+			description: 'Workstation live',
+			file: makeFile('Fedora-42.iso', 2048),
+			uploader: uploadFn
+		});
+
+		expect(calls).toHaveLength(1);
+		expect(calls[0]?.opts.start).toEqual({
+			purpose: 'iso',
+			name: 'Fedora 42',
+			os: 'linux',
+			description: 'Workstation live',
+			file_name: 'Fedora-42.iso'
+		});
+		expect(isoUploads.customEntries).toHaveLength(1);
+		expect(isoUploads.customEntries[0]).toMatchObject({
+			custom: true,
+			name: 'Fedora 42',
+			os: 'linux',
+			status: 'uploading'
+		});
+
+		calls[0]?.resolve({ id: 'iso-1' });
+		await expect(done).resolves.toBe(true);
+		expect(isoUploads.customEntries).toHaveLength(0);
+		expect(toasts.list[0]).toMatchObject({
+			kind: 'success',
+			title: 'Uploaded Fedora 42'
+		});
+	});
 });

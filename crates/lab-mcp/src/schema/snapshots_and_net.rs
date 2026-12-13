@@ -89,7 +89,7 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "make_base_image",
-            description: "Generalize a Windows or Linux machine (sysprep / cloud-init under a safety snapshot) into a reusable custom base image.",
+            description: "Save a Windows or Linux machine as a reusable custom base image (generalized via Sysprep / cloud-init or copied as-is with mode='raw').",
             input_schema: json!({
                 "type": "object",
                 "required": ["machine", "name"],
@@ -103,6 +103,12 @@ pub(super) fn defs() -> Vec<ToolDefinition> {
                         "type": "string",
                         "default": "",
                         "description": "Optional description for the base image."
+                    },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["auto", "generalize", "raw"],
+                        "default": "auto",
+                        "description": "Preparation mode: 'auto' (default; generalizes catalog machines, copies ISO-booted/raw machines as-is), 'generalize' (Sysprep / cloud-init clean under a safety snapshot), or 'raw' (flatten disk as-is without generalization)."
                     },
                     "wait": wait_prop(),
                     "timeout_secs": timeout_prop(1800)

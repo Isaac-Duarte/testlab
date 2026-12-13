@@ -1,8 +1,8 @@
 //! Machine creation validation, user quota checks, and host RAM/disk admission control.
 
 use lab_core::{
-    CreateMachineRequest, ImageKind, ImageState, LabError, LabResult, Machine, MachineState,
-    ProviderKind, Resources, Role, User,
+    CreateMachineRequest, DiskBus, ImageKind, ImageState, LabError, LabResult, Machine,
+    MachineHardwareConfig, MachineState, OsFamily, ProviderKind, Resources, Role, User,
 };
 use uuid::Uuid;
 
@@ -309,12 +309,21 @@ pub fn batch_names(base: &str, count: u32) -> LabResult<Vec<String>> {
 
 /// Everything validated before creating one or more machines, shared across a batch.
 pub struct CheckedCreate {
+    /// Resolved `os_variant` (normalized to `"custom-iso"` for ISO boot, or inferred from a
+    /// custom base image when omitted).
+    pub os_variant: String,
     pub resources: Resources,
+    /// Effective KVM hardware configuration (disk bus, Secure Boot, TPM).
+    pub hardware: MachineHardwareConfig,
     /// Scheduled target node for each machine in the batch (length == `names.len()`).
     pub placements: Vec<PlacedNode>,
     pub network: String,
     pub expires_at: Option<time::OffsetDateTime>,
     pub custom: Option<crate::images::store::ImageRecord>,
+    /// Resolved ready installer ISO when creating via "Boot from ISO".
+    pub iso: Option<crate::images::store::ImageRecord>,
+    /// Resolved ready `virtio-win` driver ISO when attached alongside an installer ISO.
+    pub virtio_win: Option<crate::images::store::ImageRecord>,
     pub packs: Vec<crate::services::packs::ValidatedCreatePack>,
     pub network_condition: lab_core::NetworkCondition,
 }
@@ -340,11 +349,24 @@ pub(crate) fn batch_capacity_error(fit: u32, count: u32, reason: LabError) -> La
 /// uncached image size in GiB for scheduler cache-affinity scoring and disk admission.
 async fn image_cache_hints(
     st: &AppState,
-    req: &CreateMachineRequest,
+    os_variant: &str,
     custom: Option<&crate::images::store::ImageRecord>,
+    iso: Option<&crate::images::store::ImageRecord>,
+    virtio_win: Option<&crate::images::store::ImageRecord>,
 ) -> (Vec<String>, u64) {
     let mut keys = Vec::new();
     let mut size_gib = 0u64;
+    if let Some(iso_rec) = iso {
+        for rec in std::iter::once(iso_rec).chain(virtio_win) {
+            if let Some(sha) = rec.image.sha256.as_deref().filter(|s| !s.is_empty()) {
+                keys.push(sha.to_owned());
+            }
+            if let Some(bytes) = rec.image.size_bytes {
+                size_gib = size_gib.saturating_add(bytes.div_ceil(1 << 30));
+            }
+        }
+        return (keys, size_gib);
+    }
     if let Some(rec) = custom {
         if let Some(sha) = rec.image.sha256.as_deref().filter(|s| !s.is_empty()) {
             keys.push(sha.to_owned());
@@ -354,18 +376,14 @@ async fn image_cache_hints(
         }
         return (keys, size_gib);
     }
-    if let Some(entry) = crate::catalog::Catalog::embedded().os_entry(&req.os_variant)
+    if let Some(entry) = crate::catalog::Catalog::embedded().os_entry(os_variant)
         && let Some(ref oci) = entry.source.oci
     {
         keys.push(oci.clone());
     }
-    if let Ok(Some(golden)) = crate::images::store::find_image(
-        &st.db,
-        &req.os_variant,
-        ImageKind::Golden,
-        ImageState::Ready,
-    )
-    .await
+    if let Ok(Some(golden)) =
+        crate::images::store::find_image(&st.db, os_variant, ImageKind::Golden, ImageState::Ready)
+            .await
     {
         if let Some(sha) = golden.image.sha256.as_deref().filter(|s| !s.is_empty()) {
             keys.push(sha.to_owned());
@@ -386,9 +404,28 @@ pub async fn check_create(
     names: &[String],
 ) -> LabResult<CheckedCreate> {
     let count = names.len() as u32;
-    validate_variant(&req.os_variant)?;
-    let resources = resolve_resources(req)?;
-    check_minimum(&req.os_variant, &resources)?;
+    if req.iso_image_id.is_some() && req.base_image_id.is_some() {
+        return Err(LabError::invalid(
+            "Choose either an installer ISO or a base image, not both",
+            Some("Omit base_image_id when booting from iso_image_id."),
+        )
+        .on_field("iso_image_id"));
+    }
+    if req.iso_image_id.is_some() && req.os == OsFamily::MacOs {
+        return Err(LabError::invalid(
+            "Booting from an ISO is only supported for Linux and Windows machines",
+            Some("Pick Linux or Windows when booting from an ISO."),
+        )
+        .on_field("os"));
+    }
+    if req.iso_image_id.is_some() && !req.packs.is_empty() {
+        return Err(LabError::invalid(
+            "Software packs can't be installed automatically during an interactive ISO boot",
+            Some("Install software packs from the machine's Software tab after installing the OS."),
+        )
+        .on_field("packs"));
+    }
+
     let mut taken = Vec::new();
     for name in names {
         if db::machine_name_taken(&st.db, user.0.id, name).await? {
@@ -441,22 +478,90 @@ pub async fn check_create(
         None => lab_core::NetworkCondition::normal(),
         Some(c) => lab_core::network::normalize(c).map_err(|e| e.on_field("network_condition"))?,
     };
-    let custom = if let Some(id) = req.base_image_id {
-        Some(
-            st.images
-                .check_custom(&st.db, &req.os, &req.os_variant, id)
-                .await?,
-        )
+
+    let mut iso: Option<crate::images::store::ImageRecord> = None;
+    let mut virtio_win: Option<crate::images::store::ImageRecord> = None;
+    let mut custom: Option<crate::images::store::ImageRecord> = None;
+    let os_variant = if let Some(iso_id) = req.iso_image_id {
+        let iso_rec = st.images.check_iso(&st.db, iso_id).await?;
+        iso = Some(iso_rec);
+        let want_virtio = match req.attach_virtio_win {
+            Some(v) => Some(v),
+            None => (req.os == OsFamily::Windows).then_some(true),
+        };
+        if want_virtio == Some(true) {
+            let ready_vw = crate::images::store::find_image(
+                &st.db,
+                "virtio-win",
+                ImageKind::Iso,
+                ImageState::Ready,
+            )
+            .await?;
+            match (ready_vw, req.attach_virtio_win) {
+                (Some(vw), _) => virtio_win = Some(vw),
+                (None, Some(true)) => {
+                    return Err(LabError::invalid(
+                        "The VirtIO drivers disc (virtio-win) isn't in the image library yet",
+                        Some("Download virtio-win on the Images page, or leave Attach VirtIO drivers unchecked."),
+                    )
+                    .on_field("attach_virtio_win"));
+                }
+                (None, _) => {}
+            }
+        }
+        crate::images::CUSTOM_ISO_VARIANT.to_owned()
+    } else if let Some(id) = req.base_image_id {
+        let rec = st
+            .images
+            .check_custom(&st.db, &req.os, req.os_variant.trim(), id)
+            .await?;
+        let resolved_variant = rec.image.catalog_id.clone();
+        custom = Some(rec);
+        resolved_variant
     } else {
+        validate_variant(&req.os_variant)?;
         st.images.check(&st.db, &req.os, &req.os_variant).await?;
-        None
+        req.os_variant.clone()
     };
-    let mut resources = resources;
+
+    let mut resources = resolve_resources(req)?;
+    check_minimum(&os_variant, &resources)?;
     if let Some(c) = custom.as_ref().and_then(|r| r.image.custom.as_ref())
         && resources.disk_gib < c.disk_gib
     {
         resources.disk_gib = c.disk_gib;
     }
+
+    // Resolve effective KVM hardware configuration with sensible OS/mode defaults.
+    let hardware = if iso.is_some() {
+        let default_bus = if req.os == OsFamily::Windows {
+            DiskBus::Sata
+        } else {
+            DiskBus::Virtio
+        };
+        let default_win = req.os == OsFamily::Windows;
+        MachineHardwareConfig {
+            disk_bus: req.disk_bus.unwrap_or(default_bus),
+            secure_boot: Some(req.secure_boot.unwrap_or(default_win)),
+            tpm: Some(req.tpm.unwrap_or(default_win)),
+        }
+    } else if let Some(base_hw) = custom
+        .as_ref()
+        .and_then(|r| r.image.custom.as_ref())
+        .and_then(|c| c.hardware.as_ref())
+    {
+        MachineHardwareConfig {
+            disk_bus: req.disk_bus.unwrap_or(base_hw.disk_bus),
+            secure_boot: req.secure_boot.or(base_hw.secure_boot),
+            tpm: req.tpm.or(base_hw.tpm),
+        }
+    } else {
+        MachineHardwareConfig {
+            disk_bus: req.disk_bus.unwrap_or(DiskBus::Virtio),
+            secure_boot: req.secure_boot,
+            tpm: req.tpm,
+        }
+    };
 
     // 1. Check owner quotas up front (supporting partial batch fit hints).
     let owned = db::list_owned_machines(&st.db, user.0.id).await?;
@@ -491,7 +596,14 @@ pub async fn check_create(
 
     // 2. Schedule target node(s) atomically (filtered by OS, draining, schedulable, net_* caps,
     //    isolated-group pinning, uniform per-node admission, cache affinity, and batch spread).
-    let (image_cache_keys, uncached_image_gib) = image_cache_hints(st, req, custom.as_ref()).await;
+    let (image_cache_keys, uncached_image_gib) = image_cache_hints(
+        st,
+        &os_variant,
+        custom.as_ref(),
+        iso.as_ref(),
+        virtio_win.as_ref(),
+    )
+    .await;
     let placements = scheduler::select_nodes(
         st,
         &PlacementRequest {
@@ -535,11 +647,15 @@ pub async fn check_create(
     }
 
     Ok(CheckedCreate {
+        os_variant,
         resources,
+        hardware,
         placements,
         network,
         expires_at,
         custom,
+        iso,
+        virtio_win,
         packs,
         network_condition,
     })

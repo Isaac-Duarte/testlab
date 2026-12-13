@@ -17,4 +17,8 @@ memory_used_mib: number | null,
 /**
  * Guest allocated RAM in MiB.
  */
-memory_total_mib: number, };
+memory_total_mib: number, 
+/**
+ * Host disk space used by the machine's own disks in bytes (`None` if unavailable).
+ */
+disk_used_bytes?: number, };

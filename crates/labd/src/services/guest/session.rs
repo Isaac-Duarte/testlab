@@ -1070,6 +1070,9 @@ At line:1 char:1\n\
             forked_from_machine_id: None,
             forked_from_machine_name: None,
             forked_from_snapshot: None,
+            iso_boot: false,
+            attached_media: Vec::new(),
+            hardware: None,
         }
     }
 

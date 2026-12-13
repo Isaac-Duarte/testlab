@@ -1,6 +1,10 @@
 //! Machine record persistence (`machines` table).
 
-use lab_core::{LabError, LabResult, Machine, MachineState, Resources};
+use std::collections::HashMap;
+
+use lab_core::{
+    AttachedMedia, LabError, LabResult, Machine, MachineHardwareConfig, MachineState, Resources,
+};
 use sqlx::FromRow;
 use sqlx::types::Json;
 use time::OffsetDateTime;
@@ -73,6 +77,10 @@ struct MachineRow {
     setup_incomplete: bool,
     #[sqlx(default)]
     restore_target_node_id: Option<String>,
+    #[sqlx(default)]
+    iso_boot: bool,
+    #[sqlx(default)]
+    hardware_json: Option<serde_json::Value>,
 }
 
 /// Bytes -> GiB, rounded to 0.1.
@@ -137,6 +145,9 @@ impl TryFrom<MachineRow> for MachineWithNode {
             forked_from_machine_id: r.forked_from_machine_id,
             forked_from_machine_name: r.forked_from_machine_name,
             forked_from_snapshot: r.forked_from_snapshot,
+            iso_boot: r.iso_boot,
+            attached_media: Vec::new(),
+            hardware: r.hardware_json.and_then(|v| serde_json::from_value(v).ok()),
         };
         Ok(Self {
             machine,
@@ -175,9 +186,13 @@ async fn hydrate_machines(db: &Db, rows: Vec<MachineRow>) -> LabResult<Vec<Machi
         .collect::<LabResult<Vec<_>>>()?;
     if !list.is_empty() {
         let mut pack_map = crate::packs::store::list_all_machine_pack_summaries(db).await?;
+        let mut media_map = list_all_machine_media(db).await?;
         for m in &mut list {
             if let Some(packs) = pack_map.remove(&m.id) {
                 m.packs = packs;
+            }
+            if let Some(media) = media_map.remove(&m.id) {
+                m.attached_media = media;
             }
         }
     }
@@ -187,6 +202,11 @@ async fn hydrate_machines(db: &Db, rows: Vec<MachineRow>) -> LabResult<Vec<Machi
 /// The stored form of a network condition: `NULL` for normal.
 fn network_json(c: &lab_core::NetworkCondition) -> Option<Json<&lab_core::NetworkCondition>> {
     (!c.is_normal()).then_some(Json(c))
+}
+
+/// The stored form of optional KVM hardware config.
+fn hardware_json(h: Option<&MachineHardwareConfig>) -> Option<Json<&MachineHardwareConfig>> {
+    h.map(Json)
 }
 
 /// Insert a machine row assigned to the default local node (`"local"`).
@@ -205,9 +225,10 @@ pub async fn insert_machine_on_node(db: &Db, m: &Machine, node_id: &str) -> LabR
                                ip_address, notes, shared, imported, created_at, expires_at,
                                state_changed_at, keep_running,
                                last_activity_at, expires_set_at, network_condition,
-                               forked_from_machine_id, forked_from_machine_name, forked_from_snapshot)
+                               forked_from_machine_id, forked_from_machine_name, forked_from_snapshot,
+                               iso_boot, hardware_json)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20,
-                 $21, CASE WHEN $18::timestamptz IS NULL THEN NULL ELSE $17 END, $22, $23, $24, $25)",
+                 $21, CASE WHEN $18::timestamptz IS NULL THEN NULL ELSE $17 END, $22, $23, $24, $25, $26, $27)",
     )
     .bind(m.id)
     .bind(&m.name)
@@ -234,6 +255,8 @@ pub async fn insert_machine_on_node(db: &Db, m: &Machine, node_id: &str) -> LabR
     .bind(m.forked_from_machine_id)
     .bind(&m.forked_from_machine_name)
     .bind(&m.forked_from_snapshot)
+    .bind(m.iso_boot)
+    .bind(hardware_json(m.hardware.as_ref()))
     .execute(db)
     .await;
     match res {
@@ -260,6 +283,7 @@ pub async fn get_machine_with_node(db: &Db, id: Uuid) -> LabResult<Option<Machin
         .transpose()?;
     if let Some(ref mut item) = mw {
         item.machine.packs = crate::packs::store::list_machine_pack_summaries(db, id).await?;
+        item.machine.attached_media = list_machine_media(db, id).await?;
     }
     Ok(mw)
 }
@@ -357,9 +381,13 @@ pub async fn list_machines_with_nodes(db: &Db) -> LabResult<Vec<MachineWithNode>
             .collect::<LabResult<Vec<_>>>()?;
     if !list.is_empty() {
         let mut pack_map = crate::packs::store::list_all_machine_pack_summaries(db).await?;
+        let mut media_map = list_all_machine_media(db).await?;
         for mw in &mut list {
             if let Some(packs) = pack_map.remove(&mw.machine.id) {
                 mw.machine.packs = packs;
+            }
+            if let Some(media) = media_map.remove(&mw.machine.id) {
+                mw.machine.attached_media = media;
             }
         }
     }
@@ -637,6 +665,142 @@ pub async fn set_disk_expand_pending(db: &Db, id: Uuid, pending: bool) -> LabRes
     sqlx::query("UPDATE machines SET disk_expand_pending = $2 WHERE id = $1")
         .bind(id)
         .bind(pending)
+        .execute(db)
+        .await
+        .db()?;
+    Ok(())
+}
+
+/// Record the golden/custom base image ID a machine was linked-cloned from (used for `used_by`
+/// tracking even on raw base images that have no `machine_guest` credentials row).
+pub async fn set_machine_base_image_id(
+    db: &Db,
+    id: Uuid,
+    base_image_id: Option<Uuid>,
+) -> LabResult<()> {
+    sqlx::query("UPDATE machines SET base_image_id = $2 WHERE id = $1")
+        .bind(id)
+        .bind(base_image_id)
+        .execute(db)
+        .await
+        .db()?;
+    Ok(())
+}
+
+/// Look up the base image ID recorded on a machine (`machines.base_image_id`).
+pub async fn get_machine_base_image_id(db: &Db, id: Uuid) -> LabResult<Option<Uuid>> {
+    let val: Option<Option<Uuid>> =
+        sqlx::query_scalar("SELECT base_image_id FROM machines WHERE id = $1")
+            .bind(id)
+            .fetch_optional(db)
+            .await
+            .db()?;
+    Ok(val.flatten())
+}
+
+// ---------- machine_media (attached optical ISOs) ----------
+
+#[derive(FromRow)]
+struct MachineMediaRow {
+    machine_id: Uuid,
+    target_dev: String,
+    image_id: Uuid,
+    image_name: String,
+    boot_order: Option<i32>,
+}
+
+impl From<MachineMediaRow> for AttachedMedia {
+    fn from(r: MachineMediaRow) -> Self {
+        Self {
+            target_dev: r.target_dev,
+            image_id: Some(r.image_id),
+            image_name: Some(r.image_name),
+            boot_order: r.boot_order.and_then(|o| u32::try_from(o).ok()),
+        }
+    }
+}
+
+/// List library ISO(s) currently mounted in `machine_id`'s optical drives, ordered by `target_dev`.
+pub async fn list_machine_media(db: &Db, machine_id: Uuid) -> LabResult<Vec<AttachedMedia>> {
+    let rows: Vec<MachineMediaRow> = sqlx::query_as(
+        "SELECT mm.machine_id, mm.target_dev, mm.image_id, i.name AS image_name, mm.boot_order
+         FROM machine_media mm
+         JOIN images i ON i.id = mm.image_id
+         WHERE mm.machine_id = $1
+         ORDER BY mm.target_dev",
+    )
+    .bind(machine_id)
+    .fetch_all(db)
+    .await
+    .db()?;
+    Ok(rows.into_iter().map(AttachedMedia::from).collect())
+}
+
+/// Batch-load mounted library ISOs for all machines, keyed by `machine_id`.
+pub async fn list_all_machine_media(db: &Db) -> LabResult<HashMap<Uuid, Vec<AttachedMedia>>> {
+    let rows: Vec<MachineMediaRow> = sqlx::query_as(
+        "SELECT mm.machine_id, mm.target_dev, mm.image_id, i.name AS image_name, mm.boot_order
+         FROM machine_media mm
+         JOIN images i ON i.id = mm.image_id
+         ORDER BY mm.machine_id, mm.target_dev",
+    )
+    .fetch_all(db)
+    .await
+    .db()?;
+    let mut map: HashMap<Uuid, Vec<AttachedMedia>> = HashMap::new();
+    for row in rows {
+        let mid = row.machine_id;
+        map.entry(mid).or_default().push(AttachedMedia::from(row));
+    }
+    Ok(map)
+}
+
+/// Insert or replace the mounted library ISO for `(machine_id, target_dev)`.
+pub async fn upsert_machine_media(
+    db: &Db,
+    machine_id: Uuid,
+    target_dev: &str,
+    image_id: Uuid,
+    boot_order: Option<u32>,
+) -> LabResult<()> {
+    sqlx::query(
+        "INSERT INTO machine_media (machine_id, target_dev, image_id, boot_order, attached_at)
+         VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (machine_id, target_dev) DO UPDATE
+         SET image_id = EXCLUDED.image_id,
+             boot_order = COALESCE(EXCLUDED.boot_order, machine_media.boot_order),
+             attached_at = EXCLUDED.attached_at",
+    )
+    .bind(machine_id)
+    .bind(target_dev)
+    .bind(image_id)
+    .bind(boot_order.and_then(|o| i32::try_from(o).ok()))
+    .bind(now())
+    .execute(db)
+    .await
+    .db()?;
+    Ok(())
+}
+
+/// Remove a single mounted optical media slot from `machine_media`.
+pub async fn delete_machine_media_slot(
+    db: &Db,
+    machine_id: Uuid,
+    target_dev: &str,
+) -> LabResult<()> {
+    sqlx::query("DELETE FROM machine_media WHERE machine_id = $1 AND target_dev = $2")
+        .bind(machine_id)
+        .bind(target_dev)
+        .execute(db)
+        .await
+        .db()?;
+    Ok(())
+}
+
+/// Remove all mounted optical media rows for `machine_id` (e.g. when archiving).
+pub async fn clear_machine_media(db: &Db, machine_id: Uuid) -> LabResult<()> {
+    sqlx::query("DELETE FROM machine_media WHERE machine_id = $1")
+        .bind(machine_id)
         .execute(db)
         .await
         .db()?;

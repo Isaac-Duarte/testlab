@@ -18,7 +18,7 @@ mod rfb_session;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -28,13 +28,15 @@ use std::time::Duration;
 use async_trait::async_trait;
 use lab_core::{
     CloneSpec, ConsoleEndpoint, ConsoleProtocol, ConsoleScope, CreateSpec, CuaProvider,
-    DiscoveredMachine, DisplayGeometry, ExecOutput, GuestActRequest, GuestActResponse,
-    GuestProvider, KeyChordStep, LabError, LabResult, MachineOpsProvider, MachineState, MouseStep,
-    ProgressFn, Provider, ProviderKind, Resources, Snapshot, SnapshotProvider,
+    DiscoveredMachine, DisplayGeometry, DomainSample, ExecOutput, GuestActRequest,
+    GuestActResponse, GuestProvider, KeyChordStep, LabError, LabResult, MachineOpsProvider,
+    MachineState, MouseStep, Ownership, ProgressFn, Provider, ProviderKind, Resources, Snapshot,
+    SnapshotProvider,
 };
 use uuid::Uuid;
 
 use self::rfb_session::RfbSlot;
+use crate::node::host_metrics::{MacPerfSampler, TartCpuAccumulator, tart_vm_disk_used_bytes};
 use crate::node::runner::{
     Access, RealTartRunner, create_private_file, ensure_private_dir, open_regular_nofollow_sync,
 };
@@ -54,16 +56,23 @@ pub struct LocalTartProvider {
     instance_id: RwLock<Option<String>>,
     effective_max_vms: AtomicU32,
     rfb_sessions: Mutex<HashMap<String, RfbSlot>>,
+    perf_sampler: MacPerfSampler,
+    cpu_accum: TartCpuAccumulator,
 }
 
 impl LocalTartProvider {
     /// Construct an initially unbound [`LocalTartProvider`] waiting for `Welcome.labd_instance_id`.
     pub fn new(runner: Arc<RealTartRunner>, max_vms: u32) -> Self {
+        let perf_sampler = runner
+            .resolved_tart_home()
+            .map_or_else(MacPerfSampler::default, MacPerfSampler::new);
         Self {
             runner,
             instance_id: RwLock::new(None),
             effective_max_vms: AtomicU32::new(max_vms.clamp(1, MAX_MACOS_CONCURRENT_VMS)),
             rfb_sessions: Mutex::new(HashMap::new()),
+            perf_sampler,
+            cpu_accum: TartCpuAccumulator::new(),
         }
     }
 
@@ -253,6 +262,68 @@ impl Provider for LocalTartProvider {
             .ip_address(backend_ref)
             .await
             .map_err(RpcError::into_lab_error)
+    }
+
+    async fn domain_stats(&self) -> LabResult<HashMap<String, DomainSample>> {
+        let id = self.require_instance_id()?;
+        let machines = self
+            .runner
+            .list(&id)
+            .await
+            .map_err(RpcError::into_lab_error)?;
+        let running: Vec<DiscoveredMachine> = machines
+            .into_iter()
+            .filter(|m| m.ownership == Ownership::Ours && m.state == MachineState::Running)
+            .collect();
+
+        let running_names: HashSet<&str> = running.iter().map(|m| m.backend_ref.as_str()).collect();
+        self.cpu_accum.retain_running(&running_names);
+        if running.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        let ps_stats = self.perf_sampler.sample_vm_ps_stats().await;
+        let tart_home = self
+            .runner
+            .resolved_tart_home()
+            .unwrap_or_else(|| self.perf_sampler.tart_home().to_path_buf());
+        let vm_names: Vec<String> = running.iter().map(|m| m.backend_ref.clone()).collect();
+        let disk_map: HashMap<String, Option<u64>> = tokio::task::spawn_blocking(move || {
+            vm_names
+                .into_iter()
+                .map(|name| {
+                    let bytes = tart_vm_disk_used_bytes(&tart_home, &name);
+                    (name, bytes)
+                })
+                .collect()
+        })
+        .await
+        .unwrap_or_default();
+
+        let mut out = HashMap::with_capacity(running.len());
+        for m in running {
+            let (pcpu, rss_mib) = match ps_stats.get(&m.backend_ref) {
+                Some(&(cpu, rss)) => (cpu, Some(rss)),
+                None => (0.0, None),
+            };
+            let cpu_time_ns = self.cpu_accum.record(&m.backend_ref, pcpu);
+            let disk_used_bytes = disk_map
+                .get(&m.backend_ref)
+                .copied()
+                .flatten()
+                .or(m.disk_used_bytes);
+            out.insert(
+                m.backend_ref,
+                DomainSample {
+                    cpu_time_ns,
+                    vcpus: m.resources.vcpus,
+                    memory_used_mib: rss_mib,
+                    memory_total_mib: m.resources.memory_mib,
+                    disk_used_bytes,
+                },
+            );
+        }
+        Ok(out)
     }
 
     fn as_snapshots(&self) -> Option<&dyn SnapshotProvider> {

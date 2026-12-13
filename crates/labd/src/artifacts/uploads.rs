@@ -37,6 +37,8 @@ pub struct UploadGrantRecord {
 pub struct PendingUploadMeta {
     pub grant_id: Option<Uuid>,
     pub catalog_id: Option<String>,
+    pub name: Option<String>,
+    pub description: Option<String>,
     pub pack_id: Option<Uuid>,
     pub profile_id: Option<Uuid>,
     pub os: Option<OsFamily>,

@@ -21,7 +21,7 @@ Commands:
   me               Who labd thinks you are, and your quota
   machines         List the team's machines (everyone sees every machine)
   machine          Show one machine and its snapshots
-  create           Create a machine, or several at once with --count (named NAME-1 to NAME-N; quota and host RAM are checked for all of them first). Example: `labctl create test-vm --os ubuntu-24.04-server --count 3 --net offline --wait`
+  create           Create a machine, or several at once with --count (named NAME-1 to NAME-N; quota and host RAM are checked for all of them first). Examples: `labctl create test-vm --os ubuntu-24.04-server --count 3 --net offline --wait`, `labctl create win-iso --iso "Windows 11" --disk-bus sata --wait`
   net              Show or change a machine's network condition, live (no restart). Examples: `labctl net web-1 offline`, `labctl net web-1 slow_wan`, `labctl net web-1 slow --delay 200 --loss 2 --rate 1000`, `labctl net web-1 isolated --group lab1`, `labctl net web-1 normal`
   net-conditions   The slow-network presets, the bounds of custom values, and what this host supports
   start            Start a stopped machine, or resume a hibernated machine
@@ -30,18 +30,21 @@ Commands:
   reboot           Reboot a running machine
   resize           Change a machine's vCPUs, memory, and/or disk size (disk is grow-only). The machine must be stopped unless `--restart` is passed. Examples: `labctl resize web-1 --size medium --wait`, `labctl resize web-1 --cpus 4 --memory-gib 8 --restart --wait`, `labctl resize web-1 --disk-gib 80 --wait`
   clone            Fork/clone an existing machine (running or stopped) or one of its snapshots into a new independent copy-on-write machine. Examples: `labctl clone win11-base win11-repro --wait`, `labctl clone win11-base win11-clean --snapshot clean --start --wait`
-  make-image       Make a base image from a Windows or Linux machine (its owner or an admin). The machine is generalized (sysprep on Windows, cloud-init on Linux) under a safety snapshot and put back as it was; the new image shows up in `labctl images` and the New machine wizard
+  make-image       Save a Windows or Linux machine as a reusable custom base image (owner or admin). By default (`--mode auto`), catalog machines are generalized (Sysprep on Windows, cloud-init on Linux) under a safety snapshot and restored, while ISO-booted or raw machines copy their disk as-is; the new image shows up in `labctl images`
+  media            Manage virtual optical drives (CD-ROM / ISO media) on a machine (`list`, `attach`, `eject`)
   delete           Delete a machine with its disks and snapshots (owner or admin). Asks you to type the machine's name unless --yes is given; without a terminal, --yes is required
   extend           Set when a machine deletes itself: `7d` (7 days from now, 1d-365d), or `never`. Owner or admin. Example: `labctl extend win11-test 7d`
   keep-running     Keep a machine running even when idle (for long-running tests), or allow idle stop again. Owner or admin. Example: `labctl keep-running win11-test on`
   rename           Rename a machine's display name in Testlab (owner or admin). Does not change the hypervisor backend handle or guest OS hostname. Example: `labctl rename win11-test win11-clean`
   recordings       List recorded console sessions for a machine (newest first)
+  metrics          Show recent CPU, RAM, and host disk usage samples for a machine
+  move             Move a machine to another compatible compute node (exports disk, imports on target, removes source). Waits for the migration job to finish by default; pass `--no-wait` to return immediately
   snapshot         Take a snapshot of a machine
   revert           Revert a machine to a snapshot
   jobs             Recent jobs (newest first)
   capacity         Host capacity: memory, disk, CPU, and any connected remote compute nodes
   nodes            Compute nodes: status, RAM, disk, and VM slots (alias for `labctl node list`)
-  node             Inspect distributed compute nodes (`list`, `inspect`)
+  node             Inspect distributed compute nodes (`list`, `inspect`, `metrics`)
   catalog          What can be created right now (and why not), with the size presets
   images           The image library: installer discs and golden images
   login            Sign in to a Testlab server (`labctl login https://...`), saving mode-0600 credentials to `~/.config/labctl/config.toml` and verifying `/api/me`
@@ -271,7 +274,7 @@ Options:
 ## labctl create
 
 ```text
-Create a machine, or several at once with --count (named NAME-1 to NAME-N; quota and host RAM are checked for all of them first). Example: `labctl create test-vm --os ubuntu-24.04-server --count 3 --net offline --wait`
+Create a machine, or several at once with --count (named NAME-1 to NAME-N; quota and host RAM are checked for all of them first). Examples: `labctl create test-vm --os ubuntu-24.04-server --count 3 --net offline --wait`, `labctl create win-iso --iso "Windows 11" --disk-bus sata --wait`
 
 Usage: labctl create [OPTIONS] <NAME>
 
@@ -281,17 +284,17 @@ Arguments:
 
 Options:
       --os <OS>
-          Catalog id of the OS, e.g. ubuntu-24.04-server or win11-24h2 (see `labctl catalog`). Optional with --image
+          Catalog id of the OS, e.g. ubuntu-24.04-server or win11-24h2 (see `labctl catalog`). Optional with --image or --iso
 
       --url <URL>
           labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
           
           [env: LABCTL_URL]
 
-      --size <SIZE>
-          Size preset: small, medium, or large (defaults to the smallest preset that fits the OS; see `labctl catalog`)
+      --os-family <OS_FAMILY>
+          OS family for ISO boot (`linux` or `windows`; defaults to the ISO's OS when known)
           
-          [possible values: small, medium, large]
+          [possible values: linux, windows]
 
       --token <TOKEN>
           Scoped Bearer API token (`Authorization: Bearer ...`)
@@ -303,13 +306,21 @@ Options:
           
           [env: CF_ACCESS_CLIENT_ID]
 
-      --cpus <CPUS>
-          Custom size: vCPUs (with --memory-gib and --disk-gib; overrides --size)
+      --size <SIZE>
+          Size preset: small, medium, or large (defaults to the smallest preset that fits the OS; see `labctl catalog`)
+          
+          [possible values: small, medium, large]
 
       --cf-client-secret <CF_CLIENT_SECRET>
           Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
           
           [env: CF_ACCESS_CLIENT_SECRET]
+
+      --cpus <CPUS>
+          Custom size: vCPUs (with --memory-gib and --disk-gib; overrides --size)
+
+      --json
+          Print raw JSON instead of tables (for scripts)
 
       --memory-gib <MEMORY_GIB>
           Custom size: memory in GiB
@@ -317,11 +328,34 @@ Options:
       --disk-gib <DISK_GIB>
           Custom size: disk in GiB
 
-      --json
-          Print raw JSON instead of tables (for scripts)
-
       --image <IMAGE>
-          A base image made from a machine (name or id, see `labctl images`)
+          A custom base image made from a machine (name or id, see `labctl images`). Mutually exclusive with --iso
+          
+          [alias: --base-image]
+
+      --iso <NAME_OR_ID>
+          Boot a blank disk from a ready ISO image (name, id, or id prefix; see `labctl images`). Mutually exclusive with --image
+
+      --disk-bus <DISK_BUS>
+          Primary system disk controller bus (`virtio` or `sata`; defaults to `sata` for Windows ISO boot and `virtio` otherwise)
+          
+          [possible values: virtio, sata]
+
+      --secure-boot <BOOL>
+          Override UEFI Secure Boot (`true` or `false`; omit for OS default)
+          
+          [possible values: true, false]
+
+      --tpm <BOOL>
+          Override emulated TPM 2.0 (`true` or `false`; omit for OS default)
+          
+          [possible values: true, false]
+
+      --attach-virtio-win
+          Attach the `virtio-win` driver ISO as a second optical drive when booting from an ISO
+
+      --no-virtio-win
+          Do not auto-attach the `virtio-win` driver ISO when booting a Windows ISO
 
       --pack <SLUG[:PROFILE]>
           Install one or more software packs after setup (repeatable: `--pack slug` or `--pack slug:profile`)
@@ -726,7 +760,7 @@ Options:
 ## labctl make-image
 
 ```text
-Make a base image from a Windows or Linux machine (its owner or an admin). The machine is generalized (sysprep on Windows, cloud-init on Linux) under a safety snapshot and put back as it was; the new image shows up in `labctl images` and the New machine wizard
+Save a Windows or Linux machine as a reusable custom base image (owner or admin). By default (`--mode auto`), catalog machines are generalized (Sysprep on Windows, cloud-init on Linux) under a safety snapshot and restored, while ISO-booted or raw machines copy their disk as-is; the new image shows up in `labctl images`
 
 Usage: labctl make-image [OPTIONS] <MACHINE> <NAME>
 
@@ -748,13 +782,189 @@ Options:
           
           [env: LABCTL_URL]
 
+      --mode <MODE>
+          Preparation mode: `auto` (default), `generalize` (Sysprep / cloud-init), or `raw` (copy disk as-is)
+          
+          [default: auto]
+          [possible values: auto, generalize, raw]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --wait
+          Wait for the image to be ready
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help
+```
+
+## labctl media
+
+```text
+Manage virtual optical drives (CD-ROM / ISO media) on a machine (`list`, `attach`, `eject`)
+
+Usage: labctl media [OPTIONS] <COMMAND>
+
+Commands:
+  list    List virtual optical drive slots and mounted ISOs on a machine
+  attach  Insert or swap a ready ISO image into a machine's virtual optical drive (running or stopped)
+  eject   Eject an inserted ISO image from a machine's virtual optical drive (running or stopped)
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help
+```
+
+## labctl media list
+
+```text
+List virtual optical drive slots and mounted ISOs on a machine
+
+Usage: labctl media list [OPTIONS] <MACHINE>
+
+Arguments:
+  <MACHINE>
+          Machine name, id, or id prefix
+
+Options:
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help
+```
+
+## labctl media attach
+
+```text
+Insert or swap a ready ISO image into a machine's virtual optical drive (running or stopped)
+
+Usage: labctl media attach [OPTIONS] <MACHINE> <ISO>
+
+Arguments:
+  <MACHINE>
+          Machine name, id, or id prefix
+
+  <ISO>
+          Ready ISO image name, id, or id prefix (see `labctl images`)
+
+Options:
+      --dev <DEV>
+          Optional optical drive target device (e.g. `sda`, `sdb`). Omit for the primary slot
+
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+
       --token <TOKEN>
           Scoped Bearer API token (`Authorization: Bearer ...`)
           
           [env: LABCTL_TOKEN]
 
       --wait
-          Wait for the image to be ready
+          Wait for the attach job to finish
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help
+```
+
+## labctl media eject
+
+```text
+Eject an inserted ISO image from a machine's virtual optical drive (running or stopped)
+
+Usage: labctl media eject [OPTIONS] <MACHINE>
+
+Arguments:
+  <MACHINE>
+          Machine name, id, or id prefix
+
+Options:
+      --dev <DEV>
+          Optional optical drive target device (e.g. `sda`, `sdb`). Omit to eject the first occupied drive
+
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
 
       --cf-client-id <CF_CLIENT_ID>
           Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
@@ -985,6 +1195,96 @@ Options:
           Print help
 ```
 
+## labctl metrics
+
+```text
+Show recent CPU, RAM, and host disk usage samples for a machine
+
+Usage: labctl metrics [OPTIONS] <MACHINE>
+
+Arguments:
+  <MACHINE>
+          Machine name, id, or id prefix
+
+Options:
+      --limit <LIMIT>
+          Maximum number of samples to return (1-360, newest samples)
+
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help
+```
+
+## labctl move
+
+```text
+Move a machine to another compatible compute node (exports disk, imports on target, removes source). Waits for the migration job to finish by default; pass `--no-wait` to return immediately
+
+Usage: labctl move [OPTIONS] --node <NODE> <MACHINE>
+
+Arguments:
+  <MACHINE>
+          Machine name, id, or id prefix
+
+Options:
+      --node <NODE>
+          Target compute node id (as shown by `labctl node list`)
+
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+
+      --keep-running
+          Keep the machine running on the target node after transfer (defaults to preserving prior run state)
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --no-wait
+          Queue the move job and exit immediately instead of waiting for completion
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help
+```
+
 ## labctl snapshot
 
 ```text
@@ -1191,13 +1491,14 @@ Options:
 ## labctl node
 
 ```text
-Inspect distributed compute nodes (`list`, `inspect`)
+Inspect distributed compute nodes (`list`, `inspect`, `metrics`)
 
 Usage: labctl node [OPTIONS] <COMMAND>
 
 Commands:
   list     List all registered compute nodes
   inspect  Inspect one compute node's status, capabilities, labels, and capacity
+  metrics  Show recent host CPU, load, RAM, disk, I/O, and WebSocket RTT samples for a compute node
   help     Print this message or the help of the given subcommand(s)
 
 Options:
@@ -1275,6 +1576,48 @@ Arguments:
           Compute node id (as shown by `labctl node list`)
 
 Options:
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --cf-client-id <CF_CLIENT_ID>
+          Cloudflare Access Service Token Client ID (`CF-Access-Client-Id`)
+          
+          [env: CF_ACCESS_CLIENT_ID]
+
+      --cf-client-secret <CF_CLIENT_SECRET>
+          Cloudflare Access Service Token Client Secret (`CF-Access-Client-Secret`)
+          
+          [env: CF_ACCESS_CLIENT_SECRET]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help
+```
+
+## labctl node metrics
+
+```text
+Show recent host CPU, load, RAM, disk, I/O, and WebSocket RTT samples for a compute node
+
+Usage: labctl node metrics [OPTIONS] <ID>
+
+Arguments:
+  <ID>
+          Compute node id (as shown by `labctl node list`)
+
+Options:
+      --limit <LIMIT>
+          Maximum number of samples to return (1-360, newest samples)
+
       --url <URL>
           labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
           

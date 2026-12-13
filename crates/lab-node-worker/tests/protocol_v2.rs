@@ -158,6 +158,7 @@ impl MockMetrics {
                 flatten_disk: true,
                 archive_export: true,
                 domain_stats: true,
+                cdrom_media: true,
             },
             reserve_mib: 2048,
         }
@@ -178,6 +179,7 @@ impl NodeMetricsProbe for MockMetrics {
             max_vms: effective_max_vms.unwrap_or(0),
             running_vms: 1,
             cached_images: vec!["sha256-base-a".into()],
+            ..NodeCapacity::default()
         }
     }
 
@@ -393,6 +395,7 @@ impl Provider for FakeProvider {
                 vcpus: 4,
                 memory_used_mib: Some(2048),
                 memory_total_mib: 8192,
+                disk_used_bytes: None,
             },
         );
         Ok(stats)
@@ -883,6 +886,7 @@ async fn remote_provider_full_parity_over_loopback_ws() {
             base_image: Some("/var/lib/testlab/base.qcow2".into()),
             install_media: Vec::new(),
             network: "default".into(),
+            hardware: lab_core::MachineHardwareConfig::default(),
         })
         .await
         .unwrap();

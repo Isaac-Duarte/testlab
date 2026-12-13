@@ -19,10 +19,12 @@ Open **Admin → Nodes → Add Node** in the Web UI (optionally pinning a provid
 
 ### 2. Install the signed `lab-node` binary
 
-On the worker host (`linux-x86_64`, `linux-aarch64`, or `darwin-arm64`), install `minisign` and run `deploy/install-node.sh` (verifies the release `.minisig` Ed25519 signature + signed trusted comments before installing `/usr/local/bin/lab-node`):
+On the worker host (`linux-x86_64`, `linux-aarch64`, or `darwin-arm64`), install `minisign`, download `install-node.sh` from your controller (no repository checkout needed), and run it (verifies the release `.minisig` Ed25519 signature + signed trusted comments before installing `/usr/local/bin/lab-node`):
 
 ```sh
-sudo deploy/install-node.sh --version 0.1.0 --server-url https://testlab.example.com
+curl -fsSL https://testlab.example.com/api/node/install-node.sh -o install-node.sh && \
+  chmod +x install-node.sh && \
+  sudo ./install-node.sh --server-url https://testlab.example.com
 ```
 
 ### 3. Join the node
@@ -42,7 +44,7 @@ printf '%s\n' 'labjoin_...' | lab-node join https://testlab.example.com --token-
 
 `lab-node join` runs `lab-node doctor`, atomically exchanges `labjoin_...` for a persistent `labnode_...` credential (`0600`), installs and starts the hardened OS service (`lab-node.service` + `testlab-docker-user.service` on Linux; `~/Library/LaunchAgents/io.testlab.node.plist` on macOS), and confirms the live WSS `Hello` ↔ `Welcome` handshake.
 
-> **Behind optional Cloudflare Access (`--profile cloudflared`):** Add a Cloudflare Access **Bypass** policy scoped strictly to `/api/node/*` (every `/api/node/*` route enforces 256-bit constant-time bearer tokens, rejects `Origin` headers with `403`, never resolves human users, and rate-limits by IP), or pass `--cf-client-id` + `--cf-client-secret-file` to `lab-node join`.
+> **Behind optional Cloudflare Access (`--profile cloudflared`):** Add a Cloudflare Access **Bypass** policy scoped strictly to `/api/node/*` (every `/api/node/*` enrollment, WebSocket, and artifact route enforces 256-bit constant-time bearer tokens, rejects `Origin` headers with `403`, never resolves human users, and rate-limits by IP; `GET /api/node/install-node.sh` serves only the static installer script), or pass `--cf-client-id` + `--cf-client-secret-file` to `lab-node join`.
 
 ## Day-2 fleet operations
 

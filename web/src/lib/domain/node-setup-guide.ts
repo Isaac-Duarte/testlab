@@ -29,7 +29,13 @@ export interface NodeSetupStep {
 	command: string;
 	copyLabel: string;
 	ariaLabel: string;
+	downloadHref?: string;
+	downloadFilename?: string;
+	downloadLabel?: string;
 }
+
+/** Public unauthenticated endpoint on `labd` serving the embedded `deploy/install-node.sh`. */
+export const INSTALL_NODE_SCRIPT_PATH = '/api/node/install-node.sh';
 
 export interface NodeSetupMarkdownOptions {
 	serverUrl?: string;
@@ -243,14 +249,22 @@ function normalizeServerUrl(serverUrl?: string): string {
 	return trimmed ? trimmed.replace(/\/+$/, '') : DEFAULT_SERVER_URL;
 }
 
-/** Copyable command to install the signed `lab-node` binary on the target platform. */
+/**
+ * Copyable command to download `install-node.sh` directly from the controller and install the
+ * signed `lab-node` binary on the target platform — no repository checkout required.
+ */
 export function buildInstallBinaryCommand(distroId: NodeSetupDistroId, serverUrl?: string): string {
 	const recipe = getNodeSetupRecipe(distroId);
-	const prefix = recipe.usesSudo ? 'sudo ' : '';
-	const url = serverUrl?.trim() ? normalizeServerUrl(serverUrl) : '';
-	return url
-		? `${prefix}deploy/install-node.sh --server-url ${url}`
-		: `${prefix}deploy/install-node.sh`;
+	const url = normalizeServerUrl(serverUrl);
+	const scriptUrl = `${url}${INSTALL_NODE_SCRIPT_PATH}`;
+	const runLine = recipe.usesSudo
+		? `  sudo ./install-node.sh --server-url ${url}`
+		: `  ./install-node.sh --install-dir /opt/homebrew/bin --server-url ${url}`;
+	return [
+		`curl -fsSL ${scriptUrl} -o install-node.sh && \\`,
+		'  chmod +x install-node.sh && \\',
+		runLine
+	].join('\n');
 }
 
 /** Ordered copyable command steps rendered in the Nodes setup guide UI. */
@@ -281,10 +295,15 @@ export function buildNodeSetupSteps(
 			id: 'install',
 			title: '3. Install signed lab-node binary',
 			summary:
-				'Verifies the release `.minisig` Ed25519 signature via `minisign` and installs `/usr/local/bin/lab-node`.',
+				recipe.provider === 'tart'
+					? 'Downloads `install-node.sh` from this controller, verifies the release `.minisig` Ed25519 signature via `minisign`, and installs `/opt/homebrew/bin/lab-node`.'
+					: 'Downloads `install-node.sh` from this controller, verifies the release `.minisig` Ed25519 signature via `minisign`, and installs `/usr/local/bin/lab-node`.',
 			command: installCmd,
 			copyLabel: `${recipe.label} binary install command`,
-			ariaLabel: `${recipe.label} binary install command`
+			ariaLabel: `${recipe.label} binary install command`,
+			downloadHref: INSTALL_NODE_SCRIPT_PATH,
+			downloadFilename: 'install-node.sh',
+			downloadLabel: 'Download script'
 		},
 		{
 			id: 'verify',

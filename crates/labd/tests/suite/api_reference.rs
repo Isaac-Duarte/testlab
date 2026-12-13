@@ -33,7 +33,7 @@ fn page() -> String {
          - **Authentication**: human browser sessions authenticate via invite-only local accounts \
          (with optional TOTP 2FA), OIDC, or optional Cloudflare Access (`Cf-Access-Jwt-Assertion`), \
          while CLI (`labctl`) and remote MCP (`/mcp`) clients authenticate via scoped Bearer API tokens (`Authorization: Bearer lab_...`). \
-         Only `/api/health` and the public sign-in endpoints (`/api/auth/*`, `/api/node/join`) answer without a session or API token.\n\
+         Only `/api/health` and the public sign-in/bootstrap endpoints (`/api/auth/*`, `/api/node/install-node.sh`, `/api/node/join`) answer without a session or API token.\n\
          - **Errors**: every non-2xx answer is `{\"code\", \"message\", \"hint\"}`.\n\
          - **Jobs**: long operations answer with a job; follow it at `/api/jobs/{id}` or the live `/api/events` stream.\n\
          - **labctl** wraps the common calls: see [labctl commands](/docs/reference/labctl/).\n\n",

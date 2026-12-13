@@ -5,6 +5,7 @@ import {
 	buildNodeSetupSteps,
 	defaultDistroForProvider,
 	getNodeSetupRecipe,
+	INSTALL_NODE_SCRIPT_PATH,
 	NODE_SETUP_DISTRO_OPTIONS,
 	NODE_SETUP_RECIPES,
 	splitInlineCode,
@@ -65,14 +66,28 @@ describe('node setup guide recipes', () => {
 		expect(defaultDistroForProvider('')).toBe('ubuntu-debian');
 	});
 
-	it('formats signed binary install commands with sudo on Linux and without sudo on macOS', () => {
+	it('fetches install-node.sh from the controller without requiring a repo checkout', () => {
 		expect(buildInstallBinaryCommand('ubuntu-debian', 'https://lab.example.com/')).toBe(
-			'sudo deploy/install-node.sh --server-url https://lab.example.com'
+			[
+				'curl -fsSL https://lab.example.com/api/node/install-node.sh -o install-node.sh && \\',
+				'  chmod +x install-node.sh && \\',
+				'  sudo ./install-node.sh --server-url https://lab.example.com'
+			].join('\n')
 		);
 		expect(buildInstallBinaryCommand('macos', 'https://lab.example.com/')).toBe(
-			'deploy/install-node.sh --server-url https://lab.example.com'
+			[
+				'curl -fsSL https://lab.example.com/api/node/install-node.sh -o install-node.sh && \\',
+				'  chmod +x install-node.sh && \\',
+				'  ./install-node.sh --install-dir /opt/homebrew/bin --server-url https://lab.example.com'
+			].join('\n')
 		);
-		expect(buildInstallBinaryCommand('arch')).toBe('sudo deploy/install-node.sh');
+		expect(buildInstallBinaryCommand('arch')).toBe(
+			[
+				'curl -fsSL https://testlab.example.com/api/node/install-node.sh -o install-node.sh && \\',
+				'  chmod +x install-node.sh && \\',
+				'  sudo ./install-node.sh --server-url https://testlab.example.com'
+			].join('\n')
+		);
 	});
 
 	it('builds 4 ordered steps and complete Markdown guides for every distro', () => {
@@ -86,7 +101,13 @@ describe('node setup guide recipes', () => {
 		for (const id of allIds) {
 			const steps = buildNodeSetupSteps(id, { serverUrl: 'https://lab.internal/' });
 			expect(steps.map((s) => s.id)).toEqual(['packages', 'host-setup', 'install', 'verify']);
+			expect(steps[2]?.command).toContain(
+				`https://lab.internal${INSTALL_NODE_SCRIPT_PATH} -o install-node.sh`
+			);
 			expect(steps[2]?.command).toContain('--server-url https://lab.internal');
+			expect(steps[2]?.command).not.toContain('deploy/install-node.sh');
+			expect(steps[2]?.downloadHref).toBe(INSTALL_NODE_SCRIPT_PATH);
+			expect(steps[2]?.downloadFilename).toBe('install-node.sh');
 
 			const md = buildNodeSetupMarkdown(id, { serverUrl: 'https://lab.internal/' });
 			expect(md).toContain(`# Testlab compute node setup — ${getNodeSetupRecipe(id).label}`);

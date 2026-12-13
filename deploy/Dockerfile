@@ -48,6 +48,7 @@ RUN apt-get update \
 
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
+COPY deploy/install-node.sh ./deploy/install-node.sh
 COPY --from=web-builder /src/web/build ./web/build
 COPY --from=docs-builder /src/docs-site/dist ./docs-site/dist
 

@@ -25,10 +25,12 @@ Each Mac connects **strictly outbound** over `wss://` to `labd`’s `/api/node/w
 
 ## Join the Mac node
 
-1. Install the signed `lab-node` binary (`deploy/install-node.sh` verifies the `.minisig` Ed25519 signature and signed trusted comments via `minisign` before installing to `/usr/local/bin/lab-node`), or build from source on the Mac (zero Linux/libvirt dependencies):
+1. Install the signed `lab-node` binary (`install-node.sh` verifies the `.minisig` Ed25519 signature and signed trusted comments via `minisign` before installing to `/opt/homebrew/bin/lab-node`), or build from source on the Mac (zero Linux/libvirt dependencies):
    ```sh
-   # Signed release binary:
-   deploy/install-node.sh --version 0.1.0
+   # Signed release binary (fetched directly from your controller):
+   curl -fsSL https://testlab.example.com/api/node/install-node.sh -o install-node.sh && \
+     chmod +x install-node.sh && \
+     ./install-node.sh --install-dir /opt/homebrew/bin --server-url https://testlab.example.com
 
    # Or build from source:
    cargo build --release -p lab-node-bin
@@ -42,7 +44,7 @@ Each Mac connects **strictly outbound** over `wss://` to `labd`’s `/api/node/w
 
 `lab-node join` runs `lab-node doctor`, exchanges the one-time token at `POST /api/node/join` for a persistent 256-bit `labnode_...` credential (`0600`), writes `~/.config/lab-node/config.toml` (auto-detecting `/opt/homebrew/bin/tart`, `max_vms = 1`, `memory_reserve_mib`, `suspendable = true`, and `vnc_mode = "experimental"`), installs and starts `~/Library/LaunchAgents/io.testlab.node.plist` with your resolved `$HOME` and Homebrew `PATH`, and verifies the live WSS `Hello` ↔ `Welcome` handshake.
 
-> **Behind optional Cloudflare Access (`--profile cloudflared`):** Add a Cloudflare Access **Bypass** policy scoped strictly to `/api/node/*` (every `/api/node/*` route enforces 256-bit constant-time bearer tokens, rejects `Origin`, and rate-limits by IP), or pass `--cf-client-id <id>.access --cf-client-secret-file ~/.config/lab-node/cf-secret` to `lab-node join`.
+> **Behind optional Cloudflare Access (`--profile cloudflared`):** Add a Cloudflare Access **Bypass** policy scoped strictly to `/api/node/*` (every `/api/node/*` enrollment, WebSocket, and artifact route enforces 256-bit constant-time bearer tokens, rejects `Origin`, and rate-limits by IP; `GET /api/node/install-node.sh` serves only the static installer script), or pass `--cf-client-id <id>.access --cf-client-secret-file ~/.config/lab-node/cf-secret` to `lab-node join`.
 
 ## Managing the LaunchAgent
 

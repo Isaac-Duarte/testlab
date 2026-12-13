@@ -82,15 +82,27 @@
 					{@render prose(step.summary)}
 				</p>
 				<div class="cmdbox">
-					<div class="cmdbox-head">
+					<div class="cmdbox-head setup-cmd-head">
 						<span class="min-0 wrap-any">{step.title}</span>
-						<CopyButton
-							text={step.command}
-							toastLabel={step.copyLabel}
-							label="Copy"
-							ariaLabel="Copy {step.ariaLabel}"
-							class="btn btn-sm cmdbox-copy"
-						/>
+						<div class="row g-6 setup-cmd-actions">
+							{#if step.downloadHref}
+								<a
+									class="btn btn-sm cmdbox-copy"
+									href={step.downloadHref}
+									download={step.downloadFilename}
+								>
+									<Icon name="download" size={12} />
+									{step.downloadLabel ?? 'Download'}
+								</a>
+							{/if}
+							<CopyButton
+								text={step.command}
+								toastLabel={step.copyLabel}
+								label="Copy"
+								ariaLabel="Copy {step.ariaLabel}"
+								class="btn btn-sm cmdbox-copy"
+							/>
+						</div>
 					</div>
 					<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
 					<pre
@@ -163,6 +175,13 @@
 		border: 1px solid var(--border);
 		border-radius: var(--radius-md);
 		background: color-mix(in srgb, var(--muted) 35%, var(--card));
+	}
+	.setup-cmd-head {
+		flex-wrap: wrap;
+	}
+	.setup-cmd-actions {
+		flex: none;
+		margin-left: auto;
 	}
 	.setup-cmd:focus-visible {
 		outline: 2px solid var(--ring);

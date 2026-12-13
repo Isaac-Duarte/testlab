@@ -44,6 +44,10 @@ use crate::state::AppState;
 /// Prefix required on every remote node bearer token (distinct from user `lab_...` API tokens).
 pub const NODE_TOKEN_PREFIX: &str = "labnode_";
 
+/// Embedded `deploy/install-node.sh` worker installer script served by `GET /api/node/install-node.sh`
+/// so operators can bootstrap fresh worker hosts without cloning the Testlab repository.
+pub const INSTALL_NODE_SCRIPT: &str = include_str!("../../../../deploy/install-node.sh");
+
 /// Maximum WebSocket frame/message size accepted on `/api/node/ws` (16 MiB safety cap).
 const NODE_WS_MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -825,6 +829,34 @@ fn derive_ws_url(st: &AppState, peer: Option<SocketAddr>, headers: &HeaderMap) -
     )
 }
 
+/// Download the self-contained `install-node.sh` worker installer script.
+///
+/// Mounted unauthenticated under `/api/node/*` so operators on fresh worker hosts (including
+/// behind a `/api/node/*` Cloudflare Access bypass) can download and run the installer without
+/// cloning the Testlab repository.
+#[utoipa::path(
+    get,
+    path = "/api/node/install-node.sh",
+    tag = "host",
+    responses(
+        (status = 200, description = "Self-contained bash installer script for the signed lab-node worker binary", content_type = "text/plain"),
+    )
+)]
+pub async fn node_install_script() -> Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+            (
+                header::CONTENT_DISPOSITION,
+                "inline; filename=\"install-node.sh\"",
+            ),
+        ],
+        INSTALL_NODE_SCRIPT,
+    )
+        .into_response()
+}
+
 /// One-time worker enrollment endpoint (`POST /api/node/join`, §7.3, §8.1).
 ///
 /// Mounted outside `require_user`:
@@ -1500,5 +1532,29 @@ mod tests {
             ),
             "wss://portal.example.com/api/node/ws"
         );
+    }
+
+    #[tokio::test]
+    async fn node_install_script_serves_embedded_installer() {
+        let resp = node_install_script().await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/plain; charset=utf-8")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_DISPOSITION)
+                .and_then(|v| v.to_str().ok()),
+            Some("inline; filename=\"install-node.sh\"")
+        );
+        let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .expect("read installer body");
+        let text = std::str::from_utf8(&body).expect("utf-8 script");
+        assert!(text.starts_with("#!/usr/bin/env bash\n"));
+        assert_eq!(text, INSTALL_NODE_SCRIPT);
     }
 }

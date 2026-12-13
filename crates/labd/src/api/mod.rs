@@ -102,6 +102,7 @@ const PACK_ARTIFACT_DIRECT_BODY_LIMIT_BYTES: usize =
         nodes::create_join_token,
         nodes::list_join_tokens,
         nodes::delete_join_token,
+        nodes::node_install_script,
         nodes::node_join,
         nodes::node_ws,
         artifacts::node_download_artifact,
@@ -818,6 +819,7 @@ pub fn router(state: AppState) -> Router<AppState> {
         )
         .route("/auth/oidc/login", get(auth::oidc_login))
         .route("/auth/oidc/callback", get(auth::oidc_callback))
+        .route("/node/install-node.sh", get(nodes::node_install_script))
         .route("/node/join", post(nodes::node_join))
         .route("/node/ws", get(nodes::node_ws))
         .route(

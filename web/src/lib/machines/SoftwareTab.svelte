@@ -1,7 +1,7 @@
 <script lang="ts">
 	// Machine → Software tab:
-	// 1. Installed & available software packs (cards, health checks, Day-2 actions, logs, checklists)
-	// 2. Runbooks runner section
+	// 1. Inline InstallPackComposer (no modal!) + Installed pack cards with inline Day-2 trays
+	// 2. Master-detail Runbooks runner section
 	import type { Machine } from '#lib/api/types/Machine.js';
 	import type { MachinePackDetail } from '#lib/api/types/MachinePackDetail.js';
 	import type { PackActionDef } from '#lib/api/types/PackActionDef.js';
@@ -20,7 +20,7 @@
 	import Icon from '#lib/ui/Icon.svelte';
 	import Skeleton from '#lib/ui/Skeleton.svelte';
 	import Tip from '#lib/ui/Tip.svelte';
-	import InstallPackDialog from './software/InstallPackDialog.svelte';
+	import InstallPackComposer from './software/InstallPackComposer.svelte';
 	import MachinePackCard from './software/MachinePackCard.svelte';
 	import PackActionDialog from './software/PackActionDialog.svelte';
 	import RunbooksSection from './software/RunbooksSection.svelte';
@@ -42,6 +42,11 @@
 	const allProfiles = packProfilesQuery();
 
 	const compatiblePacks = $derived(packsForOs(allPacks.data, m.os));
+	const installedPackIds = $derived(
+		new Set(
+			(machinePacks.data ?? []).filter((p) => isPackInstalledState(p.state)).map((p) => p.pack_id)
+		)
+	);
 	const running = $derived(m.state === 'running');
 	const working = $derived(!!jobs.activeFor(m.id));
 	const execDisabledReason = $derived(
@@ -55,13 +60,22 @@
 	let installOpen = $state(false);
 	let installPreselectPackId = $state<string | undefined>(undefined);
 	let installPreselectProfileId = $state<string | undefined>(undefined);
+	let activeTrayKey = $state<string | null>(null);
 	let actionPrompt = $state<PackActionTarget | null>(null);
 	let uninstallTarget = $state<MachinePackDetail | null>(null);
+	let packsSectionEl = $state.raw<HTMLElement | null>(null);
 
-	function openInstallDialog(preselectPackId?: string, preselectProfileId?: string) {
+	function openInstallComposer(preselectPackId?: string, preselectProfileId?: string) {
 		installPreselectPackId = preselectPackId;
 		installPreselectProfileId = preselectProfileId;
+		activeTrayKey = null;
 		installOpen = true;
+		packsSectionEl?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+	}
+
+	function handleOpenTray(key: string | null) {
+		activeTrayKey = key;
+		if (key) installOpen = false;
 	}
 
 	function requestUninstall(target: MachinePackDetail) {
@@ -86,28 +100,41 @@
 </script>
 
 <div class="stack g-20">
-	<section class="card pad stack g-16" aria-labelledby="sw-packs-t">
+	<section bind:this={packsSectionEl} class="card pad stack g-16" aria-labelledby="sw-packs-t">
 		<div class="between">
 			<div>
 				<h2 id="sw-packs-t" class="sec-title">Software packs</h2>
 				<p class="sm muted" style="margin-top:2px">
-					Managed packages, health checks, Day-2 actions, diagnostic logs, and guided checklists.
+					Managed packages, health checks, maintenance actions, diagnostic logs, and guided
+					checklists.
 				</p>
 			</div>
-			{#if canAct && compatiblePacks.length > 0}
+			{#if canAct && compatiblePacks.length > 0 && !installOpen}
 				{#if execDisabledReason}
 					<Tip text={execDisabledReason}>
 						<button type="button" class="btn btn-sec btn-sm" disabled>
-							<Icon name="plus" size={14} />Install pack…
+							<Icon name="plus" size={14} />Install pack
 						</button>
 					</Tip>
 				{:else}
-					<button type="button" class="btn btn-sec btn-sm" onclick={() => openInstallDialog()}>
-						<Icon name="plus" size={14} />Install pack…
+					<button type="button" class="btn btn-sec btn-sm" onclick={() => openInstallComposer()}>
+						<Icon name="plus" size={14} />Install pack
 					</button>
 				{/if}
 			{/if}
 		</div>
+
+		{#if installOpen && canAct && compatiblePacks.length > 0 && !execDisabledReason}
+			<InstallPackComposer
+				{m}
+				{compatiblePacks}
+				{installedPackIds}
+				allProfiles={allProfiles.data}
+				preselectPackId={installPreselectPackId}
+				preselectProfileId={installPreselectProfileId}
+				onclose={() => (installOpen = false)}
+			/>
+		{/if}
 
 		{#if machinePacks.isPending}
 			<div class="stack g-10" aria-busy="true">
@@ -120,16 +147,18 @@
 				onretry={() => machinePacks.refetch()}
 			/>
 		{:else if !machinePacks.data || machinePacks.data.length === 0}
-			<div class="stack g-10">
-				<p class="sm muted">
-					{#if compatiblePacks.length === 0}
-						No software packs support this operating system yet.{#if session.isAdmin}
-							Add one on <a href="/admin/software">Software</a>.{/if}
-					{:else}
-						No software packs installed on {m.name} yet.
-					{/if}
-				</p>
-			</div>
+			{#if !installOpen}
+				<div class="stack g-10">
+					<p class="sm muted">
+						{#if compatiblePacks.length === 0}
+							No software packs support this operating system yet.{#if session.isAdmin}
+								Add one on <a href="/admin/software">Software</a>.{/if}
+						{:else}
+							No software packs installed on {m.name} yet.
+						{/if}
+					</p>
+				</div>
+			{/if}
 		{:else}
 			<div class="stack g-14">
 				{#each machinePacks.data as p (p.pack_id)}
@@ -139,7 +168,9 @@
 						{canAct}
 						{execDisabledReason}
 						day2Actions={actionsForPack(p)}
-						oninstall={openInstallDialog}
+						{activeTrayKey}
+						onopentray={handleOpenTray}
+						oninstall={openInstallComposer}
 						onuninstall={requestUninstall}
 						onaction={triggerPackAction}
 					/>
@@ -160,15 +191,6 @@
 
 	<RunbooksSection {m} {canAct} {execDisabledReason} />
 </div>
-
-<InstallPackDialog
-	bind:open={installOpen}
-	{m}
-	{compatiblePacks}
-	allProfiles={allProfiles.data}
-	preselectPackId={installPreselectPackId}
-	preselectProfileId={installPreselectProfileId}
-/>
 
 <PackActionDialog bind:target={actionPrompt} {m} />
 

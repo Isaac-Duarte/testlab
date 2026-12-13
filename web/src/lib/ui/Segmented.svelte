@@ -3,8 +3,16 @@
 	let {
 		value = $bindable(),
 		options,
-		label
-	}: { value: T; options: { value: T; label: string; count?: number }[]; label: string } = $props();
+		label,
+		wrap = false,
+		onchange
+	}: {
+		value: T;
+		options: { value: T; label: string; count?: number; badge?: string }[];
+		label: string;
+		wrap?: boolean;
+		onchange?: (next: T) => void;
+	} = $props();
 
 	let groupEl = $state.raw<HTMLDivElement | null>(null);
 	let pill = $state<{ left: number; top: number; width: number; height: number } | null>(null);
@@ -33,6 +41,8 @@
 		const el = groupEl;
 		const activeValue = value;
 		const optionCount = options.length;
+		const badgeKey = options.map((o) => `${o.value}:${o.label}:${o.badge ?? ''}`).join('|');
+		void badgeKey;
 		if (!el || optionCount === 0) {
 			pill = null;
 			return;
@@ -60,11 +70,18 @@
 			ro?.disconnect();
 		};
 	});
+
+	function select(next: T) {
+		if (next === value) return;
+		value = next;
+		onchange?.(next);
+	}
 </script>
 
 <div
 	bind:this={groupEl}
 	class="seg"
+	class:wrap
 	role="group"
 	aria-label={label}
 	data-glide={pill ? 'ready' : undefined}
@@ -78,8 +95,10 @@
 		></span>
 	{/if}
 	{#each options as o (o.value)}
-		<button type="button" aria-pressed={value === o.value} onclick={() => (value = o.value)}>
-			{o.label}{#if o.count !== undefined}<span class="count">{o.count}</span>{/if}
+		<button type="button" aria-pressed={value === o.value} onclick={() => select(o.value)}>
+			{o.label}{#if o.badge}<span class="seg-badge">
+					{o.badge}
+				</span>{/if}{#if o.count !== undefined}<span class="count">{o.count}</span>{/if}
 		</button>
 	{/each}
 </div>

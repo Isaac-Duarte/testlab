@@ -51,7 +51,6 @@ test('Software management is for admins only', async ({ page }) => {
 	await page.goto('/admin/software');
 	await expect(page.getByRole('heading', { level: 1, name: 'Software' })).toBeVisible();
 	await expect(page.getByRole('tab', { name: /^Packs/ })).toBeVisible();
-	await expect(page.getByRole('tab', { name: /^Profiles/ })).toBeVisible();
 	await expect(page.getByRole('tab', { name: /^Runbooks/ })).toBeVisible();
 
 	await loginAs(page, 'member');

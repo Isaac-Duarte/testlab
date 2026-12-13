@@ -43,7 +43,9 @@ export const keys = {
 	pack: (id: string) => ['pack', id] as const,
 	packProfiles: (packId?: string) =>
 		packId ? (['pack-profiles', packId] as const) : (['pack-profiles'] as const),
-	runbooks: ['runbooks'] as const
+	packProfile: (id: string) => ['pack-profile', id] as const,
+	runbooks: ['runbooks'] as const,
+	runbook: (id: string) => ['runbook', id] as const
 };
 
 export function createQueryClient() {

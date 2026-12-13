@@ -150,6 +150,18 @@ export function packProfilesQuery(
 	});
 }
 
+export function packProfileQuery(id: () => string, enabled: () => boolean = () => true) {
+	return createQuery(() => {
+		const pid = id();
+		return {
+			queryKey: keys.packProfile(pid),
+			queryFn: ({ signal }) => packsApi.getProfile(pid, signal),
+			staleTime: 30_000,
+			enabled: !!pid && enabled()
+		};
+	});
+}
+
 export function machinePacksQuery(id: () => string, enabled: () => boolean = () => true) {
 	return createQuery(() => ({
 		queryKey: keys.machinePacks(id()),
@@ -166,6 +178,18 @@ export function runbooksQuery(enabled: () => boolean = () => true) {
 		staleTime: 30_000,
 		enabled: enabled()
 	}));
+}
+
+export function runbookQuery(id: () => string, enabled: () => boolean = () => true) {
+	return createQuery(() => {
+		const rid = id();
+		return {
+			queryKey: keys.runbook(rid),
+			queryFn: ({ signal }) => packsApi.getRunbook(rid, signal),
+			staleTime: 30_000,
+			enabled: !!rid && enabled()
+		};
+	});
 }
 
 /** The signed-in user's scoped Bearer API tokens (human sessions only). */

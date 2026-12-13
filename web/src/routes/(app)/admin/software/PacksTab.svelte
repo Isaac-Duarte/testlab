@@ -1,7 +1,9 @@
 <script lang="ts">
-	// Admin → Software → Packs tab: list, create/edit/delete, TOML Import/Export, GitOps Sync.
+	// Admin → Software → Packs index: searchable pack list with inline profile links,
+	// gliding OS filter, and full-page navigation into each Pack or Profile workspace.
 	import { packsApi } from '#lib/api/packs.js';
-	import type { SoftwarePack } from '#lib/api/types/SoftwarePack.js';
+	import type { OsFamily } from '#lib/api/types/OsFamily.js';
+	import type { PackProfile } from '#lib/api/types/PackProfile.js';
 	import type { SoftwarePackSummary } from '#lib/api/types/SoftwarePackSummary.js';
 	import { attempt, refresh } from '#lib/data/actions.js';
 	import { downloadTextFile } from '#lib/data/download.js';
@@ -12,34 +14,51 @@
 	import Dialog from '#lib/ui/Dialog.svelte';
 	import ErrorNote from '#lib/ui/ErrorNote.svelte';
 	import Icon from '#lib/ui/Icon.svelte';
+	import SearchBox from '#lib/ui/SearchBox.svelte';
+	import Segmented from '#lib/ui/Segmented.svelte';
 	import Skeleton from '#lib/ui/Skeleton.svelte';
-	import PackEditorDialog from './PackEditorDialog.svelte';
-	import TomlImportDialog from './TomlImportDialog.svelte';
+	import StatusBadge from '#lib/ui/StatusBadge.svelte';
+
+	let {
+		allProfiles = []
+	}: {
+		allProfiles?: PackProfile[];
+	} = $props();
 
 	const packs = packsQuery();
 
-	let editorOpen = $state(false);
-	let editingPack = $state<SoftwarePack | null>(null);
-	let loadingId = $state<string | null>(null);
-	let importOpen = $state(false);
-	let syncBusy = $state(false);
+	type OsFilter = 'all' | OsFamily;
+	let search = $state('');
+	let osFilter = $state<OsFilter>('all');
 	let deleting = $state<SoftwarePackSummary | null>(null);
 	let deleteBusy = $state(false);
 
-	function openNew() {
-		editingPack = null;
-		editorOpen = true;
-	}
-
-	async function openEdit(summary: SoftwarePackSummary) {
-		loadingId = summary.id;
-		const full = await attempt(() => packsApi.getPack(summary.id), `Couldn’t load ${summary.name}`);
-		loadingId = null;
-		if (full) {
-			editingPack = full;
-			editorOpen = true;
+	const profilesByPack = $derived.by(() => {
+		const map: Record<string, PackProfile[]> = {};
+		for (const prof of allProfiles) {
+			const list = map[prof.pack_id] ?? [];
+			list.push(prof);
+			map[prof.pack_id] = list;
 		}
-	}
+		return map;
+	});
+
+	const filtered = $derived.by(() => {
+		const list = packs.data ?? [];
+		const q = search.trim().toLowerCase();
+		return list.filter((p) => {
+			if (osFilter !== 'all' && !p.supported_os.includes(osFilter)) return false;
+			if (!q) return true;
+			const profNames = (profilesByPack[p.id] ?? []).map((pr) => pr.name.toLowerCase());
+			return (
+				p.name.toLowerCase().includes(q) ||
+				p.slug.toLowerCase().includes(q) ||
+				p.category.toLowerCase().includes(q) ||
+				p.description.toLowerCase().includes(q) ||
+				profNames.some((n) => n.includes(q))
+			);
+		});
+	});
 
 	async function exportPack(summary: SoftwarePackSummary) {
 		const toml = await attempt(
@@ -49,26 +68,6 @@
 		if (!toml) return;
 		downloadTextFile(`${summary.slug}.pack.toml`, toml, 'application/toml;charset=utf-8');
 		toasts.success(`Exported ${summary.slug}.pack.toml`);
-	}
-
-	async function importPack(toml: string) {
-		const saved = await packsApi.importPackToml(toml);
-		toasts.success(`Imported ${saved.name}`);
-		void refresh(keys.packs);
-	}
-
-	async function syncPacksDir() {
-		syncBusy = true;
-		const res = await attempt(() => packsApi.syncPacks(), 'Couldn’t sync packs_dir');
-		syncBusy = false;
-		if (res) {
-			toasts.success(
-				'Synced packs_dir',
-				`${res.synced_packs.length} packs, ${res.synced_runbooks.length} runbooks loaded.`
-			);
-			void refresh(keys.packs);
-			void refresh(keys.runbooks);
-		}
 	}
 
 	async function confirmDelete() {
@@ -90,32 +89,30 @@
 </script>
 
 <section class="stack g-16" aria-label="Software packs">
-	<div class="between">
-		<p class="sm muted" style="flex:1 1 280px">
-			Reusable vendor-neutral software manifests. Secrets live in Profiles, never in packs or TOML.
-		</p>
-		<div class="row g-8">
-			<button
-				type="button"
-				class="btn btn-sec btn-sm"
-				disabled={syncBusy}
-				onclick={() => void syncPacksDir()}
-			>
-				<Icon name="refresh" size={14} />{syncBusy ? 'Syncing…' : 'Sync packs_dir'}
-			</button>
-			<button type="button" class="btn btn-sec btn-sm" onclick={() => (importOpen = true)}>
-				<Icon name="upload" size={14} />Import TOML
-			</button>
-			<button type="button" class="btn btn-pri btn-sm" onclick={openNew}>
-				<Icon name="plus" size={14} />New pack
-			</button>
+	{#if (packs.data?.length ?? 0) > 0}
+		<div class="between">
+			<SearchBox
+				bind:value={search}
+				label="Search packs or profiles"
+				placeholder="Search packs or profiles…"
+			/>
+			<Segmented
+				bind:value={osFilter}
+				label="Filter by platform"
+				options={[
+					{ value: 'all', label: 'All' },
+					{ value: 'windows', label: 'Windows' },
+					{ value: 'linux', label: 'Linux' },
+					{ value: 'mac_os', label: 'macOS' }
+				]}
+			/>
 		</div>
-	</div>
+	{/if}
 
 	{#if packs.isPending}
 		<div class="stack g-10" aria-busy="true">
-			<Skeleton h="72px" r="10px" />
-			<Skeleton h="72px" r="10px" />
+			<Skeleton h="84px" r="10px" />
+			<Skeleton h="84px" r="10px" />
 		</div>
 	{:else if packs.isError}
 		<ErrorNote
@@ -126,54 +123,82 @@
 	{:else if !packs.data || packs.data.length === 0}
 		<div class="card pad stack g-12" style="align-items:flex-start">
 			<p class="sm muted">
-				No software packs yet. Create one, import a <code class="mono">.pack.toml</code> file, or
-				sync
-				<code class="mono">packs_dir</code>.
+				No software packs yet. Create one visually, import a <code class="mono">.pack.toml</code>
+				file, or sync GitOps.
 			</p>
 			<div class="row g-8">
-				<button type="button" class="btn btn-sec btn-sm" onclick={openNew}>New pack</button>
-				<button type="button" class="btn btn-sec btn-sm" onclick={() => (importOpen = true)}>
-					Import TOML
-				</button>
+				<a class="btn btn-sec btn-sm" href="/admin/software/packs/new">New pack</a>
+				<a class="btn btn-sec btn-sm" href="/admin/software/packs/new?mode=toml">Import TOML</a>
 			</div>
+		</div>
+	{:else if filtered.length === 0}
+		<div class="card pad">
+			<p class="sm muted">No software packs match your filter.</p>
 		</div>
 	{:else}
 		<div class="stack g-10">
-			{#each packs.data as p (p.id)}
-				<article class="card pad pack-row">
+			{#each filtered as p, i (p.id)}
+				{@const packProfiles = profilesByPack[p.id] ?? []}
+				{@const needsProfile =
+					p.requires_profile && packProfiles.length === 0 && p.profile_count === 0}
+				<article class="card pad pack-row reveal-rise" style="--i:{i}">
 					<div class="stack g-6 min-0 grow">
 						<div class="row g-8">
-							<span class="semi">{p.name}</span>
-							<span class="chip mono">{p.slug}</span>
-							<span class="chip mono">v{p.version}</span>
-							<span class="chip">{p.category}</span>
+							<a class="pack-title" href="/admin/software/packs/{p.id}">{p.name}</a>
+							<span class="xs muted mono">{p.slug} · v{p.version}</span>
+							<span class="xs muted">{p.category}</span>
 							{#if p.source === 'gitops'}
-								<span class="chip accent">GitOps · read-only</span>
+								<span class="chip">GitOps</span>
 							{/if}
 							{#if !p.requires_profile}
-								<span class="chip ok">Stateless</span>
+								<StatusBadge look={{ tone: 'run', shape: 'circle', label: 'Stateless' }} dense />
+							{:else if needsProfile}
+								<StatusBadge
+									look={{ tone: 'busy', shape: 'triangle', label: 'Needs profile' }}
+									dense
+								/>
 							{/if}
 						</div>
 						{#if p.description}
 							<p class="sm muted">{p.description}</p>
 						{/if}
-						<div class="row g-6 xs muted">
-							{#each p.supported_os as os (os)}
-								<span class="chip">{osLabelShort(os)}</span>
-							{/each}
-							<span>{p.profile_count} {p.profile_count === 1 ? 'profile' : 'profiles'}</span>
-							<span>· {p.machine_count} {p.machine_count === 1 ? 'machine' : 'machines'}</span>
+						<div class="between xs muted">
+							<div class="row g-6">
+								{#each p.supported_os as os (os)}
+									<span class="chip">{osLabelShort(os)}</span>
+								{/each}
+							</div>
+							<span class="wrap-any">
+								{#if packProfiles.length > 0}
+									Profiles:
+									{#each packProfiles as prof, idx (prof.id)}
+										{#if idx > 0},
+										{/if}<a
+											class="prof-link"
+											href="/admin/software/packs/{p.id}/profiles/{prof.id}"
+										>
+											{prof.name}
+										</a>
+									{/each}
+									·
+								{:else if p.requires_profile}
+									0 profiles ·
+								{/if}
+								{p.machine_count}
+								{p.machine_count === 1 ? 'machine' : 'machines'}
+							</span>
 						</div>
 					</div>
 					<div class="row g-6">
-						<button
-							type="button"
-							class="btn btn-sec btn-sm"
-							disabled={loadingId === p.id}
-							onclick={() => void openEdit(p)}
-						>
-							{loadingId === p.id ? 'Loading…' : p.source === 'gitops' ? 'Inspect' : 'Edit'}
-						</button>
+						{#if needsProfile}
+							<a class="btn btn-sec btn-sm" href="/admin/software/packs/{p.id}/profiles/new">
+								Add profile
+							</a>
+						{:else}
+							<a class="btn btn-sec btn-sm" href="/admin/software/packs/{p.id}">
+								{p.source === 'gitops' ? 'Inspect' : 'Manage'}
+							</a>
+						{/if}
 						<button type="button" class="btn btn-gh btn-sm" onclick={() => void exportPack(p)}>
 							<Icon name="download" size={14} />Export
 						</button>
@@ -194,20 +219,6 @@
 		</div>
 	{/if}
 </section>
-
-<PackEditorDialog bind:open={editorOpen} pack={editingPack} />
-
-<TomlImportDialog
-	bind:open={importOpen}
-	idPrefix="imp-pack"
-	title="Import software pack TOML"
-	description="Paste a .pack.toml manifest or choose a file from disk."
-	fileLabel="Choose .pack.toml file"
-	submitLabel="Import pack"
-	errorContext="Couldn’t import pack"
-	placeholder="schema_version = 1&#10;slug = &quot;my-pack&quot;..."
-	onimport={importPack}
-/>
 
 <Dialog
 	bind:open={
@@ -249,6 +260,19 @@
 		flex-wrap: wrap;
 	}
 	.pack-row > .grow {
-		flex: 1 1 220px;
+		flex: 1 1 260px;
+	}
+	.pack-title {
+		color: var(--foreground);
+		font-weight: 600;
+		text-decoration: none;
+	}
+	.pack-title:hover {
+		text-decoration: underline;
+	}
+	.prof-link {
+		color: var(--foreground);
+		text-decoration: underline;
+		text-underline-offset: 2px;
 	}
 </style>

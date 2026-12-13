@@ -19,6 +19,7 @@ export const ICONS = {
 	check: 'M5 12.5l4.5 4.5L19 7.5',
 	chevronRight: 'M9 6l6 6-6 6',
 	chevronLeft: 'M15 6l-6 6 6 6',
+	chevronDown: 'M6 9l6 6 6-6',
 	download: 'M12 4v11M7 10l5 5 5-5M5 20h14',
 	upload: 'M12 16V5M7 10l5-5 5 5M5 19h14',
 	info: 'M12 3a9 9 0 1 1 0 18 9 9 0 0 1 0-18ZM12 11v5M12 8h.01',

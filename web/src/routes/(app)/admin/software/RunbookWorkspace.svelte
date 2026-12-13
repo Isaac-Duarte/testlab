@@ -1,0 +1,868 @@
+<script lang="ts">
+	// Full-page Runbook workspace: create (visual or TOML import), edit, or GitOps inspect
+	// (with sealed runbook secrets remaining editable even on GitOps runbooks).
+	import { Tabs } from 'bits-ui';
+	import { untrack } from 'svelte';
+	import { beforeNavigate, goto } from '$app/navigation';
+	import { page } from '$app/state';
+	import { packsApi } from '#lib/api/packs.js';
+	import type { OsFamily } from '#lib/api/types/OsFamily.js';
+	import type { PackShell } from '#lib/api/types/PackShell.js';
+	import type { ParamDef } from '#lib/api/types/ParamDef.js';
+	import type { RunbookManifest } from '#lib/api/types/RunbookManifest.js';
+	import type { RunbookScript } from '#lib/api/types/RunbookScript.js';
+	import { attempt, refresh } from '#lib/data/actions.js';
+	import { copyToClipboard } from '#lib/data/clipboard.js';
+	import { downloadTextFile } from '#lib/data/download.js';
+	import { keys } from '#lib/data/query.js';
+	import { toasts } from '#lib/data/toasts.svelte.js';
+	import { emptyRunbookManifest, PACK_OSES } from '#lib/domain/packs.js';
+	import CodeEditor from '#lib/ui/CodeEditor.svelte';
+	import type { CodeLanguage, EnvChip } from '#lib/ui/code-editor.js';
+	import Dialog from '#lib/ui/Dialog.svelte';
+	import ErrorNote from '#lib/ui/ErrorNote.svelte';
+	import Icon from '#lib/ui/Icon.svelte';
+	import Segmented from '#lib/ui/Segmented.svelte';
+	import StatusBadge from '#lib/ui/StatusBadge.svelte';
+	import {
+		cloneRunbookManifest,
+		defaultShellForOs,
+		formatCsvList,
+		formatEnvInsert,
+		parseCsvList,
+		scriptLineCount
+	} from './pack-editor/pack-manifest.js';
+	import {
+		parseRunbookManifestToml,
+		runbookManifestToToml,
+		sanitizeRunbookManifest
+	} from './pack-editor/toml-codec.js';
+
+	let {
+		runbook = null,
+		initialMode = 'visual'
+	}: {
+		runbook?: RunbookScript | null;
+		initialMode?: 'visual' | 'toml';
+	} = $props();
+
+	const isNew = $derived(!runbook);
+	const readOnlyManifest = $derived(runbook?.source === 'gitops');
+
+	type RbTab = 'scripts' | 'general' | 'toml';
+	let createMode = $state<'visual' | 'toml'>(untrack(() => initialMode));
+	let activeTab = $state<RbTab>('scripts');
+	let osTab = $state<OsFamily>('windows');
+
+	let manifest = $state<RunbookManifest>(
+		untrack(() => (runbook ? cloneRunbookManifest(runbook.manifest) : emptyRunbookManifest()))
+	);
+	let secrets = $state<Record<string, string>>({});
+	let clearSecrets = $state<Record<string, boolean>>({});
+	let baselineJson = $state(
+		untrack(() =>
+			JSON.stringify(sanitizeRunbookManifest(runbook ? runbook.manifest : emptyRunbookManifest()))
+		)
+	);
+
+	let tomlText = $state('');
+	let tomlDirty = $state(false);
+	let tomlError = $state<string | null>(null);
+	let importTomlText = $state('');
+
+	let busy = $state(false);
+	let error = $state<unknown>(null);
+	let deleting = $state(false);
+	let deleteBusy = $state(false);
+	let pendingNavUrl = $state<URL | null>(null);
+	let bypassGuard = false;
+
+	let loadedId = $state<string | null>(untrack(() => runbook?.id ?? null));
+	let loadedUpdated = $state<string | null>(untrack(() => runbook?.updated_at ?? null));
+	$effect(() => {
+		const nextId = runbook?.id ?? null;
+		const nextUpd = runbook?.updated_at ?? null;
+		if (nextId !== loadedId || nextUpd !== loadedUpdated) {
+			untrack(() => {
+				loadedId = nextId;
+				loadedUpdated = nextUpd;
+				const next = runbook ? cloneRunbookManifest(runbook.manifest) : emptyRunbookManifest();
+				manifest = next;
+				secrets = {};
+				clearSecrets = {};
+				baselineJson = JSON.stringify(sanitizeRunbookManifest(next));
+				tomlText = runbookManifestToToml(next);
+				tomlDirty = false;
+				tomlError = null;
+				error = null;
+			});
+		}
+	});
+
+	$effect(() => {
+		const rawMode = page.url.searchParams.get('mode');
+		untrack(() => {
+			if (isNew && (rawMode === 'toml' || rawMode === 'visual')) createMode = rawMode;
+		});
+	});
+
+	const hasSecretEdits = $derived(
+		Object.values(secrets).some((v) => v.length > 0) || Object.values(clearSecrets).some((on) => on)
+	);
+	const isDirty = $derived.by(() => {
+		if (isNew && createMode === 'toml') return importTomlText.trim().length > 0;
+		if (hasSecretEdits) return true;
+		if (readOnlyManifest) return false;
+		if (tomlDirty) return true;
+		return JSON.stringify(sanitizeRunbookManifest(manifest)) !== baselineJson;
+	});
+
+	const curHook = $derived(manifest.os[osTab]);
+	const curShell = $derived<PackShell>(curHook?.shell ?? defaultShellForOs(osTab));
+	const codeLang = $derived<CodeLanguage>(
+		curShell === 'powershell' || curShell === 'pwsh' ? 'powershell' : 'shell'
+	);
+	const configuredOsCount = $derived(
+		PACK_OSES.filter((item) => scriptLineCount(manifest.os[item.os]?.script) > 0).length
+	);
+	const osOptions = $derived(
+		PACK_OSES.map((item) => ({
+			value: item.os,
+			label: item.label,
+			badge:
+				scriptLineCount(manifest.os[item.os]?.script) > 0
+					? (manifest.os[item.os]?.shell ?? defaultShellForOs(item.os))
+					: undefined
+		}))
+	);
+	const envChips = $derived<EnvChip[]>(
+		[
+			'LAB_RESULT_FILE',
+			...(manifest.collect_bundle ? ['LAB_BUNDLE_DIR'] : []),
+			...(manifest.params ?? [])
+				.map((p) => p.key)
+				.filter(Boolean)
+				.map((k) => `LAB_PARAM_${k.toUpperCase()}`)
+		].map((name) => ({ label: name, insert: formatEnvInsert(curShell, name) }))
+	);
+
+	beforeNavigate((nav) => {
+		if (bypassGuard || !isDirty || !nav.to) return;
+		if (nav.to.url.pathname === page.url.pathname) return;
+		nav.cancel();
+		pendingNavUrl = nav.to.url;
+	});
+
+	function confirmLeave() {
+		const dest = pendingNavUrl;
+		pendingNavUrl = null;
+		if (!dest) return;
+		bypassGuard = true;
+		void goto(dest);
+	}
+
+	function switchTab(next: RbTab) {
+		if (next === activeTab) return;
+		if (activeTab === 'toml' && tomlDirty && !readOnlyManifest) {
+			try {
+				manifest = parseRunbookManifestToml(tomlText);
+				tomlDirty = false;
+				tomlError = null;
+			} catch (err) {
+				tomlError = err instanceof Error ? err.message : String(err);
+				return;
+			}
+		}
+		if (next === 'toml') {
+			tomlText = runbookManifestToToml(manifest);
+			tomlDirty = false;
+			tomlError = null;
+		}
+		activeTab = next;
+	}
+
+	function addParam() {
+		const next: ParamDef = {
+			key: '',
+			label: '',
+			kind: 'string',
+			required: false,
+			scrub: false,
+			member_visible: true
+		};
+		manifest = { ...manifest, params: [...(manifest.params ?? []), next] };
+	}
+
+	function removeParam(idx: number) {
+		manifest = { ...manifest, params: (manifest.params ?? []).filter((_, i) => i !== idx) };
+	}
+
+	function patchOsHook(
+		patch: Partial<{ script: string; shell: PackShell; timeout_secs: number | undefined }>
+	) {
+		const prev = manifest.os[osTab] ?? {
+			shell: defaultShellForOs(osTab),
+			needs_artifact: false,
+			script: ''
+		};
+		const next = { ...prev, ...patch };
+		if (next.timeout_secs === undefined) delete next.timeout_secs;
+		const nextOs = { ...manifest.os };
+		if (patch.script !== undefined && !patch.script.trim()) {
+			delete nextOs[osTab];
+		} else {
+			nextOs[osTab] = next;
+		}
+		manifest = { ...manifest, os: nextOs };
+	}
+
+	async function loadTomlFile(
+		e: Event & { currentTarget: HTMLInputElement },
+		target: 'import' | 'tab'
+	) {
+		const file = e.currentTarget.files?.[0];
+		e.currentTarget.value = '';
+		if (!file) return;
+		const content = await file.text();
+		if (target === 'import') {
+			importTomlText = content;
+			tomlError = null;
+		} else {
+			tomlText = content;
+			tomlDirty = true;
+			tomlError = null;
+		}
+	}
+
+	async function exportToml() {
+		if (!runbook) return;
+		const toml = await attempt(
+			() => packsApi.exportRunbookToml(runbook.id),
+			`Couldn’t export ${runbook.name}`
+		);
+		if (!toml) return;
+		downloadTextFile(`${runbook.slug}.runbook.toml`, toml, 'application/toml;charset=utf-8');
+		toasts.success(`Exported ${runbook.slug}.runbook.toml`);
+	}
+
+	async function save() {
+		if (busy) return;
+		busy = true;
+		error = null;
+		tomlError = null;
+		try {
+			if (isNew && createMode === 'toml') {
+				const saved = await packsApi.importRunbookToml(importTomlText);
+				toasts.success(`Imported runbook “${saved.name}”`);
+				void refresh(keys.runbooks);
+				bypassGuard = true;
+				await goto(`/admin/software/runbooks/${saved.id}`);
+				return;
+			}
+
+			const cleanSecrets: Record<string, string> = {};
+			for (const [k, v] of Object.entries(secrets)) {
+				if (v.length > 0) cleanSecrets[k] = v;
+			}
+			const toClear = Object.entries(clearSecrets)
+				.filter(([, on]) => on)
+				.map(([k]) => k);
+
+			if (runbook && readOnlyManifest) {
+				// GitOps runbook: omit `manifest` so labd updates only sealed secrets.
+				const saved = await packsApi.updateRunbook(runbook.id, {
+					...(Object.keys(cleanSecrets).length > 0 ? { secrets: cleanSecrets } : {}),
+					...(toClear.length > 0 ? { clear_secrets: toClear } : {})
+				});
+				toasts.success(`Updated secrets for “${saved.name}”`);
+				secrets = {};
+				clearSecrets = {};
+				void refresh(keys.runbooks);
+				void refresh(keys.runbook(saved.id));
+				return;
+			}
+
+			let toSave = manifest;
+			if (activeTab === 'toml' && tomlDirty) {
+				try {
+					toSave = parseRunbookManifestToml(tomlText);
+					manifest = toSave;
+					tomlDirty = false;
+				} catch (err) {
+					tomlError = err instanceof Error ? err.message : String(err);
+					return;
+				}
+			}
+
+			const body = sanitizeRunbookManifest(toSave);
+			const saved = runbook
+				? await packsApi.updateRunbook(runbook.id, {
+						manifest: body,
+						...(Object.keys(cleanSecrets).length > 0 ? { secrets: cleanSecrets } : {}),
+						...(toClear.length > 0 ? { clear_secrets: toClear } : {})
+					})
+				: await packsApi.createRunbook({ manifest: body, secrets: cleanSecrets });
+
+			toasts.success(
+				runbook ? `Updated runbook “${saved.name}”` : `Created runbook “${saved.name}”`
+			);
+			void refresh(keys.runbooks);
+			void refresh(keys.runbook(saved.id));
+			secrets = {};
+			clearSecrets = {};
+			manifest = cloneRunbookManifest(saved.manifest);
+			baselineJson = JSON.stringify(sanitizeRunbookManifest(saved.manifest));
+			tomlText = runbookManifestToToml(saved.manifest);
+			tomlDirty = false;
+			if (!runbook) {
+				bypassGuard = true;
+				await goto(`/admin/software/runbooks/${saved.id}`);
+			}
+		} catch (err) {
+			error = err;
+		} finally {
+			busy = false;
+		}
+	}
+
+	async function confirmDelete() {
+		if (!runbook || deleteBusy) return;
+		deleteBusy = true;
+		const ok = await attempt(async () => {
+			await packsApi.deleteRunbook(runbook.id);
+			return true;
+		}, `Couldn’t delete runbook “${runbook.name}”`);
+		deleteBusy = false;
+		if (ok) {
+			deleting = false;
+			toasts.success(`Deleted runbook “${runbook.name}”`);
+			void refresh(keys.runbooks);
+			bypassGuard = true;
+			await goto('/admin/software?tab=runbooks');
+		}
+	}
+</script>
+
+<div class="stack g-20">
+	<div class="stack g-6">
+		<nav class="crumb" aria-label="Breadcrumb">
+			<a href="/admin/software?tab=runbooks">Software</a>
+			<span aria-hidden="true">/</span>
+			<a href="/admin/software?tab=runbooks">Runbooks</a>
+			<span aria-hidden="true">/</span>
+			<span aria-current="page">{isNew ? 'New runbook' : runbook?.name}</span>
+		</nav>
+		<div class="ph">
+			<div class="row g-10 min-0">
+				<h1>{isNew ? 'New runbook' : runbook?.name}</h1>
+				{#if !isNew && runbook}
+					<span class="xs muted mono">{runbook.slug} · v{runbook.manifest.version}</span>
+				{/if}
+				{#if readOnlyManifest}
+					<span class="chip">GitOps · manifest read-only</span>
+				{/if}
+			</div>
+			<div class="row g-8">
+				{#if !isNew}
+					<button type="button" class="btn btn-sec btn-sm" onclick={() => void exportToml()}>
+						<Icon name="download" size={14} />Export TOML
+					</button>
+				{/if}
+				{#if !isNew && !readOnlyManifest}
+					<button type="button" class="btn btn-red btn-sm" onclick={() => (deleting = true)}>
+						Delete
+					</button>
+				{/if}
+				{#if !readOnlyManifest || hasSecretEdits}
+					<button
+						type="button"
+						class="btn btn-pri btn-sm"
+						disabled={busy ||
+							(isNew && createMode === 'toml' ? !importTomlText.trim() : !isNew && !isDirty)}
+						onclick={() => void save()}
+					>
+						{#if busy}
+							Saving…
+						{:else if readOnlyManifest}
+							Save secrets
+						{:else if isNew}
+							{createMode === 'toml' ? 'Import runbook' : 'Create runbook'}
+						{:else}
+							Save runbook
+						{/if}
+					</button>
+				{/if}
+			</div>
+		</div>
+	</div>
+
+	{#if readOnlyManifest}
+		<div class="note info">
+			<Icon name="info" />
+			<span>
+				Managed by GitOps. Edit <code class="mono">{runbook?.slug}.runbook.toml</code> in your
+				repository and run Sync. Secret parameters can still be updated on the
+				<strong>General &amp; parameters</strong> tab.
+			</span>
+		</div>
+	{/if}
+
+	{#if error}
+		<ErrorNote {error} context="Couldn’t save runbook" />
+	{/if}
+
+	{#if isNew}
+		<Segmented
+			bind:value={createMode}
+			label="Runbook creation mode"
+			options={[
+				{ value: 'visual', label: 'Visual builder' },
+				{ value: 'toml', label: 'Import .runbook.toml' }
+			]}
+		/>
+	{/if}
+
+	{#if isNew && createMode === 'toml'}
+		<section class="card pad stack g-14" aria-label="Import runbook TOML">
+			<div class="between">
+				<p class="sm muted">
+					Paste a <code class="mono">.runbook.toml</code> manifest or choose a file.
+				</p>
+				<label class="btn btn-sec btn-sm file-pick">
+					<Icon name="upload" size={14} />Choose .runbook.toml file
+					<input
+						type="file"
+						accept=".toml,text/plain"
+						class="sr-only"
+						onchange={(e) => void loadTomlFile(e, 'import')}
+					/>
+				</label>
+			</div>
+			<CodeEditor
+				bind:value={importTomlText}
+				language="toml"
+				label="Runbook TOML manifest"
+				headerLabel="new.runbook.toml"
+				minHeight="340px"
+				maxHeight="60vh"
+			/>
+		</section>
+	{:else}
+		<div class="ws-tabs">
+			<Tabs.Root value={activeTab} onValueChange={(v) => switchTab(v as RbTab)}>
+				<Tabs.List class="tabs" aria-label="Runbook sections">
+					<Tabs.Trigger class="tab" value="scripts">
+						Scripts<span class="count">{configuredOsCount}</span>
+					</Tabs.Trigger>
+					<Tabs.Trigger class="tab" value="general">
+						General &amp; parameters<span class="count">{manifest.params?.length ?? 0}</span>
+					</Tabs.Trigger>
+					<Tabs.Trigger class="tab" value="toml">TOML</Tabs.Trigger>
+				</Tabs.List>
+
+				<Tabs.Content value="scripts" class="tab-panel stack g-14">
+					<div class="between">
+						<Segmented bind:value={osTab} options={osOptions} label="Runbook platform" />
+						<div class="row g-8">
+							<label class="xs muted" for="rb-shell">Shell</label>
+							<select
+								id="rb-shell"
+								class="input sm mono"
+								style="width:auto"
+								disabled={readOnlyManifest}
+								value={curShell}
+								onchange={(e) => patchOsHook({ shell: e.currentTarget.value as PackShell })}
+							>
+								<option value="powershell">powershell</option>
+								<option value="pwsh">pwsh</option>
+								<option value="sh">sh</option>
+								<option value="bash">bash</option>
+							</select>
+							<label class="xs muted" for="rb-to">Timeout</label>
+							<input
+								id="rb-to"
+								class="input sm mono num"
+								style="width:76px"
+								type="number"
+								min="1"
+								max="3600"
+								disabled={readOnlyManifest}
+								value={curHook?.timeout_secs ?? ''}
+								placeholder="300"
+								oninput={(e) => {
+									const raw = e.currentTarget.value.trim();
+									const n = Number(raw);
+									patchOsHook({
+										timeout_secs: raw === '' || !Number.isFinite(n) ? undefined : Math.trunc(n)
+									});
+								}}
+							/>
+							<span class="xs muted">sec</span>
+						</div>
+					</div>
+
+					<CodeEditor
+						value={curHook?.script ?? ''}
+						language={codeLang}
+						readOnly={readOnlyManifest}
+						label="Runbook script for {osTab}"
+						headerLabel={codeLang === 'powershell' ? 'PowerShell' : 'POSIX shell'}
+						{envChips}
+						minHeight="320px"
+						maxHeight="60vh"
+						placeholder="Write structured JSON to LAB_RESULT_FILE or diagnostic files to LAB_BUNDLE_DIR"
+						onchange={(next: string) => patchOsHook({ script: next })}
+					/>
+				</Tabs.Content>
+
+				<Tabs.Content value="general" class="tab-panel stack g-16">
+					<section class="card pad stack g-14" aria-labelledby="rb-gen-h">
+						<h2 id="rb-gen-h" class="sec-title">Details &amp; safety</h2>
+						<div class="two-col">
+							<div class="field">
+								<label class="label" for="rb-name">Name</label>
+								<input
+									id="rb-name"
+									class="input"
+									required
+									disabled={readOnlyManifest}
+									bind:value={manifest.name}
+									placeholder="Network diagnostics"
+								/>
+							</div>
+							<div class="field">
+								<label class="label" for="rb-slug">Slug</label>
+								<input
+									id="rb-slug"
+									class="input mono"
+									required
+									disabled={readOnlyManifest || !isNew}
+									bind:value={manifest.slug}
+									placeholder="net-diag"
+								/>
+							</div>
+						</div>
+						<div class="two-col">
+							<div class="field">
+								<label class="label" for="rb-cat">Category</label>
+								<input
+									id="rb-cat"
+									class="input"
+									required
+									disabled={readOnlyManifest}
+									bind:value={manifest.category}
+								/>
+							</div>
+							<div class="field">
+								<label class="label" for="rb-ver">Version</label>
+								<input
+									id="rb-ver"
+									class="input mono"
+									required
+									disabled={readOnlyManifest}
+									bind:value={manifest.version}
+								/>
+							</div>
+						</div>
+						<div class="field">
+							<label class="label" for="rb-desc">Description</label>
+							<textarea
+								id="rb-desc"
+								class="input"
+								rows="2"
+								disabled={readOnlyManifest}
+								bind:value={manifest.description}></textarea>
+						</div>
+						<div class="row g-16">
+							<label class="check">
+								<input
+									type="checkbox"
+									disabled={readOnlyManifest}
+									bind:checked={manifest.safety_snapshot}
+								/>
+								<span class="sm">Take safety snapshot before running</span>
+							</label>
+							<label class="check">
+								<input
+									type="checkbox"
+									disabled={readOnlyManifest}
+									bind:checked={manifest.confirm}
+								/>
+								<span class="sm">Confirm before running</span>
+							</label>
+							<label class="check">
+								<input
+									type="checkbox"
+									disabled={readOnlyManifest}
+									bind:checked={manifest.collect_bundle}
+								/>
+								<span class="sm">Capture downloadable bundle zip</span>
+							</label>
+						</div>
+					</section>
+
+					<section class="card pad stack g-14" aria-labelledby="rb-params-h">
+						<div class="between">
+							<h2 id="rb-params-h" class="sec-title">
+								Parameters &amp; sealed secrets ({manifest.params?.length ?? 0})
+							</h2>
+							{#if !readOnlyManifest}
+								<button type="button" class="btn btn-sec btn-sm" onclick={addParam}>
+									<Icon name="plus" size={14} />Add parameter
+								</button>
+							{/if}
+						</div>
+						{#each manifest.params ?? [] as p, idx (idx)}
+							{@const isSet = !!runbook?.secret_keys_set.includes(p.key)}
+							<div class="subcard stack g-10">
+								<div class="three-col">
+									<div class="field">
+										<label class="label" for="rbp-k-{idx}">Key</label>
+										<input
+											id="rbp-k-{idx}"
+											class="input sm mono"
+											required
+											disabled={readOnlyManifest}
+											bind:value={p.key}
+											placeholder="target_host"
+										/>
+									</div>
+									<div class="field">
+										<label class="label" for="rbp-l-{idx}">Label</label>
+										<input
+											id="rbp-l-{idx}"
+											class="input sm"
+											required
+											disabled={readOnlyManifest}
+											bind:value={p.label}
+											placeholder="Target host"
+										/>
+									</div>
+									<div class="field">
+										<label class="label" for="rbp-t-{idx}">Kind</label>
+										<select
+											id="rbp-t-{idx}"
+											class="input sm"
+											disabled={readOnlyManifest}
+											bind:value={p.kind}
+										>
+											<option value="string">string</option>
+											<option value="secret">secret</option>
+											<option value="bool">bool</option>
+											<option value="int">int</option>
+											<option value="enum">enum</option>
+										</select>
+									</div>
+								</div>
+								{#if p.kind === 'enum'}
+									<div class="field">
+										<label class="label" for="rbp-v-{idx}">Values (comma-separated)</label>
+										<input
+											id="rbp-v-{idx}"
+											class="input sm mono"
+											disabled={readOnlyManifest}
+											value={formatCsvList(p.values)}
+											oninput={(e) => {
+												const list = parseCsvList(e.currentTarget.value);
+												p.values = list.length > 0 ? list : undefined;
+											}}
+										/>
+									</div>
+								{/if}
+								{#if p.kind === 'secret' && p.key}
+									<div class="field">
+										<div class="between">
+											<label class="label" for="rbp-sec-{idx}">Secret value</label>
+											{#if isSet}
+												<StatusBadge
+													look={{ tone: 'run', shape: 'circle', label: 'Sealed' }}
+													dense
+												/>
+											{/if}
+										</div>
+										<input
+											id="rbp-sec-{idx}"
+											class="input sm mono"
+											type="password"
+											autocomplete="off"
+											value={secrets[p.key] ?? ''}
+											oninput={(e) => (secrets = { ...secrets, [p.key]: e.currentTarget.value })}
+											placeholder={isSet
+												? 'Leave blank to keep stored secret'
+												: 'Enter secret value'}
+										/>
+										{#if isSet}
+											<label class="check">
+												<input
+													type="checkbox"
+													checked={!!clearSecrets[p.key]}
+													onchange={(e) =>
+														(clearSecrets = {
+															...clearSecrets,
+															[p.key]: e.currentTarget.checked
+														})}
+												/>
+												<span class="xs muted">Clear stored secret on save</span>
+											</label>
+										{/if}
+									</div>
+								{/if}
+								<div class="between">
+									<label class="check">
+										<input type="checkbox" disabled={readOnlyManifest} bind:checked={p.required} />
+										<span class="xs">Required</span>
+									</label>
+									{#if !readOnlyManifest}
+										<button
+											type="button"
+											class="btn btn-red btn-sm"
+											onclick={() => removeParam(idx)}
+										>
+											Remove
+										</button>
+									{/if}
+								</div>
+							</div>
+						{:else}
+							<p class="sm muted">No parameters defined.</p>
+						{/each}
+					</section>
+				</Tabs.Content>
+
+				<Tabs.Content value="toml" class="tab-panel stack g-12">
+					<div class="between">
+						<p class="xs muted">
+							{readOnlyManifest
+								? 'Canonical runbook TOML (read-only).'
+								: 'Live-synced with visual tabs.'}
+						</p>
+						<div class="row g-8">
+							{#if !readOnlyManifest}
+								<label class="btn btn-sec btn-sm file-pick">
+									<Icon name="upload" size={14} />Upload .runbook.toml
+									<input
+										type="file"
+										accept=".toml,text/plain"
+										class="sr-only"
+										onchange={(e) => void loadTomlFile(e, 'tab')}
+									/>
+								</label>
+							{/if}
+							<button
+								type="button"
+								class="btn btn-sec btn-sm"
+								onclick={() => void copyToClipboard(tomlText, 'Runbook TOML')}
+							>
+								<Icon name="clipboard" size={14} />Copy TOML
+							</button>
+						</div>
+					</div>
+					{#if tomlError}
+						<ErrorNote error={tomlError} context="Invalid TOML syntax" />
+					{/if}
+					<CodeEditor
+						bind:value={tomlText}
+						language="toml"
+						readOnly={readOnlyManifest}
+						label="Runbook TOML manifest"
+						headerLabel="{manifest.slug || 'runbook'}.runbook.toml"
+						minHeight="360px"
+						maxHeight="64vh"
+						onchange={() => {
+							tomlDirty = true;
+							tomlError = null;
+						}}
+					/>
+				</Tabs.Content>
+			</Tabs.Root>
+		</div>
+	{/if}
+</div>
+
+<Dialog
+	bind:open={deleting}
+	alert
+	title={runbook ? `Delete runbook “${runbook.name}”?` : 'Delete runbook?'}
+	description="Deletes this runbook script and its sealed secrets."
+>
+	{#snippet actions()}
+		<button
+			type="button"
+			class="btn btn-gh"
+			disabled={deleteBusy}
+			onclick={() => (deleting = false)}
+		>
+			Cancel
+		</button>
+		<button
+			type="button"
+			class="btn btn-des"
+			disabled={deleteBusy}
+			onclick={() => void confirmDelete()}
+		>
+			{deleteBusy ? 'Deleting…' : 'Delete runbook'}
+		</button>
+	{/snippet}
+</Dialog>
+
+<Dialog
+	bind:open={
+		() => !!pendingNavUrl,
+		(v) => {
+			if (!v) pendingNavUrl = null;
+		}
+	}
+	alert
+	title="Discard unsaved changes?"
+	description="You have unsaved edits to this runbook. Leaving this page will discard them."
+>
+	{#snippet actions()}
+		<button type="button" class="btn btn-gh" onclick={() => (pendingNavUrl = null)}>
+			Stay on page
+		</button>
+		<button type="button" class="btn btn-des" onclick={confirmLeave}>Discard &amp; leave</button>
+	{/snippet}
+</Dialog>
+
+<style>
+	.ws-tabs :global(.tab-panel) {
+		padding-top: 20px;
+	}
+	.ws-tabs :global(.tab-panel[data-state='active']) {
+		animation: tab-rise 190ms var(--ease-spring, cubic-bezier(0.22, 1, 0.36, 1)) backwards;
+	}
+	@keyframes tab-rise {
+		from {
+			opacity: 0;
+			transform: translateY(6px);
+		}
+		to {
+			opacity: 1;
+			transform: none;
+		}
+	}
+	@media (prefers-reduced-motion: reduce) {
+		.ws-tabs :global(.tab-panel[data-state='active']) {
+			animation: none;
+		}
+	}
+	.two-col {
+		display: grid;
+		grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr));
+		gap: 12px;
+	}
+	.three-col {
+		display: grid;
+		grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr));
+		gap: 10px;
+	}
+	.subcard {
+		padding: 12px 14px;
+		border: 1px solid var(--border);
+		border-radius: var(--radius-md);
+		background: var(--muted);
+	}
+	.file-pick {
+		cursor: pointer;
+	}
+</style>

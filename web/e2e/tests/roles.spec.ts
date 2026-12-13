@@ -11,7 +11,8 @@ test('a member has no admin navigation', async ({ page }) => {
 	await expect(nav.getByText('Member', { exact: true })).toBeVisible();
 	await expect(nav.getByRole('link', { name: 'Nodes' })).toHaveCount(0);
 	await expect(nav.getByRole('link', { name: 'Software' })).toHaveCount(0);
-	await expect(nav.getByRole('link', { name: 'Team and invites' })).toHaveCount(0);
+	await expect(nav.getByRole('link', { name: 'Team', exact: true })).toHaveCount(0);
+	await expect(nav.getByRole('link', { name: 'System', exact: true })).toHaveCount(0);
 });
 
 test('an admin has admin navigation', async ({ page }) => {
@@ -21,7 +22,8 @@ test('an admin has admin navigation', async ({ page }) => {
 	await expect(nav.getByText('Admin', { exact: true }).first()).toBeVisible();
 	await expect(nav.getByRole('link', { name: 'Nodes' })).toBeVisible();
 	await expect(nav.getByRole('link', { name: 'Software' })).toBeVisible();
-	await expect(nav.getByRole('link', { name: 'Team and invites' })).toBeVisible();
+	await expect(nav.getByRole('link', { name: 'Team', exact: true })).toBeVisible();
+	await expect(nav.getByRole('link', { name: 'System', exact: true })).toBeVisible();
 });
 
 test('Images: actions are for admins only', async ({ page }) => {
@@ -80,6 +82,13 @@ test('Team: quotas are edited by admins only', async ({ page }) => {
 	).toBeVisible();
 	await expect(page.getByRole('table', { name: 'People and quotas' })).toHaveCount(0);
 	await expect(page.getByRole('button', { name: /role and quota/ })).toHaveCount(0);
+
+	await page.goto('/admin/system');
+	await expect(
+		page.getByText(
+			'Admins only. Ask an admin to view system health, retention, alerts, or the audit log.'
+		)
+	).toBeVisible();
 	await expect(page.getByRole('table', { name: 'Audit log' })).toHaveCount(0);
 });
 

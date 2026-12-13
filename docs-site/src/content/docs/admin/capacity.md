@@ -22,7 +22,7 @@ Quotas apply per person against the machine's **owner**:
 - **vCPU, RAM, and running machines:** count running, starting, and creating machines only (stopped and hibernated machines release them).
 - **Disk:** counts all non-archived machines.
 
-New members default to 16 vCPU, 32 GB RAM, 400 GB disk, and 3 running machines unless changed under **Admin → Team and invites → Team defaults**. Adjust individual quotas under **Admin → Team and invites → People and quotas**. Admins have no quota.
+New members default to 16 vCPU, 32 GB RAM, 400 GB disk, and 3 running machines unless changed under **Admin → Team → Default quotas**. Adjust individual quotas under **Admin → Team → People & invites**. Admins have no quota.
 
 ## Machine sizes
 

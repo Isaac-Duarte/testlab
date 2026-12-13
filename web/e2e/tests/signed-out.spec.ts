@@ -35,7 +35,7 @@ test('without an identity under proxy-only auth, Testlab asks to sign in', async
 	// Once there is an identity, Sign in reloads and gets in.
 	await loginAs(page, 'member');
 	await page.getByRole('button', { name: 'Sign in' }).click();
-	await expect(page.getByRole('heading', { level: 1, name: 'Team and invites' })).toBeVisible();
+	await expect(page.getByRole('heading', { level: 1, name: 'Team' })).toBeVisible();
 
 	await logout(page);
 	await page.reload();

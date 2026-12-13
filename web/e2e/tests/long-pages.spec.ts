@@ -115,7 +115,9 @@ for (const width of WIDTHS) {
 			await expectNoOverflow(page);
 		});
 
-		test('Team and invites: people, quotas, audit log', async ({ page }) => {
+		test('Team and System: people, quotas, health, retention, alerts, and audit log', async ({
+			page
+		}) => {
 			await loginAs(page, ADMIN);
 			await page.goto('/admin/team');
 			await expect(page.getByRole('table', { name: 'People and quotas' })).toBeVisible();
@@ -126,8 +128,18 @@ for (const width of WIDTHS) {
 				})
 				.click();
 			await expectNoOverflow(page);
-			await page.getByRole('tab', { name: 'Host & defaults' }).click();
-			await expect(page.getByRole('region', { name: 'Team defaults' })).toBeVisible();
+			await page.getByRole('tab', { name: 'Default quotas' }).click();
+			await expect(page.getByRole('region', { name: 'Default quotas' })).toBeVisible();
+			await expectNoOverflow(page);
+
+			await page.goto('/admin/system');
+			await expect(page.getByRole('region', { name: 'Control plane health' })).toBeVisible();
+			await expectNoOverflow(page);
+			await page.getByRole('tab', { name: 'Lifecycle & retention' }).click();
+			await expect(page.getByRole('region', { name: 'Data retention & cleanup' })).toBeVisible();
+			await expectNoOverflow(page);
+			await page.getByRole('tab', { name: /^Alerts/ }).click();
+			await expect(page.getByRole('region', { name: 'Webhooks' })).toBeVisible();
 			await expectNoOverflow(page);
 			await page.getByRole('tab', { name: 'Audit log' }).click();
 			await expect(page.getByRole('table', { name: 'Audit log' })).toBeVisible();

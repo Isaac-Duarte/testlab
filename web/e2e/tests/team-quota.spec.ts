@@ -97,30 +97,38 @@ test('one running machine at most: every size is over quota until one is stopped
 	await expect(page.getByRole('button', { name: 'Next: software' })).toBeEnabled();
 });
 
-test('an admin changes the default quota; the audit log says so in words', async ({ page }) => {
+test('an admin changes the default quota and audit retention; the audit log says so in words', async ({
+	page
+}) => {
 	await loginAs(page, 'admin');
-	await page.goto('/admin/team?tab=host');
-	const card = page.getByRole('region', { name: 'Team defaults' });
-	await expect(card.getByText('Audit log kept:')).toBeVisible();
-	await expect(card).toContainText('1 year');
-	await card.getByRole('button', { name: 'Change team defaults' }).click();
+	await page.goto('/admin/team?tab=defaults');
+	const card = page.getByRole('region', { name: 'Default quotas' });
+	await card.getByRole('button', { name: 'Change default quotas' }).click();
 	await card.getByLabel('vCPU').fill('6');
-	await card.getByLabel('Keep the audit log for (days)').fill('10');
-	await expect(card.getByText('Keep the audit log from 30 to 3650 days.')).toBeVisible();
-	await expect(card.getByRole('button', { name: 'Save' })).toBeDisabled();
-	await card.getByLabel('Keep the audit log for (days)').fill('730');
 	await card.getByRole('button', { name: 'Save' }).click();
 	await expect(card).toContainText(/New members get:\s*6 vCPU/);
-	await expect(card).toContainText('2 years');
+
+	await page.goto('/admin/system?tab=lifecycle');
+	const ret = page.getByRole('region', { name: 'Data retention & cleanup' });
+	await expect(ret.getByText('Audit log:')).toBeVisible();
+	await expect(ret).toContainText('1 year');
+	await ret.getByRole('button', { name: 'Change data retention' }).click();
+	await ret.getByLabel('Audit log (days)').fill('10');
+	await expect(ret.getByText('Keep the audit log from 30 to 3650 days.')).toBeVisible();
+	await expect(ret.getByRole('button', { name: 'Save' })).toBeDisabled();
+	await ret.getByLabel('Audit log (days)').fill('730');
+	await ret.getByRole('button', { name: 'Save' }).click();
+	await expect(ret).toContainText('2 years');
+
 	await page.getByRole('tab', { name: 'Audit log' }).click();
 	const audit = page.getByRole('table', { name: 'Audit log' });
 	await expect(audit.getByText('Changed team defaults').first()).toBeVisible();
 	await expect(page.getByRole('main')).not.toContainText('team.settings');
 
-	// Members see the defaults but can't change them.
+	// Members see neither default quotas nor system retention editors.
 	await loginAs(page, 'member');
-	await page.goto('/admin/team?tab=host');
-	await expect(page.getByRole('button', { name: 'Change team defaults' })).toHaveCount(0);
+	await page.goto('/admin/team?tab=defaults');
+	await expect(page.getByRole('button', { name: 'Change default quotas' })).toHaveCount(0);
 });
 
 test('disabling a user persists across reload and toggles the menu action', async ({ page }) => {

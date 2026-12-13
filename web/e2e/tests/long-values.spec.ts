@@ -94,12 +94,12 @@ test('a long display name in the sidebar is one line with an ellipsis, full name
 	expect(m).toEqual({ cut: true, ellipsis: 'ellipsis', lines: 1 });
 });
 
-test('Team storage: on a phone the free space wraps below instead of squeezing the path and help text', async ({
+test('System storage: on a phone the free space wraps below instead of squeezing the path and help text', async ({
 	page
 }) => {
 	await page.setViewportSize({ width: 390, height: 844 });
 	await loginAs(page, 'admin');
-	await page.goto('/admin/team?tab=host');
+	await page.goto('/admin/system');
 	const rows = page.locator('ul.locs > li');
 	await expect(rows).toHaveCount(3);
 	for (const row of await rows.all()) {

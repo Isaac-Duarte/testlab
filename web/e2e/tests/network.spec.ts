@@ -88,7 +88,7 @@ test('change the network live from the machine page, then back to normal', async
 
 	// The audit log says who changed it, from what to what.
 	const admin = await pageAs('admin');
-	await admin.goto('/admin/team?tab=audit');
+	await admin.goto('/admin/system?tab=audit');
 	const log = admin.getByRole('table', { name: 'Audit log' });
 	await expect(
 		log.getByRole('row').filter({ hasText: 'Custom (250 ms, 512 kbit/s) to Normal' })

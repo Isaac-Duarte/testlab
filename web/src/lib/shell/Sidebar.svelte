@@ -36,7 +36,8 @@
 	const admin: { href: string; icon: IconName; label: string }[] = [
 		{ href: '/admin/nodes', icon: 'nodes', label: 'Nodes' },
 		{ href: '/admin/software', icon: 'software', label: 'Software' },
-		{ href: '/admin/team', icon: 'team', label: 'Team and invites' }
+		{ href: '/admin/team', icon: 'team', label: 'Team' },
+		{ href: '/admin/system', icon: 'system', label: 'System' }
 	];
 	const activeJobs = $derived(jobs.active.length);
 	const activeUploads = $derived(isoUploads.activeCount);

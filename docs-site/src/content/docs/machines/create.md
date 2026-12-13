@@ -55,7 +55,7 @@ Press **Create machine**. Creation runs asynchronously on the controller and tar
 
 ## Quotas
 
-Each member has a quota. New members default to 16 vCPU, 32 GB RAM, 400 GB disk, and 3 running machines unless an admin changed **Team defaults**; admins adjust quotas on **Admin → Team and invites**.
+Each member has a quota. New members default to 16 vCPU, 32 GB RAM, 400 GB disk, and 3 running machines unless an admin changed **Default quotas**; admins adjust quotas on **Admin → Team**.
 
 - **vCPU, RAM, and running machines** count running machines only (including starting and creating). Stop or hibernate a machine to free them.
 - **Disk** counts all non-archived machines, running or stopped.

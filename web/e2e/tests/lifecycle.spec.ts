@@ -102,10 +102,10 @@ test('people who can only use a machine see the dates but can’t change them', 
 	await expect(page.getByRole('button', { name: /deletion date/ })).toHaveCount(0);
 });
 
-test('admins switch automatic cleanup on the Team page', async ({ page, request }) => {
+test('admins switch automatic cleanup on the System page', async ({ page, request }) => {
 	const ids = await resetFixture(request, 'lifecycle');
 	await loginAs(page, 'admin');
-	await page.goto('/admin/team?tab=host');
+	await page.goto('/admin/system?tab=lifecycle');
 	const section = page.getByRole('region', { name: 'Automatic cleanup' });
 	await expect(section.getByText('hibernated after 4 h')).toBeVisible();
 	await section.getByRole('button', { name: 'Change' }).click();
@@ -179,7 +179,7 @@ test('hibernate, resume, and discard saved state on a machine', async ({ page, r
 test('admins switch idle action to stop and idle machines stop', async ({ page, request }) => {
 	const ids = await resetFixture(request, 'machine-states');
 	await loginAs(page, 'admin');
-	await page.goto('/admin/team?tab=host');
+	await page.goto('/admin/system?tab=lifecycle');
 	const section = page.getByRole('region', { name: 'Automatic cleanup' });
 	await section.getByRole('button', { name: 'Change' }).click();
 	await section.getByLabel('Idle action').selectOption('stop');

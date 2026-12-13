@@ -7,6 +7,8 @@ describe('aliasFor', () => {
 		expect(aliasFor('/Agent-Profiles/')).toBe('/admin/software');
 		expect(aliasFor('/nodes')).toBe('/admin/nodes');
 		expect(aliasFor('/team')).toBe('/admin/team');
+		expect(aliasFor('/system')).toBe('/admin/system');
+		expect(aliasFor('/capacity')).toBe('/admin/system');
 		expect(aliasFor('/new-machine', '?os=win11-24h2')).toBe('/machines/new?os=win11-24h2');
 		expect(aliasFor('/machines')).toBe('/');
 		expect(aliasFor('/settings', '', '#storage')).toBe('/settings/security#storage');

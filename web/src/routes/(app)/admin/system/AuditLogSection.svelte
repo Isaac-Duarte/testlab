@@ -1,5 +1,5 @@
 <script lang="ts">
-	// Audit log section on the Team page: filterable, paginated event table with CSV export.
+	// Audit log section on the System page: filterable, paginated event table with CSV export.
 	import type { AuditEntry } from '#lib/api/types/AuditEntry.js';
 	import { downloadTextFile } from '#lib/data/download.js';
 	import { auditQuery, getSession, teamSettingsQuery } from '#lib/data/queries.svelte.js';
@@ -115,7 +115,7 @@
 				options={[
 					{ value: 'all', label: 'All' },
 					{ value: 'machines', label: 'Machines' },
-					{ value: 'admin', label: 'People' }
+					{ value: 'admin', label: 'Admin' }
 				]}
 			/>
 			<button type="button" class="btn btn-gh btn-sm" disabled={!rows.length} onclick={exportCsv}>

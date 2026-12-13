@@ -1,27 +1,37 @@
 <script lang="ts">
-	// Admin Team, Users & Invites tabbed workspace:
-	// - People & invites (default)
-	// - Host & defaults (host capacity, lifecycle auto-stop/expiry, default member quotas)
-	// - Audit log (filterable, paginated audit trail)
+	// Admin Team tabbed workspace (`/admin/team`):
+	// - People & invites (default): member roles/quotas and invite/reset links
+	// - Default quotas (`?tab=defaults`): default resource limits for new members
+	// Legacy `?tab=host|lifecycle|alerts|audit` bookmarks redirect to `/admin/system`.
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { Tabs } from 'bits-ui';
 	import { getSession, invitesQuery, usersQuery } from '#lib/data/queries.svelte.js';
-	import LifecycleSettings from '#lib/host/LifecycleSettings.svelte';
 	import TeamDefaults from '#lib/host/TeamDefaults.svelte';
-	import AuditLogSection from './AuditLogSection.svelte';
-	import HostCapacitySection from './HostCapacitySection.svelte';
 	import InvitesSection from './InvitesSection.svelte';
 	import PeopleSection from './PeopleSection.svelte';
-	import RetentionSection from './RetentionSection.svelte';
-	import WebhooksSection from './WebhooksSection.svelte';
 
 	const session = getSession();
 	const users = usersQuery();
 	const invites = invitesQuery(() => session.isAdmin);
 
-	type TeamTab = 'people' | 'host' | 'alerts' | 'audit';
-	const TABS: readonly TeamTab[] = ['people', 'host', 'alerts', 'audit'];
+	const LEGACY_SYSTEM_TABS: Record<string, string> = {
+		host: '/admin/system',
+		lifecycle: '/admin/system?tab=lifecycle',
+		alerts: '/admin/system?tab=alerts',
+		audit: '/admin/system?tab=audit'
+	};
+
+	$effect(() => {
+		const raw = page.url.searchParams.get('tab');
+		const target = raw ? LEGACY_SYSTEM_TABS[raw] : undefined;
+		if (target) {
+			void goto(target, { replace: true, reset: false });
+		}
+	});
+
+	type TeamTab = 'people' | 'defaults';
+	const TABS: readonly TeamTab[] = ['people', 'defaults'];
 
 	const activeTab = $derived.by<TeamTab>(() => {
 		const raw = page.url.searchParams.get('tab') as TeamTab | null;
@@ -44,17 +54,14 @@
 	);
 </script>
 
-<svelte:head><title>Team and invites · Testlab</title></svelte:head>
+<svelte:head><title>Team · Testlab</title></svelte:head>
 
 <div class="page">
 	<div class="ph">
 		<div>
-			<h1>Team and invites</h1>
-			<p class="lead">People, invites, host capacity, lifecycle defaults, and the audit log.</p>
+			<h1>Team</h1>
+			<p class="lead">People, roles, quotas, invites, and default limits for new members.</p>
 		</div>
-		{#if session.isAdmin}
-			<a class="btn btn-sec" href="/admin/nodes">Manage nodes</a>
-		{/if}
 	</div>
 
 	{#if !session.isAdmin}
@@ -64,16 +71,14 @@
 	{:else}
 		<div class="team-tabs">
 			<Tabs.Root value={activeTab} onValueChange={switchTab}>
-				<Tabs.List class="tabs" aria-label="Team management sections">
+				<Tabs.List class="tabs" aria-label="Team sections">
 					<Tabs.Trigger class="tab" value="people">
 						People &amp; invites
 						{#if peopleCount > 0 || activeInviteCount > 0}
 							<span class="count">{peopleCount}</span>
 						{/if}
 					</Tabs.Trigger>
-					<Tabs.Trigger class="tab" value="host">Host &amp; defaults</Tabs.Trigger>
-					<Tabs.Trigger class="tab" value="alerts">Alerts &amp; retention</Tabs.Trigger>
-					<Tabs.Trigger class="tab" value="audit">Audit log</Tabs.Trigger>
+					<Tabs.Trigger class="tab" value="defaults">Default quotas</Tabs.Trigger>
 				</Tabs.List>
 
 				<Tabs.Content value="people" class="tab-panel stack g-20">
@@ -85,29 +90,10 @@
 					</div>
 				</Tabs.Content>
 
-				<Tabs.Content value="host" class="tab-panel stack g-20">
+				<Tabs.Content value="defaults" class="tab-panel">
 					<div class="reveal-rise" style="--i:0">
-						<HostCapacitySection />
-					</div>
-					<div class="reveal-rise" style="--i:1">
-						<LifecycleSettings />
-					</div>
-					<div class="reveal-rise" style="--i:2">
 						<TeamDefaults />
 					</div>
-				</Tabs.Content>
-
-				<Tabs.Content value="alerts" class="tab-panel stack g-20">
-					<div class="reveal-rise" style="--i:0">
-						<WebhooksSection />
-					</div>
-					<div class="reveal-rise" style="--i:1">
-						<RetentionSection />
-					</div>
-				</Tabs.Content>
-
-				<Tabs.Content value="audit" class="tab-panel">
-					<AuditLogSection />
 				</Tabs.Content>
 			</Tabs.Root>
 		</div>

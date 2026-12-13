@@ -1,8 +1,10 @@
 <script lang="ts">
-	// Admin data retention and orphan artifact GC section (`GET/PATCH /api/host/retention`).
+	// Admin data retention and orphan artifact GC section (`GET/PATCH /api/host/retention`
+	// plus audit log retention from `GET/PATCH /api/team/settings`).
+	import { api } from '#lib/api/client.js';
 	import { retentionApi } from '#lib/api/retention.js';
 	import { attempt, refresh } from '#lib/data/actions.js';
-	import { getSession, retentionQuery } from '#lib/data/queries.svelte.js';
+	import { getSession, retentionQuery, teamSettingsQuery } from '#lib/data/queries.svelte.js';
 	import { keys, queryClient } from '#lib/data/query.js';
 	import { toasts } from '#lib/data/toasts.svelte.js';
 	import { retentionText } from '#lib/domain/format.js';
@@ -11,9 +13,12 @@
 
 	const session = getSession();
 	const q = retentionQuery(() => session.isAdmin);
+	const teamQ = teamSettingsQuery();
 	const s = $derived(q.data);
+	const auditRetention = $derived(teamQ.data?.audit_retention_days);
 
 	let editing = $state(false);
+	let auditDays = $state(365);
 	let jobDays = $state(90);
 	let recordingDays = $state(30);
 	let trajectoryDays = $state(30);
@@ -27,12 +32,14 @@
 	}
 
 	const problem = $derived(
-		!validDays(jobDays) ||
-			!validDays(recordingDays) ||
-			!validDays(trajectoryDays) ||
-			!validDays(hitlDays)
-			? 'Enter whole days from 0 to 3650 (0 keeps forever).'
-			: ''
+		!Number.isInteger(auditDays) || auditDays < 30 || auditDays > 3650
+			? 'Keep the audit log from 30 to 3650 days.'
+			: !validDays(jobDays) ||
+				  !validDays(recordingDays) ||
+				  !validDays(trajectoryDays) ||
+				  !validDays(hitlDays)
+				? 'Enter whole days from 0 to 3650 (0 keeps forever).'
+				: ''
 	);
 
 	function daysLabel(days: number): string {
@@ -41,6 +48,7 @@
 
 	function startEdit() {
 		if (!s) return;
+		auditDays = auditRetention ?? 365;
 		jobDays = s.job_retention_days;
 		recordingDays = s.recording_retention_days;
 		trajectoryDays = s.trajectory_retention_days;
@@ -59,14 +67,21 @@
 			hitl_retention_days: hitlDays,
 			orphan_gc_enabled: orphanGc
 		};
-		const r = await attempt(
-			() => retentionApi.update(payload),
-			'Couldn’t update retention settings'
-		);
+		const nextAuditDays = auditDays;
+		const prevAuditDays = auditRetention;
+		const r = await attempt(async () => {
+			const ret = await retentionApi.update(payload);
+			let updatedTeam = teamQ.data;
+			if (prevAuditDays !== undefined && nextAuditDays !== prevAuditDays) {
+				updatedTeam = await api.updateTeamSettings({ audit_retention_days: nextAuditDays });
+			}
+			return { ret, updatedTeam };
+		}, 'Couldn’t update retention settings');
 		saving = false;
 		if (r) {
 			editing = false;
-			queryClient.setQueryData(keys.retention, r);
+			queryClient.setQueryData(keys.retention, r.ret);
+			if (r.updatedTeam) queryClient.setQueryData(keys.teamSettings, r.updatedTeam);
 			toasts.success('Retention settings saved');
 			void refresh(['audit']);
 		}
@@ -100,8 +115,8 @@
 	<div>
 		<h2 id="retention-t" class="sec-title">Data retention &amp; cleanup</h2>
 		<p class="sm muted" style="margin-top:2px">
-			Prunes finished jobs, recordings, trajectories, resolved approvals, and unreferenced storage
-			artifacts.
+			Prunes older audit entries, finished jobs, recordings, trajectories, resolved approvals, and
+			unreferenced storage artifacts.
 		</p>
 	</div>
 
@@ -114,6 +129,20 @@
 			}}
 		>
 			<div class="ret-grid">
+				{#if auditRetention !== undefined}
+					<div class="field g-4">
+						<label class="label" for="ret-audit">Audit log (days)</label>
+						<input
+							id="ret-audit"
+							class="input num sm"
+							type="number"
+							min="30"
+							max="3650"
+							step="1"
+							bind:value={auditDays}
+						/>
+					</div>
+				{/if}
 				<div class="field g-4">
 					<label class="label" for="ret-jobs">Finished jobs (days)</label>
 					<input
@@ -165,7 +194,8 @@
 			</div>
 
 			<span class="xs {problem ? 'err-text' : 'muted'}">
-				{problem || 'Set any period to 0 to keep records indefinitely.'}
+				{problem ||
+					'Audit log requires 30–3650 days. Set other periods to 0 to keep records indefinitely.'}
 			</span>
 
 			<label class="check">
@@ -180,7 +210,7 @@
 			</label>
 
 			<div class="row g-8">
-				<button type="submit" class="btn btn-sec btn-sm" disabled={saving || !!problem}>
+				<button type="submit" class="btn btn-pri btn-sm" disabled={saving || !!problem}>
 					{saving ? 'Saving…' : 'Save'}
 				</button>
 				<button
@@ -196,6 +226,12 @@
 	{:else if s}
 		<div class="between" style="align-items:flex-start">
 			<dl class="stack g-6 sm" style="margin:0">
+				{#if auditRetention !== undefined}
+					<div class="row g-6">
+						<dt class="muted">Audit log:</dt>
+						<dd class="num" style="margin:0">{retentionText(auditRetention)}</dd>
+					</div>
+				{/if}
 				<div class="row g-6">
 					<dt class="muted">Finished jobs:</dt>
 					<dd class="num" style="margin:0">{daysLabel(s.job_retention_days)}</dd>
@@ -226,7 +262,14 @@
 				>
 					{runningNow ? 'Running…' : 'Run cleanup now'}
 				</button>
-				<button type="button" class="btn btn-gh btn-sm" onclick={startEdit}>Change</button>
+				<button
+					type="button"
+					class="btn btn-gh btn-sm"
+					aria-label="Change data retention"
+					onclick={startEdit}
+				>
+					Change
+				</button>
 			</div>
 		</div>
 	{:else if q.isPending}

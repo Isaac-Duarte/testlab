@@ -147,9 +147,20 @@ export const SCREENS: Screen[] = [
 		who: 'admin',
 		open: async (page) => {
 			await page.goto('/admin/team');
-			await h1(page, 'Team and invites');
-			await expect(page.getByRole('tablist', { name: 'Team management sections' })).toBeVisible();
+			await h1(page, 'Team');
+			await expect(page.getByRole('tablist', { name: 'Team sections' })).toBeVisible();
 			await expect(page.getByRole('table', { name: 'People and quotas' })).toBeVisible();
+		}
+	},
+	{
+		name: 'admin-system',
+		fixture: 'default',
+		who: 'admin',
+		open: async (page) => {
+			await page.goto('/admin/system');
+			await h1(page, 'System');
+			await expect(page.getByRole('tablist', { name: 'System sections' })).toBeVisible();
+			await expect(page.getByRole('region', { name: 'Control plane health' })).toBeVisible();
 		}
 	},
 	{
@@ -208,8 +219,8 @@ export const SCREENS: Screen[] = [
 		who: LONG.admin,
 		open: async (page) => {
 			await page.goto('/admin/team');
-			await h1(page, 'Team and invites');
-			await expect(page.getByRole('tablist', { name: 'Team management sections' })).toBeVisible();
+			await h1(page, 'Team');
+			await expect(page.getByRole('tablist', { name: 'Team sections' })).toBeVisible();
 			await expect(page.getByRole('table', { name: 'People and quotas' })).toBeVisible();
 		}
 	},

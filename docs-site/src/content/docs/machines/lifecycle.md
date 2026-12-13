@@ -14,7 +14,7 @@ A machine has no expiry date unless someone sets one. When the date passes, the 
 - **Safety waits:** Testlab deletes a machine only after observing it expired for 10 monotonic minutes and at least 10 minutes after the date was set. Clock jumps restart the wait.
 - **Archived machines** never auto-delete.
 
-Admins can disable automatic deletion globally on **Admin → Team and invites → Automatic cleanup** (expired machines are then logged only). See [automatic cleanup](/docs/admin/cleanup/).
+Admins can disable automatic deletion globally on **Admin → System → Lifecycle & retention** (expired machines are then logged only). See [automatic cleanup](/docs/admin/cleanup/).
 
 ## Idle hibernate and stop
 
@@ -34,4 +34,4 @@ A machine counts as **in use** while:
 
 For long low-CPU tests, turn on **Keep running** on the machine page or run `labctl keep-running win11-test on` (owner or admin).
 
-Admins configure the timeout (0 = off) and idle action on **Admin → Team and invites → Automatic cleanup**.
+Admins configure the timeout (0 = off) and idle action on **Admin → System → Lifecycle & retention**.

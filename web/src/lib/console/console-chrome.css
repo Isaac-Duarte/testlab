@@ -165,46 +165,6 @@
 	background: color-mix(in srgb, var(--console-background) 72%, transparent);
 }
 
-/* Terminal phosphor dot-grid stage behind connecting / reconnecting / error panels */
-.console .overlay-c.handshake-stage::before {
-	content: '';
-	position: absolute;
-	inset: 0;
-	pointer-events: none;
-	z-index: 0;
-	background-image:
-		radial-gradient(
-			ellipse 58% 48% at 50% 48%,
-			color-mix(in srgb, var(--console-status-busy) 7%, transparent),
-			transparent 70%
-		),
-		radial-gradient(
-			color-mix(in srgb, var(--console-foreground) 11%, transparent) 1px,
-			transparent 1px
-		);
-	background-size:
-		100% 100%,
-		20px 20px;
-	background-position:
-		center,
-		10px 10px;
-	-webkit-mask-image: radial-gradient(ellipse 76% 68% at 50% 50%, #000 22%, transparent 86%);
-	mask-image: radial-gradient(ellipse 76% 68% at 50% 50%, #000 22%, transparent 86%);
-}
-
-.console .overlay-c.handshake-stage.is-error::before {
-	background-image:
-		radial-gradient(
-			ellipse 54% 44% at 50% 48%,
-			color-mix(in srgb, var(--status-error) 7%, transparent),
-			transparent 70%
-		),
-		radial-gradient(
-			color-mix(in srgb, var(--console-foreground) 9%, transparent) 1px,
-			transparent 1px
-		);
-}
-
 .console .panel {
 	position: relative;
 	z-index: 1;
@@ -263,146 +223,13 @@
 	overflow-wrap: anywhere;
 }
 
-/* Precision Browser -> Host -> Guest handshake trace */
-.console .handshake-trace {
-	background: var(--console-background);
-	border: 1px solid var(--console-border);
-	border-radius: var(--radius-md);
-	padding: 12px 12px 10px;
-	margin-top: 2px;
-	pointer-events: none;
-	user-select: none;
-}
-
-.console .handshake-svg {
-	display: block;
-	width: 100%;
-	height: auto;
-}
-
-.console .ht-track {
-	fill: none;
-	stroke: var(--console-border);
-	stroke-width: 1.5;
-	stroke-linecap: round;
-	transition:
-		stroke 200ms var(--ease-standard),
-		stroke-opacity 200ms var(--ease-standard);
-}
-
-.console .ht-hop.is-done .ht-track {
-	stroke: var(--console-status-running);
-	stroke-opacity: 0.72;
-}
-
-.console .ht-hop.is-active .ht-track {
-	stroke: color-mix(in srgb, var(--console-status-busy) 32%, var(--console-border));
-}
-
-.console .ht-flow {
-	fill: none;
-	stroke: var(--console-status-busy);
-	stroke-width: 1.5;
-	stroke-opacity: 0.52;
-	stroke-linecap: round;
-	stroke-dasharray: 4 10;
-	animation: ht-dash 1.2s linear infinite;
-	animation-delay: var(--hop-delay, 0s);
-}
-
-.console .ht-pulse {
-	fill: none;
-	stroke: var(--console-status-busy);
-	stroke-width: 3;
-	stroke-linecap: round;
-	stroke-dasharray: 14 86;
-	stroke-dashoffset: 100;
-	animation: ht-packet 1.6s var(--ease-standard) infinite;
-	animation-delay: var(--hop-delay, 0s);
-}
-
-.console .ht-pulse-core {
-	fill: none;
-	stroke: var(--console-foreground-strong);
-	stroke-width: 1.4;
-	stroke-linecap: round;
-	stroke-dasharray: 4 96;
-	stroke-dashoffset: 100;
-	animation: ht-packet 1.6s var(--ease-standard) infinite;
-	animation-delay: var(--hop-delay, 0s);
-}
-
-.console .ht-arrow {
-	fill: none;
-	stroke: var(--console-border);
-	stroke-width: 1.5;
-	stroke-linecap: round;
-	stroke-linejoin: round;
-	transition: stroke 200ms var(--ease-standard);
-}
-
-.console .ht-hop.is-done .ht-arrow {
-	stroke: var(--console-status-running);
-}
-
-.console .ht-hop.is-active .ht-arrow {
-	stroke: var(--console-status-busy);
-}
-
-.console .ht-node-bg {
-	fill: var(--console-surface);
-	stroke: var(--console-border);
-	stroke-width: 1.35;
-	transition:
-		stroke 200ms var(--ease-standard),
-		fill 200ms var(--ease-standard);
-}
-
-.console .ht-node.is-done .ht-node-bg {
-	fill: color-mix(in srgb, var(--console-status-running) 14%, var(--console-surface));
-	stroke: var(--console-status-running);
-}
-
-.console .ht-node.is-active .ht-node-bg {
-	fill: color-mix(in srgb, var(--console-status-busy) 12%, var(--console-surface));
-	stroke: var(--console-status-busy);
-}
-
-.console .ht-node-ring {
-	display: none;
-}
-
-.console .ht-node-icon {
-	fill: none;
-	stroke: var(--console-subtle);
-	stroke-width: 1.5;
-	stroke-linecap: round;
-	stroke-linejoin: round;
-	transition: stroke 200ms var(--ease-standard);
-}
-
-.console .ht-node.is-done .ht-node-icon {
-	stroke: var(--console-status-running);
-}
-
-.console .ht-node.is-active .ht-node-icon {
-	stroke: var(--console-status-busy);
-}
-
-.console .ht-label {
-	font-family: var(--font-mono);
-	font-size: 10.5px;
+.console .pstep {
+	font-size: 13px;
 	font-weight: 500;
-	fill: var(--console-subtle);
-	transition: fill 200ms var(--ease-standard);
+	color: var(--console-foreground);
+	overflow-wrap: anywhere;
 }
 
-.console .ht-node.is-done .ht-label,
-.console .ht-node.is-active .ht-label {
-	fill: var(--console-foreground-strong);
-}
-
-/* Handshake checklist steps & SVG checkmark morph */
 .console .steps-list {
 	font-size: 13px;
 }
@@ -412,7 +239,6 @@
 	gap: 8px;
 	align-items: center;
 	color: var(--console-foreground);
-	transition: color 180ms var(--ease-standard);
 }
 
 .console .step-line.step-wait {
@@ -431,47 +257,6 @@
 	color: var(--console-status-running);
 }
 
-.console .step-mark {
-	width: 16px;
-	height: 16px;
-	flex: none;
-	display: inline-grid;
-	place-items: center;
-}
-
-.console .step-mark svg {
-	display: block;
-}
-
-.console .step-mark-ring {
-	fill: color-mix(in srgb, var(--console-status-running) 16%, transparent);
-	stroke: color-mix(in srgb, var(--console-status-running) 60%, transparent);
-	stroke-width: 1.25;
-}
-
-.console .step-check-path {
-	fill: none;
-	stroke: var(--console-status-running);
-	stroke-width: 1.85;
-	stroke-linecap: round;
-	stroke-linejoin: round;
-	stroke-dasharray: 1;
-	stroke-dashoffset: 1;
-	animation: step-check-draw 220ms var(--ease-standard) forwards;
-}
-
-.console .step-dot-pulse {
-	display: none;
-}
-
-.console .step-dot-core {
-	fill: var(--console-status-busy);
-}
-
-.console .step-dot-idle {
-	fill: var(--console-border);
-}
-
 .console .action-row {
 	padding-top: 4px;
 	flex-wrap: wrap;
@@ -486,55 +271,11 @@
 	}
 }
 
-@keyframes ht-dash {
-	from {
-		stroke-dashoffset: 14;
-	}
-	to {
-		stroke-dashoffset: 0;
-	}
-}
-
-@keyframes ht-packet {
-	from {
-		stroke-dashoffset: 100;
-	}
-	to {
-		stroke-dashoffset: 0;
-	}
-}
-
-@keyframes step-check-draw {
-	from {
-		stroke-dashoffset: 1;
-	}
-	to {
-		stroke-dashoffset: 0;
-	}
-}
-
 @media (prefers-reduced-motion: reduce) {
-	.console .panel,
-	.console .ht-flow,
-	.console .ht-pulse,
-	.console .ht-pulse-core,
-	.console .step-check-path {
+	.console .panel {
 		animation: none;
 	}
-	.console .ht-pulse,
-	.console .ht-pulse-core {
-		opacity: 0;
-	}
-	.console .step-check-path {
-		stroke-dashoffset: 0;
-	}
-	.console .screen,
-	.console .ht-track,
-	.console .ht-arrow,
-	.console .ht-node-bg,
-	.console .ht-node-icon,
-	.console .ht-label,
-	.console .step-line {
+	.console .screen {
 		transition: none;
 	}
 }

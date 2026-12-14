@@ -618,6 +618,56 @@ mod tests {
         }
     }
 
+    async fn run_poll_outcome(
+        transport: &ScriptedJobTransport,
+        id: Uuid,
+        timeout: Duration,
+    ) -> (ClientResult<PollJobOutcome>, Vec<Duration>) {
+        let client = ApiClient::new(transport);
+        let base = tokio::time::Instant::now();
+        let elapsed = std::sync::Arc::new(std::sync::Mutex::new(Duration::ZERO));
+        let sleeps = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Duration>::new()));
+        let (e_now, e_sleep, s_rec) = (
+            std::sync::Arc::clone(&elapsed),
+            std::sync::Arc::clone(&elapsed),
+            std::sync::Arc::clone(&sleeps),
+        );
+        let res = poll_job_outcome_with_clock(
+            &client,
+            id,
+            timeout,
+            None,
+            move || base + *e_now.lock().unwrap(),
+            move |d| {
+                s_rec.lock().unwrap().push(d);
+                *e_sleep.lock().unwrap() += d;
+                std::future::ready(())
+            },
+        )
+        .await;
+        let recorded = std::mem::take(&mut *sleeps.lock().unwrap());
+        (res, recorded)
+    }
+
+    async fn run_poll_job(
+        transport: &ScriptedJobTransport,
+        id: Uuid,
+        timeout: Duration,
+    ) -> (ClientResult<(Job, Vec<JobLogLine>)>, Vec<Duration>) {
+        let (res, sleeps) = run_poll_outcome(transport, id, timeout).await;
+        let mapped = res.and_then(|o| match o {
+            PollJobOutcome::Finished(j, l) => Ok((j, l)),
+            PollJobOutcome::TimedOut {
+                job, waited_secs, ..
+            } => Err(job_timeout_error(id, &job, waited_secs)),
+        });
+        (mapped, sleeps)
+    }
+
+    fn ms(v: &[u64]) -> Vec<Duration> {
+        v.iter().copied().map(Duration::from_millis).collect()
+    }
+
     #[tokio::test]
     async fn poll_job_retries_transient_429_502_503_504_unreachable_and_resets_counter() {
         let id = Uuid::new_v4();
@@ -625,7 +675,7 @@ mod tests {
             Err(api_err(429)),
             Err(api_err(502)),
             Err(api_err(503)),
-            Ok(job_json(id, "running")), // resets consecutive transient counter
+            Ok(job_json(id, "running")),
             Err(api_err(504)),
             Err(ClientError::Unreachable {
                 url: "http://127.0.0.1:7610".into(),
@@ -633,30 +683,8 @@ mod tests {
             }),
             Ok(job_json(id, "succeeded")),
         ]);
-        let client = ApiClient::new(&transport);
-
-        let base = tokio::time::Instant::now();
-        let elapsed = std::sync::Arc::new(std::sync::Mutex::new(Duration::ZERO));
-        let sleeps = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Duration>::new()));
-        let elapsed_now = std::sync::Arc::clone(&elapsed);
-        let elapsed_sleep = std::sync::Arc::clone(&elapsed);
-        let sleeps_rec = std::sync::Arc::clone(&sleeps);
-
-        let (done, logs) = poll_job_with_clock(
-            &client,
-            id,
-            Duration::from_secs(30),
-            None,
-            move || base + *elapsed_now.lock().unwrap(),
-            move |d| {
-                sleeps_rec.lock().unwrap().push(d);
-                *elapsed_sleep.lock().unwrap() += d;
-                std::future::ready(())
-            },
-        )
-        .await
-        .expect("poll_job must recover from transient errors across a running reset");
-
+        let (res, sleeps) = run_poll_job(&transport, id, Duration::from_secs(30)).await;
+        let (done, logs) = res.unwrap();
         assert_eq!(done.state, JobState::Succeeded);
         assert!(logs.is_empty());
         assert_eq!(
@@ -665,138 +693,55 @@ mod tests {
                 .load(std::sync::atomic::Ordering::SeqCst),
             7
         );
-        assert_eq!(
-            *sleeps.lock().unwrap(),
-            vec![
-                Duration::from_millis(200), // 429 (#1)
-                Duration::from_millis(400), // 502 (#2)
-                Duration::from_millis(600), // 503 (#3)
-                Duration::from_millis(500), // running poll delay
-                Duration::from_millis(200), // 504 (#1 after reset)
-                Duration::from_millis(400), // Unreachable (#2 after reset)
-            ]
-        );
+        assert_eq!(sleeps, ms(&[200, 400, 600, 500, 200, 400]));
     }
 
     #[tokio::test]
     async fn poll_job_fails_after_max_consecutive_transient_errors_or_non_transient_status() {
         let id = Uuid::new_v4();
-        let transport = ScriptedJobTransport::new(vec![
-            Err(api_err(503)),
-            Err(api_err(503)),
-            Err(api_err(503)),
-            Err(api_err(503)),
-            Err(api_err(503)),
-        ]);
-        let client = ApiClient::new(&transport);
-        let base = tokio::time::Instant::now();
-        let elapsed = std::sync::Arc::new(std::sync::Mutex::new(Duration::ZERO));
-        let sleeps = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Duration>::new()));
-        let elapsed_now = std::sync::Arc::clone(&elapsed);
-        let elapsed_sleep = std::sync::Arc::clone(&elapsed);
-        let sleeps_rec = std::sync::Arc::clone(&sleeps);
-
-        let err = poll_job_with_clock(
-            &client,
-            id,
-            Duration::from_secs(30),
-            None,
-            move || base + *elapsed_now.lock().unwrap(),
-            move |d| {
-                sleeps_rec.lock().unwrap().push(d);
-                *elapsed_sleep.lock().unwrap() += d;
-                std::future::ready(())
-            },
-        )
-        .await
-        .unwrap_err();
-        assert!(matches!(err, ClientError::Api { status: 503, .. }));
+        let transport = ScriptedJobTransport::new((0..5).map(|_| Err(api_err(503))).collect());
+        let (res, sleeps) = run_poll_job(&transport, id, Duration::from_secs(30)).await;
+        assert!(matches!(
+            res.unwrap_err(),
+            ClientError::Api { status: 503, .. }
+        ));
         assert_eq!(
             transport
                 .job_calls
                 .load(std::sync::atomic::Ordering::SeqCst),
             5
         );
-        assert_eq!(
-            *sleeps.lock().unwrap(),
-            vec![
-                Duration::from_millis(200),
-                Duration::from_millis(400),
-                Duration::from_millis(600),
-                Duration::from_millis(800),
-            ]
-        );
+        assert_eq!(sleeps, ms(&[200, 400, 600, 800]));
 
-        // Non-transient 404 fails immediately on the first attempt with zero sleeps.
         let missing = ScriptedJobTransport::new(vec![Err(api_err(404))]);
-        let missing_client = ApiClient::new(&missing);
-        let missing_sleeps = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Duration>::new()));
-        let missing_sleeps_rec = std::sync::Arc::clone(&missing_sleeps);
-
-        let err = poll_job_with_clock(
-            &missing_client,
-            id,
-            Duration::from_secs(30),
-            None,
-            move || base,
-            move |d| {
-                missing_sleeps_rec.lock().unwrap().push(d);
-                std::future::ready(())
-            },
-        )
-        .await
-        .unwrap_err();
-        assert!(matches!(err, ClientError::Api { status: 404, .. }));
+        let (res, sleeps) = run_poll_job(&missing, id, Duration::from_secs(30)).await;
+        assert!(matches!(
+            res.unwrap_err(),
+            ClientError::Api { status: 404, .. }
+        ));
         assert_eq!(
             missing.job_calls.load(std::sync::atomic::Ordering::SeqCst),
             1
         );
-        assert!(missing_sleeps.lock().unwrap().is_empty());
+        assert!(sleeps.is_empty());
     }
 
     #[tokio::test]
     async fn poll_job_stops_retrying_transient_errors_when_deadline_elapses() {
         let id = Uuid::new_v4();
-        let transport = ScriptedJobTransport::new(vec![
-            Err(api_err(502)),
-            Err(api_err(502)),
-            Err(api_err(502)),
-        ]);
-        let client = ApiClient::new(&transport);
-        let base = tokio::time::Instant::now();
-        let elapsed = std::sync::Arc::new(std::sync::Mutex::new(Duration::ZERO));
-        let sleeps = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Duration>::new()));
-        let elapsed_now = std::sync::Arc::clone(&elapsed);
-        let elapsed_sleep = std::sync::Arc::clone(&elapsed);
-        let sleeps_rec = std::sync::Arc::clone(&sleeps);
-
-        // 300 ms budget allows attempt #1 (sleep 200 ms) and attempt #2 (sleep clamped to 100 ms),
-        // then attempt #3 hits now >= deadline and returns the 502 error.
-        let err = poll_job_with_clock(
-            &client,
-            id,
-            Duration::from_millis(300),
-            None,
-            move || base + *elapsed_now.lock().unwrap(),
-            move |d| {
-                sleeps_rec.lock().unwrap().push(d);
-                *elapsed_sleep.lock().unwrap() += d;
-                std::future::ready(())
-            },
-        )
-        .await
-        .unwrap_err();
-        assert!(matches!(err, ClientError::Api { status: 502, .. }));
+        let transport = ScriptedJobTransport::new((0..3).map(|_| Err(api_err(502))).collect());
+        let (res, sleeps) = run_poll_job(&transport, id, Duration::from_millis(300)).await;
+        assert!(matches!(
+            res.unwrap_err(),
+            ClientError::Api { status: 502, .. }
+        ));
         assert_eq!(
             transport
                 .job_calls
                 .load(std::sync::atomic::Ordering::SeqCst),
             3
         );
-        assert_eq!(
-            *sleeps.lock().unwrap(),
-            vec![Duration::from_millis(200), Duration::from_millis(100)]
-        );
+        assert_eq!(sleeps, ms(&[200, 100]));
     }
 
     #[tokio::test]
@@ -819,31 +764,8 @@ mod tests {
             vec![Ok(step1), Ok(step2.clone()), Ok(step2)],
             logs_payload,
         );
-        let client = ApiClient::new(&transport);
-
-        let base = tokio::time::Instant::now();
-        let elapsed = std::sync::Arc::new(std::sync::Mutex::new(Duration::ZERO));
-        let sleeps = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Duration>::new()));
-        let elapsed_now = std::sync::Arc::clone(&elapsed);
-        let elapsed_sleep = std::sync::Arc::clone(&elapsed);
-        let sleeps_rec = std::sync::Arc::clone(&sleeps);
-
-        let outcome = poll_job_outcome_with_clock(
-            &client,
-            id,
-            Duration::from_secs(1),
-            None,
-            move || base + *elapsed_now.lock().unwrap(),
-            move |d| {
-                sleeps_rec.lock().unwrap().push(d);
-                *elapsed_sleep.lock().unwrap() += d;
-                std::future::ready(())
-            },
-        )
-        .await
-        .expect("timeout should return PollJobOutcome::TimedOut");
-
-        match outcome {
+        let (res, sleeps) = run_poll_outcome(&transport, id, Duration::from_secs(1)).await;
+        match res.unwrap() {
             PollJobOutcome::TimedOut {
                 job,
                 logs,
@@ -863,45 +785,23 @@ mod tests {
             transport
                 .log_calls
                 .load(std::sync::atomic::Ordering::SeqCst),
-            1,
-            "logs must be fetched once on timeout when progress sink is None"
+            1
         );
-        assert_eq!(
-            *sleeps.lock().unwrap(),
-            vec![Duration::from_millis(500), Duration::from_millis(500)]
-        );
+        assert_eq!(sleeps, ms(&[500, 500]));
     }
 
     #[tokio::test]
     async fn poll_job_wrapper_returns_timeout_error_with_timeout_secs_hint() {
         let id = Uuid::new_v4();
-        let transport = ScriptedJobTransport::new(vec![
-            Ok(job_json(id, "running")),
-            Ok(job_json(id, "running")),
-            Ok(job_json(id, "running")),
-        ]);
-        let client = ApiClient::new(&transport);
-        let base = tokio::time::Instant::now();
-        let elapsed = std::sync::Arc::new(std::sync::Mutex::new(Duration::ZERO));
-        let elapsed_now = std::sync::Arc::clone(&elapsed);
-        let elapsed_sleep = std::sync::Arc::clone(&elapsed);
-
-        let err = poll_job_with_clock(
-            &client,
-            id,
-            Duration::from_secs(1),
-            None,
-            move || base + *elapsed_now.lock().unwrap(),
-            move |d| {
-                *elapsed_sleep.lock().unwrap() += d;
-                std::future::ready(())
-            },
-        )
-        .await
-        .unwrap_err();
+        let transport =
+            ScriptedJobTransport::new((0..3).map(|_| Ok(job_json(id, "running"))).collect());
+        let (res, _) = run_poll_job(&transport, id, Duration::from_secs(1)).await;
+        let err = res.unwrap_err();
         assert!(err.message().contains("is still running after 1s"), "{err}");
-        let hint = err.hint().expect("timeout error must include hint");
-        assert!(hint.contains("wait_for_job"), "{hint}");
-        assert!(hint.contains("timeout_secs"), "{hint}");
+        let hint = err.hint().unwrap();
+        assert!(
+            hint.contains("wait_for_job") && hint.contains("timeout_secs"),
+            "{hint}"
+        );
     }
 }

@@ -28,16 +28,6 @@ async fn wait_long(app: &TestApp, id: &str) -> Job {
     }
 }
 
-async fn audit_actions(app: &TestApp) -> Vec<String> {
-    let (_, audit) = get(app, "/api/audit", ALICE).await;
-    audit
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|a| a["action"].as_str().unwrap().to_owned())
-        .collect()
-}
-
 async fn job_log(app: &TestApp, id: Uuid) -> Vec<String> {
     db::job_log(&app.state.db, id, 500)
         .await

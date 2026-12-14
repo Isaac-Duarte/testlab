@@ -11,7 +11,7 @@ use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use lab_core::{
-    AcceptInviteRequest, ApiError, AuthSessionInfo, AuthStatusResponse, BootstrapRequest,
+    AcceptInviteRequest, AuthSessionInfo, AuthStatusResponse, BootstrapRequest,
     ChangePasswordRequest, CreateInviteRequest, CreateInviteResponse, InvitePurpose, LabError,
     LoginRequest, LoginResponse, ResetPasswordRequest, Role, SetUserDisabledRequest,
     TotpConfirmRequest, TotpConfirmResponse, TotpDisableRequest, TotpSetupResponse,
@@ -103,8 +103,7 @@ async fn finish_session_login(st: &AppState, user: lab_core::User) -> AppResult<
 // ===========================================================================
 
 /// Report configured authentication methods and whether first-boot admin bootstrap is needed.
-#[utoipa::path(get, path = "/api/auth/status", tag = "auth",
-    responses((status = 200, body = AuthStatusResponse)))]
+#[utoipa::path(get, path = "/auth/status", tag = "auth", responses((status = 200, body = AuthStatusResponse)))]
 pub async fn auth_status(State(st): State<AppState>) -> AppResult<ApiJson<AuthStatusResponse>> {
     let mut modes = Vec::new();
     if st.config.dev_user.is_some() {
@@ -129,14 +128,7 @@ pub async fn auth_status(State(st): State<AppState>) -> AppResult<ApiJson<AuthSt
 
 /// Exchange the one-time startup bootstrap token (delivered via `#token=...` fragment) to create
 /// the initial local admin account and sign in.
-#[utoipa::path(post, path = "/api/auth/bootstrap", tag = "auth",
-    request_body = BootstrapRequest,
-    responses(
-        (status = 200, body = LoginResponse),
-        (status = 400, body = ApiError),
-        (status = 401, body = ApiError),
-        (status = 409, body = ApiError),
-    ))]
+#[utoipa::path(post, path = "/auth/bootstrap", tag = "auth", request_body = BootstrapRequest, responses((status = 200, body = LoginResponse)))]
 pub async fn bootstrap(
     State(st): State<AppState>,
     extensions: axum::http::Extensions,
@@ -192,13 +184,7 @@ pub async fn bootstrap(
 
 /// Sign in with email and password. If TOTP 2FA is enabled on the account, returns a short-lived
 /// pre-2FA `challenge_token` (no session cookie is set until `/api/auth/totp/verify` succeeds).
-#[utoipa::path(post, path = "/api/auth/login", tag = "auth",
-    request_body = LoginRequest,
-    responses(
-        (status = 200, body = LoginResponse),
-        (status = 401, body = ApiError),
-        (status = 429, body = ApiError),
-    ))]
+#[utoipa::path(post, path = "/auth/login", tag = "auth", request_body = LoginRequest, responses((status = 200, body = LoginResponse)))]
 pub async fn login(
     State(st): State<AppState>,
     extensions: axum::http::Extensions,
@@ -288,13 +274,7 @@ pub async fn login(
 
 /// Complete a 2FA login using a pre-2FA `challenge_token` and either a 6-digit RFC 6238 TOTP code
 /// (with replay protection via `users.totp_last_step`) or a single-use recovery code.
-#[utoipa::path(post, path = "/api/auth/totp/verify", tag = "auth",
-    request_body = TotpVerifyRequest,
-    responses(
-        (status = 200, body = LoginResponse),
-        (status = 401, body = ApiError),
-        (status = 429, body = ApiError),
-    ))]
+#[utoipa::path(post, path = "/auth/totp/verify", tag = "auth", request_body = TotpVerifyRequest, responses((status = 200, body = LoginResponse)))]
 pub async fn verify_totp(
     State(st): State<AppState>,
     extensions: axum::http::Extensions,
@@ -408,14 +388,7 @@ pub async fn verify_totp(
 }
 
 /// Accept a single-use admin invite token via POST JSON body, create the account, and sign in.
-#[utoipa::path(post, path = "/api/auth/invites/accept", tag = "auth",
-    request_body = AcceptInviteRequest,
-    responses(
-        (status = 200, body = LoginResponse),
-        (status = 400, body = ApiError),
-        (status = 401, body = ApiError),
-        (status = 409, body = ApiError),
-    ))]
+#[utoipa::path(post, path = "/auth/invites/accept", tag = "auth", request_body = AcceptInviteRequest, responses((status = 200, body = LoginResponse)))]
 pub async fn accept_invite(
     State(st): State<AppState>,
     extensions: axum::http::Extensions,
@@ -468,13 +441,7 @@ pub async fn accept_invite(
 
 /// Redeem a single-use password-reset token via POST JSON body, update the password, and revoke
 /// all existing sessions (including active SSE streams and console tunnels).
-#[utoipa::path(post, path = "/api/auth/password-reset/confirm", tag = "auth",
-    request_body = ResetPasswordRequest,
-    responses(
-        (status = 204, description = "Password reset complete"),
-        (status = 400, body = ApiError),
-        (status = 401, body = ApiError),
-    ))]
+#[utoipa::path(post, path = "/auth/password-reset/confirm", tag = "auth", request_body = ResetPasswordRequest, responses((status = 204, description = "Password reset complete")))]
 pub async fn confirm_password_reset(
     State(st): State<AppState>,
     extensions: axum::http::Extensions,
@@ -538,11 +505,7 @@ pub async fn confirm_password_reset(
 // ===========================================================================
 
 /// Redirect browser to the configured OIDC provider with PKCE S256, `state`, and `nonce`.
-#[utoipa::path(get, path = "/api/auth/oidc/login", tag = "auth",
-    responses(
-        (status = 307, description = "Temporary redirect to OIDC identity provider"),
-        (status = 404, body = ApiError, description = "OIDC is not configured"),
-    ))]
+#[utoipa::path(get, path = "/auth/oidc/login", tag = "auth", responses((status = 307, description = "Temporary redirect to OIDC identity provider")))]
 pub async fn oidc_login(
     State(st): State<AppState>,
     extensions: axum::http::Extensions,
@@ -576,13 +539,7 @@ pub struct OidcCallbackQuery {
 
 /// Complete OIDC Authorization Code + PKCE callback, verify ID token, establish a DB-backed
 /// session cookie, and redirect to `/`.
-#[utoipa::path(get, path = "/api/auth/oidc/callback", tag = "auth",
-    params(OidcCallbackQuery),
-    responses(
-        (status = 303, description = "Authenticated; session cookie set and redirecting to /"),
-        (status = 401, body = ApiError),
-        (status = 403, body = ApiError),
-    ))]
+#[utoipa::path(get, path = "/auth/oidc/callback", tag = "auth", params(OidcCallbackQuery), responses((status = 303, description = "Authenticated; session cookie set and redirecting to /")))]
 pub async fn oidc_callback(
     State(st): State<AppState>,
     headers: HeaderMap,
@@ -672,8 +629,7 @@ pub async fn oidc_callback(
 // ===========================================================================
 
 /// Sign out of the current browser session, immediately terminating its active SSE/console streams.
-#[utoipa::path(post, path = "/api/auth/logout", tag = "auth",
-    responses((status = 204, description = "Signed out")))]
+#[utoipa::path(post, path = "/auth/logout", tag = "auth", responses((status = 204, description = "Signed out")))]
 pub async fn logout(State(st): State<AppState>, user: CurrentUser) -> AppResult<Response> {
     user.require_human_session()?;
     if let Some(sid) = user.session_id() {
@@ -696,8 +652,7 @@ pub async fn logout(State(st): State<AppState>, user: CurrentUser) -> AppResult<
 }
 
 /// List active browser sessions for the signed-in user.
-#[utoipa::path(get, path = "/api/auth/sessions", tag = "auth",
-    responses((status = 200, body = Vec<AuthSessionInfo>)))]
+#[utoipa::path(get, path = "/auth/sessions", tag = "auth", responses((status = 200, body = Vec<AuthSessionInfo>)))]
 pub async fn list_sessions(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -721,9 +676,7 @@ pub async fn list_sessions(
 
 /// Revoke a specific session (own session, or any user's session for admins) and immediately tear
 /// down its open SSE/console connections.
-#[utoipa::path(delete, path = "/api/auth/sessions/{id}", tag = "auth",
-    params(("id" = Uuid, Path, description = "Session id")),
-    responses((status = 204), (status = 403, body = ApiError), (status = 404, body = ApiError)))]
+#[utoipa::path(delete, path = "/auth/sessions/{id}", tag = "auth", params(("id" = Uuid, Path, description = "Session id")), responses((status = 204)))]
 pub async fn revoke_session(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -751,8 +704,7 @@ pub async fn revoke_session(
 }
 
 /// Security status (password configured, TOTP enabled, remaining recovery codes) for the current user.
-#[utoipa::path(get, path = "/api/auth/me/security", tag = "auth",
-    responses((status = 200, body = UserSecurityStatus)))]
+#[utoipa::path(get, path = "/auth/me/security", tag = "auth", responses((status = 200, body = UserSecurityStatus)))]
 pub async fn me_security(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -773,9 +725,7 @@ pub async fn me_security(
 
 /// Change the current user's password and revoke all other sessions (actively closing their
 /// SSE streams and console tunnels).
-#[utoipa::path(post, path = "/api/auth/password", tag = "auth",
-    request_body = ChangePasswordRequest,
-    responses((status = 204), (status = 400, body = ApiError), (status = 401, body = ApiError)))]
+#[utoipa::path(post, path = "/auth/password", tag = "auth", request_body = ChangePasswordRequest, responses((status = 204)))]
 pub async fn change_password(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -829,8 +779,7 @@ pub async fn change_password(
 
 /// Start TOTP 2FA enrollment: returns a fresh Base32 secret and `otpauth://` URI for client-side
 /// QR rendering. Not active until confirmed via `POST /api/auth/totp/confirm`.
-#[utoipa::path(post, path = "/api/auth/totp/setup", tag = "auth",
-    responses((status = 200, body = TotpSetupResponse), (status = 409, body = ApiError)))]
+#[utoipa::path(post, path = "/auth/totp/setup", tag = "auth", responses((status = 200, body = TotpSetupResponse)))]
 pub async fn totp_setup(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -858,9 +807,7 @@ pub async fn totp_setup(
 
 /// Confirm TOTP 2FA enrollment by submitting a live 6-digit code. Seals the secret into
 /// `users.totp_secret_sealed`, generates 10 single-use recovery codes, and revokes other sessions.
-#[utoipa::path(post, path = "/api/auth/totp/confirm", tag = "auth",
-    request_body = TotpConfirmRequest,
-    responses((status = 200, body = TotpConfirmResponse), (status = 400, body = ApiError)))]
+#[utoipa::path(post, path = "/auth/totp/confirm", tag = "auth", request_body = TotpConfirmRequest, responses((status = 200, body = TotpConfirmResponse)))]
 pub async fn totp_confirm(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -909,9 +856,7 @@ pub async fn totp_confirm(
 
 /// Disable TOTP 2FA on the current account (requires current password and a valid TOTP or
 /// recovery code). Revokes all other sessions.
-#[utoipa::path(post, path = "/api/auth/totp/disable", tag = "auth",
-    request_body = TotpDisableRequest,
-    responses((status = 204), (status = 400, body = ApiError), (status = 401, body = ApiError)))]
+#[utoipa::path(post, path = "/auth/totp/disable", tag = "auth", request_body = TotpDisableRequest, responses((status = 204)))]
 pub async fn totp_disable(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -982,8 +927,7 @@ pub async fn totp_disable(
 // ===========================================================================
 
 /// Admins: list all invite and password-reset records (never exposes raw tokens).
-#[utoipa::path(get, path = "/api/auth/invites", tag = "admin",
-    responses((status = 200, body = Vec<UserInvite>), (status = 403, body = ApiError)))]
+#[utoipa::path(get, path = "/auth/invites", tag = "admin", responses((status = 200, body = Vec<UserInvite>)))]
 pub async fn list_invites(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -994,14 +938,7 @@ pub async fn list_invites(
 }
 
 /// Admins: create a single-use invite or password-reset token (returned once as `#token=...`).
-#[utoipa::path(post, path = "/api/auth/invites", tag = "admin",
-    request_body = CreateInviteRequest,
-    responses(
-        (status = 201, body = CreateInviteResponse),
-        (status = 400, body = ApiError),
-        (status = 403, body = ApiError),
-        (status = 409, body = ApiError),
-    ))]
+#[utoipa::path(post, path = "/auth/invites", tag = "admin", request_body = CreateInviteRequest, responses((status = 201, body = CreateInviteResponse)))]
 pub async fn create_invite(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -1072,9 +1009,7 @@ pub async fn create_invite(
 }
 
 /// Admins: revoke an unused invite or password-reset token.
-#[utoipa::path(delete, path = "/api/auth/invites/{id}", tag = "admin",
-    params(("id" = Uuid, Path, description = "Invite id")),
-    responses((status = 204), (status = 403, body = ApiError), (status = 404, body = ApiError)))]
+#[utoipa::path(delete, path = "/auth/invites/{id}", tag = "admin", params(("id" = Uuid, Path, description = "Invite id")), responses((status = 204)))]
 pub async fn revoke_invite(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -1099,10 +1034,7 @@ pub async fn revoke_invite(
 
 /// Admins: disable or re-enable a user account. Disabling immediately blocks login, revokes all
 /// browser sessions and API tokens, and tears down open SSE streams and console tunnels.
-#[utoipa::path(post, path = "/api/users/{id}/disable", tag = "admin",
-    params(("id" = Uuid, Path, description = "User id")),
-    request_body = SetUserDisabledRequest,
-    responses((status = 200, body = UserSecurityStatus), (status = 400, body = ApiError), (status = 403, body = ApiError), (status = 404, body = ApiError)))]
+#[utoipa::path(post, path = "/users/{id}/disable", tag = "admin", params(("id" = Uuid, Path, description = "User id")), request_body = SetUserDisabledRequest, responses((status = 200, body = UserSecurityStatus)))]
 pub async fn set_user_disabled(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -1121,9 +1053,7 @@ pub async fn set_user_disabled(
 }
 
 /// Admins: re-enable a previously disabled user account.
-#[utoipa::path(post, path = "/api/users/{id}/enable", tag = "admin",
-    params(("id" = Uuid, Path, description = "User id")),
-    responses((status = 200, body = UserSecurityStatus), (status = 403, body = ApiError), (status = 404, body = ApiError)))]
+#[utoipa::path(post, path = "/users/{id}/enable", tag = "admin", params(("id" = Uuid, Path, description = "User id")), responses((status = 200, body = UserSecurityStatus)))]
 pub async fn enable_user(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -1184,9 +1114,7 @@ async fn apply_user_disabled(
 }
 
 /// Admins: clear a user's TOTP 2FA secret and recovery codes, and revoke all their sessions.
-#[utoipa::path(post, path = "/api/users/{id}/reset-totp", tag = "admin",
-    params(("id" = Uuid, Path, description = "User id")),
-    responses((status = 204), (status = 403, body = ApiError), (status = 404, body = ApiError)))]
+#[utoipa::path(post, path = "/users/{id}/reset-totp", tag = "admin", params(("id" = Uuid, Path, description = "User id")), responses((status = 204)))]
 pub async fn admin_reset_totp(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -1215,9 +1143,7 @@ pub async fn admin_reset_totp(
 
 /// Admins: issue a single-use password-reset link for a user and immediately revoke all their
 /// existing sessions.
-#[utoipa::path(post, path = "/api/users/{id}/reset-password", tag = "admin",
-    params(("id" = Uuid, Path, description = "User id")),
-    responses((status = 201, body = CreateInviteResponse), (status = 403, body = ApiError), (status = 404, body = ApiError)))]
+#[utoipa::path(post, path = "/users/{id}/reset-password", tag = "admin", params(("id" = Uuid, Path, description = "User id")), responses((status = 201, body = CreateInviteResponse)))]
 pub async fn admin_reset_password(
     State(st): State<AppState>,
     user: CurrentUser,

@@ -310,12 +310,11 @@ mod tests {
         use axum::http::{HeaderMap, StatusCode};
         use axum::{Router, routing::get};
 
+        use crate::client::tests::MockServer;
+
         let leaked = Arc::new(AtomicUsize::new(0));
         let leaked_srv = Arc::clone(&leaked);
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let app = Router::new().route(
+        let srv = MockServer::start(Router::new().route(
             "/api/catalog",
             get(move |headers: HeaderMap| {
                 let leaked = Arc::clone(&leaked_srv);
@@ -326,23 +325,19 @@ mod tests {
                     (StatusCode::OK, r#"{"os":[],"presets":[],"media":[]}"#)
                 }
             }),
-        );
-        let srv = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
+        ))
+        .await;
 
-        let target_url = format!("http://{addr}");
-        let cli = Cli::try_parse_from(["labctl", "--url", &target_url, "catalog"]).unwrap();
+        let cli = Cli::try_parse_from(["labctl", "--url", &srv.url, "catalog"]).unwrap();
         let (url, auth) = resolve_connection(&cli, prod_config());
-        assert_eq!(url, target_url);
-        let client = Client::with_auth(&url, auth).unwrap();
-        client.api().catalog().await.unwrap();
-        assert_eq!(
-            leaked.load(Ordering::SeqCst),
-            0,
-            "saved credentials from another origin must never be sent over HTTP"
-        );
-        srv.abort();
+        assert_eq!(url, srv.url);
+        Client::with_auth(&url, auth)
+            .unwrap()
+            .api()
+            .catalog()
+            .await
+            .unwrap();
+        assert_eq!(leaked.load(Ordering::SeqCst), 0);
     }
 
     #[test]

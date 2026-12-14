@@ -1,116 +1,25 @@
 //! Per-VM cached loopback RFB session management, zero-TCC screenshot capture, display geometry,
-//! and keyboard/mouse input injection for [`LocalTartProvider`].
+//! keyboard/mouse input injection, and batched `execute_guest_act` for [`LocalTartProvider`].
 
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::time::Duration;
 
 use lab_core::{
-    DisplayGeometry, KeyChordStep, LabError, LabResult, MouseStep, SettleOptions, SettleReport,
-};
-use lab_rfb::{
-    DEFAULT_RFB_IO_TIMEOUT, RfbClient, RfbError, RgbFrame, chord_to_keysyms,
-    wait_for_visual_settle, wait_for_visual_settle_from,
+    DisplayGeometry, GuestActRequest, GuestActResponse, KeyChordStep, LabError, LabResult,
+    MouseStep, ScreenshotFormat,
 };
 
 use super::LocalTartProvider;
-use crate::{RpcError, lock_unpoison};
+use crate::RpcError;
 
 #[cfg(not(test))]
 const DEFAULT_KEY_HOLD: Duration = Duration::from_millis(25);
 #[cfg(test)]
 const DEFAULT_KEY_HOLD: Duration = Duration::ZERO;
 
-pub(super) struct CachedRfbSession {
-    endpoint: SocketAddr,
-    client: RfbClient,
-}
-
-pub(super) type RfbSlot = Arc<tokio::sync::Mutex<Option<CachedRfbSession>>>;
-
-pub(super) enum RfbCommand<'a> {
-    Geometry,
-    CaptureRgb,
-    CapturePng,
-    KeyChord {
-        keycodes: &'a [u32],
-        hold: Duration,
-    },
-    KeyChordSteps {
-        steps: &'a [KeyChordStep],
-        default_hold: Duration,
-        default_delay: Duration,
-    },
-    MouseSteps(&'a [MouseStep]),
-    WaitSettle {
-        baseline: Option<&'a RgbFrame>,
-        opts: &'a SettleOptions,
-    },
-}
-
-pub(super) enum RfbCommandOutput {
-    Geometry((u32, u32)),
-    Rgb(RgbFrame),
-    Png(Vec<u8>),
-    Settled(RgbFrame, SettleReport),
-    Unit,
-}
-
-impl RfbCommand<'_> {
-    const fn is_idempotent(&self) -> bool {
-        matches!(
-            self,
-            Self::Geometry | Self::CaptureRgb | Self::CapturePng | Self::WaitSettle { .. }
-        )
-    }
-
-    async fn execute(&self, client: &mut RfbClient) -> Result<RfbCommandOutput, RfbError> {
-        match *self {
-            Self::Geometry => Ok(RfbCommandOutput::Geometry(client.framebuffer_dimensions())),
-            Self::CaptureRgb => client.capture_rgb_frame().await.map(RfbCommandOutput::Rgb),
-            Self::CapturePng => client.capture_png().await.map(RfbCommandOutput::Png),
-            Self::KeyChord { keycodes, hold } => client
-                .send_key_chord(keycodes, hold)
-                .await
-                .map(|()| RfbCommandOutput::Unit),
-            Self::KeyChordSteps {
-                steps,
-                default_hold,
-                default_delay,
-            } => client
-                .send_key_chord_steps(steps, default_hold, default_delay)
-                .await
-                .map(|()| RfbCommandOutput::Unit),
-            Self::MouseSteps(steps) => client
-                .send_mouse_steps(steps)
-                .await
-                .map(|()| RfbCommandOutput::Unit),
-            Self::WaitSettle { baseline, opts } => {
-                let (frame, report) = if let Some(base) = baseline {
-                    wait_for_visual_settle_from(client, Some(base), opts).await?
-                } else {
-                    wait_for_visual_settle(client, opts).await?
-                };
-                Ok(RfbCommandOutput::Settled(frame, report))
-            }
-        }
-    }
-}
-
 impl LocalTartProvider {
-    fn rfb_slot(&self, backend_ref: &str) -> RfbSlot {
-        let mut map = lock_unpoison(&self.rfb_sessions);
-        map.entry(backend_ref.to_owned())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None)))
-            .clone()
-    }
-
     pub(super) async fn invalidate_rfb_session(&self, backend_ref: &str) {
-        let slot = lock_unpoison(&self.rfb_sessions).remove(backend_ref);
-        if let Some(slot) = slot {
-            let mut guard = slot.lock().await;
-            *guard = None;
-        }
+        self.rfb_pool.invalidate(backend_ref).await;
     }
 
     fn resolve_loopback_vnc_after_ownership(
@@ -139,130 +48,38 @@ impl LocalTartProvider {
         Ok((addr, Some(password)))
     }
 
-    pub(super) async fn run_rfb(
+    async fn resolve_owned_vnc(
         &self,
         backend_ref: &str,
-        cmd: RfbCommand<'_>,
-    ) -> LabResult<RfbCommandOutput> {
+    ) -> LabResult<(SocketAddr, Option<String>)> {
         self.verify_instance_ownership(backend_ref).await?;
-        let (addr, password) = self.resolve_loopback_vnc_after_ownership(backend_ref)?;
-        self.run_rfb_at(backend_ref, addr, password.as_deref(), &cmd)
-            .await
-    }
-
-    async fn run_rfb_at(
-        &self,
-        backend_ref: &str,
-        addr: SocketAddr,
-        password: Option<&str>,
-        cmd: &RfbCommand<'_>,
-    ) -> LabResult<RfbCommandOutput> {
-        let slot = self.rfb_slot(backend_ref);
-        let mut guard = slot.lock().await;
-
-        let mut reused = false;
-        let needs_connect = match guard.as_ref() {
-            Some(sess) if sess.endpoint == addr => {
-                reused = true;
-                false
-            }
-            _ => true,
-        };
-        if needs_connect {
-            *guard = None;
-            let client = RfbClient::connect_loopback(addr, password, DEFAULT_RFB_IO_TIMEOUT)
-                .await
-                .map_err(RfbError::into_lab_error)?;
-            *guard = Some(CachedRfbSession {
-                endpoint: addr,
-                client,
-            });
-        }
-
-        let Some(sess) = guard.as_mut() else {
-            return Err(LabError::backend("RFB session unexpectedly missing", None));
-        };
-        match cmd.execute(&mut sess.client).await {
-            Ok(val) => Ok(val),
-            Err(err) if reused && err.is_transport_error() && cmd.is_idempotent() => {
-                tracing::debug!(
-                    vm = %backend_ref,
-                    error = %err,
-                    "stale loopback RFB session failed; reconnecting once"
-                );
-                *guard = None;
-                let mut client =
-                    RfbClient::connect_loopback(addr, password, DEFAULT_RFB_IO_TIMEOUT)
-                        .await
-                        .map_err(RfbError::into_lab_error)?;
-                match cmd.execute(&mut client).await {
-                    Ok(val) => {
-                        *guard = Some(CachedRfbSession {
-                            endpoint: addr,
-                            client,
-                        });
-                        Ok(val)
-                    }
-                    Err(retry_err) => Err(retry_err.into_lab_error()),
-                }
-            }
-            Err(err) => {
-                if err.is_transport_error() {
-                    *guard = None;
-                }
-                Err(err.into_lab_error())
-            }
-        }
-    }
-
-    /// Capture the running VM's raw 8-bit RGB framebuffer over loopback RFB (for visual-settle
-    /// diffing and lossless encoding).
-    pub(super) async fn capture_rgb_frame(&self, backend_ref: &str) -> LabResult<RgbFrame> {
-        match self.run_rfb(backend_ref, RfbCommand::CaptureRgb).await? {
-            RfbCommandOutput::Rgb(frame) => Ok(frame),
-            _ => Err(LabError::backend("unexpected RFB frame result", None)),
-        }
+        self.resolve_loopback_vnc_after_ownership(backend_ref)
     }
 
     pub(super) async fn rfb_screenshot(&self, backend_ref: &str) -> LabResult<Vec<u8>> {
         self.verify_instance_ownership(backend_ref).await?;
-
-        // Primary zero-TCC path: capture directly from the VM's authoritative loopback RFB server.
         match self.resolve_loopback_vnc_after_ownership(backend_ref) {
-            Ok((addr, password)) => {
+            Ok((addr, pw)) => {
                 match self
-                    .run_rfb_at(
-                        backend_ref,
-                        addr,
-                        password.as_deref(),
-                        &RfbCommand::CapturePng,
-                    )
+                    .rfb_pool
+                    .capture_png(backend_ref, addr, pw.as_deref())
                     .await
                 {
-                    Ok(RfbCommandOutput::Png(png)) => return Ok(png),
-                    Ok(_) => {}
-                    Err(rfb_err) => {
-                        tracing::debug!(
-                            vm = %backend_ref,
-                            error = %rfb_err,
-                            "loopback RFB screenshot failed; falling back to guest screencapture"
-                        );
-                    }
+                    Ok(png) => return Ok(png),
+                    Err(err) => tracing::debug!(
+                        vm = %backend_ref,
+                        error = %err,
+                        "loopback RFB screenshot failed; falling back to guest screencapture"
+                    ),
                 }
             }
-            Err(vnc_err) => {
-                // Never silently fall back on an explicit SSRF / non-loopback rejection.
-                if matches!(vnc_err, LabError::Invalid { .. }) {
-                    return Err(vnc_err);
-                }
-                tracing::debug!(
-                    vm = %backend_ref,
-                    error = %vnc_err,
-                    "loopback VNC unavailable for screenshot; falling back to guest screencapture"
-                );
-            }
+            Err(err @ LabError::Invalid { .. }) => return Err(err),
+            Err(err) => tracing::debug!(
+                vm = %backend_ref,
+                error = %err,
+                "loopback VNC unavailable for screenshot; falling back to guest screencapture"
+            ),
         }
-
         self.runner
             .screenshot(backend_ref)
             .await
@@ -271,20 +88,12 @@ impl LocalTartProvider {
 
     pub(super) async fn rfb_send_key(&self, backend_ref: &str, keycodes: &[u32]) -> LabResult<()> {
         if keycodes.is_empty() {
-            self.verify_instance_ownership(backend_ref).await?;
-            return Ok(());
+            return self.verify_instance_ownership(backend_ref).await;
         }
-        chord_to_keysyms(keycodes).map_err(RfbError::into_lab_error)?;
-        let _ = self
-            .run_rfb(
-                backend_ref,
-                RfbCommand::KeyChord {
-                    keycodes,
-                    hold: DEFAULT_KEY_HOLD,
-                },
-            )
-            .await?;
-        Ok(())
+        let (addr, pw) = self.resolve_owned_vnc(backend_ref).await?;
+        self.rfb_pool
+            .send_key_chord(backend_ref, addr, pw.as_deref(), keycodes, DEFAULT_KEY_HOLD)
+            .await
     }
 
     pub(super) async fn rfb_send_key_sequence(
@@ -294,25 +103,19 @@ impl LocalTartProvider {
         default_delay_ms: u32,
     ) -> LabResult<()> {
         if steps.is_empty() {
-            self.verify_instance_ownership(backend_ref).await?;
-            return Ok(());
+            return self.verify_instance_ownership(backend_ref).await;
         }
-        for step in steps {
-            if !step.keycodes.is_empty() {
-                chord_to_keysyms(&step.keycodes).map_err(RfbError::into_lab_error)?;
-            }
-        }
-        let _ = self
-            .run_rfb(
+        let (addr, pw) = self.resolve_owned_vnc(backend_ref).await?;
+        self.rfb_pool
+            .send_key_sequence(
                 backend_ref,
-                RfbCommand::KeyChordSteps {
-                    steps,
-                    default_hold: DEFAULT_KEY_HOLD,
-                    default_delay: Duration::from_millis(u64::from(default_delay_ms)),
-                },
+                addr,
+                pw.as_deref(),
+                steps,
+                DEFAULT_KEY_HOLD,
+                Duration::from_millis(u64::from(default_delay_ms)),
             )
-            .await?;
-        Ok(())
+            .await
     }
 
     pub(super) async fn rfb_send_mouse_sequence(
@@ -321,13 +124,12 @@ impl LocalTartProvider {
         steps: &[MouseStep],
     ) -> LabResult<()> {
         if steps.is_empty() {
-            self.verify_instance_ownership(backend_ref).await?;
-            return Ok(());
+            return self.verify_instance_ownership(backend_ref).await;
         }
-        let _ = self
-            .run_rfb(backend_ref, RfbCommand::MouseSteps(steps))
-            .await?;
-        Ok(())
+        let (addr, pw) = self.resolve_owned_vnc(backend_ref).await?;
+        self.rfb_pool
+            .send_mouse_sequence(backend_ref, addr, pw.as_deref(), steps)
+            .await
     }
 
     pub(super) async fn rfb_display_geometry(
@@ -336,36 +138,23 @@ impl LocalTartProvider {
     ) -> LabResult<DisplayGeometry> {
         self.verify_instance_ownership(backend_ref).await?;
         match self.resolve_loopback_vnc_after_ownership(backend_ref) {
-            Ok((addr, password)) => {
+            Ok((addr, pw)) => {
                 match self
-                    .run_rfb_at(
-                        backend_ref,
-                        addr,
-                        password.as_deref(),
-                        &RfbCommand::Geometry,
-                    )
+                    .rfb_pool
+                    .display_geometry(backend_ref, addr, pw.as_deref())
                     .await
                 {
-                    Ok(RfbCommandOutput::Geometry((w, h))) => {
-                        return Ok(DisplayGeometry::from_physical(w, h));
-                    }
-                    Ok(_) => {}
-                    Err(rfb_err) => {
-                        tracing::debug!(
-                            vm = %backend_ref,
-                            error = %rfb_err,
-                            "loopback RFB geometry failed; falling back to PNG screenshot IHDR"
-                        );
-                    }
+                    Ok(geom) => return Ok(geom),
+                    Err(err) => tracing::debug!(
+                        vm = %backend_ref,
+                        error = %err,
+                        "loopback RFB geometry failed; falling back to PNG screenshot IHDR"
+                    ),
                 }
             }
-            Err(vnc_err) => {
-                if matches!(vnc_err, LabError::Invalid { .. }) {
-                    return Err(vnc_err);
-                }
-            }
+            Err(err @ LabError::Invalid { .. }) => return Err(err),
+            Err(_) => {}
         }
-
         let png = self
             .runner
             .screenshot(backend_ref)
@@ -382,21 +171,29 @@ impl LocalTartProvider {
 
     pub(super) async fn rfb_release_all_inputs(&self, backend_ref: &str) -> LabResult<()> {
         self.verify_instance_ownership(backend_ref).await?;
-        let slot = {
-            let map = lock_unpoison(&self.rfb_sessions);
-            map.get(backend_ref).cloned()
-        };
-        if let Some(slot) = slot {
-            let mut guard = slot.lock().await;
-            if let Some(sess) = guard.as_mut()
-                && let Err(err) = sess.client.release_all_inputs().await
-            {
-                if err.is_transport_error() {
-                    *guard = None;
-                }
-                return Err(err.into_lab_error());
-            }
+        self.rfb_pool.release_all_inputs(backend_ref).await
+    }
+
+    pub(super) async fn execute_guest_act_impl(
+        &self,
+        backend_ref: &str,
+        req: &GuestActRequest,
+    ) -> LabResult<GuestActResponse> {
+        let (addr, pw) = self.resolve_owned_vnc(backend_ref).await?;
+        let resp = self
+            .rfb_pool
+            .execute_guest_act(self, backend_ref, addr, pw.as_deref(), req)
+            .await?;
+        if resp.screenshot_base64.is_some()
+            && let Some(requested_format) = req.format
+            && requested_format != ScreenshotFormat::Png
+        {
+            tracing::debug!(
+                vm = %backend_ref,
+                ?requested_format,
+                "returning lossless PNG from Tart worker for controller transcoding"
+            );
         }
-        Ok(())
+        Ok(resp)
     }
 }

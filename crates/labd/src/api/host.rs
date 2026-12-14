@@ -45,7 +45,7 @@ pub async fn capacity_for(st: &AppState, admin: bool) -> LabResult<HostCapacity>
 /// and each storage location (data, library, archive): free space, whether it's usable
 /// now (e.g. its USB drive is mounted), and what kind of disk it's on. Members get the
 /// locations without paths, devices or commands (an unusable one says to ask an admin).
-#[utoipa::path(get, path = "/api/host/capacity", tag = "host", responses((status = 200, body = HostCapacity)))]
+#[utoipa::path(get, path = "/host/capacity", tag = "host", responses((status = 200, body = HostCapacity)))]
 pub async fn capacity(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -57,10 +57,7 @@ pub async fn capacity(
 
 /// Operators and admins: change how much RAM is always left free for non-lab services. Kept in the
 /// database (survives restarts) and wins over `memory_reserve_mib` in labd's config.
-#[utoipa::path(patch, path = "/api/host", tag = "host",
-    request_body = UpdateHostRequest,
-    responses((status = 200, body = HostCapacity), (status = 400, body = lab_core::ApiError),
-        (status = 403, body = lab_core::ApiError)))]
+#[utoipa::path(patch, path = "/host", tag = "host", request_body = UpdateHostRequest, responses((status = 200, body = HostCapacity)))]
 pub async fn update_host(
     State(st): State<AppState>,
     user: CurrentUser,

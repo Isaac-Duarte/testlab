@@ -19,13 +19,16 @@ use std::pin::Pin;
 use std::time::{Duration, Instant};
 
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use uuid::Uuid;
 
 use crate::handshake::GuacdSession;
 use crate::protocol::{DEFAULT_MAX_INSTRUCTION, Instruction, LengthUnit, Parser};
 use crate::recording::{GuacRecorder, RecordingControl, RecordingOutcome, RecordingTarget};
 use crate::status::Status;
+use crate::{
+    GuacdReadError, GuacdWriteError, ingest_guacd_read, teardown_guacd, write_guacd_bounded,
+};
 
 /// Maximum unparsed bytes allowed in the client-to-guacd parser buffer (4× max instruction).
 const MAX_CLIENT_BUFFERED_BYTES: usize = 4 * DEFAULT_MAX_INSTRUCTION;
@@ -253,24 +256,23 @@ where
     }
 }
 
-async fn write_to_guacd<S, Stop>(
-    guacd: &mut S,
-    bytes: &[u8],
-    timeout: Duration,
-    stop: &mut Pin<&mut Stop>,
-) -> Result<(), EndReason>
-where
-    S: AsyncWrite + Unpin,
-    Stop: Future<Output = ()>,
-{
-    tokio::select! {
-        biased;
-        () = &mut *stop => Err(EndReason::Stopped),
-        res = tokio::time::timeout(timeout, crate::write_and_flush(guacd, bytes)) => match res {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(e)) => Err(EndReason::GuacdIo(e.to_string())),
-            Err(_) => Err(EndReason::GuacdIdle),
-        },
+impl From<GuacdWriteError> for EndReason {
+    fn from(err: GuacdWriteError) -> Self {
+        match err {
+            GuacdWriteError::Stopped => Self::Stopped,
+            GuacdWriteError::Idle => Self::GuacdIdle,
+            GuacdWriteError::Io(e) => Self::GuacdIo(e),
+        }
+    }
+}
+
+impl From<GuacdReadError> for EndReason {
+    fn from(err: GuacdReadError) -> Self {
+        match err {
+            GuacdReadError::Closed => Self::GuacdClosed,
+            GuacdReadError::Protocol(e) => Self::GuacdProtocol(e),
+            GuacdReadError::Io(e) => Self::GuacdIo(e),
+        }
     }
 }
 
@@ -369,20 +371,15 @@ where
                     break 'relay EndReason::IdleTimeout
                 }
                 read = guacd.read(&mut buf) => {
-                    let n = match read {
-                        Ok(0) => {
-                            if from_guacd.buffered() > 0 {
-                                break 'relay EndReason::GuacdProtocol(
-                                    "guacd closed mid-instruction".into(),
-                                );
-                            }
-                            break 'relay EndReason::GuacdClosed;
-                        }
-                        Ok(n) => n,
-                        Err(e) => break 'relay EndReason::GuacdIo(e.to_string()),
-                    };
-                    guacd_deadline.as_mut().reset(tokio::time::Instant::now() + cfg.guacd_idle);
-                    from_guacd.push(&buf[..n]);
+                    if let Err(err) = ingest_guacd_read(
+                        read,
+                        &buf,
+                        &mut from_guacd,
+                        guacd_deadline.as_mut(),
+                        cfg.guacd_idle,
+                    ) {
+                        break 'relay err.into();
+                    }
                     loop {
                         let mut frame = String::new();
                         let d = match drain(
@@ -499,7 +496,7 @@ where
                     }
                     if !to_guacd.is_empty() {
                         let to_guacd_len = to_guacd.len() as u64;
-                        if let Err(reason) = write_to_guacd(
+                        if let Err(reason) = write_guacd_bounded(
                             &mut guacd,
                             to_guacd.as_bytes(),
                             cfg.guacd_idle,
@@ -508,7 +505,7 @@ where
                         .await
                         {
                             guacd_write_dirty = true;
-                            break 'relay reason;
+                            break 'relay reason.into();
                         }
                         to_guacd_bytes += to_guacd_len;
                     }
@@ -520,19 +517,15 @@ where
         }
     };
 
-    // Let guacd end the remote session now rather than when it notices the socket is gone,
-    // unless our last write to guacd was interrupted/failed (to avoid injecting `disconnect`
-    // mid-instruction on a stalled or partially written TCP stream).
-    if !guacd_write_dirty
-        && !matches!(
+    teardown_guacd(
+        &mut guacd,
+        guacd_write_dirty,
+        matches!(
             end,
             EndReason::GuacdClosed | EndReason::GuacdIo(_) | EndReason::ClientDisconnected
-        )
-    {
-        crate::disconnect_guacd(&mut guacd).await;
-    } else {
-        let _ = tokio::time::timeout(crate::TEARDOWN_TIMEOUT, guacd.shutdown()).await;
-    }
+        ),
+    )
+    .await;
     let _ = tokio::time::timeout(crate::TEARDOWN_TIMEOUT, async {
         if matches!(end, EndReason::IdleTimeout) {
             let msg = idle_timeout_message(cfg.inactivity_timeout.filter(|d| !d.is_zero()));
@@ -624,6 +617,7 @@ mod tests {
     use crate::handshake::{ClientInfo, ConnectionConfig, handshake};
     use crate::protocol::parse_all;
     use futures_channel::mpsc;
+    use tokio::io::AsyncWriteExt as _;
     use tokio::io::{DuplexStream, duplex};
 
     const ARGS: &str = "4.args,13.VERSION_1_5_0,8.hostname,4.port;";

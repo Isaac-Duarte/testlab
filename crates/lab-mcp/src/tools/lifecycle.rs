@@ -1,4 +1,4 @@
-//! VM lifecycle MCP tool handlers (power, expiry, resize, clone, delete).
+//! VM lifecycle MCP tool handlers (power, expiry, resize, clone, move, media, delete).
 
 use lab_core::{
     AttachMediaRequest, CloneMachineRequest, EjectMediaRequest, ImageKind, JobState,
@@ -9,8 +9,8 @@ use serde_json::{Value, json};
 
 use super::polling::{BootWaitOptions, finish_boot_job, finish_machine_job, poll_job};
 use super::{
-    DEFAULT_WAIT_SECS, MachineWaitArgs, check_create_prefix, default_true, parse_args,
-    resolve_target_machine, wait_timeout,
+    DEFAULT_WAIT_SECS, MachineWaitArgs, ToolErr, ToolResult, check_create_prefix, default_true,
+    parse_args, resolve_target_machine, trim_opt, wait_timeout,
 };
 use crate::McpConfig;
 use crate::helpers::{ResizeSpec, resolve_image_by_kind, resolve_resize_request};
@@ -30,43 +30,30 @@ pub(super) async fn set_expiry<T: ApiTransport + ?Sized>(
     client: &ApiClient<'_, T>,
     config: &McpConfig,
     args: Value,
-) -> CallToolResult {
-    let args: SetExpiryArgs = match parse_args(args) {
-        Ok(a) => a,
-        Err(r) => return r,
-    };
+) -> ToolResult {
+    let args: SetExpiryArgs = parse_args(args)?;
     if args.never && args.expires_in_days.is_some() {
-        return CallToolResult::error(
+        return Err(ToolErr::msg(
             "Pass either expires_in_days (1-365) or never=true, not both.",
-        );
+        ));
     }
     if !args.never && args.expires_in_days.is_none() {
-        return CallToolResult::error(
+        return Err(ToolErr::msg(
             "Specify expires_in_days (1-365) or set never=true to clear automatic deletion.",
-        );
+        ));
     }
     if let Some(d) = args.expires_in_days
         && !(1..=365).contains(&d)
     {
-        return CallToolResult::error(format!(
+        return Err(ToolErr::msg(format!(
             "expires_in_days must be between 1 and 365 (got {d})."
-        ));
+        )));
     }
-    let m = match resolve_target_machine(client, config, &args.machine).await {
-        Ok(m) => m,
-        Err(r) => return r,
-    };
+    let m = resolve_target_machine(client, config, &args.machine).await?;
     let req = SetExpiryRequest {
-        expires_in_days: if args.never {
-            None
-        } else {
-            args.expires_in_days
-        },
+        expires_in_days: (!args.never).then_some(args.expires_in_days).flatten(),
     };
-    match client.set_expiry(m.id, &req).await {
-        Ok(machine) => CallToolResult::json(&machine),
-        Err(e) => CallToolResult::from_client_error(&e),
-    }
+    Ok(CallToolResult::json(&client.set_expiry(m.id, &req).await?))
 }
 
 #[derive(Deserialize)]
@@ -80,22 +67,15 @@ pub(super) async fn keep_running<T: ApiTransport + ?Sized>(
     client: &ApiClient<'_, T>,
     config: &McpConfig,
     args: Value,
-) -> CallToolResult {
-    let args: KeepRunningArgs = match parse_args(args) {
-        Ok(a) => a,
-        Err(r) => return r,
-    };
-    let m = match resolve_target_machine(client, config, &args.machine).await {
-        Ok(m) => m,
-        Err(r) => return r,
-    };
+) -> ToolResult {
+    let args: KeepRunningArgs = parse_args(args)?;
+    let m = resolve_target_machine(client, config, &args.machine).await?;
     let req = KeepRunningRequest {
         keep_running: args.keep_running,
     };
-    match client.set_keep_running(m.id, &req).await {
-        Ok(machine) => CallToolResult::json(&machine),
-        Err(e) => CallToolResult::from_client_error(&e),
-    }
+    Ok(CallToolResult::json(
+        &client.set_keep_running(m.id, &req).await?,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -109,30 +89,21 @@ pub(super) async fn rename_machine<T: ApiTransport + ?Sized>(
     client: &ApiClient<'_, T>,
     config: &McpConfig,
     args: Value,
-) -> CallToolResult {
-    let args: RenameMachineArgs = match parse_args(args) {
-        Ok(a) => a,
-        Err(r) => return r,
-    };
+) -> ToolResult {
+    let args: RenameMachineArgs = parse_args(args)?;
     let trimmed = args.name.trim();
     if trimmed.is_empty() {
-        return CallToolResult::error("New machine name must not be empty.");
+        return Err(ToolErr::msg("New machine name must not be empty."));
     }
-    if let Err(r) = check_create_prefix(config, trimmed) {
-        return r;
-    }
-    let m = match resolve_target_machine(client, config, &args.machine).await {
-        Ok(m) => m,
-        Err(r) => return r,
-    };
+    check_create_prefix(config, trimmed)?;
+    let m = resolve_target_machine(client, config, &args.machine).await?;
     let req = UpdateMachineRequest {
         name: Some(trimmed.to_owned()),
         ..Default::default()
     };
-    match client.update_machine(m.id, &req).await {
-        Ok(machine) => CallToolResult::json(&machine),
-        Err(e) => CallToolResult::from_client_error(&e),
-    }
+    Ok(CallToolResult::json(
+        &client.update_machine(m.id, &req).await?,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -146,32 +117,25 @@ struct StartOrRestartArgs {
     timeout_secs: Option<u64>,
 }
 
-pub(super) async fn start_machine<T: ApiTransport + ?Sized>(
+pub(super) async fn boot_machine<T: ApiTransport + ?Sized>(
     client: &ApiClient<'_, T>,
     config: &McpConfig,
     args: Value,
     progress: Option<&ProgressSink>,
-) -> CallToolResult {
-    let args: StartOrRestartArgs = match parse_args(args) {
-        Ok(a) => a,
-        Err(r) => return r,
-    };
+    is_restart: bool,
+) -> ToolResult {
+    let args: StartOrRestartArgs = parse_args(args)?;
     if args.wait_for_guest && !args.wait {
-        return CallToolResult::error("wait_for_guest=true requires wait=true.");
+        return Err(ToolErr::msg("wait_for_guest=true requires wait=true."));
     }
-    let timeout = match wait_timeout(config, args.timeout_secs, DEFAULT_WAIT_SECS) {
-        Ok(t) => t,
-        Err(r) => return r,
+    let timeout = wait_timeout(config, args.timeout_secs, DEFAULT_WAIT_SECS)?;
+    let m = resolve_target_machine(client, config, &args.machine).await?;
+    let job = if is_restart {
+        client.reboot(m.id).await?
+    } else {
+        client.start(m.id).await?
     };
-    let m = match resolve_target_machine(client, config, &args.machine).await {
-        Ok(m) => m,
-        Err(r) => return r,
-    };
-    let job = match client.start(m.id).await {
-        Ok(v) => v,
-        Err(e) => return CallToolResult::from_client_error(&e),
-    };
-    finish_boot_job(
+    Ok(finish_boot_job(
         client,
         config,
         &m,
@@ -179,12 +143,12 @@ pub(super) async fn start_machine<T: ApiTransport + ?Sized>(
         BootWaitOptions {
             wait: args.wait,
             wait_for_guest: args.wait_for_guest,
-            wait_for_reboot: false,
+            wait_for_reboot: is_restart,
             timeout,
         },
         progress,
     )
-    .await
+    .await)
 }
 
 #[derive(Deserialize)]
@@ -203,24 +167,12 @@ pub(super) async fn stop_machine<T: ApiTransport + ?Sized>(
     config: &McpConfig,
     args: Value,
     progress: Option<&ProgressSink>,
-) -> CallToolResult {
-    let args: StopMachineArgs = match parse_args(args) {
-        Ok(a) => a,
-        Err(r) => return r,
-    };
-    let timeout = match wait_timeout(config, args.timeout_secs, DEFAULT_WAIT_SECS) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
-    let m = match resolve_target_machine(client, config, &args.machine).await {
-        Ok(m) => m,
-        Err(r) => return r,
-    };
-    let job = match client.stop(m.id, args.force).await {
-        Ok(v) => v,
-        Err(e) => return CallToolResult::from_client_error(&e),
-    };
-    finish_machine_job(client, m.id, job, args.wait, timeout, true, progress).await
+) -> ToolResult {
+    let args: StopMachineArgs = parse_args(args)?;
+    let timeout = wait_timeout(config, args.timeout_secs, DEFAULT_WAIT_SECS)?;
+    let m = resolve_target_machine(client, config, &args.machine).await?;
+    let job = client.stop(m.id, args.force).await?;
+    Ok(finish_machine_job(client, m.id, job, args.wait, timeout, true, progress).await)
 }
 
 pub(super) async fn hibernate_machine<T: ApiTransport + ?Sized>(
@@ -228,65 +180,12 @@ pub(super) async fn hibernate_machine<T: ApiTransport + ?Sized>(
     config: &McpConfig,
     args: Value,
     progress: Option<&ProgressSink>,
-) -> CallToolResult {
-    let args: MachineWaitArgs = match parse_args(args) {
-        Ok(a) => a,
-        Err(r) => return r,
-    };
-    let timeout = match wait_timeout(config, args.timeout_secs, DEFAULT_WAIT_SECS) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
-    let m = match resolve_target_machine(client, config, &args.machine).await {
-        Ok(m) => m,
-        Err(r) => return r,
-    };
-    let job = match client.hibernate(m.id).await {
-        Ok(v) => v,
-        Err(e) => return CallToolResult::from_client_error(&e),
-    };
-    finish_machine_job(client, m.id, job, args.wait, timeout, true, progress).await
-}
-
-pub(super) async fn restart_machine<T: ApiTransport + ?Sized>(
-    client: &ApiClient<'_, T>,
-    config: &McpConfig,
-    args: Value,
-    progress: Option<&ProgressSink>,
-) -> CallToolResult {
-    let args: StartOrRestartArgs = match parse_args(args) {
-        Ok(a) => a,
-        Err(r) => return r,
-    };
-    if args.wait_for_guest && !args.wait {
-        return CallToolResult::error("wait_for_guest=true requires wait=true.");
-    }
-    let timeout = match wait_timeout(config, args.timeout_secs, DEFAULT_WAIT_SECS) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
-    let m = match resolve_target_machine(client, config, &args.machine).await {
-        Ok(m) => m,
-        Err(r) => return r,
-    };
-    let job = match client.reboot(m.id).await {
-        Ok(v) => v,
-        Err(e) => return CallToolResult::from_client_error(&e),
-    };
-    finish_boot_job(
-        client,
-        config,
-        &m,
-        job,
-        BootWaitOptions {
-            wait: args.wait,
-            wait_for_guest: args.wait_for_guest,
-            wait_for_reboot: true,
-            timeout,
-        },
-        progress,
-    )
-    .await
+) -> ToolResult {
+    let args: MachineWaitArgs = parse_args(args)?;
+    let timeout = wait_timeout(config, args.timeout_secs, DEFAULT_WAIT_SECS)?;
+    let m = resolve_target_machine(client, config, &args.machine).await?;
+    let job = client.hibernate(m.id).await?;
+    Ok(finish_machine_job(client, m.id, job, args.wait, timeout, true, progress).await)
 }
 
 #[derive(Deserialize)]
@@ -309,42 +208,30 @@ pub(super) async fn resize_machine<T: ApiTransport + ?Sized>(
     config: &McpConfig,
     args: Value,
     progress: Option<&ProgressSink>,
-) -> CallToolResult {
-    let args: ResizeMachineArgs = match parse_args(args) {
-        Ok(a) => a,
-        Err(r) => return r,
-    };
-    let timeout = match wait_timeout(config, args.timeout_secs, DEFAULT_WAIT_SECS) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
+) -> ToolResult {
+    let args: ResizeMachineArgs = parse_args(args)?;
+    let timeout = wait_timeout(config, args.timeout_secs, DEFAULT_WAIT_SECS)?;
     if args.size == Some(SizePreset::Custom) {
-        return CallToolResult::error(
+        return Err(ToolErr::msg(
             "size must be 'small', 'medium', or 'large' (omit size to set individual vcpus, memory_mib, or disk_gib fields).",
-        );
+        ));
     }
     if args.size.is_none()
         && args.vcpus.is_none()
         && args.memory_mib.is_none()
         && args.disk_gib.is_none()
     {
-        return CallToolResult::error(
+        return Err(ToolErr::msg(
             "Specify at least one of size, vcpus, memory_mib, or disk_gib.",
-        );
+        ));
     }
-    let m = match resolve_target_machine(client, config, &args.machine).await {
-        Ok(m) => m,
-        Err(r) => return r,
-    };
+    let m = resolve_target_machine(client, config, &args.machine).await?;
     let catalog = if args.size.is_some() {
-        match client.catalog().await {
-            Ok(cat) => Some(cat),
-            Err(e) => return CallToolResult::from_client_error(&e),
-        }
+        Some(client.catalog().await?)
     } else {
         None
     };
-    let (req, _) = match resolve_resize_request(
+    let (req, _) = resolve_resize_request(
         &m,
         catalog.as_ref(),
         ResizeSpec {
@@ -354,15 +241,9 @@ pub(super) async fn resize_machine<T: ApiTransport + ?Sized>(
             disk_gib: args.disk_gib,
             restart: args.restart,
         },
-    ) {
-        Ok(v) => v,
-        Err(e) => return CallToolResult::from_client_error(&e),
-    };
-    let job = match client.resize_machine(m.id, &req).await {
-        Ok(v) => v,
-        Err(e) => return CallToolResult::from_client_error(&e),
-    };
-    finish_machine_job(client, m.id, job, args.wait, timeout, true, progress).await
+    )?;
+    let job = client.resize_machine(m.id, &req).await?;
+    Ok(finish_machine_job(client, m.id, job, args.wait, timeout, true, progress).await)
 }
 
 #[derive(Deserialize)]
@@ -387,22 +268,11 @@ pub(super) async fn clone_machine<T: ApiTransport + ?Sized>(
     config: &McpConfig,
     args: Value,
     progress: Option<&ProgressSink>,
-) -> CallToolResult {
-    let args: CloneMachineArgs = match parse_args(args) {
-        Ok(a) => a,
-        Err(r) => return r,
-    };
-    if let Err(r) = check_create_prefix(config, &args.name) {
-        return r;
-    }
-    let timeout = match wait_timeout(config, args.timeout_secs, DEFAULT_WAIT_SECS) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
-    let source = match resolve_target_machine(client, config, &args.machine).await {
-        Ok(m) => m,
-        Err(r) => return r,
-    };
+) -> ToolResult {
+    let args: CloneMachineArgs = parse_args(args)?;
+    check_create_prefix(config, &args.name)?;
+    let timeout = wait_timeout(config, args.timeout_secs, DEFAULT_WAIT_SECS)?;
+    let source = resolve_target_machine(client, config, &args.machine).await?;
     let req = CloneMachineRequest {
         name: args.name,
         snapshot: args.snapshot,
@@ -412,27 +282,20 @@ pub(super) async fn clone_machine<T: ApiTransport + ?Sized>(
         warm_checkpoint: args.warm_checkpoint,
         from_snapshot: args.from_snapshot,
     };
-    let created = match client.clone_machine(source.id, &req).await {
-        Ok(v) => v,
-        Err(e) => return CallToolResult::from_client_error(&e),
-    };
+    let created = client.clone_machine(source.id, &req).await?;
     if !args.wait {
-        return CallToolResult::json(&created);
+        return Ok(CallToolResult::json(&created));
     }
-    match poll_job(client, created.job.id, timeout, progress).await {
-        Ok((job, logs)) => {
-            let failed = job.state != JobState::Succeeded;
-            let machine = client
-                .machine(created.machine.id)
-                .await
-                .unwrap_or(created.machine);
-            CallToolResult::json_with_error(
-                &json!({ "machine": machine, "job": job, "logs": logs }),
-                failed,
-            )
-        }
-        Err(e) => CallToolResult::from_client_error(&e),
-    }
+    let (job, logs) = poll_job(client, created.job.id, timeout, progress).await?;
+    let failed = job.state != JobState::Succeeded;
+    let machine = client
+        .machine(created.machine.id)
+        .await
+        .unwrap_or(created.machine);
+    Ok(CallToolResult::json_with_error(
+        &json!({ "machine": machine, "job": job, "logs": logs }),
+        failed,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -452,33 +315,21 @@ pub(super) async fn move_machine<T: ApiTransport + ?Sized>(
     config: &McpConfig,
     args: Value,
     progress: Option<&ProgressSink>,
-) -> CallToolResult {
-    let args: MoveMachineArgs = match parse_args(args) {
-        Ok(a) => a,
-        Err(r) => return r,
-    };
+) -> ToolResult {
+    let args: MoveMachineArgs = parse_args(args)?;
     let target_node_id = args.target_node_id.trim();
     if target_node_id.is_empty() {
-        return CallToolResult::error("target_node_id must not be empty.");
+        return Err(ToolErr::msg("target_node_id must not be empty."));
     }
-    let timeout = match wait_timeout(config, args.timeout_secs, DEFAULT_WAIT_SECS) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
-    let m = match resolve_target_machine(client, config, &args.machine).await {
-        Ok(m) => m,
-        Err(r) => return r,
-    };
+    let timeout = wait_timeout(config, args.timeout_secs, DEFAULT_WAIT_SECS)?;
+    let m = resolve_target_machine(client, config, &args.machine).await?;
     let req = MoveMachineRequest {
         target_node_id: target_node_id.to_owned(),
         keep_running: args.keep_running,
         force_break_isolated: args.force_break_isolated,
     };
-    let job = match client.move_machine(m.id, &req).await {
-        Ok(v) => v,
-        Err(e) => return CallToolResult::from_client_error(&e),
-    };
-    finish_machine_job(client, m.id, job, args.wait, timeout, true, progress).await
+    let job = client.move_machine(m.id, &req).await?;
+    Ok(finish_machine_job(client, m.id, job, args.wait, timeout, true, progress).await)
 }
 
 #[derive(Deserialize)]
@@ -497,45 +348,22 @@ pub(super) async fn attach_media<T: ApiTransport + ?Sized>(
     config: &McpConfig,
     args: Value,
     progress: Option<&ProgressSink>,
-) -> CallToolResult {
-    let args: AttachMediaArgs = match parse_args(args) {
-        Ok(a) => a,
-        Err(r) => return r,
-    };
+) -> ToolResult {
+    let args: AttachMediaArgs = parse_args(args)?;
     let query = args.image.trim();
     if query.is_empty() {
-        return CallToolResult::error("image must not be empty.");
+        return Err(ToolErr::msg("image must not be empty."));
     }
-    let timeout = match wait_timeout(config, args.timeout_secs, DEFAULT_WAIT_SECS) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
-    let m = match resolve_target_machine(client, config, &args.machine).await {
-        Ok(m) => m,
-        Err(r) => return r,
-    };
-    let images = match client.images().await {
-        Ok(v) => v,
-        Err(e) => return CallToolResult::from_client_error(&e),
-    };
-    let iso = match resolve_image_by_kind(&images, query, ImageKind::Iso) {
-        Ok(i) => i,
-        Err(e) => return CallToolResult::from_client_error(&e),
-    };
+    let timeout = wait_timeout(config, args.timeout_secs, DEFAULT_WAIT_SECS)?;
+    let m = resolve_target_machine(client, config, &args.machine).await?;
+    let images = client.images().await?;
+    let iso = resolve_image_by_kind(&images, query, ImageKind::Iso)?;
     let req = AttachMediaRequest {
         image_id: iso.id,
-        target_dev: args
-            .target_dev
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned),
+        target_dev: trim_opt(args.target_dev.as_deref()),
     };
-    let job = match client.attach_media(m.id, &req).await {
-        Ok(v) => v,
-        Err(e) => return CallToolResult::from_client_error(&e),
-    };
-    finish_machine_job(client, m.id, job, args.wait, timeout, true, progress).await
+    let job = client.attach_media(m.id, &req).await?;
+    Ok(finish_machine_job(client, m.id, job, args.wait, timeout, true, progress).await)
 }
 
 #[derive(Deserialize)]
@@ -549,27 +377,13 @@ pub(super) async fn eject_media<T: ApiTransport + ?Sized>(
     client: &ApiClient<'_, T>,
     config: &McpConfig,
     args: Value,
-) -> CallToolResult {
-    let args: EjectMediaArgs = match parse_args(args) {
-        Ok(a) => a,
-        Err(r) => return r,
-    };
-    let m = match resolve_target_machine(client, config, &args.machine).await {
-        Ok(m) => m,
-        Err(r) => return r,
-    };
+) -> ToolResult {
+    let args: EjectMediaArgs = parse_args(args)?;
+    let m = resolve_target_machine(client, config, &args.machine).await?;
     let req = EjectMediaRequest {
-        target_dev: args
-            .target_dev
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned),
+        target_dev: trim_opt(args.target_dev.as_deref()),
     };
-    match client.eject_media(m.id, &req).await {
-        Ok(machine) => CallToolResult::json(&machine),
-        Err(e) => CallToolResult::from_client_error(&e),
-    }
+    Ok(CallToolResult::json(&client.eject_media(m.id, &req).await?))
 }
 
 pub(super) async fn delete_machine<T: ApiTransport + ?Sized>(
@@ -577,22 +391,10 @@ pub(super) async fn delete_machine<T: ApiTransport + ?Sized>(
     config: &McpConfig,
     args: Value,
     progress: Option<&ProgressSink>,
-) -> CallToolResult {
-    let args: MachineWaitArgs = match parse_args(args) {
-        Ok(a) => a,
-        Err(r) => return r,
-    };
-    let timeout = match wait_timeout(config, args.timeout_secs, DEFAULT_WAIT_SECS) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
-    let m = match resolve_target_machine(client, config, &args.machine).await {
-        Ok(m) => m,
-        Err(r) => return r,
-    };
-    let job = match client.delete_machine(m.id, &m.name).await {
-        Ok(v) => v,
-        Err(e) => return CallToolResult::from_client_error(&e),
-    };
-    finish_machine_job(client, m.id, job, args.wait, timeout, false, progress).await
+) -> ToolResult {
+    let args: MachineWaitArgs = parse_args(args)?;
+    let timeout = wait_timeout(config, args.timeout_secs, DEFAULT_WAIT_SECS)?;
+    let m = resolve_target_machine(client, config, &args.machine).await?;
+    let job = client.delete_machine(m.id, &m.name).await?;
+    Ok(finish_machine_job(client, m.id, job, args.wait, timeout, false, progress).await)
 }

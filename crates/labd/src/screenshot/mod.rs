@@ -1,18 +1,16 @@
 //! Pure-Rust PNG screenshot decoding, cropping, coordinate-grid overlay, aspect-preserving
-//! area-average downscaling, and lossless WebP (`VP8L`) encoding.
+//! area-average downscaling, and lossless PNG / WebP (`VP8L`) encoding.
 //!
-//! Decodes standard 8-bit non-interlaced PNG images (RGB, RGBA, Grayscale, Grayscale+Alpha,
-//! Indexed/PLTE) using `flate2`, crops to an optional `(x, y, w, h)` region, optionally overlays
-//! 50px/100px alignment grid lines with embedded 5x7 bitmap labels showing **original full-screen
-//! pixel coordinates** ([`grid`]), optionally downscales to fit within `max_long_edge`, and encodes
-//! to lossless PNG ([`lab_core::png::encode_rgb8_png`]) or lossless WebP ([`webp`], RFC 9649).
+//! Decodes PNG images via the pure-Rust `png` crate, crops to an optional `(x, y, w, h)` region,
+//! optionally overlays 50px/100px alignment grid lines with embedded 5x7 bitmap labels showing
+//! **original full-screen pixel coordinates** ([`grid`]), optionally downscales to fit within
+//! `max_long_edge`, and encodes to lossless PNG ([`lab_core::png::encode_rgb8_png`]) or lossless
+//! WebP via `image-webp`.
 
 mod grid;
-mod webp;
 
-use std::io::Read as _;
+use std::io::Cursor;
 
-use flate2::read::ZlibDecoder;
 use lab_core::mouse::png_dimensions;
 use lab_core::png::{PNG_MAGIC, downscale_rgb8_area, scaled_dimensions};
 use lab_core::{
@@ -20,7 +18,6 @@ use lab_core::{
 };
 
 use grid::draw_coordinate_grid;
-use webp::encode_rgb8_webp_lossless;
 
 /// Maximum image dimension accepted when decoding a PNG screenshot or encoding WebP (`VP8L` max).
 pub(super) const MAX_DIMENSION: u32 = 16_384;
@@ -256,253 +253,118 @@ fn crop_rgb8(src: &[u8], src_w: u32, r: CropRegion) -> Vec<u8> {
     dst
 }
 
-/// Decode a standard 8-bit non-interlaced PNG into `(width, height, rgb8_bytes)`.
-pub(crate) fn decode_png_to_rgb8(png: &[u8]) -> LabResult<(u32, u32, Vec<u8>)> {
-    #[derive(Clone, Copy)]
-    enum PngColor {
-        Grayscale,
-        Rgb,
-        Indexed,
-        GrayscaleAlpha,
-        Rgba,
+/// Encode 8-bit RGB raster data (`width * height * 3` bytes) into lossless WebP (`VP8L`).
+fn encode_rgb8_webp_lossless(width: u32, height: u32, rgb: &[u8]) -> LabResult<Vec<u8>> {
+    if width == 0 || height == 0 || width > MAX_DIMENSION || height > MAX_DIMENSION {
+        return Err(LabError::invalid(
+            format!("Invalid WebP dimensions {width}x{height} (must be 1..={MAX_DIMENSION})"),
+            None,
+        ));
     }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(3))
+        .ok_or_else(|| LabError::backend("WebP RGB buffer size overflow", None))?;
+    if rgb.len() != expected {
+        return Err(LabError::backend(
+            format!(
+                "RGB buffer length {} does not match {}x{} ({expected} bytes)",
+                rgb.len(),
+                width,
+                height
+            ),
+            None,
+        ));
+    }
+    let mut out = Vec::new();
+    image_webp::WebPEncoder::new(&mut out)
+        .encode(rgb, width, height, image_webp::ColorType::Rgb8)
+        .map_err(|e| LabError::backend(format!("WebP encoding failed: {e}"), None))?;
+    Ok(out)
+}
 
-    if !png.starts_with(PNG_MAGIC) {
+/// Decode a PNG image into `(width, height, rgb8_bytes)`.
+pub(crate) fn decode_png_to_rgb8(png_bytes: &[u8]) -> LabResult<(u32, u32, Vec<u8>)> {
+    if !png_bytes.starts_with(PNG_MAGIC) {
         return Err(LabError::backend(
             "Screenshot is not a valid PNG image",
             None,
         ));
     }
-
-    let mut pos = PNG_MAGIC.len();
-    let mut ihdr: Option<(u32, u32, u8, u8)> = None;
-    let mut palette: Option<Vec<[u8; 3]>> = None;
-    let mut idat = Vec::new();
-
-    while pos + 12 <= png.len() {
-        let len = u32::from_be_bytes([png[pos], png[pos + 1], png[pos + 2], png[pos + 3]]) as usize;
-        let kind = &png[pos + 4..pos + 8];
-        let data_start = pos + 8;
-        let Some(data_end) = data_start.checked_add(len) else {
-            return Err(LabError::backend("Corrupt PNG chunk length", None));
-        };
-        let Some(next_pos) = data_end.checked_add(4) else {
-            return Err(LabError::backend("Corrupt PNG chunk bounds", None));
-        };
-        if next_pos > png.len() {
-            return Err(LabError::backend("Truncated PNG chunk", None));
-        }
-        let data = &png[data_start..data_end];
-        pos = next_pos;
-
-        match kind {
-            b"IHDR" => {
-                if data.len() != 13 {
-                    return Err(LabError::backend("Malformed PNG IHDR chunk", None));
-                }
-                let w = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
-                let h = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
-                let bit_depth = data[8];
-                let color_type = data[9];
-                let compression = data[10];
-                let filter = data[11];
-                let interlace = data[12];
-                if w == 0 || h == 0 || w > MAX_DIMENSION || h > MAX_DIMENSION {
-                    return Err(LabError::backend(
-                        format!("Unsupported PNG dimensions {w}x{h}"),
-                        None,
-                    ));
-                }
-                if bit_depth != 8 || compression != 0 || filter != 0 || interlace != 0 {
-                    return Err(LabError::backend(
-                        format!(
-                            "Unsupported PNG encoding (depth={bit_depth}, interlace={interlace})"
-                        ),
-                        None,
-                    ));
-                }
-                ihdr = Some((w, h, bit_depth, color_type));
-            }
-            b"PLTE" => {
-                if !data.len().is_multiple_of(3) {
-                    return Err(LabError::backend("Malformed PNG PLTE chunk", None));
-                }
-                palette = Some(data.as_chunks::<3>().0.to_vec());
-            }
-            b"IDAT" => {
-                if idat
-                    .len()
-                    .checked_add(data.len())
-                    .is_none_or(|n| n > MAX_INFLATED_BYTES)
-                {
-                    return Err(LabError::backend(
-                        "PNG IDAT payload exceeds maximum allowed size (64 MiB)",
-                        None,
-                    ));
-                }
-                idat.extend_from_slice(data);
-            }
-            b"IEND" => break,
-            _ => {}
-        }
-    }
-
-    let Some((width, height, _bit_depth, color_type)) = ihdr else {
-        return Err(LabError::backend("PNG missing IHDR header", None));
-    };
-    let (color, bpp): (PngColor, usize) = match color_type {
-        0 => (PngColor::Grayscale, 1),
-        3 => (PngColor::Indexed, 1),
-        2 => (PngColor::Rgb, 3),
-        4 => (PngColor::GrayscaleAlpha, 2),
-        6 => (PngColor::Rgba, 4),
-        other => {
+    // Check IHDR dimensions and decoded RGB8 memory ceiling before initializing zlib.
+    if let Some((w, h)) = png_dimensions(png_bytes) {
+        if w == 0 || h == 0 || w > MAX_DIMENSION || h > MAX_DIMENSION {
             return Err(LabError::backend(
-                format!("Unsupported PNG color type {other}"),
+                format!("Unsupported PNG dimensions {w}x{h}"),
                 None,
             ));
         }
-    };
+        let rgb_len = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|n| n.checked_mul(3))
+            .ok_or_else(|| LabError::backend("PNG RGB buffer size overflow", None))?;
+        if rgb_len > MAX_INFLATED_BYTES {
+            return Err(LabError::backend(
+                "Screenshot exceeds maximum decoded RGB size (64 MiB)",
+                None,
+            ));
+        }
+    }
 
-    let rgb_len = (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|n| n.checked_mul(3))
-        .ok_or_else(|| LabError::backend("PNG RGB buffer size overflow", None))?;
-    if rgb_len > MAX_INFLATED_BYTES {
+    let limits = png::Limits {
+        bytes: MAX_INFLATED_BYTES,
+    };
+    let mut decoder = png::Decoder::new_with_limits(Cursor::new(png_bytes), limits);
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder
+        .read_info()
+        .map_err(|e| LabError::backend(format!("PNG decode failed: {e}"), None))?;
+    let (width, height) = (reader.info().width, reader.info().height);
+    if width == 0 || height == 0 || width > MAX_DIMENSION || height > MAX_DIMENSION {
         return Err(LabError::backend(
-            "Screenshot exceeds maximum decoded RGB size (64 MiB)",
+            format!("Unsupported PNG dimensions {width}x{height}"),
             None,
         ));
     }
-
-    let row_bytes = (width as usize)
-        .checked_mul(bpp)
-        .ok_or_else(|| LabError::backend("PNG row size overflow", None))?;
-    let expected_raw = (row_bytes + 1)
-        .checked_mul(height as usize)
-        .ok_or_else(|| LabError::backend("PNG image size overflow", None))?;
-    if expected_raw > MAX_INFLATED_BYTES {
+    let out_size = reader
+        .output_buffer_size()
+        .ok_or_else(|| LabError::backend("PNG buffer size overflow", None))?;
+    if out_size > MAX_INFLATED_BYTES {
         return Err(LabError::backend(
             "Screenshot exceeds maximum decoded size (64 MiB)",
             None,
         ));
     }
-
-    // Cap initial allocation to defend against tiny forged IHDR headers pre-allocating 64 MiB.
-    let initial_cap = expected_raw.min(idat.len().saturating_mul(8).max(4096));
-    let mut inflated = Vec::with_capacity(initial_cap);
-    let mut decoder = ZlibDecoder::new(idat.as_slice()).take((expected_raw + 1) as u64);
-    decoder
-        .read_to_end(&mut inflated)
+    let mut buf = vec![0u8; out_size];
+    let info = reader
+        .next_frame(&mut buf)
         .map_err(|e| LabError::backend(format!("PNG decompression failed: {e}"), None))?;
-    if inflated.len() < expected_raw {
-        return Err(LabError::backend("Truncated PNG IDAT payload", None));
-    }
+    let pixels = &buf[..info.buffer_size()];
 
-    let mut prev_row = vec![0u8; row_bytes];
-    let mut cur_row = vec![0u8; row_bytes];
-    let mut rgb = Vec::with_capacity(rgb_len);
-
-    for y in 0..(height as usize) {
-        let base = y * (row_bytes + 1);
-        let filter = inflated[base];
-        let src = &inflated[base + 1..base + 1 + row_bytes];
-        unfilter_scanline(filter, src, &prev_row, &mut cur_row, bpp)?;
-
-        match color {
-            PngColor::Rgb => rgb.extend_from_slice(&cur_row),
-            PngColor::Rgba => {
-                for px in cur_row.as_chunks::<4>().0 {
-                    rgb.extend_from_slice(&px[..3]);
-                }
-            }
-            PngColor::Grayscale => {
-                for &g in &cur_row {
-                    rgb.extend_from_slice(&[g, g, g]);
-                }
-            }
-            PngColor::GrayscaleAlpha => {
-                for px in cur_row.as_chunks::<2>().0 {
-                    let g = px[0];
-                    rgb.extend_from_slice(&[g, g, g]);
-                }
-            }
-            PngColor::Indexed => {
-                let pal = palette
-                    .as_deref()
-                    .ok_or_else(|| LabError::backend("Indexed PNG missing PLTE chunk", None))?;
-                for &idx in &cur_row {
-                    let c = pal.get(usize::from(idx)).copied().unwrap_or([0, 0, 0]);
-                    rgb.extend_from_slice(&c);
-                }
-            }
-        }
-        std::mem::swap(&mut prev_row, &mut cur_row);
-    }
-
-    Ok((width, height, rgb))
-}
-
-fn unfilter_scanline(
-    filter: u8,
-    src: &[u8],
-    prev: &[u8],
-    dst: &mut [u8],
-    bpp: usize,
-) -> LabResult<()> {
-    match filter {
-        0 => dst.copy_from_slice(src),
-        1 => {
-            for i in 0..src.len() {
-                let left = if i >= bpp { dst[i - bpp] } else { 0 };
-                dst[i] = src[i].wrapping_add(left);
-            }
-        }
-        2 => {
-            for i in 0..src.len() {
-                dst[i] = src[i].wrapping_add(prev[i]);
-            }
-        }
-        3 => {
-            for i in 0..src.len() {
-                let left = if i >= bpp { dst[i - bpp] } else { 0 };
-                let up = prev[i];
-                dst[i] = src[i].wrapping_add(u8::midpoint(left, up));
-            }
-        }
-        4 => {
-            for i in 0..src.len() {
-                let a = if i >= bpp { dst[i - bpp] } else { 0 };
-                let b = prev[i];
-                let c = if i >= bpp { prev[i - bpp] } else { 0 };
-                dst[i] = src[i].wrapping_add(paeth_predictor(a, b, c));
-            }
-        }
-        other => {
+    let rgb = match info.color_type {
+        png::ColorType::Rgb => pixels.to_vec(),
+        png::ColorType::Rgba => pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|px| [px[0], px[1], px[2]])
+            .collect(),
+        png::ColorType::Grayscale => pixels.iter().flat_map(|&g| [g, g, g]).collect(),
+        png::ColorType::GrayscaleAlpha => pixels
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .flat_map(|px| [px[0], px[0], px[0]])
+            .collect(),
+        other @ png::ColorType::Indexed => {
             return Err(LabError::backend(
-                format!("Unsupported PNG scanline filter type {other}"),
+                format!("Unsupported decoded PNG color type {other:?}"),
                 None,
             ));
         }
-    }
-    Ok(())
-}
+    };
 
-fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
-    let a_i = i32::from(a);
-    let b_i = i32::from(b);
-    let c_i = i32::from(c);
-    let p = a_i + b_i - c_i;
-    let pa = (p - a_i).abs();
-    let pb = (p - b_i).abs();
-    let pc = (p - c_i).abs();
-    if pa <= pb && pa <= pc {
-        a
-    } else if pb <= pc {
-        b
-    } else {
-        c
-    }
+    Ok((width, height, rgb))
 }
 
 #[cfg(test)]
@@ -676,42 +538,29 @@ mod tests {
     }
 
     #[test]
-    fn unfilter_handles_all_five_png_filter_types() {
-        let prev = [10u8, 20, 30, 40, 50, 60];
-        let raw = [15u8, 25, 35, 50, 60, 70];
-        let bpp = 3;
-        let mut out = [0u8; 6];
+    fn webp_lossless_encoding_roundtrips_and_validates_inputs() {
+        let png = make_gradient_png(96, 64);
+        let (_, _, expected_rgb) = decode_png_to_rgb8(&png).unwrap();
+        let res = process_screenshot_with_options(
+            &png,
+            ScreenshotOptions {
+                format: ScreenshotFormat::Webp,
+                ..ScreenshotOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(res.format, ScreenshotFormat::Webp);
+        assert!(res.bytes.starts_with(b"RIFF") && &res.bytes[8..12] == b"WEBP");
 
-        // Sub (filter 1)
-        let sub_enc = [15u8, 25, 35, 50 - 15, 60 - 25, 70 - 35];
-        unfilter_scanline(1, &sub_enc, &prev, &mut out, bpp).unwrap();
-        assert_eq!(out, raw);
+        let mut dec = image_webp::WebPDecoder::new(Cursor::new(&res.bytes)).unwrap();
+        assert_eq!(dec.dimensions(), (96, 64));
+        let mut decoded = vec![0u8; dec.output_buffer_size().unwrap()];
+        dec.read_image(&mut decoded).unwrap();
+        assert_eq!(decoded, expected_rgb);
 
-        // Up (filter 2)
-        let up_enc = [5u8, 5, 5, 10, 10, 10];
-        unfilter_scanline(2, &up_enc, &prev, &mut out, bpp).unwrap();
-        assert_eq!(out, raw);
-
-        // Average (filter 3)
-        let mut avg_enc = [0u8; 6];
-        for i in 0..6 {
-            let left = if i >= bpp { raw[i - bpp] } else { 0 };
-            let up = prev[i];
-            avg_enc[i] = raw[i].wrapping_sub(u8::midpoint(left, up));
-        }
-        unfilter_scanline(3, &avg_enc, &prev, &mut out, bpp).unwrap();
-        assert_eq!(out, raw);
-
-        // Paeth (filter 4)
-        let mut paeth_enc = [0u8; 6];
-        for i in 0..6 {
-            let a = if i >= bpp { raw[i - bpp] } else { 0 };
-            let b = prev[i];
-            let c = if i >= bpp { prev[i - bpp] } else { 0 };
-            paeth_enc[i] = raw[i].wrapping_sub(paeth_predictor(a, b, c));
-        }
-        unfilter_scanline(4, &paeth_enc, &prev, &mut out, bpp).unwrap();
-        assert_eq!(out, raw);
+        assert!(encode_rgb8_webp_lossless(0, 1, &[]).is_err());
+        assert!(encode_rgb8_webp_lossless(MAX_DIMENSION + 1, 1, &[]).is_err());
+        assert!(encode_rgb8_webp_lossless(2, 2, &[0u8; 3]).is_err());
     }
 
     #[test]

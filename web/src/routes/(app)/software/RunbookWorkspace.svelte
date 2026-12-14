@@ -3,29 +3,28 @@
 	// (with sealed runbook secrets remaining editable even on GitOps runbooks).
 	import { Tabs } from 'bits-ui';
 	import { untrack } from 'svelte';
-	import { beforeNavigate, goto } from '$app/navigation';
+	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { packsApi } from '#lib/api/packs.js';
 	import type { OsFamily } from '#lib/api/types/OsFamily.js';
 	import type { PackShell } from '#lib/api/types/PackShell.js';
 	import type { ParamDef } from '#lib/api/types/ParamDef.js';
-	import type { ResourceScope } from '#lib/api/types/ResourceScope.js';
-	import type { ResourceVisibility } from '#lib/api/types/ResourceVisibility.js';
-	import type { Role } from '#lib/api/types/Role.js';
 	import type { RunbookManifest } from '#lib/api/types/RunbookManifest.js';
 	import type { RunbookScript } from '#lib/api/types/RunbookScript.js';
 	import { attempt, refresh } from '#lib/data/actions.js';
-	import { copyToClipboard } from '#lib/data/clipboard.js';
 	import { downloadTextFile } from '#lib/data/download.js';
 	import { getSession } from '#lib/data/queries.svelte.js';
 	import { keys } from '#lib/data/query.js';
 	import { toasts } from '#lib/data/toasts.svelte.js';
 	import { emptyRunbookManifest, PACK_OSES } from '#lib/domain/packs.js';
 	import { resourceScopeLabel, resourceVisibilityLabel } from '#lib/domain/roles.js';
-	import ResourceSharingEditor from '#lib/software/ResourceSharingEditor.svelte';
+	import LeaveGuardDialog from '#lib/software/LeaveGuardDialog.svelte';
+	import SharingCard from '#lib/software/SharingCard.svelte';
+	import { SharingState } from '#lib/software/sharing-state.svelte.js';
+	import TomlTabPanel from '#lib/software/TomlTabPanel.svelte';
+	import ActionDialog from '#lib/ui/ActionDialog.svelte';
 	import CodeEditor from '#lib/ui/CodeEditor.svelte';
 	import type { CodeLanguage, EnvChip } from '#lib/ui/code-editor.js';
-	import Dialog from '#lib/ui/Dialog.svelte';
 	import ErrorNote from '#lib/ui/ErrorNote.svelte';
 	import Icon from '#lib/ui/Icon.svelte';
 	import Segmented from '#lib/ui/Segmented.svelte';
@@ -91,45 +90,16 @@
 	);
 	let secrets = $state<Record<string, string>>({});
 	let clearSecrets = $state<Record<string, boolean>>({});
-	let scope = $state<ResourceScope>(
-		untrack(() => runbook?.scope ?? (session.canManageInfra ? 'global' : 'user'))
+	const sharing = new SharingState(
+		untrack(() => runbook),
+		untrack(() => session.canManageInfra)
 	);
-	let visibility = $state<ResourceVisibility>(
-		untrack(() => runbook?.visibility ?? (session.canManageInfra ? 'everyone' : 'private'))
-	);
-	let allowedRoles = $state<Role[]>(untrack(() => (runbook ? [...runbook.allowed_roles] : [])));
-	let allowedGroupIds = $state<string[]>(
-		untrack(() => (runbook ? [...runbook.allowed_group_ids] : []))
-	);
-	let sharedUserIds = $state<string[]>(
-		untrack(() => (runbook ? [...runbook.shared_user_ids] : []))
-	);
-
-	function snapshotSharing() {
-		return JSON.stringify({
-			scope,
-			visibility,
-			allowedRoles: visibility === 'scoped' ? [...allowedRoles].sort() : [],
-			allowedGroupIds: visibility === 'scoped' ? [...allowedGroupIds].sort() : [],
-			sharedUserIds: visibility === 'scoped' ? [...sharedUserIds].sort() : []
-		});
-	}
-
-	function sharingPayload() {
-		return {
-			visibility,
-			allowed_roles: visibility === 'scoped' ? allowedRoles : [],
-			allowed_group_ids: visibility === 'scoped' ? allowedGroupIds : [],
-			shared_user_ids: visibility === 'scoped' ? sharedUserIds : []
-		};
-	}
 
 	let baselineJson = $state(
 		untrack(() =>
 			JSON.stringify(sanitizeRunbookManifest(runbook ? runbook.manifest : emptyRunbookManifest()))
 		)
 	);
-	let baselineSharingJson = $state(untrack(() => snapshotSharing()));
 
 	let tomlText = $state('');
 	let tomlDirty = $state(false);
@@ -139,9 +109,7 @@
 	let busy = $state(false);
 	let error = $state<unknown>(null);
 	let deleting = $state(false);
-	let deleteBusy = $state(false);
-	let pendingNavUrl = $state<URL | null>(null);
-	let bypassGuard = false;
+	let bypassGuard = $state(false);
 
 	let loadedId = $state<string | null>(untrack(() => runbook?.id ?? null));
 	let loadedUpdated = $state<string | null>(untrack(() => runbook?.updated_at ?? null));
@@ -156,13 +124,8 @@
 				manifest = next;
 				secrets = {};
 				clearSecrets = {};
-				scope = runbook?.scope ?? (session.canManageInfra ? 'global' : 'user');
-				visibility = runbook?.visibility ?? (session.canManageInfra ? 'everyone' : 'private');
-				allowedRoles = runbook ? [...runbook.allowed_roles] : [];
-				allowedGroupIds = runbook ? [...runbook.allowed_group_ids] : [];
-				sharedUserIds = runbook ? [...runbook.shared_user_ids] : [];
+				sharing.sync(runbook, session.canManageInfra);
 				baselineJson = JSON.stringify(sanitizeRunbookManifest(next));
-				baselineSharingJson = snapshotSharing();
 				tomlText = runbookManifestToToml(next);
 				tomlDirty = false;
 				tomlError = null;
@@ -183,7 +146,7 @@
 			(Object.values(secrets).some((v) => v.length > 0) ||
 				Object.values(clearSecrets).some((on) => on))
 	);
-	const sharingDirty = $derived(canEditSharing && snapshotSharing() !== baselineSharingJson);
+	const sharingDirty = $derived(canEditSharing && sharing.dirty);
 	const isDirty = $derived.by(() => {
 		if (!canEditManifest && !canEditSecrets && !canEditSharing) return false;
 		if (isNew && createMode === 'toml') return importTomlText.trim().length > 0 || sharingDirty;
@@ -227,21 +190,6 @@
 				.map((k) => `LAB_PARAM_${k.toUpperCase()}`)
 		].map((name) => ({ label: name, insert: formatEnvInsert(curShell, name) }))
 	);
-
-	beforeNavigate((nav) => {
-		if (bypassGuard || !isDirty || !nav.to) return;
-		if (nav.to.url.pathname === page.url.pathname) return;
-		nav.cancel();
-		pendingNavUrl = nav.to.url;
-	});
-
-	function confirmLeave() {
-		const dest = pendingNavUrl;
-		pendingNavUrl = null;
-		if (!dest) return;
-		bypassGuard = true;
-		void goto(dest);
-	}
 
 	function switchTab(next: RbTab) {
 		if (next === activeTab) return;
@@ -336,8 +284,8 @@
 			if (isNew && createMode === 'toml') {
 				const saved = await packsApi.importRunbookToml({
 					toml: importTomlText,
-					scope,
-					...sharingPayload()
+					scope: sharing.scope,
+					...sharing.payload()
 				});
 				toasts.success(`Imported runbook “${saved.name}”`);
 				void refresh(keys.runbooks);
@@ -361,16 +309,12 @@
 						? { secrets: cleanSecrets }
 						: {}),
 					...(canEditSecrets && toClear.length > 0 ? { clear_secrets: toClear } : {}),
-					...(canEditSharing ? sharingPayload() : {})
+					...(canEditSharing ? sharing.payload() : {})
 				});
 				toasts.success(`Updated “${saved.name}”`);
 				secrets = {};
 				clearSecrets = {};
-				visibility = saved.visibility;
-				allowedRoles = [...saved.allowed_roles];
-				allowedGroupIds = [...saved.allowed_group_ids];
-				sharedUserIds = [...saved.shared_user_ids];
-				baselineSharingJson = snapshotSharing();
+				sharing.sync(saved, session.canManageInfra);
 				void refresh(keys.runbooks);
 				void refresh(keys.runbook(saved.id));
 				return;
@@ -394,13 +338,13 @@
 						manifest: body,
 						...(Object.keys(cleanSecrets).length > 0 ? { secrets: cleanSecrets } : {}),
 						...(toClear.length > 0 ? { clear_secrets: toClear } : {}),
-						...sharingPayload()
+						...sharing.payload()
 					})
 				: await packsApi.createRunbook({
 						manifest: body,
 						secrets: cleanSecrets,
-						scope,
-						...sharingPayload()
+						scope: sharing.scope,
+						...sharing.payload()
 					});
 
 			toasts.success(
@@ -411,13 +355,8 @@
 			secrets = {};
 			clearSecrets = {};
 			manifest = cloneRunbookManifest(saved.manifest);
-			scope = saved.scope;
-			visibility = saved.visibility;
-			allowedRoles = [...saved.allowed_roles];
-			allowedGroupIds = [...saved.allowed_group_ids];
-			sharedUserIds = [...saved.shared_user_ids];
+			sharing.sync(saved, session.canManageInfra);
 			baselineJson = JSON.stringify(sanitizeRunbookManifest(saved.manifest));
-			baselineSharingJson = snapshotSharing();
 			tomlText = runbookManifestToToml(saved.manifest);
 			tomlDirty = false;
 			if (!runbook) {
@@ -432,20 +371,16 @@
 	}
 
 	async function confirmDelete() {
-		if (!runbook || deleteBusy) return;
-		deleteBusy = true;
+		if (!runbook) return false;
 		const ok = await attempt(async () => {
 			await packsApi.deleteRunbook(runbook.id);
 			return true;
 		}, `Couldn’t delete runbook “${runbook.name}”`);
-		deleteBusy = false;
-		if (ok) {
-			deleting = false;
-			toasts.success(`Deleted runbook “${runbook.name}”`);
-			void refresh(keys.runbooks);
-			bypassGuard = true;
-			await goto('/software?tab=runbooks');
-		}
+		if (!ok) return false;
+		toasts.success(`Deleted runbook “${runbook.name}”`);
+		void refresh(keys.runbooks);
+		bypassGuard = true;
+		await goto('/software?tab=runbooks');
 	}
 </script>
 
@@ -563,18 +498,7 @@
 	{/if}
 
 	{#if isNew && createMode === 'toml'}
-		<section class="card pad stack g-14" aria-labelledby="rb-imp-share-h">
-			<h2 id="rb-imp-share-h" class="sec-title">Access &amp; sharing</h2>
-			<ResourceSharingEditor
-				bind:scope
-				canChooseScope={true}
-				bind:visibility
-				bind:allowedRoles
-				bind:allowedGroupIds
-				bind:sharedUserIds
-				resourceLabel="runbook"
-			/>
-		</section>
+		<SharingCard id="rb-imp-share-h" {sharing} canChooseScope resourceLabel="runbook" />
 
 		<section class="card pad stack g-14" aria-label="Import runbook TOML">
 			<div class="between">
@@ -882,61 +806,35 @@
 						{/each}
 					</section>
 
-					<section class="card pad stack g-14" aria-labelledby="rb-share-h">
-						<h2 id="rb-share-h" class="sec-title">Access &amp; sharing</h2>
-						<ResourceSharingEditor
-							bind:scope
-							canChooseScope={isNew}
-							ownerName={runbookOwnerName}
-							bind:visibility
-							bind:allowedRoles
-							bind:allowedGroupIds
-							bind:sharedUserIds
-							disabled={!canEditSharing}
-							resourceLabel="runbook"
-						/>
-					</section>
+					<SharingCard
+						id="rb-share-h"
+						{sharing}
+						canChooseScope={isNew}
+						ownerName={runbookOwnerName}
+						disabled={!canEditSharing}
+						resourceLabel="runbook"
+					/>
 				</Tabs.Content>
 
 				<Tabs.Content value="toml" class="tab-panel stack g-12">
-					<div class="between">
-						<p class="xs muted">
-							{readOnlyManifest
-								? 'Canonical runbook TOML (read-only).'
-								: 'Live-synced with visual tabs.'}
-						</p>
-						<div class="row g-8">
-							{#if !readOnlyManifest}
-								<label class="btn btn-sec btn-sm file-pick">
-									<Icon name="upload" size={14} />Upload .runbook.toml
-									<input
-										type="file"
-										accept=".toml,text/plain"
-										class="sr-only"
-										onchange={(e) => void loadTomlFile(e, 'tab')}
-									/>
-								</label>
-							{/if}
-							<button
-								type="button"
-								class="btn btn-sec btn-sm"
-								onclick={() => void copyToClipboard(tomlText, 'Runbook TOML')}
-							>
-								<Icon name="clipboard" size={14} />Copy TOML
-							</button>
-						</div>
-					</div>
-					{#if tomlError}
-						<ErrorNote error={tomlError} context="Invalid TOML syntax" />
-					{/if}
-					<CodeEditor
+					<TomlTabPanel
 						bind:value={tomlText}
-						language="toml"
 						readOnly={readOnlyManifest}
+						ext=".runbook.toml"
 						label="Runbook TOML manifest"
 						headerLabel="{manifest.slug || 'runbook'}.runbook.toml"
+						hint={readOnlyManifest
+							? 'Canonical runbook TOML (read-only).'
+							: 'Live-synced with visual tabs.'}
+						copyToast="Runbook TOML"
+						error={tomlError}
 						minHeight="360px"
 						maxHeight="64vh"
+						onupload={(content: string) => {
+							tomlText = content;
+							tomlDirty = true;
+							tomlError = null;
+						}}
 						onchange={() => {
 							tomlDirty = true;
 							tomlError = null;
@@ -948,50 +846,18 @@
 	{/if}
 </div>
 
-<Dialog
+<ActionDialog
 	bind:open={deleting}
 	alert
 	title={runbook ? `Delete runbook “${runbook.name}”?` : 'Delete runbook?'}
 	description="Deletes this runbook script and its sealed secrets."
->
-	{#snippet actions()}
-		<button
-			type="button"
-			class="btn btn-gh"
-			disabled={deleteBusy}
-			onclick={() => (deleting = false)}
-		>
-			Cancel
-		</button>
-		<button
-			type="button"
-			class="btn btn-des"
-			disabled={deleteBusy}
-			onclick={() => void confirmDelete()}
-		>
-			{deleteBusy ? 'Deleting…' : 'Delete runbook'}
-		</button>
-	{/snippet}
-</Dialog>
+	confirmLabel="Delete runbook"
+	busyLabel="Deleting…"
+	confirmVariant="des"
+	onconfirm={confirmDelete}
+/>
 
-<Dialog
-	bind:open={
-		() => !!pendingNavUrl,
-		(v) => {
-			if (!v) pendingNavUrl = null;
-		}
-	}
-	alert
-	title="Discard unsaved changes?"
-	description="You have unsaved edits to this runbook. Leaving this page will discard them."
->
-	{#snippet actions()}
-		<button type="button" class="btn btn-gh" onclick={() => (pendingNavUrl = null)}>
-			Stay on page
-		</button>
-		<button type="button" class="btn btn-des" onclick={confirmLeave}>Discard &amp; leave</button>
-	{/snippet}
-</Dialog>
+<LeaveGuardDialog dirty={isDirty} bypass={bypassGuard} subject="runbook" />
 
 <style>
 	.ws-tabs :global(.tab-panel) {

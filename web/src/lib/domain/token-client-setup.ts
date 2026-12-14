@@ -1,7 +1,7 @@
 // Pure builders for MCP client and labctl CLI setup recipes on /tokens.
-// Intentionally never accepts or embeds raw API token secrets: all snippets use
-// env-var placeholders or headersHelper so secrets stay out of project configs and chat logs.
+// Intentionally never accepts or embeds raw API token secrets.
 import type { TokenScope } from '#lib/api/types/TokenScope.js';
+import { shellQuote } from './machine-agent-brief.js';
 import { TOKEN_SCOPES } from './tokens.js';
 
 export type ClientSetupId = 'claude-code' | 'cursor' | 'codex' | 'labctl';
@@ -41,220 +41,20 @@ export interface ClientSetupGuide {
 }
 
 const DEFAULT_BASE_URL = 'https://testlab.example.com';
-
-/** Strip trailing slashes and fall back to an example URL when empty. */
-export function normalizeBaseUrl(raw: string): string {
-	const trimmed = raw.trim().replace(/\/+$/, '');
-	return trimmed || DEFAULT_BASE_URL;
-}
-
-/** Streamable HTTP MCP endpoint for a controller base URL. */
-export function mcpEndpointUrl(baseUrl: string): string {
-	return `${normalizeBaseUrl(baseUrl)}/mcp`;
-}
-
-function shellQuote(value: string): string {
-	if (/^[A-Za-z0-9._:@/+=-]+$/.test(value)) return value;
-	return `'${value.replace(/'/g, "'\\''")}'`;
-}
-
-function tomlString(value: string): string {
-	return JSON.stringify(value);
-}
-
-/** Build structured setup snippets for a specific MCP or CLI client. */
-export function buildClientSetupGuide(
-	clientId: ClientSetupId,
-	ctx: TokenClientContext
-): ClientSetupGuide {
-	const baseUrl = normalizeBaseUrl(ctx.baseUrl);
-	const mcpUrl = mcpEndpointUrl(baseUrl);
-	const prefix = ctx.machinePrefix?.trim() || null;
-
-	switch (clientId) {
-		case 'claude-code': {
-			const headersScript = [
-				'mkdir -p ~/.config/testlab && chmod 700 ~/.config/testlab',
-				"printf 'TESTLAB_TOKEN=lab_<prefix>_<secret>\\n' > ~/.config/testlab/mcp-token.env",
-				'chmod 600 ~/.config/testlab/mcp-token.env',
-				'',
-				"cat > ~/.config/testlab/mcp-headers.sh <<'EOF'",
-				'#!/usr/bin/env bash',
-				'set -euo pipefail',
-				'source "$HOME/.config/testlab/mcp-token.env"',
-				'printf \'{"Authorization":"Bearer %s"}\\n\' "$TESTLAB_TOKEN"',
-				'EOF',
-				'chmod 700 ~/.config/testlab/mcp-headers.sh'
-			].join('\n');
-
-			const mcpJson = JSON.stringify(
-				{
-					mcpServers: {
-						testlab: {
-							type: 'http',
-							url: mcpUrl,
-							headersHelper: '~/.config/testlab/mcp-headers.sh'
-						}
-					}
-				},
-				null,
-				2
-			);
-
-			return {
-				id: 'claude-code',
-				label: 'Claude Code',
-				summary:
-					'Streamable HTTP MCP with headersHelper so the Bearer token never enters project .mcp.json files.',
-				snippets: [
-					{
-						id: 'claude-headers',
-						title: '~/.config/testlab/mcp-headers.sh',
-						language: 'sh',
-						code: headersScript
-					},
-					{
-						id: 'claude-mcp-json',
-						title: '.mcp.json',
-						language: 'json',
-						code: mcpJson
-					}
-				],
-				notes: [
-					`Endpoint: POST ${mcpUrl}. Sends Authorization: Bearer only; cookies are rejected with 401.`
-				]
-			};
-		}
-
-		case 'cursor': {
-			const mcpJson = JSON.stringify(
-				{
-					mcpServers: {
-						testlab: {
-							url: mcpUrl,
-							headers: {
-								Authorization: 'Bearer ${env:TESTLAB_TOKEN}'
-							}
-						}
-					}
-				},
-				null,
-				2
-			);
-
-			return {
-				id: 'cursor',
-				label: 'Cursor / MCP JSON',
-				summary: 'Streamable HTTP MCP server entry for Cursor, VS Code, or generic HTTP clients.',
-				snippets: [
-					{
-						id: 'cursor-mcp-json',
-						title: 'MCP server config',
-						language: 'json',
-						code: mcpJson
-					},
-					{
-						id: 'cursor-env',
-						title: 'Shell environment',
-						language: 'sh',
-						code: 'export TESTLAB_TOKEN="lab_<prefix>_<secret>"'
-					}
-				],
-				notes: [
-					'Keep tokens in user-level config or environment variables rather than committed repository files.'
-				]
-			};
-		}
-
-		case 'codex': {
-			const codexToml = [
-				'[mcp_servers.testlab]',
-				`url = ${tomlString(mcpUrl)}`,
-				'bearer_token_env_var = "TESTLAB_TOKEN"'
-			].join('\n');
-
-			return {
-				id: 'codex',
-				label: 'Codex CLI',
-				summary:
-					'Remote Streamable HTTP MCP reading the Bearer token from an environment variable.',
-				snippets: [
-					{
-						id: 'codex-toml',
-						title: '~/.codex/config.toml',
-						language: 'toml',
-						code: codexToml
-					},
-					{
-						id: 'codex-env',
-						title: 'Shell environment',
-						language: 'sh',
-						code: 'export TESTLAB_TOKEN="lab_<prefix>_<secret>"'
-					}
-				],
-				notes: [
-					'Codex reads TESTLAB_TOKEN at startup so the secret stays out of config.toml.',
-					'Using a stdio-only client? Use labctl mcp under labctl CLI.'
-				]
-			};
-		}
-
-		case 'labctl': {
-			const loginCmd = [`labctl login ${shellQuote(baseUrl)}`, 'labctl me'].join('\n');
-
-			const configToml = [`url = ${tomlString(baseUrl)}`, 'token = "lab_<prefix>_<secret>"'].join(
-				'\n'
-			);
-
-			const mcpArgs = ['mcp', '--url', baseUrl];
-			if (prefix) {
-				mcpArgs.push('--prefix', prefix);
-			}
-			const stdioJson = JSON.stringify(
-				{
-					mcpServers: {
-						testlab: {
-							command: 'labctl',
-							args: mcpArgs
-						}
-					}
-				},
-				null,
-				2
-			);
-
-			return {
-				id: 'labctl',
-				label: 'labctl CLI',
-				summary: 'Sign in once for CLI automation and local stdio MCP (labctl mcp).',
-				snippets: [
-					{
-						id: 'labctl-login',
-						title: 'Sign in and verify',
-						language: 'sh',
-						code: loginCmd
-					},
-					{
-						id: 'labctl-config',
-						title: '~/.config/labctl/config.toml (mode 0600)',
-						language: 'toml',
-						code: configToml
-					},
-					{
-						id: 'labctl-mcp-stdio',
-						title: 'Stdio MCP bridge (labctl mcp)',
-						language: 'json',
-						code: stdioJson
-					}
-				],
-				notes: [
-					'Or export LABCTL_URL and LABCTL_TOKEN instead of writing config.toml.',
-					'Bearer tokens receive 403 on human-only admin routes (node enrollment, pack authoring, ISO uploads, archive/restore).'
-				]
-			};
-		}
-	}
-}
+const EXPORT_ENV_CMD = 'export TESTLAB_TOKEN="lab_<prefix>_<secret>"';
+const CLAUDE_HEADERS_SCRIPT = [
+	'mkdir -p ~/.config/testlab && chmod 700 ~/.config/testlab',
+	"printf 'TESTLAB_TOKEN=lab_<prefix>_<secret>\\n' > ~/.config/testlab/mcp-token.env",
+	'chmod 600 ~/.config/testlab/mcp-token.env',
+	'',
+	"cat > ~/.config/testlab/mcp-headers.sh <<'EOF'",
+	'#!/usr/bin/env bash',
+	'set -euo pipefail',
+	'source "$HOME/.config/testlab/mcp-token.env"',
+	'printf \'{"Authorization":"Bearer %s"}\\n\' "$TESTLAB_TOKEN"',
+	'EOF',
+	'chmod 700 ~/.config/testlab/mcp-headers.sh'
+].join('\n');
 
 const SCOPE_TOOLS: Record<TokenScope, string> = {
 	'lab:read':
@@ -267,19 +67,137 @@ const SCOPE_TOOLS: Record<TokenScope, string> = {
 		'`guest_wait`, `guest_exec`, `guest_screenshot`, `guest_ui_tree`, `guest_act`, `guest_mouse`, `guest_send_keys`, `guest_clipboard`, `guest_unlock`, `guest_push_file`, `guest_pull_file`'
 };
 
-/**
- * Build a secret-free Markdown guide for connecting an AI agent or CLI client to Testlab.
- * Always uses placeholders (`$TESTLAB_TOKEN` / `lab_<prefix>_<secret>`) so secrets are never leaked.
- */
+export const normalizeBaseUrl = (raw: string): string =>
+	raw.trim().replace(/\/+$/, '') || DEFAULT_BASE_URL;
+
+export const mcpEndpointUrl = (baseUrl: string): string => `${normalizeBaseUrl(baseUrl)}/mcp`;
+
+const mcpServerJson = (testlab: Record<string, unknown>) =>
+	JSON.stringify({ mcpServers: { testlab } }, null, 2);
+
+export function buildClientSetupGuide(
+	clientId: ClientSetupId,
+	ctx: TokenClientContext
+): ClientSetupGuide {
+	const baseUrl = normalizeBaseUrl(ctx.baseUrl);
+	const mcpUrl = mcpEndpointUrl(baseUrl);
+	const prefix = ctx.machinePrefix?.trim() || null;
+
+	switch (clientId) {
+		case 'claude-code':
+			return {
+				id: 'claude-code',
+				label: 'Claude Code',
+				summary:
+					'Streamable HTTP MCP with headersHelper so the Bearer token never enters project .mcp.json files.',
+				snippets: [
+					{
+						id: 'claude-headers',
+						title: '~/.config/testlab/mcp-headers.sh',
+						language: 'sh',
+						code: CLAUDE_HEADERS_SCRIPT
+					},
+					{
+						id: 'claude-mcp-json',
+						title: '.mcp.json',
+						language: 'json',
+						code: mcpServerJson({
+							type: 'http',
+							url: mcpUrl,
+							headersHelper: '~/.config/testlab/mcp-headers.sh'
+						})
+					}
+				],
+				notes: [
+					`Endpoint: POST ${mcpUrl}. Sends Authorization: Bearer only; cookies are rejected with 401.`
+				]
+			};
+		case 'cursor':
+			return {
+				id: 'cursor',
+				label: 'Cursor / MCP JSON',
+				summary: 'Streamable HTTP MCP server entry for Cursor, VS Code, or generic HTTP clients.',
+				snippets: [
+					{
+						id: 'cursor-mcp-json',
+						title: 'MCP server config',
+						language: 'json',
+						code: mcpServerJson({
+							url: mcpUrl,
+							headers: { Authorization: 'Bearer ${env:TESTLAB_TOKEN}' }
+						})
+					},
+					{ id: 'cursor-env', title: 'Shell environment', language: 'sh', code: EXPORT_ENV_CMD }
+				],
+				notes: [
+					'Keep tokens in user-level config or environment variables rather than committed repository files.'
+				]
+			};
+		case 'codex':
+			return {
+				id: 'codex',
+				label: 'Codex CLI',
+				summary:
+					'Remote Streamable HTTP MCP reading the Bearer token from an environment variable.',
+				snippets: [
+					{
+						id: 'codex-toml',
+						title: '~/.codex/config.toml',
+						language: 'toml',
+						code: `[mcp_servers.testlab]\nurl = ${JSON.stringify(mcpUrl)}\nbearer_token_env_var = "TESTLAB_TOKEN"`
+					},
+					{ id: 'codex-env', title: 'Shell environment', language: 'sh', code: EXPORT_ENV_CMD }
+				],
+				notes: [
+					'Codex reads TESTLAB_TOKEN at startup so the secret stays out of config.toml.',
+					'Using a stdio-only client? Use labctl mcp under labctl CLI.'
+				]
+			};
+		case 'labctl': {
+			const args = ['mcp', '--url', baseUrl, ...(prefix ? ['--prefix', prefix] : [])];
+			return {
+				id: 'labctl',
+				label: 'labctl CLI',
+				summary: 'Sign in once for CLI automation and local stdio MCP (labctl mcp).',
+				snippets: [
+					{
+						id: 'labctl-login',
+						title: 'Sign in and verify',
+						language: 'sh',
+						code: `labctl login ${shellQuote(baseUrl)}\nlabctl me`
+					},
+					{
+						id: 'labctl-config',
+						title: '~/.config/labctl/config.toml (mode 0600)',
+						language: 'toml',
+						code: `url = ${JSON.stringify(baseUrl)}\ntoken = "lab_<prefix>_<secret>"`
+					},
+					{
+						id: 'labctl-mcp-stdio',
+						title: 'Stdio MCP bridge (labctl mcp)',
+						language: 'json',
+						code: mcpServerJson({ command: 'labctl', args })
+					}
+				],
+				notes: [
+					'Or export LABCTL_URL and LABCTL_TOKEN instead of writing config.toml.',
+					'Bearer tokens receive 403 on human-only admin routes (node enrollment, pack authoring, ISO uploads, archive/restore).'
+				]
+			};
+		}
+	}
+}
+
 export function buildClientSetupMarkdown(clientId: ClientSetupId, ctx: TokenClientContext): string {
 	const guide = buildClientSetupGuide(clientId, ctx);
 	const baseUrl = normalizeBaseUrl(ctx.baseUrl);
 	const mcpUrl = mcpEndpointUrl(baseUrl);
 	const prefix = ctx.machinePrefix?.trim() || null;
-	const scopes = ctx.scopes && ctx.scopes.length > 0 ? ctx.scopes : null;
+	const scopes = ctx.scopes?.length ? ctx.scopes : null;
 	const tokenName = ctx.tokenName?.trim() || null;
+	const listedScopes: readonly TokenScope[] = scopes ?? TOKEN_SCOPES.map((s) => s.scope);
 
-	const lines: string[] = [
+	return [
 		`# Testlab MCP & CLI setup (${guide.label})`,
 		'',
 		guide.summary,
@@ -288,49 +206,36 @@ export function buildClientSetupMarkdown(clientId: ClientSetupId, ctx: TokenClie
 		'',
 		`- **Server URL:** \`${baseUrl}\``,
 		`- **Streamable HTTP MCP endpoint:** \`POST ${mcpUrl}\``,
-		'- **Authentication:** `Authorization: Bearer <token>` (cookies return `401`). Store the secret in `$TESTLAB_TOKEN` or a mode `0600` file; do not commit raw tokens.'
-	];
-
-	if (tokenName) {
-		lines.push(`- **Token label:** ${tokenName}`);
-	}
-	if (scopes) {
-		lines.push(`- **Granted scopes:** ${scopes.map((s) => `\`${s}\``).join(', ')}`);
-	}
-	if (prefix) {
-		lines.push(
-			`- **Machine name prefix:** \`${prefix}\` (mutating and guest operations are server-restricted to machines starting with \`${prefix}\`)`
-		);
-	}
-
-	lines.push(
+		'- **Authentication:** `Authorization: Bearer <token>` (cookies return `401`). Store the secret in `$TESTLAB_TOKEN` or a mode `0600` file; do not commit raw tokens.',
+		...(tokenName ? [`- **Token label:** ${tokenName}`] : []),
+		...(scopes ? [`- **Granted scopes:** ${scopes.map((s) => `\`${s}\``).join(', ')}`] : []),
+		...(prefix
+			? [
+					`- **Machine name prefix:** \`${prefix}\` (mutating and guest operations are server-restricted to machines starting with \`${prefix}\`)`
+				]
+			: []),
 		'- **Token boundaries:** Bearer tokens cannot manage other tokens, reveal guest passwords, open browser consoles, or call human-only admin routes (`403`).',
 		'',
 		'## Setup',
-		''
-	);
-
-	for (const snippet of guide.snippets) {
-		lines.push(`### ${snippet.title}`, '', `\`\`\`${snippet.language}`, snippet.code, '```', '');
-	}
-
-	if (guide.notes.length > 0) {
-		lines.push('## Notes', '');
-		for (const note of guide.notes) {
-			lines.push(`- ${note}`);
-		}
-		lines.push('');
-	}
-
-	const listedScopes: readonly TokenScope[] = scopes ?? TOKEN_SCOPES.map((s) => s.scope);
-	lines.push('## Available MCP tools by scope', '');
-	for (const scope of listedScopes) {
-		const meta = TOKEN_SCOPES.find((s) => s.scope === scope);
-		lines.push(`- **\`${scope}\`**${meta ? ` — ${meta.description}` : ''}`);
-		lines.push(`  - Key tools: ${SCOPE_TOOLS[scope]}`);
-	}
-
-	lines.push(
+		'',
+		...guide.snippets.flatMap((s) => [
+			`### ${s.title}`,
+			'',
+			`\`\`\`${s.language}`,
+			s.code,
+			'```',
+			''
+		]),
+		...(guide.notes.length ? ['## Notes', '', ...guide.notes.map((n) => `- ${n}`), ''] : []),
+		'## Available MCP tools by scope',
+		'',
+		...listedScopes.flatMap((scope) => {
+			const meta = TOKEN_SCOPES.find((s) => s.scope === scope);
+			return [
+				`- **\`${scope}\`**${meta ? ` — ${meta.description}` : ''}`,
+				`  - Key tools: ${SCOPE_TOOLS[scope]}`
+			];
+		}),
 		'',
 		'## Quick check',
 		'',
@@ -338,7 +243,5 @@ export function buildClientSetupMarkdown(clientId: ClientSetupId, ctx: TokenClie
 		`LABCTL_URL=${shellQuote(baseUrl)} LABCTL_TOKEN="$TESTLAB_TOKEN" labctl me`,
 		`LABCTL_URL=${shellQuote(baseUrl)} LABCTL_TOKEN="$TESTLAB_TOKEN" labctl machines`,
 		'```'
-	);
-
-	return lines.join('\n');
+	].join('\n');
 }

@@ -2,6 +2,7 @@
 //! Pack Profiles, Artifacts, Machine Packs, Guided Steps, Snapshots, and Runbook Scripts.
 
 mod artifacts;
+mod common;
 mod machine_packs;
 mod packs;
 mod profiles;

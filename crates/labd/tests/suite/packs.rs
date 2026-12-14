@@ -23,7 +23,9 @@ use serde_json::{Value, json};
 use tower::ServiceExt as _;
 use uuid::Uuid;
 
-use super::{ALICE, BOB, act, bearer_call, call, create_ready, get, post, test_app};
+use super::{
+    ALICE, BOB, act, bearer_call, call, create_ready, encode_utf16le, get, post, test_app,
+};
 use labd::db;
 use labd::images::FakeImages;
 use labd::packs::artifacts::check_magic;
@@ -86,18 +88,8 @@ async fn upload_pack_artifact_session(
 }
 
 async fn get_bytes(app: &TestApp, uri: &str, user: &str) -> (StatusCode, Vec<u8>) {
-    let req = Request::builder()
-        .method("GET")
-        .uri(uri)
-        .header("x-test-user", user)
-        .body(Body::empty())
-        .unwrap();
-    let resp = app.router.clone().oneshot(req).await.unwrap();
-    let status = resp.status();
-    let raw = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    (status, raw.to_vec())
+    let (s, _, _, bytes) = super::get_bytes(app, uri, Some(user)).await;
+    (s, bytes)
 }
 
 async fn post_toml(app: &TestApp, uri: &str, user: &str, toml: &str) -> (StatusCode, Value) {
@@ -115,14 +107,6 @@ async fn post_toml(app: &TestApp, uri: &str, user: &str, toml: &str) -> (StatusC
         .unwrap();
     let v = serde_json::from_slice(&raw).unwrap_or(Value::Null);
     (status, v)
-}
-
-fn encode_utf16le(s: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(s.len() * 2);
-    for u in s.encode_utf16() {
-        out.extend_from_slice(&u.to_le_bytes());
-    }
-    out
 }
 
 #[test]

@@ -2,41 +2,25 @@
 
 use super::*;
 
-/// Make sure the three test users exist: Alice (first, so admin), Bob and Carol (members).
-async fn users(app: &TestApp) {
-    for u in [ALICE, BOB, CAROL] {
-        get(app, "/api/me", u).await;
-    }
-}
-
-async fn user_id(app: &TestApp, login: &str) -> String {
-    let (_, me) = get(app, "/api/me", login).await;
-    me["id"].as_str().unwrap().to_owned()
-}
-
 async fn set_quota(app: &TestApp, login: &str, vcpus: u32, mem: u64, disk: u64, running: u32) {
     let id = user_id(app, login).await;
-    let (s, v) = call(
+    patch_ok(
         app,
-        "PATCH",
         &format!("/api/users/{id}"),
-        Some(ALICE),
-        Some(json!({"quota": {"max_vcpus": vcpus, "max_memory_mib": mem, "max_disk_gib": disk, "max_running": running}})),
+        ALICE,
+        json!({"quota": {"max_vcpus": vcpus, "max_memory_mib": mem, "max_disk_gib": disk, "max_running": running}}),
     )
     .await;
-    assert_eq!(s, StatusCode::OK, "{v}");
 }
 
 async fn share(app: &TestApp, id: &str, owner: &str, shared: bool) {
-    let (s, v) = call(
+    patch_ok(
         app,
-        "PATCH",
         &format!("/api/machines/{id}"),
-        Some(owner),
-        Some(json!({ "shared": shared })),
+        owner,
+        json!({ "shared": shared }),
     )
     .await;
-    assert_eq!(s, StatusCode::OK, "{v}");
 }
 
 /// POST that must be refused with 403 and a hint.
@@ -57,7 +41,7 @@ async fn allowed(app: &TestApp, uri: &str, user: &str, body: Value) {
 #[tokio::test]
 async fn private_machines_hidden_until_shared() {
     let app = test_app().await;
-    users(&app).await;
+    seed_users(&app).await;
     let carols = create_ready(&app, CAROL, "carol-box").await;
     let cid = carols["id"].as_str().unwrap();
     create_ready(&app, BOB, "bob-box").await;
@@ -127,7 +111,7 @@ async fn private_machines_hidden_until_shared() {
 #[tokio::test]
 async fn sharing_permission_matrix() {
     let app = test_app().await;
-    users(&app).await;
+    seed_users(&app).await;
     for shared in [false, true] {
         let name = if shared { "m-shared" } else { "m-private" };
         let m = create_ready(&app, BOB, name).await;
@@ -294,7 +278,7 @@ async fn allowed_delete(app: &TestApp, base: &str, user: &str, name: &str) {
 #[tokio::test]
 async fn member_cannot_cancel_jobs_on_a_shared_machine_they_did_not_start() {
     let app = test_app().await;
-    users(&app).await;
+    seed_users(&app).await;
     let m = create_ready(&app, BOB, "shared-slow").await;
     let id = m["id"].as_str().unwrap();
     share(&app, id, BOB, true).await;
@@ -320,7 +304,7 @@ async fn member_cannot_cancel_jobs_on_a_shared_machine_they_did_not_start() {
 #[tokio::test]
 async fn cpu_and_ram_quotas_count_running_machines_only() {
     let app = test_app().await;
-    users(&app).await;
+    seed_users(&app).await;
     // Room for one small Linux machine (2 GiB, 2 vCPU) running at a time.
     set_quota(&app, BOB, 16, 3072, 400, 3).await;
     let one = create_ready(&app, BOB, "one").await;
@@ -383,7 +367,7 @@ async fn cpu_and_ram_quotas_count_running_machines_only() {
 #[tokio::test]
 async fn disk_quota_counts_every_machine() {
     let app = test_app().await;
-    users(&app).await;
+    seed_users(&app).await;
     // Small Linux = 24 GiB disk: two fit in 50, three don't, running or not.
     set_quota(&app, BOB, 16, 32768, 50, 3).await;
     for n in ["d1", "d2"] {
@@ -415,7 +399,7 @@ async fn disk_quota_counts_every_machine() {
 #[tokio::test]
 async fn running_machine_limit() {
     let app = test_app().await;
-    users(&app).await;
+    seed_users(&app).await;
     set_quota(&app, BOB, 16, 32768, 400, 1).await;
     let a = create_ready(&app, BOB, "a").await;
     let (s, v) = post(&app, "/api/machines", BOB, linux("b")).await;
@@ -439,7 +423,7 @@ async fn running_machine_limit() {
 #[tokio::test]
 async fn admins_are_exempt_from_quotas() {
     let app = test_app().await;
-    users(&app).await;
+    seed_users(&app).await;
     // An admin's own machines: no quota at all.
     set_quota(&app, ALICE, 1, 512, 8, 0).await;
     let a1 = create_ready(&app, ALICE, "admin-1").await;
@@ -492,7 +476,7 @@ async fn admins_are_exempt_from_quotas() {
 #[tokio::test]
 async fn shared_machine_counts_against_its_owners_quota() {
     let app = test_app().await;
-    users(&app).await;
+    seed_users(&app).await;
     set_quota(&app, BOB, 16, 32768, 400, 1).await;
     let m = create_ready(&app, BOB, "team-box").await;
     let id = m["id"].as_str().unwrap();
@@ -521,7 +505,7 @@ async fn shared_machine_counts_against_its_owners_quota() {
 #[tokio::test]
 async fn rename_machine_validation_rbac_transient_and_audit() {
     let app = test_app().await;
-    users(&app).await;
+    seed_users(&app).await;
 
     let bob_a = create_ready(&app, BOB, "bob-alpha").await;
     let bob_b = create_ready(&app, BOB, "bob-beta").await;

@@ -28,7 +28,7 @@ pub(crate) struct Inner {
     pub(crate) cfg: LibvirtConfig,
     pub(crate) firmware: FirmwareSet,
     pub(crate) conn: Mutex<Option<Connect>>,
-    pub(crate) input_state: Arc<crate::input::InputState>,
+    pub(crate) rfb_pool: Arc<lab_rfb::RfbSessionPool>,
 }
 
 /// Open a new libvirt connection to `uri`.

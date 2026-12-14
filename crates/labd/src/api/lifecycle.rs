@@ -18,8 +18,7 @@ use crate::services::machines::{audit, decorate_for_user, emit_machine, load_man
 use crate::state::AppState;
 
 /// What labd does on its own with expired and idle machines. Everyone can read it.
-#[utoipa::path(get, path = "/api/host/lifecycle", tag = "host",
-    responses((status = 200, body = LifecycleSettings)))]
+#[utoipa::path(get, path = "/host/lifecycle", tag = "host", responses((status = 200, body = LifecycleSettings)))]
 pub async fn get_lifecycle(
     State(st): State<AppState>,
     _user: CurrentUser,
@@ -29,10 +28,7 @@ pub async fn get_lifecycle(
 
 /// Admins: switch automatic deletion of expired machines on or off, and set after how many
 /// idle hours running machines are stopped (0 = never). Kept in the database; audited.
-#[utoipa::path(patch, path = "/api/host/lifecycle", tag = "host",
-    request_body = UpdateLifecycleRequest,
-    responses((status = 200, body = LifecycleSettings), (status = 400, body = lab_core::ApiError),
-        (status = 403, body = lab_core::ApiError)))]
+#[utoipa::path(patch, path = "/host/lifecycle", tag = "host", request_body = UpdateLifecycleRequest, responses((status = 200, body = LifecycleSettings)))]
 pub async fn update_lifecycle(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -83,11 +79,7 @@ fn decorated(st: &AppState, user: &CurrentUser, mut m: Machine) -> ApiJson<Machi
 
 /// Owner or admin: when the machine deletes itself, as days from now (1-365), or `null` for
 /// never. Only machines Testlab created can delete themselves. Audited (`machine.expiry`).
-#[utoipa::path(put, path = "/api/machines/{id}/expiry", tag = "machines",
-    params(("id" = Uuid, Path, description = "Machine id")),
-    request_body = SetExpiryRequest,
-    responses((status = 200, body = Machine), (status = 400, body = lab_core::ApiError),
-        (status = 403, body = lab_core::ApiError)))]
+#[utoipa::path(put, path = "/machines/{id}/expiry", tag = "machines", params(("id" = Uuid, Path, description = "Machine id")), request_body = SetExpiryRequest, responses((status = 200, body = Machine)))]
 pub async fn set_expiry(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -131,10 +123,7 @@ pub async fn set_expiry(
 
 /// Owner or admin: never stop this machine for being idle (for long-running tests), or
 /// allow it again. Audited (`machine.keep_running`).
-#[utoipa::path(put, path = "/api/machines/{id}/keep-running", tag = "machines",
-    params(("id" = Uuid, Path, description = "Machine id")),
-    request_body = KeepRunningRequest,
-    responses((status = 200, body = Machine), (status = 403, body = lab_core::ApiError)))]
+#[utoipa::path(put, path = "/machines/{id}/keep-running", tag = "machines", params(("id" = Uuid, Path, description = "Machine id")), request_body = KeepRunningRequest, responses((status = 200, body = Machine)))]
 pub async fn set_keep_running(
     State(st): State<AppState>,
     user: CurrentUser,

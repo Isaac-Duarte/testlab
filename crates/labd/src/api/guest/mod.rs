@@ -23,16 +23,16 @@ pub mod input;
 pub mod screenshot;
 pub mod ui_tree;
 
-use axum::Router;
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::StatusCode;
-use axum::routing::{get, post};
 use lab_core::{
     ClipboardRequest, ClipboardResponse, GuestExecRequest, GuestExecResponse, GuestPullFileRequest,
     GuestPullFileResponse, GuestPushFileRequest, UnlockGuestResponse, WaitGuestRequest,
     WaitGuestResponse,
 };
+use utoipa_axum::router::{OpenApiRouter, UtoipaMethodRouterExt as _};
+use utoipa_axum::routes;
 use uuid::Uuid;
 
 use crate::auth::CurrentUser;
@@ -40,12 +40,10 @@ use crate::error::{ApiJson, ApiPath, AppResult, OptionalApiJson, parse_body_no_e
 use crate::services::guest as svc;
 use crate::state::AppState;
 
-pub use act::{__path_act, __path_wait_for, act, wait_for};
-pub use input::{
-    __path_mouse, __path_release_inputs, __path_send_keys, mouse, release_inputs, send_keys,
-};
-pub use screenshot::{__path_screenshot, screenshot};
-pub use ui_tree::{__path_focus_window, __path_ui_tree, focus_window, ui_tree};
+pub use act::{act, wait_for};
+pub use input::{mouse, release_inputs, send_keys};
+pub use screenshot::screenshot;
+pub use ui_tree::{focus_window, ui_tree};
 
 pub(crate) use svc::PUSH_BODY_LIMIT_BYTES;
 pub use svc::{
@@ -54,42 +52,28 @@ pub use svc::{
 };
 
 /// Mount all guest-interaction routes under `/api`.
-pub(crate) fn router() -> Router<AppState> {
-    Router::new()
-        .route("/machines/{id}/exec", post(exec_command))
-        .route("/machines/{id}/screenshot", get(screenshot))
-        .route(
-            "/machines/{id}/files/push",
-            post(push_file).layer(axum::extract::DefaultBodyLimit::max(PUSH_BODY_LIMIT_BYTES)),
+pub(crate) fn router() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
+        .routes(routes!(exec_command))
+        .routes(routes!(screenshot::screenshot))
+        .routes(
+            routes!(push_file).layer(axum::extract::DefaultBodyLimit::max(PUSH_BODY_LIMIT_BYTES)),
         )
-        .route("/machines/{id}/files/pull", post(pull_file))
-        .route("/machines/{id}/unlock", post(unlock))
-        .route("/machines/{id}/keys", post(send_keys))
-        .route("/machines/{id}/mouse", post(mouse))
-        .route("/machines/{id}/release-inputs", post(release_inputs))
-        .route("/machines/{id}/wait-guest", post(wait_guest))
-        .route("/machines/{id}/ui-tree", post(ui_tree))
-        .route("/machines/{id}/focus-window", post(focus_window))
-        .route("/machines/{id}/act", post(act))
-        .route("/machines/{id}/wait-for", post(wait_for))
-        .route("/machines/{id}/clipboard", post(clipboard))
+        .routes(routes!(pull_file))
+        .routes(routes!(unlock))
+        .routes(routes!(input::send_keys))
+        .routes(routes!(input::mouse))
+        .routes(routes!(input::release_inputs))
+        .routes(routes!(wait_guest))
+        .routes(routes!(ui_tree::ui_tree))
+        .routes(routes!(ui_tree::focus_window))
+        .routes(routes!(act::act))
+        .routes(routes!(act::wait_for))
+        .routes(routes!(clipboard))
 }
 
 /// Run a command inside a running machine via the guest agent.
-#[utoipa::path(
-    post,
-    path = "/api/machines/{id}/exec",
-    tag = "machines",
-    params(("id" = Uuid, Path, description = "Machine id")),
-    request_body = GuestExecRequest,
-    responses(
-        (status = 200, body = GuestExecResponse),
-        (status = 400, body = lab_core::ApiError, description = "Invalid command, args, or timeout"),
-        (status = 403, body = lab_core::ApiError, description = "Not owner/admin/shared, or imported machine"),
-        (status = 404, body = lab_core::ApiError, description = "Machine not found"),
-        (status = 409, body = lab_core::ApiError, description = "Machine is archived, not running, or guest agent not ready"),
-    )
-)]
+#[utoipa::path(post, path = "/machines/{id}/exec", tag = "machines", params(("id" = Uuid, Path, description = "Machine id")), request_body = GuestExecRequest, responses((status = 200, body = GuestExecResponse)))]
 pub async fn exec_command(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -100,20 +84,7 @@ pub async fn exec_command(
 }
 
 /// Write a base64-encoded file into a running machine via the guest agent (max 16 MiB decoded).
-#[utoipa::path(
-    post,
-    path = "/api/machines/{id}/files/push",
-    tag = "machines",
-    params(("id" = Uuid, Path, description = "Machine id")),
-    request_body = GuestPushFileRequest,
-    responses(
-        (status = 204, description = "File written into the guest"),
-        (status = 400, body = lab_core::ApiError, description = "Invalid path, invalid base64, or file exceeds 16 MiB"),
-        (status = 403, body = lab_core::ApiError, description = "Not owner/admin/shared, or imported machine"),
-        (status = 404, body = lab_core::ApiError, description = "Machine not found"),
-        (status = 409, body = lab_core::ApiError, description = "Machine is archived, not running, or guest agent not ready"),
-    )
-)]
+#[utoipa::path(post, path = "/machines/{id}/files/push", tag = "machines", params(("id" = Uuid, Path, description = "Machine id")), request_body = GuestPushFileRequest, responses((status = 204, description = "File written into the guest")))]
 pub async fn push_file(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -125,20 +96,7 @@ pub async fn push_file(
 }
 
 /// Read a file from a running machine via the guest agent, returning base64 contents.
-#[utoipa::path(
-    post,
-    path = "/api/machines/{id}/files/pull",
-    tag = "machines",
-    params(("id" = Uuid, Path, description = "Machine id")),
-    request_body = GuestPullFileRequest,
-    responses(
-        (status = 200, body = GuestPullFileResponse),
-        (status = 400, body = lab_core::ApiError, description = "Invalid path or max_bytes out of range"),
-        (status = 403, body = lab_core::ApiError, description = "Not owner/admin/shared, or imported machine"),
-        (status = 404, body = lab_core::ApiError, description = "Machine not found"),
-        (status = 409, body = lab_core::ApiError, description = "Machine is archived, not running, or guest agent not ready"),
-    )
-)]
+#[utoipa::path(post, path = "/machines/{id}/files/pull", tag = "machines", params(("id" = Uuid, Path, description = "Machine id")), request_body = GuestPullFileRequest, responses((status = 200, body = GuestPullFileResponse)))]
 pub async fn pull_file(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -150,19 +108,7 @@ pub async fn pull_file(
 
 /// Unlock or sign into a running machine's graphical console desktop server-side without exposing
 /// guest credentials to the caller.
-#[utoipa::path(
-    post,
-    path = "/api/machines/{id}/unlock",
-    tag = "machines",
-    params(("id" = Uuid, Path, description = "Machine id")),
-    responses(
-        (status = 200, body = UnlockGuestResponse),
-        (status = 403, body = lab_core::ApiError, description = "Not owner/admin/shared, or imported machine"),
-        (status = 404, body = lab_core::ApiError, description = "Machine not found"),
-        (status = 409, body = lab_core::ApiError, description = "Machine is archived, not running, or has no stored guest login"),
-        (status = 422, body = lab_core::ApiError, description = "Unsupported guest OS or backend"),
-    )
-)]
+#[utoipa::path(post, path = "/machines/{id}/unlock", tag = "machines", params(("id" = Uuid, Path, description = "Machine id")), responses((status = 200, body = UnlockGuestResponse)))]
 pub async fn unlock(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -172,20 +118,7 @@ pub async fn unlock(
 }
 
 /// Wait until a running machine's QEMU guest agent answers `guest-ping`.
-#[utoipa::path(
-    post,
-    path = "/api/machines/{id}/wait-guest",
-    tag = "machines",
-    params(("id" = Uuid, Path, description = "Machine id")),
-    request_body(content = Option<WaitGuestRequest>, description = "Optional timeout and wait_for_reboot settings"),
-    responses(
-        (status = 200, body = WaitGuestResponse),
-        (status = 400, body = lab_core::ApiError, description = "Invalid timeout_secs"),
-        (status = 403, body = lab_core::ApiError, description = "Not owner/admin/shared, or imported machine"),
-        (status = 404, body = lab_core::ApiError, description = "Machine not found"),
-        (status = 409, body = lab_core::ApiError, description = "Machine is archived or not running"),
-    )
-)]
+#[utoipa::path(post, path = "/machines/{id}/wait-guest", tag = "machines", params(("id" = Uuid, Path, description = "Machine id")), request_body(content = Option<WaitGuestRequest>, description = "Optional timeout and wait_for_reboot settings"), responses((status = 200, body = WaitGuestResponse)))]
 pub async fn wait_guest(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -198,20 +131,7 @@ pub async fn wait_guest(
 /// Read or write the active guest desktop clipboard (`POST /api/machines/{id}/clipboard`).
 ///
 /// Clipboard text is never logged to audit records, tracing, or error messages.
-#[utoipa::path(
-    post,
-    path = "/api/machines/{id}/clipboard",
-    tag = "machines",
-    params(("id" = Uuid, Path, description = "Machine id")),
-    request_body = ClipboardRequest,
-    responses(
-        (status = 200, body = ClipboardResponse),
-        (status = 400, body = lab_core::ApiError, description = "Invalid action/text/paste or text exceeds 64 KiB"),
-        (status = 403, body = lab_core::ApiError, description = "Not owner/admin/shared, or imported machine"),
-        (status = 404, body = lab_core::ApiError, description = "Machine not found"),
-        (status = 409, body = lab_core::ApiError, description = "Machine not running, guest agent unavailable, or no active desktop session"),
-    )
-)]
+#[utoipa::path(post, path = "/machines/{id}/clipboard", tag = "machines", params(("id" = Uuid, Path, description = "Machine id")), request_body = ClipboardRequest, responses((status = 200, body = ClipboardResponse)))]
 pub async fn clipboard(
     State(st): State<AppState>,
     user: CurrentUser,

@@ -45,15 +45,7 @@ pub fn can_open_console(user: &CurrentUser, m: &Machine) -> bool {
 }
 
 /// Get a single-use token (valid 60 s) to open a machine's console in the browser.
-#[utoipa::path(post, path = "/api/machines/{id}/console", tag = "machines",
-    params(("id" = Uuid, Path, description = "Machine id")),
-    request_body = OpenConsoleRequest,
-    responses(
-        (status = 200, body = OpenConsoleResponse),
-        (status = 403, body = lab_core::ApiError, description = "Not the owner, not shared with you, not an admin"),
-        (status = 409, body = lab_core::ApiError, description = "Not running, or no such console right now"),
-        (status = 422, body = lab_core::ApiError, description = "The console type can't be shown in the browser (e.g. SPICE)"),
-    ))]
+#[utoipa::path(post, path = "/machines/{id}/console", tag = "machines", params(("id" = Uuid, Path, description = "Machine id")), request_body = OpenConsoleRequest, responses((status = 200, body = OpenConsoleResponse)))]
 pub async fn open_console(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -257,16 +249,7 @@ fn pick_build_endpoint(
 }
 
 /// Admins: get a single-use token (valid 60 s) to view an active golden-image build VM's console in the browser.
-#[utoipa::path(post, path = "/api/images/builds/{job_id}/console", tag = "images",
-    params(("job_id" = Uuid, Path, description = "Build job id")),
-    request_body = OpenConsoleRequest,
-    responses(
-        (status = 200, body = OpenConsoleResponse),
-        (status = 403, body = lab_core::ApiError, description = "Admins with a browser session only"),
-        (status = 404, body = lab_core::ApiError, description = "No such build job"),
-        (status = 409, body = lab_core::ApiError, description = "Not a running golden-image build, or the build machine has no console right now"),
-        (status = 422, body = lab_core::ApiError, description = "The console type can't be shown in the browser (e.g. SPICE)"),
-    ))]
+#[utoipa::path(post, path = "/images/builds/{job_id}/console", tag = "images", params(("job_id" = Uuid, Path, description = "Build job id")), request_body = OpenConsoleRequest, responses((status = 200, body = OpenConsoleResponse)))]
 pub async fn open_build_console(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -385,11 +368,7 @@ pub struct ConsoleWsQuery {
 /// protocol, for guacamole-common-js's `WebSocketTunnel`. Problems after the upgrade
 /// (expired token, guacd down) arrive as a Guacamole `error` instruction plus a close
 /// frame whose reason is the Guacamole status code.
-#[utoipa::path(get, path = "/api/console/ws", tag = "machines", params(ConsoleWsQuery),
-    responses(
-        (status = 101, description = "Switching to the Guacamole WebSocket tunnel"),
-        (status = 400, body = lab_core::ApiError, description = "Not a WebSocket request, or no token"),
-    ))]
+#[utoipa::path(get, path = "/console/ws", tag = "machines", params(ConsoleWsQuery), responses((status = 101, description = "Switching to the Guacamole WebSocket tunnel")))]
 pub async fn console_ws(
     State(st): State<AppState>,
     user: CurrentUser,

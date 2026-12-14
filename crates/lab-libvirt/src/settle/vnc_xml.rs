@@ -48,18 +48,14 @@ pub fn extract_loopback_vnc_target(
     Ok(LoopbackVncTarget { addr, password })
 }
 
-/// Verify `DomainClass::Ours` + active state and resolve the domain's loopback VNC target (if
-/// configured) directly from libvirt.
-///
-/// Ownership and not-running errors propagate immediately; an absent or non-loopback VNC device
-/// returns `Ok(None)` so callers can fall back cleanly to `virDomainScreenshot` /
-/// [`lab_core::execute_guest_act_default`].
-pub(crate) fn resolve_loopback_vnc_blocking(
+/// Verify `DomainClass::Ours` + active state and resolve the domain's loopback VNC target
+/// directly from libvirt.
+pub(crate) fn resolve_loopback_vnc_required_blocking(
     inner: &Inner,
     conn: &Connect,
     name: &str,
     access: Access,
-) -> LabResult<Option<LoopbackVncTarget>> {
+) -> LabResult<LoopbackVncTarget> {
     let (dom, class, f) =
         lookup_for_with_facts(inner, conn, name, access, sys::VIR_DOMAIN_XML_SECURE)?;
     if class != DomainClass::Ours {
@@ -71,15 +67,5 @@ pub(crate) fn resolve_loopback_vnc_blocking(
     if !is_active(&dom, name)? {
         return Err(not_running(name));
     }
-    match extract_loopback_vnc_target(name, &f) {
-        Ok(target) => Ok(Some(target)),
-        Err(err) => {
-            tracing::debug!(
-                domain = %name,
-                error = %err,
-                "loopback VNC target unavailable; falling back to non-RFB path"
-            );
-            Ok(None)
-        }
-    }
+    extract_loopback_vnc_target(name, &f)
 }

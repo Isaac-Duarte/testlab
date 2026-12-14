@@ -21,15 +21,18 @@ use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+pub use lab_node_proto::mux::StreamEvent;
+use lab_node_proto::mux::{
+    HandshakeReadError, MuxStreamTable, WriterExit, flush_rx_credits, read_handshake_text,
+    run_priority_writer, send_credited_chunk, send_stream_close, try_flush_rx_credits,
+};
 use lab_node_proto::protocol::{
     DEFAULT_ARTIFACT_CHUNK_BYTES, DEFAULT_STREAM_CREDIT_WINDOW, HANDSHAKE_TIMEOUT,
-    LIVENESS_TIMEOUT, MAX_STREAM_CHUNK_BYTES, MIN_UPDATE_PROTOCOL_VERSION, NodeCapabilities,
-    NodeMessage, NodeRpcOp, NodeRpcResult, PROTOCOL_VERSION, RpcError, StreamTarget, WsFrame,
-    decode_stream_frame, encode_stream_frame,
+    LIVENESS_TIMEOUT, MIN_UPDATE_PROTOCOL_VERSION, NodeCapabilities, NodeMessage, NodeRpcOp,
+    NodeRpcResult, PROTOCOL_VERSION, RpcError, StreamTarget, WsFrame,
 };
 use lab_node_proto::util::{
-    add_bounded_credits, lock_unpoison, read_unpoison, saturating_sub_atomic, send_json,
-    try_send_json, write_unpoison,
+    lock_unpoison, read_unpoison, saturating_sub_atomic, send_json, try_send_json, write_unpoison,
 };
 
 /// Bounded high-priority outbound control queue (`Ping`, `Pong`, `Rpc*`, `StreamCredit`, etc.).
@@ -254,20 +257,6 @@ pub struct RpcOptions<'a> {
     pub cancel: Option<CancellationToken>,
 }
 
-/// Inbound event delivered to an [`OpenedStream`] consumer.
-#[derive(Debug, Clone)]
-pub enum StreamEvent {
-    /// Zero-copy binary payload chunk belonging to this stream.
-    Data(Bytes),
-    /// Peer signaled half-close (`StreamFin`).
-    Fin,
-    /// Stream reached terminal close (either cleanly or with an error).
-    Close {
-        bytes_transferred: Option<u64>,
-        error: Option<RpcError>,
-    },
-}
-
 enum RpcUpdate {
     Progress(f32),
     Log(String),
@@ -277,14 +266,6 @@ struct PendingRpc {
     reply_tx: oneshot::Sender<Result<NodeRpcResult, RpcError>>,
     updates_tx: Option<mpsc::Sender<RpcUpdate>>,
     dropped_updates: Arc<AtomicU64>,
-}
-
-struct StreamSlot {
-    ready_tx: Option<oneshot::Sender<Result<(), RpcError>>>,
-    events_tx: mpsc::UnboundedSender<StreamEvent>,
-    send_credits: Arc<Semaphore>,
-    inbound_queued: Arc<AtomicU64>,
-    fin_seen: bool,
 }
 
 struct PendingRpcGuard {
@@ -310,7 +291,7 @@ impl Drop for PendingRpcGuard {
 
 struct OpeningStreamGuard {
     stream_id: u32,
-    streams: StreamMap,
+    streams: MuxStreamTable,
     control_tx: mpsc::Sender<WsFrame>,
     armed: bool,
 }
@@ -323,10 +304,7 @@ impl OpeningStreamGuard {
 
 impl Drop for OpeningStreamGuard {
     fn drop(&mut self) {
-        if self.armed
-            && let Some(slot) = lock_unpoison(&self.streams).remove(&self.stream_id)
-        {
-            slot.send_credits.close();
+        if self.armed && self.streams.remove_and_close(self.stream_id).is_some() {
             try_send_json(
                 &self.control_tx,
                 &NodeMessage::StreamClose {
@@ -340,7 +318,6 @@ impl Drop for OpeningStreamGuard {
 }
 
 type RpcMap = Arc<Mutex<HashMap<u64, PendingRpc>>>;
-type StreamMap = Arc<Mutex<HashMap<u32, StreamSlot>>>;
 
 #[derive(Clone)]
 struct ActiveSession {
@@ -353,7 +330,7 @@ struct ActiveSession {
     control_tx: mpsc::Sender<WsFrame>,
     data_tx: mpsc::Sender<WsFrame>,
     pending_rpcs: RpcMap,
-    streams: StreamMap,
+    streams: MuxStreamTable,
     cancel: CancellationToken,
     credit_window: u32,
 }
@@ -371,19 +348,7 @@ impl ActiveSession {
                 let _ = pending.reply_tx.send(Err(err.clone()));
             }
         }
-        {
-            let mut streams = lock_unpoison(&self.streams);
-            for (_, mut slot) in streams.drain() {
-                slot.send_credits.close();
-                if let Some(ready) = slot.ready_tx.take() {
-                    let _ = ready.send(Err(err.clone()));
-                }
-                let _ = slot.events_tx.send(StreamEvent::Close {
-                    bytes_transferred: None,
-                    error: Some(err.clone()),
-                });
-            }
-        }
+        self.streams.fail_all(Some(&err));
     }
 }
 
@@ -489,9 +454,7 @@ impl NodeSession {
                 s.active.as_ref().map(|a| a.streams.clone()),
             )
         };
-        let active_streams = streams.map_or(0, |m| {
-            u32::try_from(lock_unpoison(&m).len()).unwrap_or(u32::MAX)
-        });
+        let active_streams = streams.map_or(0, |m| u32::try_from(m.len()).unwrap_or(u32::MAX));
         NodeTransportStats {
             ws_rtt_ms,
             connected_since,
@@ -548,11 +511,10 @@ impl NodeSession {
     /// Number of currently open multiplexed binary streams on the active session (`0` when offline).
     #[must_use]
     pub fn active_stream_count(&self) -> usize {
-        let streams = read_unpoison(&self.state)
+        read_unpoison(&self.state)
             .active
             .as_ref()
-            .map(|a| a.streams.clone());
-        streams.map_or(0, |m| lock_unpoison(&m).len())
+            .map_or(0, |a| a.streams.len())
     }
 
     /// Current effective VM concurrency cap (`None` = unlimited).
@@ -582,36 +544,46 @@ impl NodeSession {
         }
     }
 
+    async fn call_expect<T>(
+        &self,
+        op_name: &str,
+        op: NodeRpcOp,
+        timeout: Duration,
+        opts: RpcOptions<'_>,
+        extract: impl FnOnce(NodeRpcResult) -> Result<T, Box<NodeRpcResult>>,
+    ) -> LabResult<T> {
+        let reply = self.call_with_options(op, timeout, opts).await?;
+        extract(reply).map_err(|other| {
+            LabError::backend(
+                format!(
+                    "Node '{}' returned an unexpected reply to {op_name}: {other:?}",
+                    self.config.node_id
+                ),
+                None,
+            )
+        })
+    }
+
     /// Best-effort targeted eviction of `sha256` from this worker's local artifact cache.
-    ///
-    /// Returns `Ok(true)` when the worker confirms no cache entry remains for `sha256`
-    /// (evicted or already absent) and immediately removes `sha256` from this session's
-    /// in-memory `capacity.cached_images`. Returns `Ok(false)` if the worker skipped eviction
-    /// because the file is locked or still referenced by a VM backing chain.
     pub async fn evict_image(&self, sha256: &str, timeout: Duration) -> LabResult<bool> {
-        match self
-            .call(
+        let absent = self
+            .call_expect(
+                "evict_image",
                 NodeRpcOp::EvictImage {
                     sha256: sha256.to_owned(),
                 },
                 timeout,
+                RpcOptions::default(),
+                |r| match r {
+                    NodeRpcResult::Bool(b) => Ok(b),
+                    other => Err(Box::new(other)),
+                },
             )
-            .await?
-        {
-            NodeRpcResult::Bool(absent) => {
-                if absent {
-                    self.remove_cached_image(sha256);
-                }
-                Ok(absent)
-            }
-            other => Err(LabError::backend(
-                format!(
-                    "Node '{}' returned an unexpected reply to evict_image: {:?}",
-                    self.config.node_id, other
-                ),
-                None,
-            )),
+            .await?;
+        if absent {
+            self.remove_cached_image(sha256);
         }
+        Ok(absent)
     }
 
     /// Run host diagnostics (`NodeRpcOp::Doctor`) on the connected worker node.
@@ -621,26 +593,25 @@ impl NodeSession {
 
     /// Run host diagnostics (`NodeRpcOp::Doctor`) on the connected worker node with an explicit timeout.
     pub async fn doctor_with_timeout(&self, timeout: Duration) -> LabResult<NodeDoctorResponse> {
-        match self.call(NodeRpcOp::Doctor, timeout).await? {
-            NodeRpcResult::Doctor(mut report) => {
-                if report.node_id.is_empty() {
-                    report.node_id.clone_from(&self.config.node_id);
-                }
-                Ok(report)
-            }
-            other => Err(LabError::backend(
-                format!(
-                    "Node '{}' returned an unexpected reply to doctor: {:?}",
-                    self.config.node_id, other
-                ),
-                None,
-            )),
+        let mut report = self
+            .call_expect(
+                "doctor",
+                NodeRpcOp::Doctor,
+                timeout,
+                RpcOptions::default(),
+                |r| match r {
+                    NodeRpcResult::Doctor(d) => Ok(d),
+                    other => Err(Box::new(other)),
+                },
+            )
+            .await?;
+        if report.node_id.is_empty() {
+            report.node_id.clone_from(&self.config.node_id);
         }
+        Ok(report)
     }
 
-    /// Evict specific SHA-256 digests and/or all unused cached artifacts (`NodeRpcOp::EvictCache`)
-    /// from this worker's local artifact cache, immediately updating in-memory `cached_images`
-    /// and `cache_used_bytes` on success.
+    /// Evict specific SHA-256 digests and/or all unused cached artifacts (`NodeRpcOp::EvictCache`).
     pub async fn evict_cache(
         &self,
         sha256s: Vec<String>,
@@ -657,37 +628,32 @@ impl NodeSession {
         all_unused: bool,
         timeout: Duration,
     ) -> LabResult<EvictCacheResponse> {
-        match self
-            .call(
+        let resp = self
+            .call_expect(
+                "evict_cache",
                 NodeRpcOp::EvictCache {
                     sha256s,
                     all_unused,
                 },
                 timeout,
+                RpcOptions::default(),
+                |r| match r {
+                    NodeRpcResult::EvictCache(res) => Ok(res),
+                    other => Err(Box::new(other)),
+                },
             )
-            .await?
-        {
-            NodeRpcResult::EvictCache(resp) => {
-                if !resp.evicted.is_empty() || resp.freed_bytes > 0 {
-                    let mut st = write_unpoison(&self.state);
-                    if let Some(cap) = st.capacity.as_mut() {
-                        cap.cached_images
-                            .retain(|c| !resp.evicted.iter().any(|e| e.eq_ignore_ascii_case(c)));
-                        if let Some(used) = cap.cache_used_bytes.as_mut() {
-                            *used = used.saturating_sub(resp.freed_bytes);
-                        }
-                    }
+            .await?;
+        if !resp.evicted.is_empty() || resp.freed_bytes > 0 {
+            let mut st = write_unpoison(&self.state);
+            if let Some(cap) = st.capacity.as_mut() {
+                cap.cached_images
+                    .retain(|c| !resp.evicted.iter().any(|e| e.eq_ignore_ascii_case(c)));
+                if let Some(used) = cap.cache_used_bytes.as_mut() {
+                    *used = used.saturating_sub(resp.freed_bytes);
                 }
-                Ok(resp)
             }
-            other => Err(LabError::backend(
-                format!(
-                    "Node '{}' returned an unexpected reply to evict_cache: {:?}",
-                    self.config.node_id, other
-                ),
-                None,
-            )),
         }
+        Ok(resp)
     }
 
     /// Download and cryptographically verify a target `lab-node` binary on the worker
@@ -700,27 +666,21 @@ impl NodeSession {
         timeout: Duration,
         opts: RpcOptions<'_>,
     ) -> LabResult<StagedUpdateInfo> {
-        match self
-            .call_with_options(
-                NodeRpcOp::StageUpdate {
-                    update_id,
-                    target_version: target_version.into(),
-                    retry_failed,
-                },
-                timeout,
-                opts,
-            )
-            .await?
-        {
-            NodeRpcResult::UpdateStaged(info) => Ok(info),
-            other => Err(LabError::backend(
-                format!(
-                    "Node '{}' returned an unexpected reply to stage_update: {:?}",
-                    self.config.node_id, other
-                ),
-                None,
-            )),
-        }
+        self.call_expect(
+            "stage_update",
+            NodeRpcOp::StageUpdate {
+                update_id,
+                target_version: target_version.into(),
+                retry_failed,
+            },
+            timeout,
+            opts,
+            |r| match r {
+                NodeRpcResult::UpdateStaged(info) => Ok(info),
+                other => Err(Box::new(other)),
+            },
+        )
+        .await
     }
 
     /// Instruct the worker to atomically swap the verified staged binary and restart
@@ -733,44 +693,37 @@ impl NodeSession {
         restart_delay_ms: u64,
         timeout: Duration,
     ) -> LabResult<ApplyUpdateAck> {
-        match self
-            .call(
-                NodeRpcOp::ApplyUpdate {
-                    update_id,
-                    target_version: target_version.into(),
-                    expected_sha256: expected_sha256.into(),
-                    restart_delay_ms,
-                },
-                timeout,
-            )
-            .await?
-        {
-            NodeRpcResult::UpdateApplying(ack) => Ok(ack),
-            other => Err(LabError::backend(
-                format!(
-                    "Node '{}' returned an unexpected reply to apply_update: {:?}",
-                    self.config.node_id, other
-                ),
-                None,
-            )),
-        }
+        self.call_expect(
+            "apply_update",
+            NodeRpcOp::ApplyUpdate {
+                update_id,
+                target_version: target_version.into(),
+                expected_sha256: expected_sha256.into(),
+                restart_delay_ms,
+            },
+            timeout,
+            RpcOptions::default(),
+            |r| match r {
+                NodeRpcResult::UpdateApplying(ack) => Ok(ack),
+                other => Err(Box::new(other)),
+            },
+        )
+        .await
     }
 
     /// Confirm Level 2 controller health verification succeeded (`NodeRpcOp::ConfirmUpdate`).
     pub async fn confirm_update(&self, update_id: Uuid, timeout: Duration) -> LabResult<()> {
-        match self
-            .call(NodeRpcOp::ConfirmUpdate { update_id }, timeout)
-            .await?
-        {
-            NodeRpcResult::Unit => Ok(()),
-            other => Err(LabError::backend(
-                format!(
-                    "Node '{}' returned an unexpected reply to confirm_update: {:?}",
-                    self.config.node_id, other
-                ),
-                None,
-            )),
-        }
+        self.call_expect(
+            "confirm_update",
+            NodeRpcOp::ConfirmUpdate { update_id },
+            timeout,
+            RpcOptions::default(),
+            |r| match r {
+                NodeRpcResult::Unit => Ok(()),
+                other => Err(Box::new(other)),
+            },
+        )
+        .await
     }
 
     /// Request immediate local rollback to `.lab-node.prev` (`NodeRpcOp::RollbackUpdate`).
@@ -780,25 +733,20 @@ impl NodeSession {
         reason: impl Into<String>,
         timeout: Duration,
     ) -> LabResult<()> {
-        match self
-            .call(
-                NodeRpcOp::RollbackUpdate {
-                    update_id,
-                    reason: reason.into(),
-                },
-                timeout,
-            )
-            .await?
-        {
-            NodeRpcResult::Unit => Ok(()),
-            other => Err(LabError::backend(
-                format!(
-                    "Node '{}' returned an unexpected reply to rollback_update: {:?}",
-                    self.config.node_id, other
-                ),
-                None,
-            )),
-        }
+        self.call_expect(
+            "rollback_update",
+            NodeRpcOp::RollbackUpdate {
+                update_id,
+                reason: reason.into(),
+            },
+            timeout,
+            RpcOptions::default(),
+            |r| match r {
+                NodeRpcResult::Unit => Ok(()),
+                other => Err(Box::new(other)),
+            },
+        )
+        .await
     }
 
     /// Latest runtime capabilities reported by the node.
@@ -861,9 +809,8 @@ impl NodeSession {
             )
         };
         let mut snap = snap_base;
-        snap.transport.active_streams = streams.map_or(0, |m| {
-            u32::try_from(lock_unpoison(&m).len()).unwrap_or(u32::MAX)
-        });
+        snap.transport.active_streams =
+            streams.map_or(0, |m| u32::try_from(m.len()).unwrap_or(u32::MAX));
         snap
     }
 
@@ -1099,21 +1046,14 @@ impl NodeSession {
         }
         let stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
         let credit_window = session.credit_window.max(1);
-        let (ready_tx, ready_rx) = oneshot::channel();
-        let (events_tx, events_rx) = mpsc::unbounded_channel();
-        let send_credits = Arc::new(Semaphore::new(credit_window as usize));
-        let inbound_queued = Arc::new(AtomicU64::new(0));
-
-        lock_unpoison(&session.streams).insert(
-            stream_id,
-            StreamSlot {
-                ready_tx: Some(ready_tx),
-                events_tx,
-                send_credits: send_credits.clone(),
-                inbound_queued: inbound_queued.clone(),
-                fin_seen: false,
-            },
-        );
+        let reg = session.streams.register(stream_id, credit_window, true);
+        let ready_rx = reg.ready_rx.unwrap_or_else(|| {
+            let (_tx, rx) = oneshot::channel();
+            rx
+        });
+        let events_rx = reg.events_rx;
+        let send_credits = reg.send_credits;
+        let inbound_queued = reg.inbound_queued;
         let mut guard = OpeningStreamGuard {
             stream_id,
             streams: session.streams.clone(),
@@ -1126,7 +1066,7 @@ impl NodeSession {
             Ok(t) => t,
             Err(e) => {
                 guard.disarm();
-                lock_unpoison(&session.streams).remove(&stream_id);
+                let _ = session.streams.remove_and_close(stream_id);
                 return Err(LabError::backend(
                     format!("failed to encode StreamOpen: {e}"),
                     None,
@@ -1136,7 +1076,7 @@ impl NodeSession {
 
         if session.control_tx.send(WsFrame::Text(text)).await.is_err() {
             guard.disarm();
-            lock_unpoison(&session.streams).remove(&stream_id);
+            let _ = session.streams.remove_and_close(stream_id);
             return Err(self.offline_error());
         }
 
@@ -1147,7 +1087,6 @@ impl NodeSession {
                     stream_id,
                     control_tx: session.control_tx.clone(),
                     data_tx: session.data_tx.clone(),
-                    send_credits: send_credits.clone(),
                     streams: session.streams,
                     closed: AtomicBool::new(false),
                 });
@@ -1173,19 +1112,17 @@ impl NodeSession {
             }
             Ok(Ok(Err(rpc_err))) => {
                 guard.disarm();
-                lock_unpoison(&session.streams).remove(&stream_id);
+                let _ = session.streams.remove_and_close(stream_id);
                 Err(rpc_err.into_lab_error())
             }
             Ok(Err(_)) => {
                 guard.disarm();
-                lock_unpoison(&session.streams).remove(&stream_id);
+                let _ = session.streams.remove_and_close(stream_id);
                 Err(self.offline_error())
             }
             Err(_) => {
                 guard.disarm();
-                if let Some(slot) = lock_unpoison(&session.streams).remove(&stream_id) {
-                    slot.send_credits.close();
-                }
+                let _ = session.streams.remove_and_close(stream_id);
                 try_send_json(
                     &session.control_tx,
                     &NodeMessage::StreamClose {
@@ -1219,35 +1156,20 @@ impl NodeSession {
         let (mut ws_sink, mut ws_stream) = ws.split();
 
         // 1. Wait for Hello handshake (15s bound so idle un-handshaked sockets cannot linger).
-        let hello = match tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
-            while let Some(item) = ws_stream.next().await {
-                match item {
-                    Ok(WsFrame::Text(t)) => return Ok(t),
-                    Ok(WsFrame::Ping(p)) => {
-                        let _ = ws_sink.send(WsFrame::Pong(p)).await;
-                    }
-                    Ok(WsFrame::Pong(_)) => {}
-                    Ok(WsFrame::Close(_)) => return Err("closed before Hello".to_owned()),
-                    Ok(WsFrame::Binary(_)) => {
-                        return Err("unexpected binary frame before Hello".to_owned());
-                    }
-                    Err(e) => return Err(format!("read error before Hello: {e}")),
+        let hello =
+            match read_handshake_text(&mut ws_sink, &mut ws_stream, HANDSHAKE_TIMEOUT, "Hello")
+                .await
+            {
+                Ok(text) => serde_json::from_str::<NodeMessage>(&text)
+                    .map_err(|e| format!("invalid Hello JSON: {e}"))?,
+                Err(HandshakeReadError::Protocol(e)) => return Err(e),
+                Err(HandshakeReadError::Timeout) => {
+                    let _ = ws_sink
+                        .send(WsFrame::Close(Some("handshake timeout".into())))
+                        .await;
+                    return Err("Hello handshake timed out".to_owned());
                 }
-            }
-            Err("stream ended before Hello".to_owned())
-        })
-        .await
-        {
-            Ok(Ok(text)) => serde_json::from_str::<NodeMessage>(&text)
-                .map_err(|e| format!("invalid Hello JSON: {e}"))?,
-            Ok(Err(e)) => return Err(e),
-            Err(_) => {
-                let _ = ws_sink
-                    .send(WsFrame::Close(Some("handshake timeout".into())))
-                    .await;
-                return Err("Hello handshake timed out".to_owned());
-            }
-        };
+            };
 
         let NodeMessage::Hello {
             protocol_version,
@@ -1402,7 +1324,7 @@ impl NodeSession {
             control_tx: control_tx.clone(),
             data_tx,
             pending_rpcs: Arc::new(Mutex::new(HashMap::new())),
-            streams: Arc::new(Mutex::new(HashMap::new())),
+            streams: MuxStreamTable::new(),
             cancel: CancellationToken::new(),
             credit_window,
         };
@@ -1480,21 +1402,9 @@ impl NodeSession {
         // 4. Priority control lane writer + non-blocking reader + liveness watchdog.
         let liveness = self.config.liveness_timeout;
         let writer_fut = async {
-            loop {
-                let frame = tokio::select! {
-                    biased;
-                    ctrl = control_rx.recv() => match ctrl {
-                        Some(f) => f,
-                        None => return "outbound control channel closed".to_owned(),
-                    },
-                    data = data_rx.recv() => match data {
-                        Some(f) => f,
-                        None => return "outbound data channel closed".to_owned(),
-                    },
-                };
-                if let Err(e) = ws_sink.send(frame).await {
-                    return format!("outbound send error: {e}");
-                }
+            match run_priority_writer(&mut ws_sink, &mut control_rx, &mut data_rx, false).await {
+                WriterExit::CleanClose => "closed".to_owned(),
+                WriterExit::Error(reason) => reason,
             }
         };
 
@@ -1715,7 +1625,7 @@ impl NodeSession {
                 };
                 if let Some((reported_cap, mut transport)) = emitted {
                     transport.active_streams =
-                        u32::try_from(lock_unpoison(&session.streams).len()).unwrap_or(u32::MAX);
+                        u32::try_from(session.streams.len()).unwrap_or(u32::MAX);
                     self.emit_event(NodeSessionEvent::Heartbeat {
                         node_id: self.config.node_id.clone(),
                         capacity: reported_cap,
@@ -1756,58 +1666,20 @@ impl NodeSession {
                     let _ = pending.reply_tx.send(result);
                 }
             }
-            NodeMessage::StreamReady { stream_id } => {
-                if let Some(slot) = lock_unpoison(&session.streams).get_mut(&stream_id)
-                    && let Some(ready) = slot.ready_tx.take()
-                {
-                    let _ = ready.send(Ok(()));
-                }
-            }
+            NodeMessage::StreamReady { stream_id } => session.streams.on_ready(stream_id),
             NodeMessage::StreamCredit { stream_id, bytes } => {
-                let credits = lock_unpoison(&session.streams)
-                    .get(&stream_id)
-                    .map(|s| s.send_credits.clone());
-                if let Some(credits) = credits {
-                    add_bounded_credits(&credits, bytes, session.credit_window);
-                }
+                session
+                    .streams
+                    .on_credit(stream_id, bytes, session.credit_window);
             }
-            NodeMessage::StreamFin { stream_id } => {
-                let tx = {
-                    let mut guard = lock_unpoison(&session.streams);
-                    guard.get_mut(&stream_id).and_then(|s| {
-                        if s.fin_seen {
-                            None
-                        } else {
-                            s.fin_seen = true;
-                            Some(s.events_tx.clone())
-                        }
-                    })
-                };
-                if let Some(tx) = tx
-                    && tx.send(StreamEvent::Fin).is_err()
-                {
-                    lock_unpoison(&session.streams).remove(&stream_id);
-                }
-            }
+            NodeMessage::StreamFin { stream_id } => session.streams.on_fin(stream_id),
             NodeMessage::StreamClose {
                 stream_id,
                 bytes_transferred,
                 error,
-            } => {
-                if let Some(mut slot) = lock_unpoison(&session.streams).remove(&stream_id) {
-                    slot.send_credits.close();
-                    if let Some(ready) = slot.ready_tx.take() {
-                        let err = error.clone().unwrap_or_else(|| {
-                            RpcError::backend("Stream closed before ready", None)
-                        });
-                        let _ = ready.send(Err(err));
-                    }
-                    let _ = slot.events_tx.send(StreamEvent::Close {
-                        bytes_transferred,
-                        error,
-                    });
-                }
-            }
+            } => session
+                .streams
+                .on_close(stream_id, bytes_transferred, error),
             other => {
                 tracing::debug!(node_id = %self.config.node_id, ?other, "ignoring unexpected message from node");
             }
@@ -1816,59 +1688,17 @@ impl NodeSession {
 
     /// Synchronous, non-blocking zero-copy binary frame router enforcing per-stream credit bounds.
     fn handle_binary(&self, session: &ActiveSession, bytes: &Bytes) {
-        let Some((stream_id, payload)) = decode_stream_frame(bytes) else {
-            tracing::warn!(node_id = %self.config.node_id, len = bytes.len(), "ignoring short binary frame");
-            return;
-        };
-        if payload.is_empty() {
-            return;
-        }
-        let payload_len = payload.len() as u64;
-        let max_buffered =
-            u64::from(session.credit_window).saturating_add(MAX_STREAM_CHUNK_BYTES as u64);
-
-        let target = lock_unpoison(&session.streams)
-            .get(&stream_id)
-            .map(|s| (s.events_tx.clone(), s.inbound_queued.clone()));
-        let Some((tx, queued)) = target else {
-            return;
-        };
-
-        let new_queued = queued.fetch_add(payload_len, Ordering::AcqRel) + payload_len;
-        if new_queued > max_buffered {
+        if let Some(stream_id) = session.streams.route_binary(
+            bytes,
+            session.credit_window,
+            &session.control_tx,
+            "Peer exceeded per-stream credit window",
+        ) {
             tracing::warn!(
                 node_id = %self.config.node_id,
                 stream_id,
-                queued = new_queued,
-                max_buffered,
                 "closing stream that exceeded per-stream credit window"
             );
-            if let Some(slot) = lock_unpoison(&session.streams).remove(&stream_id) {
-                slot.send_credits.close();
-                let _ = slot.events_tx.send(StreamEvent::Close {
-                    bytes_transferred: None,
-                    error: Some(RpcError::invalid(
-                        "Peer exceeded per-stream credit window",
-                        None,
-                    )),
-                });
-            }
-            try_send_json(
-                &session.control_tx,
-                &NodeMessage::StreamClose {
-                    stream_id,
-                    bytes_transferred: None,
-                    error: Some(RpcError::invalid(
-                        "Peer exceeded per-stream credit window",
-                        None,
-                    )),
-                },
-            );
-            return;
-        }
-
-        if tx.send(StreamEvent::Data(payload)).is_err() {
-            lock_unpoison(&session.streams).remove(&stream_id);
         }
     }
 }
@@ -1877,8 +1707,7 @@ struct StreamCloseGuard {
     stream_id: u32,
     control_tx: mpsc::Sender<WsFrame>,
     data_tx: mpsc::Sender<WsFrame>,
-    send_credits: Arc<Semaphore>,
-    streams: StreamMap,
+    streams: MuxStreamTable,
     closed: AtomicBool,
 }
 
@@ -1887,8 +1716,7 @@ impl StreamCloseGuard {
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
         }
-        self.send_credits.close();
-        lock_unpoison(&self.streams).remove(&self.stream_id);
+        let _ = self.streams.remove_and_close(self.stream_id);
         let lane = if error.is_some() {
             &self.control_tx
         } else {
@@ -1896,14 +1724,7 @@ impl StreamCloseGuard {
         };
         let _ = tokio::time::timeout(
             STREAM_CLOSE_SEND_TIMEOUT,
-            send_json(
-                lane,
-                &NodeMessage::StreamClose {
-                    stream_id: self.stream_id,
-                    bytes_transferred: None,
-                    error,
-                },
-            ),
+            send_stream_close(lane, self.stream_id, None, error),
         )
         .await;
     }
@@ -1912,8 +1733,7 @@ impl StreamCloseGuard {
 impl Drop for StreamCloseGuard {
     fn drop(&mut self) {
         if !self.closed.swap(true, Ordering::AcqRel) {
-            self.send_credits.close();
-            lock_unpoison(&self.streams).remove(&self.stream_id);
+            let _ = self.streams.remove_and_close(self.stream_id);
             try_send_json(
                 &self.control_tx,
                 &NodeMessage::StreamClose {
@@ -1953,27 +1773,16 @@ impl StreamWriter {
     /// Cancel-safe with respect to send credits: permits are only consumed once `data_tx` has
     /// reserved capacity for the frame.
     pub async fn send_chunk(&self, data: &[u8]) -> LabResult<()> {
-        let max_piece = MAX_STREAM_CHUNK_BYTES
-            .min(self.credit_window as usize)
-            .max(1);
-        for piece in data.chunks(max_piece) {
-            let need = u32::try_from(piece.len()).unwrap_or(u32::MAX);
-            let credit_permit = self
-                .send_credits
-                .acquire_many(need)
-                .await
-                .map_err(|_| offline_error(&self.node_id))?;
-            let tx_permit = self
-                .data_tx
-                .reserve()
-                .await
-                .map_err(|_| offline_error(&self.node_id))?;
-
-            let frame = encode_stream_frame(self.stream_id, piece);
-            credit_permit.forget();
-            tx_permit.send(WsFrame::Binary(frame));
-        }
-        Ok(())
+        send_credited_chunk(
+            self.stream_id,
+            data,
+            &self.send_credits,
+            self.credit_window,
+            &self.data_tx,
+            None,
+        )
+        .await
+        .map_err(|_| offline_error(&self.node_id))
     }
 
     /// Send a half-close (`StreamFin`) indicating `labd` has finished writing.
@@ -2023,7 +1832,13 @@ impl StreamReader {
     pub async fn recv(&mut self) -> Option<StreamEvent> {
         let threshold = (u64::from(self.credit_window) / 4).max(1);
         if self.unacked_rx_bytes >= threshold {
-            self.flush_rx_credits().await;
+            let _ = flush_rx_credits(
+                self.stream_id,
+                &mut self.unacked_rx_bytes,
+                &self.control_tx,
+                None,
+            )
+            .await;
         }
         let ev = self.events_rx.recv().await?;
         if let StreamEvent::Data(ref bytes) = ev {
@@ -2031,46 +1846,10 @@ impl StreamReader {
             saturating_sub_atomic(&self.inbound_queued, n);
             self.unacked_rx_bytes = self.unacked_rx_bytes.saturating_add(n);
             if self.unacked_rx_bytes >= threshold {
-                self.try_flush_rx_credits();
+                try_flush_rx_credits(self.stream_id, &mut self.unacked_rx_bytes, &self.control_tx);
             }
         }
         Some(ev)
-    }
-
-    fn try_flush_rx_credits(&mut self) {
-        while self.unacked_rx_bytes > 0 {
-            let Ok(permit) = self.control_tx.try_reserve() else {
-                break;
-            };
-            let grant = u32::try_from(self.unacked_rx_bytes).unwrap_or(u32::MAX);
-            let msg = NodeMessage::StreamCredit {
-                stream_id: self.stream_id,
-                bytes: grant,
-            };
-            let Ok(text) = serde_json::to_string(&msg) else {
-                break;
-            };
-            self.unacked_rx_bytes -= u64::from(grant);
-            permit.send(WsFrame::Text(text));
-        }
-    }
-
-    async fn flush_rx_credits(&mut self) {
-        while self.unacked_rx_bytes > 0 {
-            let Ok(permit) = self.control_tx.reserve().await else {
-                break;
-            };
-            let grant = u32::try_from(self.unacked_rx_bytes).unwrap_or(u32::MAX);
-            let msg = NodeMessage::StreamCredit {
-                stream_id: self.stream_id,
-                bytes: grant,
-            };
-            let Ok(text) = serde_json::to_string(&msg) else {
-                break;
-            };
-            self.unacked_rx_bytes -= u64::from(grant);
-            permit.send(WsFrame::Text(text));
-        }
     }
 }
 
@@ -2150,6 +1929,7 @@ pub(crate) fn offline_error(node_id: &str) -> LabError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lab_node_proto::mux::{ChannelWs, channel_ws_pair};
 
     fn make_active_session(
         control_cap: usize,
@@ -2176,7 +1956,7 @@ mod tests {
             control_tx,
             data_tx,
             pending_rpcs: Arc::new(Mutex::new(HashMap::new())),
-            streams: Arc::new(Mutex::new(HashMap::new())),
+            streams: MuxStreamTable::new(),
             cancel: CancellationToken::new(),
             credit_window,
         };
@@ -2188,23 +1968,98 @@ mod tests {
         (ns, active, control_rx, data_rx)
     }
 
+    async fn recv_msg(rx: &mut mpsc::Receiver<WsFrame>) -> NodeMessage {
+        let WsFrame::Text(txt) = rx.recv().await.unwrap() else {
+            panic!("expected Text frame");
+        };
+        serde_json::from_str(&txt).unwrap()
+    }
+
+    async fn recv_rpc_req(rx: &mut mpsc::Receiver<WsFrame>) -> (u64, NodeRpcOp) {
+        match recv_msg(rx).await {
+            NodeMessage::RpcRequest { id, op, .. } => (id, op),
+            other => panic!("expected RpcRequest, got {other:?}"),
+        }
+    }
+
+    fn reply_rpc(active: &ActiveSession, id: u64, res: NodeRpcResult) {
+        let slot = lock_unpoison(&active.pending_rpcs).remove(&id).unwrap();
+        let _ = slot.reply_tx.send(Ok(res));
+    }
+
+    async fn send_ws_msg(ws: &mut ChannelWs, msg: &NodeMessage) {
+        ws.send(WsFrame::Text(serde_json::to_string(msg).unwrap()))
+            .await
+            .unwrap();
+    }
+
+    async fn recv_ws_msg(ws: &mut ChannelWs) -> NodeMessage {
+        let WsFrame::Text(txt) = ws.next().await.unwrap().unwrap() else {
+            panic!("expected Text frame");
+        };
+        serde_json::from_str(&txt).unwrap()
+    }
+
+    fn sample_hello(
+        node_id: &str,
+        node_name: &str,
+        node_version: &str,
+        boot_id: &str,
+        capabilities: NodeCapabilities,
+        capacity: NodeCapacity,
+        update_report: Option<WorkerUpdateBootReport>,
+    ) -> NodeMessage {
+        NodeMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            node_id: node_id.into(),
+            node_name: node_name.into(),
+            node_version: node_version.into(),
+            provider: ProviderKind::Libvirt,
+            arch: "x86_64".into(),
+            supported_os: vec![OsFamily::Linux],
+            capabilities,
+            capacity,
+            target_triple: Some("x86_64-unknown-linux-gnu".into()),
+            boot_id: Some(boot_id.into()),
+            min_protocol_version: Some(MIN_UPDATE_PROTOCOL_VERSION),
+            max_protocol_version: Some(PROTOCOL_VERSION),
+            update_report,
+        }
+    }
+
+    async fn respond_ws_rpc(
+        cli_ws: &mut ChannelWs,
+        check: impl FnOnce(&NodeRpcOp),
+        result: NodeRpcResult,
+    ) {
+        let NodeMessage::RpcRequest { id, op, .. } = recv_ws_msg(cli_ws).await else {
+            panic!("expected RpcRequest");
+        };
+        check(&op);
+        send_ws_msg(
+            cli_ws,
+            &NodeMessage::RpcResponse {
+                id,
+                result: Ok(result),
+            },
+        )
+        .await;
+    }
+
     #[tokio::test]
     async fn opened_stream_recv_is_cancel_safe_when_control_tx_full() {
         let (ns, active, mut control_rx, _data_rx) = make_active_session(1, 4, 16);
-        // Fill control_tx so credit flush cannot proceed immediately.
         active
             .control_tx
             .try_send(WsFrame::Text("filler".into()))
             .unwrap();
 
         let (events_tx, events_rx) = mpsc::unbounded_channel();
-        let send_credits = Arc::new(Semaphore::new(16));
         let inbound_queued = Arc::new(AtomicU64::new(0));
         let closer = Arc::new(StreamCloseGuard {
             stream_id: 7,
             control_tx: active.control_tx.clone(),
             data_tx: active.data_tx.clone(),
-            send_credits: send_credits.clone(),
             streams: active.streams.clone(),
             closed: AtomicBool::new(false),
         });
@@ -2218,7 +2073,6 @@ mod tests {
             _closer: closer,
         };
 
-        // Enqueue two 8-byte chunks (>= threshold=4).
         inbound_queued.fetch_add(16, Ordering::AcqRel);
         events_tx
             .send(StreamEvent::Data(Bytes::from_static(b"12345678")))
@@ -2227,16 +2081,12 @@ mod tests {
             .send(StreamEvent::Data(Bytes::from_static(b"abcdefgh")))
             .unwrap();
 
-        // First recv succeeds immediately (try_reserve sees Full, leaves unacked_rx_bytes = 8).
-        let first = reader.recv().await.unwrap();
-        match first {
-            StreamEvent::Data(b) => assert_eq!(&b[..], b"12345678"),
-            other => panic!("unexpected {other:?}"),
-        }
+        let StreamEvent::Data(first) = reader.recv().await.unwrap() else {
+            panic!("expected Data");
+        };
+        assert_eq!(&first[..], b"12345678");
         assert_eq!(reader.unacked_rx_bytes, 8);
 
-        // Second recv must await control_tx capacity BEFORE popping the second event;
-        // cancelling it inside select! must NOT lose the second chunk or the 8 unacked bytes.
         tokio::select! {
             biased;
             _ = reader.recv() => panic!("recv should have blocked on full control_tx"),
@@ -2244,20 +2094,13 @@ mod tests {
         }
         assert_eq!(reader.unacked_rx_bytes, 8);
 
-        // Drain the filler so credit flush can proceed; second chunk must arrive intact!
         let _ = control_rx.recv().await.unwrap();
-        let second = reader.recv().await.unwrap();
-        match second {
-            StreamEvent::Data(b) => assert_eq!(&b[..], b"abcdefgh"),
-            other => panic!("unexpected {other:?}"),
-        }
-        // Credit frame for the first 8 bytes was sent before popping the second chunk.
-        let WsFrame::Text(credit_txt) = control_rx.recv().await.unwrap() else {
-            panic!("expected StreamCredit");
+        let StreamEvent::Data(second) = reader.recv().await.unwrap() else {
+            panic!("expected Data");
         };
-        let msg: NodeMessage = serde_json::from_str(&credit_txt).unwrap();
+        assert_eq!(&second[..], b"abcdefgh");
         assert!(matches!(
-            msg,
+            recv_msg(&mut control_rx).await,
             NodeMessage::StreamCredit {
                 stream_id: 7,
                 bytes: 8
@@ -2269,26 +2112,14 @@ mod tests {
     #[tokio::test]
     async fn zero_byte_frames_duplicate_fin_and_rpc_update_flood_are_bounded() {
         let (ns, active, _control_rx, _data_rx) = make_active_session(16, 16, 64);
-        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
-        lock_unpoison(&active.streams).insert(
-            9,
-            StreamSlot {
-                ready_tx: None,
-                events_tx,
-                send_credits: Arc::new(Semaphore::new(64)),
-                inbound_queued: Arc::new(AtomicU64::new(0)),
-                fin_seen: false,
-            },
-        );
+        let mut events_rx = active.streams.register(9, 64, false).events_rx;
 
-        // Flood 10_000 zero-byte binary frames -> all dropped.
-        let zero_frame = encode_stream_frame(9, &[]);
+        let zero_frame = lab_node_proto::encode_stream_frame(9, &[]);
         for _ in 0..10_000 {
             ns.handle_binary(&active, &zero_frame);
         }
         assert!(events_rx.try_recv().is_err());
 
-        // Flood 1_000 duplicate StreamFin messages -> only 1 delivered.
         let fin_json = serde_json::to_string(&NodeMessage::StreamFin { stream_id: 9 }).unwrap();
         for _ in 0..1_000 {
             ns.handle_text(&active, 1, &fin_json);
@@ -2296,7 +2127,6 @@ mod tests {
         assert!(matches!(events_rx.try_recv(), Ok(StreamEvent::Fin)));
         assert!(events_rx.try_recv().is_err());
 
-        // Flood 2_000 RpcLog messages without draining -> bounded at RPC_UPDATES_QUEUE_CAP with drops counted.
         let (reply_tx, _reply_rx) = oneshot::channel();
         let (updates_tx, mut updates_rx) = mpsc::channel(RPC_UPDATES_QUEUE_CAP);
         let dropped = Arc::new(AtomicU64::new(0));
@@ -2316,26 +2146,17 @@ mod tests {
         for _ in 0..2_000 {
             ns.handle_text(&active, 1, &log_json);
         }
-        let mut drained = 0usize;
-        while updates_rx.try_recv().is_ok() {
-            drained += 1;
-        }
+        let drained = std::iter::from_fn(|| updates_rx.try_recv().ok()).count();
         assert_eq!(drained, RPC_UPDATES_QUEUE_CAP);
-        assert_eq!(
-            dropped.load(Ordering::Relaxed),
-            (2_000 - RPC_UPDATES_QUEUE_CAP) as u64
-        );
-        assert_eq!(
-            ns.dropped_rpc_updates(),
-            (2_000 - RPC_UPDATES_QUEUE_CAP) as u64
-        );
+        let expected_dropped = (2_000 - RPC_UPDATES_QUEUE_CAP) as u64;
+        assert_eq!(dropped.load(Ordering::Relaxed), expected_dropped);
+        assert_eq!(ns.dropped_rpc_updates(), expected_dropped);
     }
 
     #[tokio::test]
     async fn dropped_rpc_and_open_stream_futures_clean_maps_and_notify_worker() {
         let (ns, active, mut control_rx, _data_rx) = make_active_session(16, 16, 64);
 
-        // Start call_with_options and drop it before any reply arrives.
         {
             let fut = ns.call(NodeRpcOp::List, Duration::from_secs(30));
             tokio::pin!(fut);
@@ -2343,17 +2164,14 @@ mod tests {
                 _ = &mut fut => panic!("should not resolve"),
                 () = tokio::task::yield_now() => {}
             }
-            // `fut` drops here -> PendingRpcGuard must remove entry and send RpcCancel.
         }
         assert!(lock_unpoison(&active.pending_rpcs).is_empty());
-        let _req = control_rx.recv().await.unwrap();
-        let WsFrame::Text(cancel_txt) = control_rx.recv().await.unwrap() else {
-            panic!("expected RpcCancel");
-        };
-        let cancel_msg: NodeMessage = serde_json::from_str(&cancel_txt).unwrap();
-        assert!(matches!(cancel_msg, NodeMessage::RpcCancel { .. }));
+        let _ = control_rx.recv().await.unwrap();
+        assert!(matches!(
+            recv_msg(&mut control_rx).await,
+            NodeMessage::RpcCancel { .. }
+        ));
 
-        // Start open_stream and drop it before StreamReady arrives.
         {
             let fut = ns.open_stream(
                 StreamTarget::Screenshot {
@@ -2367,74 +2185,50 @@ mod tests {
                 () = tokio::task::yield_now() => {}
             }
         }
-        assert!(lock_unpoison(&active.streams).is_empty());
-        let _open = control_rx.recv().await.unwrap();
-        let WsFrame::Text(close_txt) = control_rx.recv().await.unwrap() else {
-            panic!("expected StreamClose");
-        };
-        let close_msg: NodeMessage = serde_json::from_str(&close_txt).unwrap();
-        assert!(matches!(close_msg, NodeMessage::StreamClose { .. }));
+        assert!(active.streams.is_empty());
+        let _ = control_rx.recv().await.unwrap();
+        assert!(matches!(
+            recv_msg(&mut control_rx).await,
+            NodeMessage::StreamClose { .. }
+        ));
     }
 
     #[tokio::test]
     async fn evict_image_updates_cached_images_only_when_confirmed_absent() {
         let (ns, active, mut control_rx, _data_rx) = make_active_session(16, 16, 64);
-        let sha_keep = "a".repeat(64);
-        let sha_evict = "b".repeat(64);
-        {
-            let mut st = write_unpoison(&ns.state);
-            st.capacity = Some(NodeCapacity {
-                hostname: "node-1".into(),
-                memory_total_mib: 16384,
-                memory_available_mib: 8192,
-                memory_reserved_mib: 2048,
-                disk_total_gib: 500,
-                disk_free_gib: 200,
-                cpu_threads: 8,
-                max_vms: 4,
-                running_vms: 0,
-                cached_images: vec![sha_keep.clone(), sha_evict.clone()],
-                ..NodeCapacity::default()
-            });
-        }
+        let (sha_keep, sha_evict) = ("a".repeat(64), "b".repeat(64));
+        write_unpoison(&ns.state).capacity = Some(NodeCapacity {
+            hostname: "node-1".into(),
+            memory_total_mib: 16384,
+            memory_available_mib: 8192,
+            memory_reserved_mib: 2048,
+            disk_total_gib: 500,
+            disk_free_gib: 200,
+            cpu_threads: 8,
+            max_vms: 4,
+            running_vms: 0,
+            cached_images: vec![sha_keep.clone(), sha_evict.clone()],
+            ..NodeCapacity::default()
+        });
 
-        // Case 1: worker skips eviction (`Bool(false)`) -> cached_images stays intact.
-        let ns_ref = &ns;
-        let active_ref = &active;
-        let (res_skip, ()) = tokio::join!(
-            ns_ref.evict_image(&sha_evict, Duration::from_secs(5)),
-            async {
-                let WsFrame::Text(txt) = control_rx.recv().await.unwrap() else {
-                    panic!("expected RpcRequest");
-                };
-                let NodeMessage::RpcRequest { id, op, .. } = serde_json::from_str(&txt).unwrap()
-                else {
-                    panic!("expected RpcRequest");
-                };
+        let (res_skip, ()) =
+            tokio::join!(ns.evict_image(&sha_evict, Duration::from_secs(5)), async {
+                let (id, op) = recv_rpc_req(&mut control_rx).await;
                 assert!(matches!(op, NodeRpcOp::EvictImage { ref sha256 } if sha256 == &sha_evict));
-                let slot = lock_unpoison(&active_ref.pending_rpcs).remove(&id).unwrap();
-                let _ = slot.reply_tx.send(Ok(NodeRpcResult::Bool(false)));
-            }
-        );
+                reply_rpc(&active, id, NodeRpcResult::Bool(false));
+            });
         assert!(!res_skip.unwrap());
         assert_eq!(
             ns.capacity().unwrap().cached_images,
             vec![sha_keep.clone(), sha_evict.clone()]
         );
 
-        // Case 2: worker confirms eviction (`Bool(true)`) -> sha_evict immediately removed.
         let sha_evict_upper = sha_evict.to_uppercase();
         let (res_evict, ()) = tokio::join!(
-            ns_ref.evict_image(&sha_evict_upper, Duration::from_secs(5)),
+            ns.evict_image(&sha_evict_upper, Duration::from_secs(5)),
             async {
-                let WsFrame::Text(txt) = control_rx.recv().await.unwrap() else {
-                    panic!("expected RpcRequest");
-                };
-                let NodeMessage::RpcRequest { id, .. } = serde_json::from_str(&txt).unwrap() else {
-                    panic!("expected RpcRequest");
-                };
-                let slot = lock_unpoison(&active_ref.pending_rpcs).remove(&id).unwrap();
-                let _ = slot.reply_tx.send(Ok(NodeRpcResult::Bool(true)));
+                let (id, _) = recv_rpc_req(&mut control_rx).await;
+                reply_rpc(&active, id, NodeRpcResult::Bool(true));
             }
         );
         assert!(res_evict.unwrap());
@@ -2444,70 +2238,53 @@ mod tests {
     #[tokio::test]
     async fn doctor_and_evict_cache_rpcs_roundtrip_and_update_cache_state() {
         let (ns, active, mut control_rx, _data_rx) = make_active_session(16, 16, 64);
-        let sha_keep = "a".repeat(64);
-        let sha_evict = "b".repeat(64);
-        {
-            let mut st = write_unpoison(&ns.state);
-            st.capacity = Some(NodeCapacity {
-                hostname: "node-1".into(),
-                cached_images: vec![sha_keep.clone(), sha_evict.clone()],
-                cache_used_bytes: Some(1_000),
-                ..NodeCapacity::default()
-            });
-        }
+        let (sha_keep, sha_evict) = ("a".repeat(64), "b".repeat(64));
+        write_unpoison(&ns.state).capacity = Some(NodeCapacity {
+            hostname: "node-1".into(),
+            cached_images: vec![sha_keep.clone(), sha_evict.clone()],
+            cache_used_bytes: Some(1_000),
+            ..NodeCapacity::default()
+        });
 
-        let ns_ref = &ns;
-        let active_ref = &active;
-        let (doc_res, ()) = tokio::join!(ns_ref.doctor(), async {
-            let WsFrame::Text(txt) = control_rx.recv().await.unwrap() else {
-                panic!("expected RpcRequest");
-            };
-            let NodeMessage::RpcRequest { id, op, .. } = serde_json::from_str(&txt).unwrap() else {
-                panic!("expected RpcRequest");
-            };
+        let (doc_res, ()) = tokio::join!(ns.doctor(), async {
+            let (id, op) = recv_rpc_req(&mut control_rx).await;
             assert!(matches!(op, NodeRpcOp::Doctor));
-            let slot = lock_unpoison(&active_ref.pending_rpcs).remove(&id).unwrap();
-            let _ = slot
-                .reply_tx
-                .send(Ok(NodeRpcResult::Doctor(NodeDoctorResponse {
+            reply_rpc(
+                &active,
+                id,
+                NodeRpcResult::Doctor(NodeDoctorResponse {
                     node_id: String::new(),
                     checks: vec![],
                     summary: "All 0 checks passed.".into(),
                     exit_code: 0,
                     checked_at: OffsetDateTime::UNIX_EPOCH,
-                })));
+                }),
+            );
         });
         let report = doc_res.unwrap();
         assert_eq!(report.node_id, "node-1");
         assert_eq!(report.exit_code, 0);
 
-        let (evict_res, ()) =
-            tokio::join!(ns_ref.evict_cache(vec![sha_evict.clone()], false), async {
-                let WsFrame::Text(txt) = control_rx.recv().await.unwrap() else {
-                    panic!("expected RpcRequest");
-                };
-                let NodeMessage::RpcRequest { id, op, .. } = serde_json::from_str(&txt).unwrap()
-                else {
-                    panic!("expected RpcRequest");
-                };
-                assert!(matches!(
-                    op,
-                    NodeRpcOp::EvictCache {
-                        ref sha256s,
-                        all_unused: false
-                    } if sha256s == std::slice::from_ref(&sha_evict)
-                ));
-                let slot = lock_unpoison(&active_ref.pending_rpcs).remove(&id).unwrap();
-                let _ = slot
-                    .reply_tx
-                    .send(Ok(NodeRpcResult::EvictCache(EvictCacheResponse {
-                        evicted: vec![sha_evict.clone()],
-                        skipped_in_use: vec![],
-                        freed_bytes: 400,
-                    })));
-            });
-        let evicted = evict_res.unwrap();
-        assert_eq!(evicted.freed_bytes, 400);
+        let (evict_res, ()) = tokio::join!(ns.evict_cache(vec![sha_evict.clone()], false), async {
+            let (id, op) = recv_rpc_req(&mut control_rx).await;
+            assert!(matches!(
+                op,
+                NodeRpcOp::EvictCache {
+                    ref sha256s,
+                    all_unused: false
+                } if sha256s == std::slice::from_ref(&sha_evict)
+            ));
+            reply_rpc(
+                &active,
+                id,
+                NodeRpcResult::EvictCache(EvictCacheResponse {
+                    evicted: vec![sha_evict.clone()],
+                    skipped_in_use: vec![],
+                    freed_bytes: 400,
+                }),
+            );
+        });
+        assert_eq!(evict_res.unwrap().freed_bytes, 400);
         let cap = ns.capacity().unwrap();
         assert_eq!(cap.cached_images, vec![sha_keep]);
         assert_eq!(cap.cache_used_bytes, Some(600));
@@ -2515,48 +2292,6 @@ mod tests {
 
     #[tokio::test]
     async fn transport_stats_tracks_rtt_reconnects_streams_and_events() {
-        // In-memory duplex WsFrame pair.
-        struct ChannelWs {
-            tx: mpsc::UnboundedSender<WsFrame>,
-            rx: mpsc::UnboundedReceiver<WsFrame>,
-        }
-        impl Stream for ChannelWs {
-            type Item = Result<WsFrame, &'static str>;
-            fn poll_next(
-                mut self: std::pin::Pin<&mut Self>,
-                cx: &mut std::task::Context<'_>,
-            ) -> std::task::Poll<Option<Self::Item>> {
-                self.rx.poll_recv(cx).map(|opt| opt.map(Ok))
-            }
-        }
-        impl Sink<WsFrame> for ChannelWs {
-            type Error = &'static str;
-            fn poll_ready(
-                self: std::pin::Pin<&mut Self>,
-                _: &mut std::task::Context<'_>,
-            ) -> std::task::Poll<Result<(), Self::Error>> {
-                std::task::Poll::Ready(Ok(()))
-            }
-            fn start_send(
-                self: std::pin::Pin<&mut Self>,
-                item: WsFrame,
-            ) -> Result<(), Self::Error> {
-                self.tx.send(item).map_err(|_| "closed")
-            }
-            fn poll_flush(
-                self: std::pin::Pin<&mut Self>,
-                _: &mut std::task::Context<'_>,
-            ) -> std::task::Poll<Result<(), Self::Error>> {
-                std::task::Poll::Ready(Ok(()))
-            }
-            fn poll_close(
-                self: std::pin::Pin<&mut Self>,
-                _: &mut std::task::Context<'_>,
-            ) -> std::task::Poll<Result<(), Self::Error>> {
-                std::task::Poll::Ready(Ok(()))
-            }
-        }
-
         let events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let events_cb = events.clone();
 
@@ -2572,53 +2307,34 @@ mod tests {
             };
             lock_unpoison(&events_cb).push(tag.to_owned());
         }));
-        let make_pair = || {
-            let (tx1, rx1) = mpsc::unbounded_channel();
-            let (tx2, rx2) = mpsc::unbounded_channel();
-            (
-                ChannelWs { tx: tx1, rx: rx2 },
-                ChannelWs { tx: tx2, rx: rx1 },
-            )
-        };
 
-        let hello = NodeMessage::Hello {
-            protocol_version: PROTOCOL_VERSION,
-            node_id: "node-obs".into(),
-            node_name: "Node Obs".into(),
-            node_version: "0.1.0".into(),
-            provider: ProviderKind::Libvirt,
-            arch: "x86_64".into(),
-            supported_os: vec![OsFamily::Linux],
-            capabilities: NodeCapabilities::default(),
-            capacity: NodeCapacity {
+        let hello = sample_hello(
+            "node-obs",
+            "Node Obs",
+            "0.1.0",
+            "boot-obs-1",
+            NodeCapabilities::default(),
+            NodeCapacity {
                 hostname: "obs.local".into(),
                 memory_total_mib: 16384,
                 memory_available_mib: 8192,
                 cpu_threads: 8,
                 ..NodeCapacity::default()
             },
-            target_triple: Some("x86_64-unknown-linux-gnu".into()),
-            boot_id: Some("boot-obs-1".into()),
-            min_protocol_version: Some(MIN_UPDATE_PROTOCOL_VERSION),
-            max_protocol_version: Some(PROTOCOL_VERSION),
-            update_report: None,
-        };
+            None,
+        );
 
-        // First connection: reconnect_count == 0, RTT measured on Ping/Pong, Heartbeat emitted.
-        let (srv_ws1, mut cli_ws1) = make_pair();
-        let ns1 = ns.clone();
+        let (srv_ws1, mut cli_ws1) = channel_ws_pair();
         let shut1 = CancellationToken::new();
-        let shut1_c = shut1.clone();
-        let t1 = tokio::spawn(async move { ns1.accept_session(srv_ws1, shut1_c).await });
-        cli_ws1
-            .send(WsFrame::Text(serde_json::to_string(&hello).unwrap()))
-            .await
-            .unwrap();
+        let t1 = tokio::spawn({
+            let (ns, shut) = (ns.clone(), shut1.clone());
+            async move { ns.accept_session(srv_ws1, shut).await }
+        });
+        send_ws_msg(&mut cli_ws1, &hello).await;
         let _welcome = cli_ws1.next().await.unwrap().unwrap();
         assert_eq!(ns.transport_stats().reconnect_count, 0);
         assert!(ns.transport_stats().connected_since.is_some());
 
-        // Wait for server-initiated Ping and echo Pong back.
         let ping_frame = tokio::time::timeout(Duration::from_secs(2), cli_ws1.next())
             .await
             .unwrap()
@@ -2640,26 +2356,19 @@ mod tests {
             },
             capabilities: NodeCapabilities::default(),
         };
-        cli_ws1
-            .send(WsFrame::Text(serde_json::to_string(&hb).unwrap()))
-            .await
-            .unwrap();
-        // Close cleanly so reader_fut processes Pong + Heartbeat before exiting.
+        send_ws_msg(&mut cli_ws1, &hb).await;
         cli_ws1.send(WsFrame::Close(None)).await.unwrap();
         t1.await.unwrap().unwrap();
         assert!(!ns.is_online());
         assert!(ns.transport_stats().connected_since.is_none());
 
-        // Second connection: reconnect_count increments to 1.
-        let (srv_ws2, mut cli_ws2) = make_pair();
-        let ns2 = ns.clone();
+        let (srv_ws2, mut cli_ws2) = channel_ws_pair();
         let shut2 = CancellationToken::new();
-        let shut2_c = shut2.clone();
-        let t2 = tokio::spawn(async move { ns2.accept_session(srv_ws2, shut2_c).await });
-        cli_ws2
-            .send(WsFrame::Text(serde_json::to_string(&hello).unwrap()))
-            .await
-            .unwrap();
+        let t2 = tokio::spawn({
+            let (ns, shut) = (ns.clone(), shut2.clone());
+            async move { ns.accept_session(srv_ws2, shut).await }
+        });
+        send_ws_msg(&mut cli_ws2, &hello).await;
         let _welcome2 = cli_ws2.next().await.unwrap().unwrap();
         assert_eq!(ns.transport_stats().reconnect_count, 1);
         assert!(ns.node_info().transport.is_some());
@@ -2667,22 +2376,17 @@ mod tests {
         t2.await.unwrap().unwrap();
 
         let recorded = lock_unpoison(&events).clone();
-        assert!(recorded.contains(&"connected".to_owned()), "{recorded:?}");
-        assert!(recorded.contains(&"heartbeat".to_owned()), "{recorded:?}");
-        assert!(
-            recorded.contains(&"disconnected".to_owned()),
-            "{recorded:?}"
-        );
+        for expected in ["connected", "heartbeat", "disconnected"] {
+            assert!(recorded.iter().any(|e| e == expected), "{recorded:?}");
+        }
     }
 
     #[tokio::test]
     async fn quiescing_gate_and_active_counts_behave_accurately() {
         let (ns, active, mut control_rx, _data_rx) = make_active_session(16, 16, 64);
         assert!(!ns.is_quiescing());
-        assert_eq!(ns.active_rpc_count(), 0);
-        assert_eq!(ns.active_stream_count(), 0);
+        assert_eq!((ns.active_rpc_count(), ns.active_stream_count()), (0, 0));
 
-        // Start one in-flight RPC and one open stream to verify active counts.
         let (reply_tx, _reply_rx) = oneshot::channel();
         lock_unpoison(&active.pending_rpcs).insert(
             101,
@@ -2692,28 +2396,18 @@ mod tests {
                 dropped_updates: Arc::new(AtomicU64::new(0)),
             },
         );
-        let (events_tx, _events_rx) = mpsc::unbounded_channel();
-        lock_unpoison(&active.streams).insert(
-            202,
-            StreamSlot {
-                ready_tx: None,
-                events_tx,
-                send_credits: Arc::new(Semaphore::new(64)),
-                inbound_queued: Arc::new(AtomicU64::new(0)),
-                fin_seen: false,
-            },
-        );
-        assert_eq!(ns.active_rpc_count(), 1);
-        assert_eq!(ns.active_stream_count(), 1);
+        let _reg = active.streams.register(202, 64, false);
+        assert_eq!((ns.active_rpc_count(), ns.active_stream_count()), (1, 1));
 
-        // Enable quiescing gate: hypervisor RPCs and streams fail with Conflict, while update RPCs succeed.
         ns.set_quiescing(true);
         assert!(ns.is_quiescing());
-        let list_err = ns
-            .call(NodeRpcOp::List, Duration::from_secs(5))
-            .await
-            .unwrap_err();
-        assert_eq!(list_err.code(), "conflict");
+        assert_eq!(
+            ns.call(NodeRpcOp::List, Duration::from_secs(5))
+                .await
+                .unwrap_err()
+                .code(),
+            "conflict"
+        );
         let stream_err = ns
             .open_stream(
                 StreamTarget::Screenshot {
@@ -2727,18 +2421,10 @@ mod tests {
         assert_eq!(stream_err.code(), "conflict");
 
         let uid = Uuid::nil();
-        let ns_ref = &ns;
-        let active_ref = &active;
         let (apply_res, ()) = tokio::join!(
-            ns_ref.apply_update(uid, "0.4.0", "a".repeat(64), 250, Duration::from_secs(5)),
+            ns.apply_update(uid, "0.4.0", "a".repeat(64), 250, Duration::from_secs(5)),
             async {
-                let WsFrame::Text(txt) = control_rx.recv().await.unwrap() else {
-                    panic!("expected RpcRequest");
-                };
-                let NodeMessage::RpcRequest { id, op, .. } = serde_json::from_str(&txt).unwrap()
-                else {
-                    panic!("expected RpcRequest");
-                };
+                let (id, op) = recv_rpc_req(&mut control_rx).await;
                 assert!(matches!(
                     op,
                     NodeRpcOp::ApplyUpdate {
@@ -2747,12 +2433,11 @@ mod tests {
                         ..
                     } if update_id == uid
                 ));
-                let slot = lock_unpoison(&active_ref.pending_rpcs).remove(&id).unwrap();
-                let _ = slot
-                    .reply_tx
-                    .send(Ok(NodeRpcResult::UpdateApplying(ApplyUpdateAck {
-                        will_restart: true,
-                    })));
+                reply_rpc(
+                    &active,
+                    id,
+                    NodeRpcResult::UpdateApplying(ApplyUpdateAck { will_restart: true }),
+                );
             }
         );
         assert_eq!(apply_res.unwrap(), ApplyUpdateAck { will_restart: true });
@@ -2760,53 +2445,11 @@ mod tests {
         ns.set_quiescing(false);
         assert!(!ns.is_quiescing());
         ns.disconnect("test done");
-        assert_eq!(ns.active_rpc_count(), 0);
-        assert_eq!(ns.active_stream_count(), 0);
+        assert_eq!((ns.active_rpc_count(), ns.active_stream_count()), (0, 0));
     }
 
     #[tokio::test]
     async fn update_only_handshake_enforces_rpc_and_stream_gating_and_tracks_boot_metadata() {
-        struct ChannelWs {
-            tx: mpsc::UnboundedSender<WsFrame>,
-            rx: mpsc::UnboundedReceiver<WsFrame>,
-        }
-        impl Stream for ChannelWs {
-            type Item = Result<WsFrame, &'static str>;
-            fn poll_next(
-                mut self: std::pin::Pin<&mut Self>,
-                cx: &mut std::task::Context<'_>,
-            ) -> std::task::Poll<Option<Self::Item>> {
-                self.rx.poll_recv(cx).map(|opt| opt.map(Ok))
-            }
-        }
-        impl Sink<WsFrame> for ChannelWs {
-            type Error = &'static str;
-            fn poll_ready(
-                self: std::pin::Pin<&mut Self>,
-                _: &mut std::task::Context<'_>,
-            ) -> std::task::Poll<Result<(), Self::Error>> {
-                std::task::Poll::Ready(Ok(()))
-            }
-            fn start_send(
-                self: std::pin::Pin<&mut Self>,
-                item: WsFrame,
-            ) -> Result<(), Self::Error> {
-                self.tx.send(item).map_err(|_| "closed")
-            }
-            fn poll_flush(
-                self: std::pin::Pin<&mut Self>,
-                _: &mut std::task::Context<'_>,
-            ) -> std::task::Poll<Result<(), Self::Error>> {
-                std::task::Poll::Ready(Ok(()))
-            }
-            fn poll_close(
-                self: std::pin::Pin<&mut Self>,
-                _: &mut std::task::Context<'_>,
-            ) -> std::task::Poll<Result<(), Self::Error>> {
-                std::task::Poll::Ready(Ok(()))
-            }
-        }
-
         #[derive(Debug, PartialEq, Eq)]
         struct ConnectedMeta {
             protocol_version: u32,
@@ -2845,48 +2488,32 @@ mod tests {
             }
         }));
 
-        let (tx1, rx1) = mpsc::unbounded_channel();
-        let (tx2, rx2) = mpsc::unbounded_channel();
-        let srv_ws = ChannelWs { tx: tx1, rx: rx2 };
-        let mut cli_ws = ChannelWs { tx: tx2, rx: rx1 };
-
+        let (srv_ws, mut cli_ws) = channel_ws_pair();
         let shut = CancellationToken::new();
-        let shut_c = shut.clone();
-        let ns_srv = ns.clone();
-        let srv_task = tokio::spawn(async move { ns_srv.accept_session(srv_ws, shut_c).await });
+        let srv_task = tokio::spawn({
+            let (ns, shut) = (ns.clone(), shut.clone());
+            async move { ns.accept_session(srv_ws, shut).await }
+        });
 
         let uid = Uuid::nil();
-        let hello = NodeMessage::Hello {
-            protocol_version: PROTOCOL_VERSION,
-            node_id: "node-skew".into(),
-            node_name: "Skew Node".into(),
-            node_version: "0.3.0".into(),
-            provider: ProviderKind::Libvirt,
-            arch: "x86_64".into(),
-            supported_os: vec![OsFamily::Linux],
-            capabilities: NodeCapabilities {
+        let hello = sample_hello(
+            "node-skew",
+            "Skew Node",
+            "0.3.0",
+            "boot-skew-1",
+            NodeCapabilities {
                 remote_update: true,
                 ..NodeCapabilities::default()
             },
-            capacity: NodeCapacity::default(),
-            target_triple: Some("x86_64-unknown-linux-gnu".into()),
-            boot_id: Some("boot-skew-1".into()),
-            min_protocol_version: Some(MIN_UPDATE_PROTOCOL_VERSION),
-            max_protocol_version: Some(PROTOCOL_VERSION),
-            update_report: Some(WorkerUpdateBootReport::PendingVerification {
+            NodeCapacity::default(),
+            Some(WorkerUpdateBootReport::PendingVerification {
                 update_id: uid,
                 previous_version: "0.2.9".into(),
             }),
-        };
-        cli_ws
-            .send(WsFrame::Text(serde_json::to_string(&hello).unwrap()))
-            .await
-            .unwrap();
+        );
+        send_ws_msg(&mut cli_ws, &hello).await;
 
-        let WsFrame::Text(wtxt) = cli_ws.next().await.unwrap().unwrap() else {
-            panic!("expected Welcome text frame");
-        };
-        match serde_json::from_str::<NodeMessage>(&wtxt).unwrap() {
+        match recv_ws_msg(&mut cli_ws).await {
             NodeMessage::Welcome {
                 protocol_version,
                 controller_version,
@@ -2900,7 +2527,6 @@ mod tests {
             other => panic!("expected Welcome, got {other:?}"),
         }
 
-        // Snapshot and Connected event carry all new fields.
         let snap = ns.snapshot();
         assert_eq!(snap.protocol_version, Some(PROTOCOL_VERSION));
         assert_eq!(snap.boot_id.as_deref(), Some("boot-skew-1"));
@@ -2908,8 +2534,7 @@ mod tests {
             snap.target_triple.as_deref(),
             Some("x86_64-unknown-linux-gnu")
         );
-        assert!(snap.update_only);
-        assert!(ns.is_update_only());
+        assert!(snap.update_only && ns.is_update_only());
         assert!(matches!(
             snap.update_report,
             Some(WorkerUpdateBootReport::PendingVerification { update_id, .. }) if update_id == uid
@@ -2924,12 +2549,13 @@ mod tests {
             })
         );
 
-        // Hypervisor RPCs and streams are rejected with Unsupported.
-        let list_err = ns
-            .call(NodeRpcOp::List, Duration::from_secs(5))
-            .await
-            .unwrap_err();
-        assert_eq!(list_err.code(), "unsupported");
+        assert_eq!(
+            ns.call(NodeRpcOp::List, Duration::from_secs(5))
+                .await
+                .unwrap_err()
+                .code(),
+            "unsupported"
+        );
         let stream_err = ns
             .open_stream(
                 StreamTarget::Screenshot {
@@ -2942,110 +2568,60 @@ mod tests {
             .expect("expected unsupported error in update_only mode");
         assert_eq!(stream_err.code(), "unsupported");
 
-        // Update RPCs (StageUpdate, ConfirmUpdate, RollbackUpdate) are permitted.
-        let ns_call = ns.clone();
-        let stage_task = tokio::spawn(async move {
-            ns_call
-                .stage_update(
-                    uid,
-                    "0.5.0",
-                    true,
-                    Duration::from_secs(5),
-                    RpcOptions::default(),
-                )
-                .await
-        });
-        let WsFrame::Text(req_txt) = cli_ws.next().await.unwrap().unwrap() else {
-            panic!("expected RpcRequest");
-        };
-        let NodeMessage::RpcRequest { id, op, .. } = serde_json::from_str(&req_txt).unwrap() else {
-            panic!("expected RpcRequest");
-        };
-        assert!(matches!(
-            op,
-            NodeRpcOp::StageUpdate {
-                update_id,
-                ref target_version,
-                retry_failed: true
-            } if update_id == uid && target_version == "0.5.0"
-        ));
         let staged = StagedUpdateInfo {
             target_version: "0.5.0".into(),
             target_triple: "x86_64-unknown-linux-gnu".into(),
             sha256: "c".repeat(64),
             already_installed: false,
         };
-        cli_ws
-            .send(WsFrame::Text(
-                serde_json::to_string(&NodeMessage::RpcResponse {
-                    id,
-                    result: Ok(NodeRpcResult::UpdateStaged(staged.clone())),
-                })
-                .unwrap(),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(stage_task.await.unwrap().unwrap(), staged);
+        let (stage_res, ()) = tokio::join!(
+            ns.stage_update(
+                uid,
+                "0.5.0",
+                true,
+                Duration::from_secs(5),
+                RpcOptions::default()
+            ),
+            respond_ws_rpc(
+                &mut cli_ws,
+                |op| assert!(matches!(
+                    op,
+                    NodeRpcOp::StageUpdate {
+                        update_id,
+                        target_version,
+                        retry_failed: true
+                    } if *update_id == uid && target_version == "0.5.0"
+                )),
+                NodeRpcResult::UpdateStaged(staged.clone()),
+            ),
+        );
+        assert_eq!(stage_res.unwrap(), staged);
 
-        // ConfirmUpdate & RollbackUpdate helpers also round-trip.
-        let ns_confirm = ns.clone();
-        let confirm_task =
-            tokio::spawn(
-                async move { ns_confirm.confirm_update(uid, Duration::from_secs(5)).await },
-            );
-        let WsFrame::Text(ct) = cli_ws.next().await.unwrap().unwrap() else {
-            panic!("expected ConfirmUpdate RpcRequest");
-        };
-        let NodeMessage::RpcRequest {
-            id: cid, op: cop, ..
-        } = serde_json::from_str(&ct).unwrap()
-        else {
-            panic!("expected ConfirmUpdate");
-        };
-        assert!(matches!(cop, NodeRpcOp::ConfirmUpdate { update_id } if update_id == uid));
-        cli_ws
-            .send(WsFrame::Text(
-                serde_json::to_string(&NodeMessage::RpcResponse {
-                    id: cid,
-                    result: Ok(NodeRpcResult::Unit),
-                })
-                .unwrap(),
-            ))
-            .await
-            .unwrap();
-        confirm_task.await.unwrap().unwrap();
+        let (confirm_res, ()) = tokio::join!(
+            ns.confirm_update(uid, Duration::from_secs(5)),
+            respond_ws_rpc(
+                &mut cli_ws,
+                |op| assert!(
+                    matches!(op, NodeRpcOp::ConfirmUpdate { update_id } if *update_id == uid)
+                ),
+                NodeRpcResult::Unit,
+            ),
+        );
+        confirm_res.unwrap();
 
-        let ns_rb = ns.clone();
-        let rb_task = tokio::spawn(async move {
-            ns_rb
-                .rollback_update(uid, "health check failed", Duration::from_secs(5))
-                .await
-        });
-        let WsFrame::Text(rt) = cli_ws.next().await.unwrap().unwrap() else {
-            panic!("expected RollbackUpdate RpcRequest");
-        };
-        let NodeMessage::RpcRequest {
-            id: rid, op: rop, ..
-        } = serde_json::from_str(&rt).unwrap()
-        else {
-            panic!("expected RollbackUpdate");
-        };
-        assert!(matches!(
-            rop,
-            NodeRpcOp::RollbackUpdate { update_id, ref reason }
-                if update_id == uid && reason == "health check failed"
-        ));
-        cli_ws
-            .send(WsFrame::Text(
-                serde_json::to_string(&NodeMessage::RpcResponse {
-                    id: rid,
-                    result: Ok(NodeRpcResult::Unit),
-                })
-                .unwrap(),
-            ))
-            .await
-            .unwrap();
-        rb_task.await.unwrap().unwrap();
+        let (rb_res, ()) = tokio::join!(
+            ns.rollback_update(uid, "health check failed", Duration::from_secs(5)),
+            respond_ws_rpc(
+                &mut cli_ws,
+                |op| assert!(matches!(
+                    op,
+                    NodeRpcOp::RollbackUpdate { update_id, reason }
+                        if *update_id == uid && reason == "health check failed"
+                )),
+                NodeRpcResult::Unit,
+            ),
+        );
+        rb_res.unwrap();
 
         shut.cancel();
         srv_task.await.unwrap().unwrap();

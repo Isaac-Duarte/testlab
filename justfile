@@ -114,8 +114,8 @@ docs-ci:
 
 # Syntax-check and lint shell scripts with bash -n and shellcheck
 shellcheck:
-    for s in ci.sh deploy/backup.sh deploy/install-node.sh deploy/release-node.sh deploy/libexec/testlab-docker-user; do bash -n "$s"; done
-    shellcheck ci.sh deploy/backup.sh deploy/install-node.sh deploy/release-node.sh deploy/libexec/testlab-docker-user
+    for s in ci.sh deploy/lib/common.sh deploy/backup.sh deploy/install-node.sh deploy/release-node.sh deploy/libexec/testlab-docker-user; do bash -n "$s"; done
+    shellcheck -x -P SCRIPTDIR ci.sh deploy/lib/common.sh deploy/backup.sh deploy/install-node.sh deploy/release-node.sh deploy/libexec/testlab-docker-user
 
 # Run the full local CI gate without Playwright E2E (aligned with ./ci.sh --no-e2e)
 ci-all: ci-fast

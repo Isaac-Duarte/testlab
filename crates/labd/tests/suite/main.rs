@@ -72,6 +72,130 @@ async fn post(app: &TestApp, uri: &str, user: &str, body: Value) -> (StatusCode,
     post_json(app, uri, user, body).await
 }
 
+async fn seed_users(app: &TestApp) {
+    for u in [ALICE, BOB, CAROL] {
+        get(app, "/api/me", u).await;
+    }
+}
+
+async fn user_id(app: &TestApp, login: &str) -> String {
+    get_ok(app, "/api/me", login).await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+async fn get_ok(app: &TestApp, uri: &str, user: &str) -> Value {
+    let (s, v) = get(app, uri, user).await;
+    assert_eq!(s, StatusCode::OK, "GET {uri}: {v}");
+    v
+}
+
+async fn post_ok(app: &TestApp, uri: &str, user: &str, body: Value) -> Value {
+    let (s, v) = post(app, uri, user, body).await;
+    assert_eq!(s, StatusCode::OK, "POST {uri}: {v}");
+    v
+}
+
+async fn patch_ok(app: &TestApp, uri: &str, user: &str, body: Value) -> Value {
+    let (s, v) = call(app, "PATCH", uri, Some(user), Some(body)).await;
+    assert_eq!(s, StatusCode::OK, "PATCH {uri}: {v}");
+    v
+}
+
+async fn post_err(
+    app: &TestApp,
+    uri: &str,
+    user: &str,
+    body: Value,
+    status: StatusCode,
+    code: &str,
+) -> Value {
+    let (s, v) = post(app, uri, user, body).await;
+    assert_eq!(s, status, "POST {uri}: {v}");
+    assert_api_error(&v, code);
+    v
+}
+
+async fn get_bytes(
+    app: &TestApp,
+    uri: &str,
+    user: Option<&str>,
+) -> (StatusCode, Option<String>, Option<String>, Vec<u8>) {
+    let mut req = Request::builder().method("GET").uri(uri);
+    if let Some(u) = user {
+        req = req.header(TEST_USER_HEADER, u);
+    }
+    let resp = app
+        .router
+        .clone()
+        .oneshot(req.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status();
+    let hdr = |name: &str| {
+        resp.headers()
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+    };
+    let (ct, cc) = (hdr("content-type"), hdr("cache-control"));
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap()
+        .to_vec();
+    (status, ct, cc, bytes)
+}
+
+async fn create_machine_with(app: &TestApp, user: &str, body: Value) -> Value {
+    let (s, v) = post(app, "/api/machines", user, body).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+    let job = wait_job(app, v["job"]["id"].as_str().unwrap()).await;
+    assert_eq!(job.state, JobState::Succeeded, "{job:?}");
+    get_ok(
+        app,
+        &format!("/api/machines/{}", v["machine"]["id"].as_str().unwrap()),
+        user,
+    )
+    .await
+}
+
+async fn create_windows_ready(app: &TestApp, user: &str, name: &str) -> Value {
+    create_machine_with(
+        app,
+        user,
+        json!({ "name": name, "os": "windows", "os_variant": "win11-24h2", "size": "medium", "take_clean_snapshot": false }),
+    )
+    .await
+}
+
+async fn audit_actions(app: &TestApp) -> Vec<String> {
+    get_ok(app, "/api/audit?limit=1000", ALICE)
+        .await
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["action"].as_str().map(str::to_owned))
+        .collect()
+}
+
+fn encode_utf16le(s: &str) -> Vec<u8> {
+    s.encode_utf16().flat_map(u16::to_le_bytes).collect()
+}
+
+async fn serve_router(router: axum::Router) -> (std::net::SocketAddr, AbortOnDrop) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await;
+    });
+    (addr, AbortOnDrop(task))
+}
+
 async fn wait_job(app: &TestApp, id: &str) -> Job {
     let id: Uuid = id.parse().expect("job uuid");
     wait_job_db(&app.state.db, id, Duration::from_secs(10)).await

@@ -215,19 +215,7 @@ async fn fake_guacd() -> (String, Arc<Mutex<Vec<Instruction>>>, AbortOnDrop) {
 }
 
 async fn serve(app: &TestApp) -> (SocketAddr, AbortOnDrop) {
-    let l = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind serve");
-    let addr = l.local_addr().expect("serve addr");
-    let router = app.router.clone();
-    let task = tokio::spawn(async move {
-        let _ = axum::serve(
-            l,
-            router.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await;
-    });
-    (addr, AbortOnDrop(task))
+    serve_router(app.router.clone()).await
 }
 
 type Ws =

@@ -76,15 +76,7 @@ fn validate_secret(raw: &str) -> LabResult<&str> {
 }
 
 /// List all configured outbound webhook endpoints (admin human session only).
-#[utoipa::path(
-    get,
-    path = "/api/webhooks",
-    tag = "admin",
-    responses(
-        (status = 200, body = [WebhookEndpoint]),
-        (status = 403, body = lab_core::ApiError, description = "Admin human session required")
-    )
-)]
+#[utoipa::path(get, path = "/webhooks", tag = "admin", responses((status = 200, body = [WebhookEndpoint])))]
 pub async fn list_webhooks(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -100,17 +92,7 @@ pub async fn list_webhooks(
 }
 
 /// Create a new outbound webhook endpoint (admin human session only).
-#[utoipa::path(
-    post,
-    path = "/api/webhooks",
-    tag = "admin",
-    request_body = CreateWebhookRequest,
-    responses(
-        (status = 201, body = WebhookEndpoint),
-        (status = 400, body = lab_core::ApiError),
-        (status = 403, body = lab_core::ApiError, description = "Admin human session required")
-    )
-)]
+#[utoipa::path(post, path = "/webhooks", tag = "admin", request_body = CreateWebhookRequest, responses((status = 201, body = WebhookEndpoint)))]
 pub async fn create_webhook(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -171,17 +153,7 @@ pub async fn create_webhook(
 }
 
 /// Fetch one configured outbound webhook endpoint (admin human session only).
-#[utoipa::path(
-    get,
-    path = "/api/webhooks/{id}",
-    tag = "admin",
-    params(("id" = Uuid, Path, description = "Webhook ID")),
-    responses(
-        (status = 200, body = WebhookEndpoint),
-        (status = 403, body = lab_core::ApiError),
-        (status = 404, body = lab_core::ApiError)
-    )
-)]
+#[utoipa::path(get, path = "/webhooks/{id}", tag = "admin", params(("id" = Uuid, Path, description = "Webhook ID")), responses((status = 200, body = WebhookEndpoint)))]
 pub async fn get_webhook(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -196,19 +168,7 @@ pub async fn get_webhook(
 }
 
 /// Update an existing outbound webhook endpoint (admin human session only).
-#[utoipa::path(
-    patch,
-    path = "/api/webhooks/{id}",
-    tag = "admin",
-    params(("id" = Uuid, Path, description = "Webhook ID")),
-    request_body = UpdateWebhookRequest,
-    responses(
-        (status = 200, body = WebhookEndpoint),
-        (status = 400, body = lab_core::ApiError),
-        (status = 403, body = lab_core::ApiError),
-        (status = 404, body = lab_core::ApiError)
-    )
-)]
+#[utoipa::path(patch, path = "/webhooks/{id}", tag = "admin", params(("id" = Uuid, Path, description = "Webhook ID")), request_body = UpdateWebhookRequest, responses((status = 200, body = WebhookEndpoint)))]
 pub async fn update_webhook(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -290,17 +250,7 @@ pub async fn update_webhook(
 }
 
 /// Delete an outbound webhook endpoint and its delivery history (admin human session only).
-#[utoipa::path(
-    delete,
-    path = "/api/webhooks/{id}",
-    tag = "admin",
-    params(("id" = Uuid, Path, description = "Webhook ID")),
-    responses(
-        (status = 204),
-        (status = 403, body = lab_core::ApiError),
-        (status = 404, body = lab_core::ApiError)
-    )
-)]
+#[utoipa::path(delete, path = "/webhooks/{id}", tag = "admin", params(("id" = Uuid, Path, description = "Webhook ID")), responses((status = 204)))]
 pub async fn delete_webhook(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -335,17 +285,7 @@ pub async fn delete_webhook(
 }
 
 /// Send a synthetic test notification to a webhook endpoint (admin human session only).
-#[utoipa::path(
-    post,
-    path = "/api/webhooks/{id}/test",
-    tag = "admin",
-    params(("id" = Uuid, Path, description = "Webhook ID")),
-    responses(
-        (status = 200, body = WebhookTestResponse),
-        (status = 403, body = lab_core::ApiError),
-        (status = 404, body = lab_core::ApiError)
-    )
-)]
+#[utoipa::path(post, path = "/webhooks/{id}/test", tag = "admin", params(("id" = Uuid, Path, description = "Webhook ID")), responses((status = 200, body = WebhookTestResponse)))]
 pub async fn test_webhook(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -379,20 +319,7 @@ pub async fn test_webhook(
 }
 
 /// List recent delivery attempts for one webhook endpoint (admin human session only).
-#[utoipa::path(
-    get,
-    path = "/api/webhooks/{id}/deliveries",
-    tag = "admin",
-    params(
-        ("id" = Uuid, Path, description = "Webhook ID"),
-        WebhookDeliveriesQuery
-    ),
-    responses(
-        (status = 200, body = [WebhookDelivery]),
-        (status = 403, body = lab_core::ApiError),
-        (status = 404, body = lab_core::ApiError)
-    )
-)]
+#[utoipa::path(get, path = "/webhooks/{id}/deliveries", tag = "admin", params(("id" = Uuid, Path, description = "Webhook ID"), WebhookDeliveriesQuery), responses((status = 200, body = [WebhookDelivery])))]
 pub async fn list_webhook_deliveries(
     State(st): State<AppState>,
     user: CurrentUser,

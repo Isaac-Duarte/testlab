@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use uuid::Uuid;
 
 const AUTH_HELP: &str = "\
@@ -84,116 +84,12 @@ pub enum Command {
     /// and host RAM are checked for all of them first). Examples:
     /// `labctl create test-vm --os ubuntu-24.04-server --count 3 --net offline --wait`,
     /// `labctl create win-iso --iso "Windows 11" --disk-bus sata --wait`.
-    Create {
-        /// Machine name (with --count: the base of the names).
-        name: String,
-        /// Catalog id of the OS, e.g. ubuntu-24.04-server or win11-24h2 (see `labctl
-        /// catalog`). Optional with --image or --iso.
-        #[arg(long)]
-        os: Option<String>,
-        /// OS family for ISO boot (`linux` or `windows`; defaults to the ISO's OS when known).
-        #[arg(long, value_parser = ["linux", "windows"])]
-        os_family: Option<String>,
-        /// Size preset: small, medium, or large (defaults to the smallest preset that fits the OS;
-        /// see `labctl catalog`).
-        #[arg(long, value_parser = ["small", "medium", "large"])]
-        size: Option<String>,
-        /// Custom size: vCPUs (with --memory-gib and --disk-gib; overrides --size).
-        #[arg(long, requires_all = ["memory_gib", "disk_gib"])]
-        cpus: Option<u32>,
-        /// Custom size: memory in GiB.
-        #[arg(long, requires = "cpus")]
-        memory_gib: Option<u64>,
-        /// Custom size: disk in GiB.
-        #[arg(long, requires = "cpus")]
-        disk_gib: Option<u64>,
-        /// A custom base image made from a machine (name or id, see `labctl images`).
-        /// Mutually exclusive with --iso.
-        #[arg(long, visible_alias = "base-image", conflicts_with = "iso")]
-        image: Option<String>,
-        /// Boot a blank disk from a ready ISO image (name, id, or id prefix; see `labctl images`).
-        /// Mutually exclusive with --image.
-        #[arg(long, value_name = "NAME_OR_ID", conflicts_with = "image")]
-        iso: Option<String>,
-        /// Primary system disk controller bus (`virtio` or `sata`; defaults to `sata` for
-        /// Windows ISO boot and `virtio` otherwise).
-        #[arg(long, value_parser = ["virtio", "sata"])]
-        disk_bus: Option<String>,
-        /// Override UEFI Secure Boot (`true` or `false`; omit for OS default).
-        #[arg(long, value_name = "BOOL")]
-        secure_boot: Option<bool>,
-        /// Override emulated TPM 2.0 (`true` or `false`; omit for OS default).
-        #[arg(long, value_name = "BOOL")]
-        tpm: Option<bool>,
-        /// Attach the `virtio-win` driver ISO as a second optical drive when booting from an ISO.
-        #[arg(long, conflicts_with = "no_virtio_win")]
-        attach_virtio_win: bool,
-        /// Do not auto-attach the `virtio-win` driver ISO when booting a Windows ISO.
-        #[arg(long, conflicts_with = "attach_virtio_win")]
-        no_virtio_win: bool,
-        /// Install one or more software packs after setup (repeatable: `--pack slug` or
-        /// `--pack slug:profile`).
-        #[arg(long = "pack", value_name = "SLUG[:PROFILE]")]
-        packs: Vec<String>,
-        /// Don't take the "clean" snapshot after setup.
-        #[arg(long)]
-        no_clean_snapshot: bool,
-        /// Delete it automatically after this many days, e.g. 7d.
-        #[arg(long)]
-        expires: Option<String>,
-        /// Network condition once it's set up: normal, offline, isolated, or a slow preset
-        /// (`slow_wan`, lossy, satellite, `mobile_3g`; see `labctl net-conditions`).
-        #[arg(long, default_value = "normal")]
-        net: String,
-        /// Pin creation to a specific compute node id (default: automatic placement).
-        #[arg(long)]
-        node: Option<String>,
-        /// Require compute nodes carrying this label (repeatable, e.g. `--node-label gpu`).
-        #[arg(long = "node-label", value_name = "LABEL")]
-        node_labels: Vec<String>,
-        /// Attach a tag to the machine (repeatable, lowercase `[a-z0-9._-]`, e.g. `--tag qa-env`).
-        #[arg(long = "tag", value_name = "TAG")]
-        tags: Vec<String>,
-        /// Associate the machine with a project/team group UUID (see `labctl groups`).
-        #[arg(long = "group", value_name = "GROUP_ID")]
-        group: Option<Uuid>,
-        /// Initial visibility: `private` (default), `group` (requires `--group`), or `everyone`.
-        #[arg(long, value_parser = ["private", "group", "everyone"])]
-        visibility: Option<String>,
-        /// How many to create (2-10).
-        #[arg(long)]
-        count: Option<u32>,
-        /// Wait until they're ready.
-        #[arg(long)]
-        wait: bool,
-    },
+    Create(CreateArgs),
     /// Show or change a machine's network condition, live (no restart). Examples:
     /// `labctl net web-1 offline`, `labctl net web-1 slow_wan`,
     /// `labctl net web-1 slow --delay 200 --loss 2 --rate 1000`,
     /// `labctl net web-1 isolated --group lab1`, `labctl net web-1 normal`.
-    Net {
-        /// Machine name, id, or id prefix.
-        machine: String,
-        /// normal, offline, isolated, slow (with --delay/--jitter/--loss/--rate), or a slow
-        /// preset (see `labctl net-conditions`). Leave out to show the current one.
-        condition: Option<String>,
-        /// isolated: machines with the same group reach each other (default: your other
-        /// isolated machines without a group).
-        #[arg(long)]
-        group: Option<String>,
-        /// slow: added round-trip latency in ms.
-        #[arg(long)]
-        delay: Option<u32>,
-        /// slow: latency variation in ms.
-        #[arg(long)]
-        jitter: Option<u32>,
-        /// slow: packet loss in percent.
-        #[arg(long)]
-        loss: Option<f32>,
-        /// slow: bandwidth cap each way in kbit/s.
-        #[arg(long)]
-        rate: Option<u32>,
-    },
+    Net(NetArgs),
     /// The slow-network presets, the bounds of custom values, and what this host supports.
     NetConditions,
     /// Start a stopped machine, or resume a hibernated machine.
@@ -225,60 +121,12 @@ pub enum Command {
     /// `labctl resize web-1 --size medium --wait`,
     /// `labctl resize web-1 --cpus 4 --memory-gib 8 --restart --wait`,
     /// `labctl resize web-1 --disk-gib 80 --wait`.
-    Resize {
-        /// Machine name, id, or id prefix.
-        machine: String,
-        /// Size preset: small, medium, or large (keeps current disk if the preset's disk is
-        /// smaller; see `labctl catalog`).
-        #[arg(long, value_parser = ["small", "medium", "large"])]
-        size: Option<String>,
-        /// New vCPU count (overrides --size if both given).
-        #[arg(long)]
-        cpus: Option<u32>,
-        /// New memory in GiB (overrides --size if both given).
-        #[arg(long)]
-        memory_gib: Option<u64>,
-        /// New disk size in GiB, grow-only (overrides --size if both given).
-        #[arg(long)]
-        disk_gib: Option<u64>,
-        /// If the machine is running, stop it first, apply the new size, and start it again.
-        #[arg(long)]
-        restart: bool,
-        /// Wait for the resize to finish.
-        #[arg(long)]
-        wait: bool,
-    },
+    Resize(ResizeArgs),
     /// Fork/clone an existing machine (running or stopped) or one of its snapshots into a new
     /// independent copy-on-write machine. Examples:
     /// `labctl clone win11-base win11-repro --wait`,
     /// `labctl clone win11-base win11-clean --snapshot clean --start --wait`.
-    Clone {
-        /// Source machine name, id, or id prefix.
-        source: String,
-        /// Name for the new forked machine (1-48 chars, [A-Za-z0-9._-]).
-        name: String,
-        /// Optional snapshot name on the source machine to fork from.
-        #[arg(long)]
-        snapshot: Option<String>,
-        /// Alias for `--snapshot` used by checkpoint-oriented CUA callers.
-        #[arg(long)]
-        from_snapshot: Option<String>,
-        /// Allow cloning a hibernated machine's quiescent disk (cold boot on start; saved RAM state is not cloned).
-        #[arg(long)]
-        warm_checkpoint: bool,
-        /// Start the forked machine once disk cloning finishes.
-        #[arg(long)]
-        start: bool,
-        /// Optional notes for the forked machine.
-        #[arg(long)]
-        notes: Option<String>,
-        /// Auto-delete after this many days (1d-365d, or `never`).
-        #[arg(long)]
-        expires: Option<String>,
-        /// Wait for the clone job to finish.
-        #[arg(long)]
-        wait: bool,
-    },
+    Clone(CloneArgs),
     /// Save a Windows or Linux machine as a reusable custom base image (owner or admin).
     /// By default (`--mode auto`), catalog machines are generalized (Sysprep on Windows,
     /// cloud-init on Linux) under a safety snapshot and restored, while ISO-booted or raw
@@ -356,22 +204,7 @@ pub enum Command {
     },
     /// Move a machine to another compatible compute node (exports disk, imports on target, removes source).
     /// Waits for the migration job to finish by default; pass `--no-wait` to return immediately.
-    Move {
-        /// Machine name, id, or id prefix.
-        machine: String,
-        /// Target compute node id (as shown by `labctl node list`).
-        #[arg(long)]
-        node: String,
-        /// Keep the machine running on the target node after transfer (defaults to preserving prior run state).
-        #[arg(long)]
-        keep_running: bool,
-        /// Confirm moving a machine out of a node-local isolated network even when sibling VMs stay on the source node.
-        #[arg(long)]
-        force_break_isolated: bool,
-        /// Queue the move job and exit immediately instead of waiting for completion.
-        #[arg(long)]
-        no_wait: bool,
-    },
+    Move(MoveArgs),
     /// Take a snapshot of a machine.
     Snapshot {
         /// Machine name, id, or id prefix.
@@ -445,28 +278,7 @@ pub enum Command {
     ///   `labctl exec web-1 -s -- "systemctl status nginx | head -n 5"`
     ///   `labctl exec win11-1 --shell cmd -- "quser"`
     ///   `labctl exec win11-1 -s --interactive -- "Get-Process explorer"`
-    Exec {
-        /// Machine name, id, or id prefix.
-        machine: String,
-        /// Run the command through a guest shell (omit value for OS default, or pass `powershell`, `cmd`, or `sh`).
-        #[arg(
-            short,
-            long,
-            value_name = "SHELL",
-            num_args = 0..=1,
-            default_missing_value = "default"
-        )]
-        shell: Option<CliExecShell>,
-        /// Run inside the active logged-in desktop session (e.g. `labadmin`) instead of the background service session.
-        #[arg(short, long)]
-        interactive: bool,
-        /// Maximum seconds to wait for the command to finish (1..=600, default 60).
-        #[arg(long, value_name = "SECS", value_parser = clap::value_parser!(u32).range(1..=600))]
-        timeout: Option<u32>,
-        /// Command and arguments to run inside the guest (separate from labctl options with `--`).
-        #[arg(required = true, trailing_var_arg = true, num_args = 1..)]
-        command: Vec<String>,
-    },
+    Exec(ExecArgs),
     /// Wait until a running machine's QEMU guest agent answers `guest-ping`.
     ///
     /// Exits `0` when the guest agent is ready, or `1` if the timeout expires first.
@@ -485,31 +297,7 @@ pub enum Command {
     /// Writes `<machine>-screenshot.png` in the current directory by default, or raw PNG bytes
     /// to stdout when `-o -` is passed. Pass `--grid` to overlay full-screen pixel coordinates
     /// and `--region X,Y,W,H` to crop to a specific rectangle.
-    Screenshot {
-        /// Machine name, id, or id prefix.
-        machine: String,
-        // Use `help = "..."` instead of a doc comment so `<machine>` is rendered verbatim in
-        // `--help` without triggering `rustdoc::invalid_html_tags`.
-        #[arg(
-            short,
-            long,
-            value_name = "PATH",
-            help = "Where to save the PNG (file, directory, or `-` for raw PNG bytes on stdout; default: <machine>-screenshot.png)"
-        )]
-        output: Option<PathBuf>,
-        /// Overlay 50px/100px alignment grid lines and full-screen pixel coordinate labels.
-        #[arg(long)]
-        grid: bool,
-        /// Crop rectangle in full-screen pixels as `X,Y,W,H` (e.g. `100,100,400,300`).
-        #[arg(long, value_name = "X,Y,W,H")]
-        region: Option<String>,
-        /// Optional maximum long-edge pixel dimension for aspect-preserving downscaling (e.g. `1280`).
-        #[arg(long, value_name = "PX", value_parser = clap::value_parser!(u32).range(64..=8192))]
-        max_long_edge: Option<u32>,
-        /// Lossless image format (`png` or `webp`; default: `png`).
-        #[arg(long, value_parser = ["png", "webp"])]
-        format: Option<String>,
-    },
+    Screenshot(ScreenshotArgs),
     /// Copy a single file between this computer and a running machine (up to 16 MiB).
     ///
     /// Prefix either the source or destination with `<machine>:` (like `scp` / `docker cp`).
@@ -549,24 +337,7 @@ pub enum Command {
     ///   `labctl send-keys win11-1 Enter`
     ///   `labctl send-keys win11-1 Ctrl+Alt+Delete`
     ///   `labctl send-keys win11-1 Win+R --text "notepad.exe\n"`
-    SendKeys {
-        /// Machine name, id, or id prefix.
-        machine: String,
-        /// Printable US-ASCII text to type after any named keys.
-        #[arg(long)]
-        text: Option<String>,
-        /// Milliseconds between keyboard events (0..=500, default 40).
-        #[arg(long, value_name = "MS", value_parser = clap::value_parser!(u32).range(0..=500))]
-        delay_ms: Option<u32>,
-        /// Text typing strategy (`ascii`, `clipboard`, or `auto`).
-        #[arg(long, value_parser = ["ascii", "clipboard", "auto"])]
-        unicode_mode: Option<String>,
-        /// Release all currently held keys, modifiers, and mouse buttons.
-        #[arg(long)]
-        release_all: bool,
-        /// Named keys or `+`-joined chords to press (e.g. `Enter`, `Escape`, `Ctrl+Alt+Delete`, `Win+R`).
-        keys: Vec<String>,
-    },
+    SendKeys(SendKeysArgs),
     /// Send mouse actions (`click`, `double_click`, `triple_click`, `right_click`, `middle_click`,
     /// `move`, `mouse_down`, `mouse_up`, `drag`, `scroll`) in framebuffer pixel coordinates or by
     /// UI tree `--target-ref` to a running machine's console.
@@ -575,63 +346,11 @@ pub enum Command {
     ///   `labctl mouse win11-1 click 640 400`
     ///   `labctl mouse win11-1 drag 100 100 --to-x 400 --to-y 300`
     ///   `labctl mouse win11-1 scroll 500 500 --scroll-delta -3`
-    Mouse {
-        /// Machine name, id, or id prefix.
-        machine: String,
-        /// Pointer action: `click`, `double_click`, `triple_click`, `right_click`, `middle_click`, `move`, `mouse_down`, `mouse_up`, `drag`, or `scroll`.
-        #[arg(value_parser = ["click", "double_click", "triple_click", "right_click", "middle_click", "move", "mouse_down", "mouse_up", "drag", "scroll"])]
-        action: String,
-        /// Target X coordinate in framebuffer pixels (omit when using `--target-ref`).
-        x: Option<u32>,
-        /// Target Y coordinate in framebuffer pixels (omit when using `--target-ref`).
-        y: Option<u32>,
-        /// Destination X coordinate in pixels (required for `drag`).
-        #[arg(long)]
-        to_x: Option<u32>,
-        /// Destination Y coordinate in pixels (required for `drag`).
-        #[arg(long)]
-        to_y: Option<u32>,
-        /// Vertical scroll ticks: positive = up, negative = down, in -20..=20.
-        #[arg(long, allow_hyphen_values = true, value_parser = clap::value_parser!(i32).range(-20..=20))]
-        scroll_delta: Option<i32>,
-        /// Horizontal scroll ticks: positive = right, negative = left, in -20..=20.
-        #[arg(long, allow_hyphen_values = true, value_parser = clap::value_parser!(i32).range(-20..=20))]
-        scroll_dx: Option<i32>,
-        /// Optional modifier keys held during the pointer action (repeatable, e.g. `--modifier Ctrl`).
-        #[arg(long = "modifier", value_name = "KEY")]
-        modifiers: Vec<String>,
-        /// Epoch-scoped UI element reference from `labctl ui-tree` (e.g. `e5`).
-        #[arg(long)]
-        target_ref: Option<String>,
-        /// UI tree snapshot epoch paired with `--target-ref`.
-        #[arg(long)]
-        epoch: Option<u64>,
-        /// Optional framebuffer width in pixels (omit with --screen-height to auto-detect).
-        #[arg(long)]
-        screen_width: Option<u32>,
-        /// Optional framebuffer height in pixels (omit with --screen-width to auto-detect).
-        #[arg(long)]
-        screen_height: Option<u32>,
-    },
+    Mouse(MouseArgs),
     /// Inspect visible desktop windows and interactive UI elements with pixel bounds and centers.
     ///
     /// Requires an unlocked graphical session (`labctl unlock <machine>` first).
-    UiTree {
-        /// Machine name, id, or id prefix.
-        machine: String,
-        /// Output format (`json` or `yaml`).
-        #[arg(long, value_parser = ["json", "yaml"])]
-        format: Option<String>,
-        /// Optional case-insensitive window title substring filter.
-        #[arg(long, value_name = "SUBSTR")]
-        window: Option<String>,
-        /// Maximum UI tree traversal depth (1..=6, default 3).
-        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=6))]
-        max_depth: Option<u32>,
-        /// Maximum interactive UI elements to return (1..=500, default 150).
-        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=500))]
-        max_elements: Option<u32>,
-    },
+    UiTree(UiTreeArgs),
     /// Read or write the active guest desktop clipboard (`get` or `set`).
     Clipboard {
         /// Machine name, id, or id prefix.
@@ -673,6 +392,331 @@ pub enum Command {
         #[arg(long, default_value = "full", value_parser = ["full", "cua", "infra"])]
         profile: String,
     },
+}
+
+/// Parsed arguments for `labctl create`.
+#[derive(Debug, Args)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "CLI flag struct mirrors clap's parsed `labctl create` options"
+)]
+pub struct CreateArgs {
+    /// Machine name (with --count: the base of the names).
+    pub name: String,
+    /// Catalog id of the OS, e.g. ubuntu-24.04-server or win11-24h2 (see `labctl
+    /// catalog`). Optional with --image or --iso.
+    #[arg(long)]
+    pub os: Option<String>,
+    /// OS family for ISO boot (`linux` or `windows`; defaults to the ISO's OS when known).
+    #[arg(long, value_parser = ["linux", "windows"])]
+    pub os_family: Option<String>,
+    /// Size preset: small, medium, or large (defaults to the smallest preset that fits the OS;
+    /// see `labctl catalog`).
+    #[arg(long, value_parser = ["small", "medium", "large"])]
+    pub size: Option<String>,
+    /// Custom size: vCPUs (with --memory-gib and --disk-gib; overrides --size).
+    #[arg(long, requires_all = ["memory_gib", "disk_gib"])]
+    pub cpus: Option<u32>,
+    /// Custom size: memory in GiB.
+    #[arg(long, requires = "cpus")]
+    pub memory_gib: Option<u64>,
+    /// Custom size: disk in GiB.
+    #[arg(long, requires = "cpus")]
+    pub disk_gib: Option<u64>,
+    /// A custom base image made from a machine (name or id, see `labctl images`).
+    /// Mutually exclusive with --iso.
+    #[arg(long, visible_alias = "base-image", conflicts_with = "iso")]
+    pub image: Option<String>,
+    /// Boot a blank disk from a ready ISO image (name, id, or id prefix; see `labctl images`).
+    /// Mutually exclusive with --image.
+    #[arg(long, value_name = "NAME_OR_ID", conflicts_with = "image")]
+    pub iso: Option<String>,
+    /// Primary system disk controller bus (`virtio` or `sata`; defaults to `sata` for
+    /// Windows ISO boot and `virtio` otherwise).
+    #[arg(long, value_parser = ["virtio", "sata"])]
+    pub disk_bus: Option<String>,
+    /// Override UEFI Secure Boot (`true` or `false`; omit for OS default).
+    #[arg(long, value_name = "BOOL")]
+    pub secure_boot: Option<bool>,
+    /// Override emulated TPM 2.0 (`true` or `false`; omit for OS default).
+    #[arg(long, value_name = "BOOL")]
+    pub tpm: Option<bool>,
+    /// Attach the `virtio-win` driver ISO as a second optical drive when booting from an ISO.
+    #[arg(long, conflicts_with = "no_virtio_win")]
+    pub attach_virtio_win: bool,
+    /// Do not auto-attach the `virtio-win` driver ISO when booting a Windows ISO.
+    #[arg(long, conflicts_with = "attach_virtio_win")]
+    pub no_virtio_win: bool,
+    /// Install one or more software packs after setup (repeatable: `--pack slug` or
+    /// `--pack slug:profile`).
+    #[arg(long = "pack", value_name = "SLUG[:PROFILE]")]
+    pub packs: Vec<String>,
+    /// Don't take the "clean" snapshot after setup.
+    #[arg(long)]
+    pub no_clean_snapshot: bool,
+    /// Delete it automatically after this many days, e.g. 7d.
+    #[arg(long)]
+    pub expires: Option<String>,
+    /// Network condition once it's set up: normal, offline, isolated, or a slow preset
+    /// (`slow_wan`, lossy, satellite, `mobile_3g`; see `labctl net-conditions`).
+    #[arg(long, default_value = "normal")]
+    pub net: String,
+    /// Pin creation to a specific compute node id (default: automatic placement).
+    #[arg(long)]
+    pub node: Option<String>,
+    /// Require compute nodes carrying this label (repeatable, e.g. `--node-label gpu`).
+    #[arg(long = "node-label", value_name = "LABEL")]
+    pub node_labels: Vec<String>,
+    /// Attach a tag to the machine (repeatable, lowercase `[a-z0-9._-]`, e.g. `--tag qa-env`).
+    #[arg(long = "tag", value_name = "TAG")]
+    pub tags: Vec<String>,
+    /// Associate the machine with a project/team group UUID (see `labctl groups`).
+    #[arg(long = "group", value_name = "GROUP_ID")]
+    pub group: Option<Uuid>,
+    /// Initial visibility: `private` (default), `group` (requires `--group`), or `everyone`.
+    #[arg(long, value_parser = ["private", "group", "everyone"])]
+    pub visibility: Option<String>,
+    /// How many to create (2-10).
+    #[arg(long)]
+    pub count: Option<u32>,
+    /// Wait until they're ready.
+    #[arg(long)]
+    pub wait: bool,
+}
+
+/// Parsed arguments for `labctl net`.
+#[derive(Debug, Args)]
+pub struct NetArgs {
+    /// Machine name, id, or id prefix.
+    pub machine: String,
+    /// normal, offline, isolated, slow (with --delay/--jitter/--loss/--rate), or a slow
+    /// preset (see `labctl net-conditions`). Leave out to show the current one.
+    pub condition: Option<String>,
+    /// isolated: machines with the same group reach each other (default: your other
+    /// isolated machines without a group).
+    #[arg(long)]
+    pub group: Option<String>,
+    /// slow: added round-trip latency in ms.
+    #[arg(long)]
+    pub delay: Option<u32>,
+    /// slow: latency variation in ms.
+    #[arg(long)]
+    pub jitter: Option<u32>,
+    /// slow: packet loss in percent.
+    #[arg(long)]
+    pub loss: Option<f32>,
+    /// slow: bandwidth cap each way in kbit/s.
+    #[arg(long)]
+    pub rate: Option<u32>,
+}
+
+/// Parsed arguments for `labctl resize`.
+#[derive(Debug, Args)]
+pub struct ResizeArgs {
+    /// Machine name, id, or id prefix.
+    pub machine: String,
+    /// Size preset: small, medium, or large (keeps current disk if the preset's disk is
+    /// smaller; see `labctl catalog`).
+    #[arg(long, value_parser = ["small", "medium", "large"])]
+    pub size: Option<String>,
+    /// New vCPU count (overrides --size if both given).
+    #[arg(long)]
+    pub cpus: Option<u32>,
+    /// New memory in GiB (overrides --size if both given).
+    #[arg(long)]
+    pub memory_gib: Option<u64>,
+    /// New disk size in GiB, grow-only (overrides --size if both given).
+    #[arg(long)]
+    pub disk_gib: Option<u64>,
+    /// If the machine is running, stop it first, apply the new size, and start it again.
+    #[arg(long)]
+    pub restart: bool,
+    /// Wait for the resize to finish.
+    #[arg(long)]
+    pub wait: bool,
+}
+
+/// Parsed arguments for `labctl clone`.
+#[derive(Debug, Args)]
+pub struct CloneArgs {
+    /// Source machine name, id, or id prefix.
+    pub source: String,
+    /// Name for the new forked machine (1-48 chars, [A-Za-z0-9._-]).
+    pub name: String,
+    /// Optional snapshot name on the source machine to fork from.
+    #[arg(long)]
+    pub snapshot: Option<String>,
+    /// Alias for `--snapshot` used by checkpoint-oriented CUA callers.
+    #[arg(long)]
+    pub from_snapshot: Option<String>,
+    /// Allow cloning a hibernated machine's quiescent disk (cold boot on start; saved RAM state is not cloned).
+    #[arg(long)]
+    pub warm_checkpoint: bool,
+    /// Start the forked machine once disk cloning finishes.
+    #[arg(long)]
+    pub start: bool,
+    /// Optional notes for the forked machine.
+    #[arg(long)]
+    pub notes: Option<String>,
+    /// Auto-delete after this many days (1d-365d, or `never`).
+    #[arg(long)]
+    pub expires: Option<String>,
+    /// Wait for the clone job to finish.
+    #[arg(long)]
+    pub wait: bool,
+}
+
+/// Parsed arguments for `labctl move`.
+#[derive(Debug, Args)]
+pub struct MoveArgs {
+    /// Machine name, id, or id prefix.
+    pub machine: String,
+    /// Target compute node id (as shown by `labctl node list`).
+    #[arg(long)]
+    pub node: String,
+    /// Keep the machine running on the target node after transfer (defaults to preserving prior run state).
+    #[arg(long)]
+    pub keep_running: bool,
+    /// Confirm moving a machine out of a node-local isolated network even when sibling VMs stay on the source node.
+    #[arg(long)]
+    pub force_break_isolated: bool,
+    /// Queue the move job and exit immediately instead of waiting for completion.
+    #[arg(long)]
+    pub no_wait: bool,
+}
+
+/// Parsed arguments for `labctl exec`.
+#[derive(Debug, Args)]
+pub struct ExecArgs {
+    /// Machine name, id, or id prefix.
+    pub machine: String,
+    /// Run the command through a guest shell (omit value for OS default, or pass `powershell`, `cmd`, or `sh`).
+    #[arg(
+        short,
+        long,
+        value_name = "SHELL",
+        num_args = 0..=1,
+        default_missing_value = "default"
+    )]
+    pub shell: Option<CliExecShell>,
+    /// Run inside the active logged-in desktop session (e.g. `labadmin`) instead of the background service session.
+    #[arg(short, long)]
+    pub interactive: bool,
+    /// Maximum seconds to wait for the command to finish (1..=600, default 60).
+    #[arg(long, value_name = "SECS", value_parser = clap::value_parser!(u32).range(1..=600))]
+    pub timeout: Option<u32>,
+    /// Command and arguments to run inside the guest (separate from labctl options with `--`).
+    #[arg(required = true, trailing_var_arg = true, num_args = 1..)]
+    pub command: Vec<String>,
+}
+
+/// Parsed arguments for `labctl screenshot`.
+#[derive(Debug, Args)]
+pub struct ScreenshotArgs {
+    /// Machine name, id, or id prefix.
+    pub machine: String,
+    // Use `help = "..."` instead of a doc comment so `<machine>` is rendered verbatim in
+    // `--help` without triggering `rustdoc::invalid_html_tags`.
+    #[arg(
+        short,
+        long,
+        value_name = "PATH",
+        help = "Where to save the PNG (file, directory, or `-` for raw PNG bytes on stdout; default: <machine>-screenshot.png)"
+    )]
+    pub output: Option<PathBuf>,
+    /// Overlay 50px/100px alignment grid lines and full-screen pixel coordinate labels.
+    #[arg(long)]
+    pub grid: bool,
+    /// Crop rectangle in full-screen pixels as `X,Y,W,H` (e.g. `100,100,400,300`).
+    #[arg(long, value_name = "X,Y,W,H")]
+    pub region: Option<String>,
+    /// Optional maximum long-edge pixel dimension for aspect-preserving downscaling (e.g. `1280`).
+    #[arg(long, value_name = "PX", value_parser = clap::value_parser!(u32).range(64..=8192))]
+    pub max_long_edge: Option<u32>,
+    /// Lossless image format (`png` or `webp`; default: `png`).
+    #[arg(long, value_parser = ["png", "webp"])]
+    pub format: Option<String>,
+}
+
+/// Parsed arguments for `labctl send-keys`.
+#[derive(Debug, Args)]
+pub struct SendKeysArgs {
+    /// Machine name, id, or id prefix.
+    pub machine: String,
+    /// Printable US-ASCII text to type after any named keys.
+    #[arg(long)]
+    pub text: Option<String>,
+    /// Milliseconds between keyboard events (0..=500, default 40).
+    #[arg(long, value_name = "MS", value_parser = clap::value_parser!(u32).range(0..=500))]
+    pub delay_ms: Option<u32>,
+    /// Text typing strategy (`ascii`, `clipboard`, or `auto`).
+    #[arg(long, value_parser = ["ascii", "clipboard", "auto"])]
+    pub unicode_mode: Option<String>,
+    /// Release all currently held keys, modifiers, and mouse buttons.
+    #[arg(long)]
+    pub release_all: bool,
+    /// Named keys or `+`-joined chords to press (e.g. `Enter`, `Escape`, `Ctrl+Alt+Delete`, `Win+R`).
+    pub keys: Vec<String>,
+}
+
+/// Parsed arguments for `labctl mouse`.
+#[derive(Debug, Args)]
+pub struct MouseArgs {
+    /// Machine name, id, or id prefix.
+    pub machine: String,
+    /// Pointer action: `click`, `double_click`, `triple_click`, `right_click`, `middle_click`, `move`, `mouse_down`, `mouse_up`, `drag`, or `scroll`.
+    #[arg(value_parser = ["click", "double_click", "triple_click", "right_click", "middle_click", "move", "mouse_down", "mouse_up", "drag", "scroll"])]
+    pub action: String,
+    /// Target X coordinate in framebuffer pixels (omit when using `--target-ref`).
+    pub x: Option<u32>,
+    /// Target Y coordinate in framebuffer pixels (omit when using `--target-ref`).
+    pub y: Option<u32>,
+    /// Destination X coordinate in pixels (required for `drag`).
+    #[arg(long)]
+    pub to_x: Option<u32>,
+    /// Destination Y coordinate in pixels (required for `drag`).
+    #[arg(long)]
+    pub to_y: Option<u32>,
+    /// Vertical scroll ticks: positive = up, negative = down, in -20..=20.
+    #[arg(long, allow_hyphen_values = true, value_parser = clap::value_parser!(i32).range(-20..=20))]
+    pub scroll_delta: Option<i32>,
+    /// Horizontal scroll ticks: positive = right, negative = left, in -20..=20.
+    #[arg(long, allow_hyphen_values = true, value_parser = clap::value_parser!(i32).range(-20..=20))]
+    pub scroll_dx: Option<i32>,
+    /// Optional modifier keys held during the pointer action (repeatable, e.g. `--modifier Ctrl`).
+    #[arg(long = "modifier", value_name = "KEY")]
+    pub modifiers: Vec<String>,
+    /// Epoch-scoped UI element reference from `labctl ui-tree` (e.g. `e5`).
+    #[arg(long)]
+    pub target_ref: Option<String>,
+    /// UI tree snapshot epoch paired with `--target-ref`.
+    #[arg(long)]
+    pub epoch: Option<u64>,
+    /// Optional framebuffer width in pixels (omit with --screen-height to auto-detect).
+    #[arg(long)]
+    pub screen_width: Option<u32>,
+    /// Optional framebuffer height in pixels (omit with --screen-width to auto-detect).
+    #[arg(long)]
+    pub screen_height: Option<u32>,
+}
+
+/// Parsed arguments for `labctl ui-tree`.
+#[derive(Debug, Args)]
+pub struct UiTreeArgs {
+    /// Machine name, id, or id prefix.
+    pub machine: String,
+    /// Output format (`json` or `yaml`).
+    #[arg(long, value_parser = ["json", "yaml"])]
+    pub format: Option<String>,
+    /// Optional case-insensitive window title substring filter.
+    #[arg(long, value_name = "SUBSTR")]
+    pub window: Option<String>,
+    /// Maximum UI tree traversal depth (1..=6, default 3).
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=6))]
+    pub max_depth: Option<u32>,
+    /// Maximum interactive UI elements to return (1..=500, default 150).
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=500))]
+    pub max_elements: Option<u32>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -879,7 +923,7 @@ mod tests {
         ])
         .unwrap();
         match cli.command {
-            Command::Resize {
+            Command::Resize(ResizeArgs {
                 machine,
                 size,
                 cpus,
@@ -887,7 +931,7 @@ mod tests {
                 disk_gib,
                 restart,
                 wait,
-            } => {
+            }) => {
                 assert_eq!(machine, "web-1");
                 assert_eq!(size.as_deref(), Some("large"));
                 assert_eq!(cpus, Some(6));
@@ -903,7 +947,7 @@ mod tests {
         let cli = Cli::try_parse_from(["labctl", "resize", "web-1", "--disk-gib", "64"]).unwrap();
         assert!(matches!(
             cli.command,
-            Command::Resize {
+            Command::Resize(ResizeArgs {
                 size: None,
                 cpus: None,
                 memory_gib: None,
@@ -911,7 +955,7 @@ mod tests {
                 restart: false,
                 wait: false,
                 ..
-            }
+            })
         ));
 
         // Invalid --size preset is rejected by clap.
@@ -940,7 +984,7 @@ mod tests {
         ])
         .unwrap();
         match cli.command {
-            Command::Create {
+            Command::Create(CreateArgs {
                 name,
                 os,
                 os_family,
@@ -952,7 +996,7 @@ mod tests {
                 no_virtio_win,
                 wait,
                 ..
-            } => {
+            }) => {
                 assert_eq!(name, "win-iso");
                 assert!(os.is_none());
                 assert_eq!(os_family.as_deref(), Some("windows"));
@@ -972,11 +1016,11 @@ mod tests {
             Cli::try_parse_from(["labctl", "create", "c1", "--base-image", "Debian 13"]).unwrap();
         assert!(matches!(
             cli.command,
-            Command::Create {
+            Command::Create(CreateArgs {
                 image: Some(_),
                 iso: None,
                 ..
-            }
+            })
         ));
         assert!(
             Cli::try_parse_from([

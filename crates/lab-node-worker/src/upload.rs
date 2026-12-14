@@ -17,14 +17,13 @@
 use std::fs::File;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use bytes::Bytes;
 use lab_core::node::{
     CompleteUploadRequest, CompletedPart, SignPartsRequest, SignPartsResponse, StartUploadRequest,
     StartUploadResponse, UploadMode, UploadPurpose,
 };
-use lab_core::{ApiError, LabError, LabResult};
+use lab_core::{LabError, LabResult};
 use reqwest::StatusCode;
 use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE, ETAG};
 use serde::Serialize;
@@ -33,7 +32,9 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::cache::{
-    ArtifactHttpClients, TransferObserver, normalize_sha256, parse_retry_after, sha256_file,
+    ArtifactHttpClients, TransferObserver, effective_retry_delay, format_controller_error,
+    normalize_sha256, parse_retry_after, read_bounded_error_body as read_bounded_error_body_cap,
+    sha256_file, sleep_cancellable,
 };
 use lab_node_proto::protocol::{DEFAULT_ARTIFACT_CHUNK_BYTES, UploadedArtifact};
 
@@ -43,8 +44,6 @@ pub const DEFAULT_PARTS_BATCH_SIZE: usize = 16;
 const MAX_UPLOAD_PART_BYTES: u64 = 256 * 1024 * 1024;
 /// Maximum bytes read from HTTP error response bodies.
 const MAX_ERROR_BODY_BYTES: usize = 4096;
-/// Maximum UTF-8 bytes kept when falling back to a raw non-JSON controller error body.
-const MAX_FALLBACK_ERROR_SNIPPET_BYTES: usize = 256;
 
 /// Specification for uploading a local file (flattened golden disk or archive `.tar`) to `labd`.
 #[derive(Debug, Clone)]
@@ -217,40 +216,6 @@ pub async fn upload_artifact(
     })
 }
 
-fn effective_retry_delay(backoff_delay: Duration, retry_after: Option<Duration>) -> Duration {
-    retry_after.map_or(backoff_delay, |ra| backoff_delay.max(ra))
-}
-
-fn truncate_utf8_snippet(text: &str, max_bytes: usize) -> String {
-    let collapsed: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.len() <= max_bytes {
-        return collapsed;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !collapsed.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}...", &collapsed[..end])
-}
-
-/// Format a non-2xx controller response into a clean [`LabError`], parsing structured
-/// [`ApiError`] JSON when present so raw JSON never leaks into user-facing UI errors.
-fn format_controller_error(action: &str, status: StatusCode, body: &str) -> LabError {
-    let trimmed = body.trim();
-    if let Ok(api) = serde_json::from_str::<ApiError>(trimmed) {
-        let message = api.message.trim();
-        if !message.is_empty() {
-            let hint = api.hint.as_deref().map(str::trim).filter(|h| !h.is_empty());
-            return LabError::backend(format!("{action} ({status}): {message}"), hint);
-        }
-    }
-    if trimmed.is_empty() {
-        return LabError::backend(format!("{action} ({status})"), None);
-    }
-    let snippet = truncate_utf8_snippet(trimmed, MAX_FALLBACK_ERROR_SNIPPET_BYTES);
-    LabError::backend(format!("{action} ({status}): {snippet}"), None)
-}
-
 async fn send_control_json_with_retry<T: Serialize + Sync>(
     clients: &ArtifactHttpClients,
     method: reqwest::Method,
@@ -293,10 +258,7 @@ async fn send_control_json_with_retry<T: Serialize + Sync>(
                     delay_ms = wait.as_millis(),
                     "transient controller upload control-plane error; retrying"
                 );
-                tokio::select! {
-                    () = tokio::time::sleep(wait) => {}
-                    () = cancel.cancelled() => return Err(LabError::backend("Artifact upload cancelled", None)),
-                }
+                sleep_cancellable(wait, cancel, "Artifact upload cancelled").await?;
             }
             Ok(resp) => {
                 let status = resp.status();
@@ -316,10 +278,7 @@ async fn send_control_json_with_retry<T: Serialize + Sync>(
                     delay_ms = delay.as_millis(),
                     "transient controller upload network error; retrying"
                 );
-                tokio::select! {
-                    () = tokio::time::sleep(delay) => {}
-                    () = cancel.cancelled() => return Err(LabError::backend("Artifact upload cancelled", None)),
-                }
+                sleep_cancellable(delay, cancel, "Artifact upload cancelled").await?;
             }
         }
     }
@@ -777,10 +736,7 @@ async fn sleep_and_sync_chunk_offset(
     delay: std::time::Duration,
     cancel: &CancellationToken,
 ) -> LabResult<ChunkSync> {
-    tokio::select! {
-        () = tokio::time::sleep(delay) => {}
-        () = cancel.cancelled() => return Err(LabError::backend("Artifact upload cancelled", None)),
-    }
+    sleep_cancellable(delay, cancel, "Artifact upload cancelled").await?;
     if let Ok(server_offset) = query_chunked_resume_offset(clients, upload_id, cancel).await {
         let next_offset = server_offset.min(size_bytes);
         if next_offset > current_offset {
@@ -829,32 +785,8 @@ async fn query_chunked_resume_offset(
     ))
 }
 
-async fn read_bounded_error_body(
-    mut resp: reqwest::Response,
-    cancel: &CancellationToken,
-) -> String {
-    let mut out = Vec::new();
-    loop {
-        let next = tokio::select! {
-            chunk = resp.chunk() => chunk,
-            () = cancel.cancelled() => break,
-        };
-        match next {
-            Ok(Some(bytes)) => {
-                let room = MAX_ERROR_BODY_BYTES.saturating_sub(out.len());
-                if room == 0 {
-                    break;
-                }
-                let take = bytes.len().min(room);
-                out.extend_from_slice(&bytes[..take]);
-                if out.len() >= MAX_ERROR_BODY_BYTES {
-                    break;
-                }
-            }
-            Ok(None) | Err(_) => break,
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
+async fn read_bounded_error_body(resp: reqwest::Response, cancel: &CancellationToken) -> String {
+    read_bounded_error_body_cap(resp, MAX_ERROR_BODY_BYTES, cancel).await
 }
 
 async fn read_file_slice(
@@ -893,29 +825,9 @@ async fn read_file_slice_with_sha256(
     len: usize,
     cancel: &CancellationToken,
 ) -> LabResult<(Bytes, String)> {
-    if cancel.is_cancelled() {
-        return Err(LabError::backend("Artifact upload cancelled", None));
-    }
-    let path = path.to_path_buf();
-    tokio::task::spawn_blocking(move || -> LabResult<(Bytes, String)> {
-        let mut f = File::open(&path).map_err(|e| {
-            LabError::backend(format!("Couldn't open {}: {e}", path.display()), None)
-        })?;
-        f.seek(SeekFrom::Start(offset)).map_err(|e| {
-            LabError::backend(format!("Couldn't seek {}: {e}", path.display()), None)
-        })?;
-        let mut buf = vec![0u8; len];
-        f.read_exact(&mut buf).map_err(|e| {
-            LabError::backend(
-                format!("Couldn't read slice from {}: {e}", path.display()),
-                None,
-            )
-        })?;
-        let sha = hex::encode(Sha256::digest(&buf));
-        Ok((Bytes::from(buf), sha))
-    })
-    .await
-    .map_err(|e| LabError::backend(format!("read/hash slice task panicked: {e}"), None))?
+    let bytes = read_file_slice(path, offset, len, cancel).await?;
+    let sha = hex::encode(Sha256::digest(&bytes));
+    Ok((bytes, sha))
 }
 
 #[cfg(test)]
@@ -925,13 +837,13 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use axum::Json;
-    use axum::Router;
     use axum::body::Bytes;
     use axum::extract::{Path as AxumPath, Query, State};
     use axum::http::{HeaderMap, StatusCode as AxumStatus, header};
     use axum::response::{IntoResponse, Response};
     use axum::routing::{head, post, put};
+    use axum::{Json, Router};
+    use lab_core::ApiError;
     use lab_core::node::SignedPartUrl;
     use serde::Deserialize;
     use time::OffsetDateTime;
@@ -939,6 +851,73 @@ mod tests {
 
     use super::*;
     use crate::cache::ArtifactClientConfig;
+
+    struct MockServer {
+        base: String,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for MockServer {
+        fn drop(&mut self) {
+            self.handle.abort();
+        }
+    }
+
+    async fn spawn_mock_server(app: Router) -> MockServer {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        MockServer { base, handle }
+    }
+
+    fn fast_clients(
+        base: &str,
+        tok: &str,
+        r2_origin: Option<&str>,
+        max_retries: usize,
+    ) -> ArtifactHttpClients {
+        let mut cfg = ArtifactClientConfig::new(base, tok);
+        if let Some(orig) = r2_origin {
+            cfg.welcome_storage_origin = Some(orig.to_owned());
+            cfg.allow_storage_origin = Some(orig.to_owned());
+        }
+        cfg.max_retries = max_retries;
+        cfg.retry_min_delay = Duration::from_millis(1);
+        cfg.retry_max_delay = Duration::from_millis(3);
+        ArtifactHttpClients::new(cfg).unwrap()
+    }
+
+    fn write_tmp_file(name: &str, data: &[u8]) -> (tempfile::TempDir, std::path::PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join(name);
+        std::fs::write(&path, data).unwrap();
+        (tmp, path)
+    }
+
+    fn start_resp(upload_id: Uuid, mode: UploadMode, part_size_bytes: u64) -> StartUploadResponse {
+        StartUploadResponse {
+            upload_id,
+            mode,
+            part_size_bytes,
+            expires_at: OffsetDateTime::now_utc(),
+        }
+    }
+
+    fn rate_limit_json_resp() -> Response {
+        (
+            AxumStatus::TOO_MANY_REQUESTS,
+            [(header::RETRY_AFTER, "0")],
+            Json(ApiError {
+                code: "rate_limited".into(),
+                message: "Too many failed node authentication attempts".into(),
+                hint: Some("Try again in 3 seconds.".into()),
+                field: None,
+            }),
+        )
+            .into_response()
+    }
 
     #[derive(Clone)]
     struct MockR2UploadState {
@@ -951,67 +930,6 @@ mod tests {
         completed: Arc<Mutex<Option<CompleteUploadRequest>>>,
     }
 
-    async fn start_r2_upload(
-        State(st): State<MockR2UploadState>,
-        headers: HeaderMap,
-        Json(_req): Json<StartUploadRequest>,
-    ) -> Json<StartUploadResponse> {
-        assert_eq!(
-            headers.get(header::AUTHORIZATION).unwrap(),
-            "Bearer labnode_upload_tok"
-        );
-        Json(StartUploadResponse {
-            upload_id: st.upload_id,
-            mode: UploadMode::PresignedMultipart,
-            part_size_bytes: st.part_size,
-            expires_at: OffsetDateTime::now_utc(),
-        })
-    }
-
-    async fn sign_r2_parts(
-        State(st): State<MockR2UploadState>,
-        Json(req): Json<SignPartsRequest>,
-    ) -> Json<SignPartsResponse> {
-        let parts = req
-            .part_numbers
-            .into_iter()
-            .map(|n| SignedPartUrl {
-                part_number: n,
-                url: format!("{}/upload/{}/part/{n}", st.r2_origin, st.upload_id),
-                expires_at: OffsetDateTime::now_utc(),
-            })
-            .collect();
-        Json(SignPartsResponse { parts })
-    }
-
-    async fn put_r2_part(
-        State(st): State<MockR2UploadState>,
-        AxumPath((_id, part_num)): AxumPath<(Uuid, u32)>,
-        headers: HeaderMap,
-        body: Bytes,
-    ) -> Response {
-        if headers.contains_key(header::AUTHORIZATION) {
-            st.saw_auth_on_r2.fetch_add(1, Ordering::SeqCst);
-        }
-        if part_num == 2 && st.fail_part2_once_403.swap(0, Ordering::SeqCst) == 1 {
-            return AxumStatus::FORBIDDEN.into_response();
-        }
-        let etag = format!("\"etag-part-{part_num}-{}\"", body.len());
-        st.parts_received
-            .lock()
-            .unwrap()
-            .insert(part_num, body.to_vec());
-        (AxumStatus::OK, [(header::ETAG, etag)]).into_response()
-    }
-
-    async fn complete_r2_upload(
-        State(st): State<MockR2UploadState>,
-        Json(req): Json<CompleteUploadRequest>,
-    ) -> AxumStatus {
-        *st.completed.lock().unwrap() = Some(req);
-        AxumStatus::OK
-    }
-
     #[tokio::test]
     async fn presigned_multipart_uploads_uniform_parts_resigns_403_and_captures_etags() {
         let r2_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1020,52 +938,109 @@ mod tests {
         let st = MockR2UploadState {
             r2_origin: r2_origin.clone(),
             upload_id: Uuid::new_v4(),
-            part_size: 16 * 1024, // 16 KiB parts for fast unit test
+            part_size: 16 * 1024,
             parts_received: Arc::new(Mutex::new(BTreeMap::new())),
             saw_auth_on_r2: Arc::new(AtomicUsize::new(0)),
             fail_part2_once_403: Arc::new(AtomicUsize::new(1)),
             completed: Arc::new(Mutex::new(None)),
         };
 
-        let r2_app = Router::new()
-            .route("/upload/{id}/part/{part}", put(put_r2_part))
-            .with_state(st.clone());
-        tokio::spawn(async move {
-            axum::serve(r2_listener, r2_app).await.unwrap();
-        });
+        let _r2 = MockServer {
+            base: r2_origin.clone(),
+            handle: tokio::spawn({
+                let app = Router::new()
+                    .route(
+                        "/upload/{id}/part/{part}",
+                        put(
+                            |State(st): State<MockR2UploadState>,
+                             AxumPath((_, part)): AxumPath<(Uuid, u32)>,
+                             headers: HeaderMap,
+                             body: Bytes| async move {
+                                if headers.contains_key(header::AUTHORIZATION) {
+                                    st.saw_auth_on_r2.fetch_add(1, Ordering::SeqCst);
+                                }
+                                if part == 2
+                                    && st.fail_part2_once_403.swap(0, Ordering::SeqCst) == 1
+                                {
+                                    return AxumStatus::FORBIDDEN.into_response();
+                                }
+                                let etag = format!("\"etag-part-{part}-{}\"", body.len());
+                                st.parts_received
+                                    .lock()
+                                    .unwrap()
+                                    .insert(part, body.to_vec());
+                                (AxumStatus::OK, [(header::ETAG, etag)]).into_response()
+                            },
+                        ),
+                    )
+                    .with_state(st.clone());
+                async move {
+                    let _ = axum::serve(r2_listener, app).await;
+                }
+            }),
+        };
 
-        let ctrl_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let ctrl_base = format!("http://{}", ctrl_listener.local_addr().unwrap());
-        let ctrl_app = Router::new()
-            .route("/api/node/artifacts/uploads", post(start_r2_upload))
-            .route(
-                "/api/node/artifacts/uploads/{id}/parts",
-                post(sign_r2_parts),
+        let ctrl =
+            spawn_mock_server(
+                Router::new()
+                    .route(
+                        "/api/node/artifacts/uploads",
+                        post(
+                            |State(st): State<MockR2UploadState>,
+                             headers: HeaderMap,
+                             Json(_): Json<StartUploadRequest>| async move {
+                                assert_eq!(
+                                    headers.get(header::AUTHORIZATION).unwrap(),
+                                    "Bearer labnode_upload_tok"
+                                );
+                                Json(start_resp(
+                                    st.upload_id,
+                                    UploadMode::PresignedMultipart,
+                                    st.part_size,
+                                ))
+                            },
+                        ),
+                    )
+                    .route(
+                        "/api/node/artifacts/uploads/{id}/parts",
+                        post(
+                            |State(st): State<MockR2UploadState>,
+                             Json(req): Json<SignPartsRequest>| async move {
+                                let parts = req
+                                    .part_numbers
+                                    .into_iter()
+                                    .map(|n| SignedPartUrl {
+                                        part_number: n,
+                                        url: format!(
+                                            "{}/upload/{}/part/{n}",
+                                            st.r2_origin, st.upload_id
+                                        ),
+                                        expires_at: OffsetDateTime::now_utc(),
+                                    })
+                                    .collect();
+                                Json(SignPartsResponse { parts })
+                            },
+                        ),
+                    )
+                    .route(
+                        "/api/node/artifacts/uploads/{id}/complete",
+                        post(
+                            |State(st): State<MockR2UploadState>,
+                             Json(req): Json<CompleteUploadRequest>| async move {
+                                *st.completed.lock().unwrap() = Some(req);
+                                AxumStatus::OK
+                            },
+                        ),
+                    )
+                    .with_state(st.clone()),
             )
-            .route(
-                "/api/node/artifacts/uploads/{id}/complete",
-                post(complete_r2_upload),
-            )
-            .with_state(st.clone());
-        tokio::spawn(async move {
-            axum::serve(ctrl_listener, ctrl_app).await.unwrap();
-        });
+            .await;
 
-        // 40 KiB payload -> parts 1 (16 KiB), 2 (16 KiB), 3 (8 KiB).
         let payload: Vec<u8> = (0..40 * 1024).map(|i| (i % 253) as u8).collect();
         let expected_sha = hex::encode(Sha256::digest(&payload));
+        let (_tmp, file_path) = write_tmp_file("golden.qcow2", &payload);
 
-        let tmp = tempfile::tempdir().unwrap();
-        let file_path = tmp.path().join("golden.qcow2");
-        std::fs::write(&file_path, &payload).unwrap();
-
-        let mut cfg = ArtifactClientConfig::new(&ctrl_base, "labnode_upload_tok");
-        cfg.welcome_storage_origin = Some(r2_origin.clone());
-        cfg.allow_storage_origin = Some(r2_origin);
-        cfg.retry_min_delay = Duration::from_millis(5);
-        cfg.retry_max_delay = Duration::from_millis(10);
-        let clients = ArtifactHttpClients::new(cfg).unwrap();
-
+        let clients = fast_clients(&ctrl.base, "labnode_upload_tok", Some(&r2_origin), 3);
         let mut spec = UploadSpec::new(
             &file_path,
             UploadPurpose::Golden,
@@ -1082,28 +1057,29 @@ mod tests {
         )
         .await
         .unwrap();
-
         assert_eq!(res.sha256, expected_sha);
         assert_eq!(res.size_bytes, payload.len() as u64);
         assert_eq!(st.saw_auth_on_r2.load(Ordering::SeqCst), 0);
 
         let parts = st.parts_received.lock().unwrap();
-        assert_eq!(parts.len(), 3);
-        assert_eq!(parts[&1].len(), 16 * 1024);
-        assert_eq!(parts[&2].len(), 16 * 1024);
-        assert_eq!(parts[&3].len(), 8 * 1024);
-        let mut reassembled = Vec::new();
-        for p in parts.values() {
-            reassembled.extend_from_slice(p);
-        }
+        assert_eq!(
+            (
+                parts.len(),
+                parts[&1].len(),
+                parts[&2].len(),
+                parts[&3].len()
+            ),
+            (3, 16 * 1024, 16 * 1024, 8 * 1024)
+        );
+        let reassembled: Vec<u8> = parts.values().flatten().copied().collect();
         assert_eq!(reassembled, payload);
 
         let done = st.completed.lock().unwrap().clone().unwrap();
         assert_eq!(done.sha256, expected_sha);
-        assert_eq!(done.parts.len(), 3);
-        assert_eq!(done.parts[0].part_number, 1);
-        assert_eq!(done.parts[1].part_number, 2);
-        assert_eq!(done.parts[2].part_number, 3);
+        assert_eq!(
+            done.parts.iter().map(|p| p.part_number).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
     }
 
     #[derive(Clone)]
@@ -1121,58 +1097,6 @@ mod tests {
         offset: u64,
     }
 
-    async fn start_chunked(
-        State(st): State<MockChunkedState>,
-        Json(_req): Json<StartUploadRequest>,
-    ) -> Json<StartUploadResponse> {
-        Json(StartUploadResponse {
-            upload_id: st.upload_id,
-            mode: UploadMode::Chunked,
-            part_size_bytes: st.chunk_size,
-            expires_at: OffsetDateTime::now_utc(),
-        })
-    }
-
-    async fn head_chunked(State(st): State<MockChunkedState>) -> Response {
-        st.head_hits.fetch_add(1, Ordering::SeqCst);
-        let written = st.buf.lock().unwrap().len();
-        (AxumStatus::OK, [("Upload-Offset", written.to_string())]).into_response()
-    }
-
-    async fn patch_chunked(
-        State(st): State<MockChunkedState>,
-        Query(q): Query<OffsetQuery>,
-        headers: HeaderMap,
-        body: Bytes,
-    ) -> Response {
-        let expected_sha = hex::encode(Sha256::digest(&body));
-        let got_sha = headers
-            .get("X-Chunk-Sha256")
-            .and_then(|v| v.to_str().ok())
-            .unwrap();
-        assert_eq!(got_sha, expected_sha);
-
-        if q.offset > 0 && st.fail_second_chunk_once.swap(0, Ordering::SeqCst) == 1 {
-            // Simulate transient server disconnect/503 right after chunk 1 committed.
-            return AxumStatus::SERVICE_UNAVAILABLE.into_response();
-        }
-
-        let mut buf = st.buf.lock().unwrap();
-        if q.offset as usize != buf.len() {
-            return AxumStatus::CONFLICT.into_response();
-        }
-        buf.extend_from_slice(&body);
-        AxumStatus::NO_CONTENT.into_response()
-    }
-
-    async fn complete_chunked(
-        State(st): State<MockChunkedState>,
-        Json(req): Json<CompleteUploadRequest>,
-    ) -> AxumStatus {
-        *st.completed.lock().unwrap() = Some(req);
-        AxumStatus::OK
-    }
-
     #[tokio::test]
     async fn localfs_chunked_upload_resumes_via_head_after_disconnect() {
         let st = MockChunkedState {
@@ -1184,35 +1108,71 @@ mod tests {
             completed: Arc::new(Mutex::new(None)),
         };
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let app = Router::new()
-            .route("/api/node/artifacts/uploads", post(start_chunked))
-            .route(
-                "/api/node/artifacts/uploads/{id}",
-                head(head_chunked).patch(patch_chunked),
+        let srv =
+            spawn_mock_server(
+                Router::new()
+                    .route(
+                        "/api/node/artifacts/uploads",
+                        post(
+                            |State(st): State<MockChunkedState>,
+                             Json(_): Json<StartUploadRequest>| async move {
+                                Json(start_resp(st.upload_id, UploadMode::Chunked, st.chunk_size))
+                            },
+                        ),
+                    )
+                    .route(
+                        "/api/node/artifacts/uploads/{id}",
+                        head(|State(st): State<MockChunkedState>| async move {
+                            st.head_hits.fetch_add(1, Ordering::SeqCst);
+                            let written = st.buf.lock().unwrap().len();
+                            (AxumStatus::OK, [("Upload-Offset", written.to_string())])
+                                .into_response()
+                        })
+                        .patch(
+                            |State(st): State<MockChunkedState>,
+                             Query(q): Query<OffsetQuery>,
+                             headers: HeaderMap,
+                             body: Bytes| async move {
+                                assert_eq!(
+                                    headers
+                                        .get("X-Chunk-Sha256")
+                                        .and_then(|v| v.to_str().ok())
+                                        .unwrap(),
+                                    hex::encode(Sha256::digest(&body))
+                                );
+                                if q.offset > 0
+                                    && st.fail_second_chunk_once.swap(0, Ordering::SeqCst) == 1
+                                {
+                                    return AxumStatus::SERVICE_UNAVAILABLE.into_response();
+                                }
+                                let mut buf = st.buf.lock().unwrap();
+                                if q.offset as usize != buf.len() {
+                                    return AxumStatus::CONFLICT.into_response();
+                                }
+                                buf.extend_from_slice(&body);
+                                AxumStatus::NO_CONTENT.into_response()
+                            },
+                        ),
+                    )
+                    .route(
+                        "/api/node/artifacts/uploads/{id}/complete",
+                        post(
+                            |State(st): State<MockChunkedState>,
+                             Json(req): Json<CompleteUploadRequest>| async move {
+                                *st.completed.lock().unwrap() = Some(req);
+                                AxumStatus::OK
+                            },
+                        ),
+                    )
+                    .with_state(st.clone()),
             )
-            .route(
-                "/api/node/artifacts/uploads/{id}/complete",
-                post(complete_chunked),
-            )
-            .with_state(st.clone());
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
+            .await;
 
         let payload: Vec<u8> = (0..30 * 1024).map(|i| ((i * 7) % 256) as u8).collect();
         let expected_sha = hex::encode(Sha256::digest(&payload));
+        let (_tmp, file_path) = write_tmp_file("archive.tar", &payload);
 
-        let tmp = tempfile::tempdir().unwrap();
-        let file_path = tmp.path().join("archive.tar");
-        std::fs::write(&file_path, &payload).unwrap();
-
-        let mut cfg = ArtifactClientConfig::new(&base, "labnode_chunk_tok");
-        cfg.retry_min_delay = Duration::from_millis(5);
-        cfg.retry_max_delay = Duration::from_millis(10);
-        let clients = ArtifactHttpClients::new(cfg).unwrap();
-
+        let clients = fast_clients(&srv.base, "labnode_chunk_tok", None, 3);
         let spec = UploadSpec::new(
             &file_path,
             UploadPurpose::Archive,
@@ -1239,43 +1199,31 @@ mod tests {
     #[tokio::test]
     async fn presigned_multipart_rejects_unpinned_part_url_and_respects_cancel() {
         let upload_id = Uuid::new_v4();
-        let ctrl_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let ctrl_base = format!("http://{}", ctrl_listener.local_addr().unwrap());
+        let ctrl = spawn_mock_server(
+            Router::new()
+                .route(
+                    "/api/node/artifacts/uploads",
+                    post(move || async move {
+                        Json(start_resp(upload_id, UploadMode::PresignedMultipart, 1024))
+                    }),
+                )
+                .route(
+                    "/api/node/artifacts/uploads/{id}/parts",
+                    post(|| async {
+                        Json(SignPartsResponse {
+                            parts: vec![SignedPartUrl {
+                                part_number: 1,
+                                url: "https://evil.example.com/steal".into(),
+                                expires_at: OffsetDateTime::now_utc(),
+                            }],
+                        })
+                    }),
+                ),
+        )
+        .await;
 
-        let app = Router::new()
-            .route(
-                "/api/node/artifacts/uploads",
-                post(move || async move {
-                    Json(StartUploadResponse {
-                        upload_id,
-                        mode: UploadMode::PresignedMultipart,
-                        part_size_bytes: 1024,
-                        expires_at: OffsetDateTime::now_utc(),
-                    })
-                }),
-            )
-            .route(
-                "/api/node/artifacts/uploads/{id}/parts",
-                post(|| async {
-                    Json(SignPartsResponse {
-                        parts: vec![SignedPartUrl {
-                            part_number: 1,
-                            // Compromised controller returns evil origin!
-                            url: "https://evil.example.com/steal".into(),
-                            expires_at: OffsetDateTime::now_utc(),
-                        }],
-                    })
-                }),
-            );
-        tokio::spawn(async move {
-            axum::serve(ctrl_listener, app).await.unwrap();
-        });
-
-        let tmp = tempfile::tempdir().unwrap();
-        let file = tmp.path().join("disk.qcow2");
-        std::fs::write(&file, vec![1u8; 512]).unwrap();
-
-        let mut cfg = ArtifactClientConfig::new(&ctrl_base, "tok");
+        let (_tmp, file) = write_tmp_file("disk.qcow2", &vec![1u8; 512]);
+        let mut cfg = ArtifactClientConfig::new(&ctrl.base, "tok");
         cfg.welcome_storage_origin = Some("https://acct.r2.cloudflarestorage.com".into());
         let clients = ArtifactHttpClients::new(cfg).unwrap();
 
@@ -1290,7 +1238,6 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.code(), "forbidden");
 
-        // Pre-cancelled token aborts immediately.
         let cancel = CancellationToken::new();
         cancel.cancel();
         let err = upload_artifact(&clients, &spec, &TransferObserver::noop(), &cancel)
@@ -1302,56 +1249,46 @@ mod tests {
     #[tokio::test]
     async fn localfs_chunked_upload_exhausts_retries_when_head_offset_does_not_advance() {
         let upload_id = Uuid::new_v4();
-        let patch_hits = Arc::new(AtomicUsize::new(0));
-        let head_hits = Arc::new(AtomicUsize::new(0));
+        let (patch_hits, head_hits) =
+            (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
 
-        let p_hits = patch_hits.clone();
-        let h_hits = head_hits.clone();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let app = Router::new()
-            .route(
-                "/api/node/artifacts/uploads",
-                post(move || async move {
-                    Json(StartUploadResponse {
-                        upload_id,
-                        mode: UploadMode::Chunked,
-                        part_size_bytes: 1024,
-                        expires_at: OffsetDateTime::now_utc(),
-                    })
-                }),
+        let srv =
+            spawn_mock_server(
+                Router::new()
+                    .route(
+                        "/api/node/artifacts/uploads",
+                        post(move || async move {
+                            Json(start_resp(upload_id, UploadMode::Chunked, 1024))
+                        }),
+                    )
+                    .route(
+                        "/api/node/artifacts/uploads/{id}",
+                        head({
+                            let h = head_hits.clone();
+                            move || {
+                                let h = h.clone();
+                                async move {
+                                    h.fetch_add(1, Ordering::SeqCst);
+                                    (AxumStatus::OK, [("Upload-Offset", "0")]).into_response()
+                                }
+                            }
+                        })
+                        .patch({
+                            let p = patch_hits.clone();
+                            move || {
+                                let p = p.clone();
+                                async move {
+                                    p.fetch_add(1, Ordering::SeqCst);
+                                    AxumStatus::INTERNAL_SERVER_ERROR.into_response()
+                                }
+                            }
+                        }),
+                    ),
             )
-            .route(
-                "/api/node/artifacts/uploads/{id}",
-                head(move || {
-                    let h = h_hits.clone();
-                    async move {
-                        h.fetch_add(1, Ordering::SeqCst);
-                        (AxumStatus::OK, [("Upload-Offset", "0")]).into_response()
-                    }
-                })
-                .patch(move || {
-                    let p = p_hits.clone();
-                    async move {
-                        p.fetch_add(1, Ordering::SeqCst);
-                        AxumStatus::INTERNAL_SERVER_ERROR.into_response()
-                    }
-                }),
-            );
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
+            .await;
 
-        let tmp = tempfile::tempdir().unwrap();
-        let file = tmp.path().join("stuck.tar");
-        std::fs::write(&file, vec![9u8; 2048]).unwrap();
-
-        let mut cfg = ArtifactClientConfig::new(&base, "tok");
-        cfg.max_retries = 3;
-        cfg.retry_min_delay = Duration::from_millis(2);
-        cfg.retry_max_delay = Duration::from_millis(5);
-        let clients = ArtifactHttpClients::new(cfg).unwrap();
-
+        let (_tmp, file) = write_tmp_file("stuck.tar", &vec![9u8; 2048]);
+        let clients = fast_clients(&srv.base, "tok", None, 3);
         let spec = UploadSpec::new(&file, UploadPurpose::Archive, Uuid::new_v4(), 4096);
         let err = upload_artifact(
             &clients,
@@ -1362,104 +1299,53 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.to_string().contains("after retries"), "{err}");
-        // Initial attempt + 3 retries = 4 PATCH attempts, 3 HEAD resume queries.
         assert_eq!(patch_hits.load(Ordering::SeqCst), 4);
         assert_eq!(head_hits.load(Ordering::SeqCst), 3);
     }
 
-    struct MockServer {
-        base: String,
-        handle: tokio::task::JoinHandle<()>,
-    }
-
-    impl Drop for MockServer {
-        fn drop(&mut self) {
-            self.handle.abort();
-        }
-    }
-
-    async fn spawn_mock_server(app: Router) -> MockServer {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let handle = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-        MockServer { base, handle }
-    }
-
     #[test]
     fn format_controller_error_parses_api_error_json_and_truncates_plain_fallback() {
-        let json_body = r#"{"code":"rate_limited","message":"Too many failed node authentication attempts","hint":"Try again in 3 seconds."}"#;
-        let err = format_controller_error(
-            "Controller rejected upload start",
-            StatusCode::TOO_MANY_REQUESTS,
-            json_body,
-        );
-        match err {
-            LabError::Backend { message, hint } => {
-                assert_eq!(
-                    message,
-                    "Controller rejected upload start (429 Too Many Requests): Too many failed node authentication attempts"
-                );
-                assert!(!message.contains('{'), "must not leak raw JSON: {message}");
-                assert_eq!(hint.as_deref(), Some("Try again in 3 seconds."));
-            }
-            other => panic!("expected Backend error, got {other:?}"),
+        let cases = [
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                r#"{"code":"rate_limited","message":"Too many failed node authentication attempts","hint":"Try again in 3 seconds."}"#,
+                "Controller rejected upload start (429 Too Many Requests): Too many failed node authentication attempts",
+                Some("Try again in 3 seconds."),
+            ),
+            (
+                StatusCode::FORBIDDEN,
+                r#"{"code":"forbidden","message":"Upload grant expired","hint":null}"#,
+                "Controller rejected upload start (403 Forbidden): Upload grant expired",
+                None,
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "   ",
+                "Controller rejected upload start (503 Service Unavailable)",
+                None,
+            ),
+        ];
+        for (status, body, expected_msg, expected_hint) in cases {
+            let LabError::Backend { message, hint } =
+                format_controller_error("Controller rejected upload start", status, body)
+            else {
+                panic!("expected Backend error");
+            };
+            assert_eq!(message, expected_msg);
+            assert!(!message.contains('{'));
+            assert_eq!(hint.as_deref(), expected_hint);
         }
 
-        // ApiError without hint keeps hint = None.
-        let no_hint = r#"{"code":"forbidden","message":"Upload grant expired","hint":null}"#;
-        let err = format_controller_error(
-            "Controller rejected upload start",
-            StatusCode::FORBIDDEN,
-            no_hint,
-        );
-        match err {
-            LabError::Backend { message, hint } => {
-                assert_eq!(
-                    message,
-                    "Controller rejected upload start (403 Forbidden): Upload grant expired"
-                );
-                assert!(hint.is_none());
-            }
-            other => panic!("expected Backend error, got {other:?}"),
-        }
-
-        // Non-JSON body is whitespace-collapsed and truncated cleanly on UTF-8 boundary.
         let long_body = format!("<html>\n{}\n</html>", "é".repeat(200));
-        let err = format_controller_error(
+        let LabError::Backend { message, hint } = format_controller_error(
             "Controller rejected upload start",
             StatusCode::BAD_GATEWAY,
             &long_body,
-        );
-        match err {
-            LabError::Backend { message, hint } => {
-                assert!(
-                    message.starts_with("Controller rejected upload start (502 Bad Gateway): ")
-                );
-                assert!(message.ends_with("..."), "{message}");
-                assert!(message.len() < 350, "snippet too long: {}", message.len());
-                assert!(hint.is_none());
-            }
-            other => panic!("expected Backend error, got {other:?}"),
-        }
-
-        // Empty body omits trailing colon.
-        let err = format_controller_error(
-            "Controller rejected upload start",
-            StatusCode::SERVICE_UNAVAILABLE,
-            "   ",
-        );
-        match err {
-            LabError::Backend { message, hint } => {
-                assert_eq!(
-                    message,
-                    "Controller rejected upload start (503 Service Unavailable)"
-                );
-                assert!(hint.is_none());
-            }
-            other => panic!("expected Backend error, got {other:?}"),
-        }
+        ) else {
+            panic!("expected Backend error");
+        };
+        assert!(message.starts_with("Controller rejected upload start (502 Bad Gateway): "));
+        assert!(message.ends_with("...") && message.len() < 350 && hint.is_none());
     }
 
     #[test]
@@ -1481,121 +1367,98 @@ mod tests {
     #[tokio::test]
     async fn control_plane_upload_steps_retry_429_and_503_then_succeed() {
         let upload_id = Uuid::new_v4();
-        let start_hits = Arc::new(AtomicUsize::new(0));
-        let parts_hits = Arc::new(AtomicUsize::new(0));
-        let complete_hits = Arc::new(AtomicUsize::new(0));
+        let (start_hits, parts_hits, complete_hits) = (
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+        );
 
         let r2_server = spawn_mock_server(Router::new().route(
             "/upload/{id}/part/{part}",
-            put(|AxumPath((_id, part)): AxumPath<(Uuid, u32)>| async move {
+            put(|AxumPath((_, part)): AxumPath<(Uuid, u32)>| async move {
                 (AxumStatus::OK, [(header::ETAG, format!("\"etag-{part}\""))]).into_response()
             }),
         ))
         .await;
         let r2_origin = r2_server.base.clone();
 
-        let sh = start_hits.clone();
-        let ph = parts_hits.clone();
-        let ch = complete_hits.clone();
-        let r2_for_parts = r2_origin.clone();
         let ctrl_server = spawn_mock_server(
             Router::new()
                 .route(
                     "/api/node/artifacts/uploads",
-                    post(move || {
-                        let sh = sh.clone();
-                        async move {
-                            let n = sh.fetch_add(1, Ordering::SeqCst);
-                            if n == 0 {
-                                return (
-                                    AxumStatus::TOO_MANY_REQUESTS,
-                                    [(header::RETRY_AFTER, "0")],
-                                    Json(ApiError {
-                                        code: "rate_limited".into(),
-                                        message: "Too many failed node authentication attempts"
-                                            .into(),
-                                        hint: Some("Try again in 3 seconds.".into()),
-                                        field: None,
-                                    }),
-                                )
-                                    .into_response();
+                    post({
+                        let sh = start_hits.clone();
+                        move || {
+                            let sh = sh.clone();
+                            async move {
+                                match sh.fetch_add(1, Ordering::SeqCst) {
+                                    0 => rate_limit_json_resp(),
+                                    1 => AxumStatus::SERVICE_UNAVAILABLE.into_response(),
+                                    _ => Json(start_resp(
+                                        upload_id,
+                                        UploadMode::PresignedMultipart,
+                                        1024,
+                                    ))
+                                    .into_response(),
+                                }
                             }
-                            if n == 1 {
-                                return AxumStatus::SERVICE_UNAVAILABLE.into_response();
-                            }
-                            Json(StartUploadResponse {
-                                upload_id,
-                                mode: UploadMode::PresignedMultipart,
-                                part_size_bytes: 1024,
-                                expires_at: OffsetDateTime::now_utc(),
-                            })
-                            .into_response()
                         }
                     }),
                 )
                 .route(
                     "/api/node/artifacts/uploads/{id}/parts",
-                    post(move |Json(req): Json<SignPartsRequest>| {
-                        let ph = ph.clone();
-                        let origin = r2_for_parts.clone();
-                        async move {
-                            let n = ph.fetch_add(1, Ordering::SeqCst);
-                            if n == 0 {
-                                return (
-                                    AxumStatus::TOO_MANY_REQUESTS,
-                                    [(header::RETRY_AFTER, "0")],
-                                    "rate limited",
-                                )
-                                    .into_response();
+                    post({
+                        let (ph, origin) = (parts_hits.clone(), r2_origin.clone());
+                        move |Json(req): Json<SignPartsRequest>| {
+                            let (ph, origin) = (ph.clone(), origin.clone());
+                            async move {
+                                if ph.fetch_add(1, Ordering::SeqCst) == 0 {
+                                    return (
+                                        AxumStatus::TOO_MANY_REQUESTS,
+                                        [(header::RETRY_AFTER, "0")],
+                                        "rate limited",
+                                    )
+                                        .into_response();
+                                }
+                                let parts = req
+                                    .part_numbers
+                                    .into_iter()
+                                    .map(|p| SignedPartUrl {
+                                        part_number: p,
+                                        url: format!("{origin}/upload/{upload_id}/part/{p}"),
+                                        expires_at: OffsetDateTime::now_utc(),
+                                    })
+                                    .collect();
+                                Json(SignPartsResponse { parts }).into_response()
                             }
-                            let parts = req
-                                .part_numbers
-                                .into_iter()
-                                .map(|p| SignedPartUrl {
-                                    part_number: p,
-                                    url: format!("{origin}/upload/{upload_id}/part/{p}"),
-                                    expires_at: OffsetDateTime::now_utc(),
-                                })
-                                .collect();
-                            Json(SignPartsResponse { parts }).into_response()
                         }
                     }),
                 )
                 .route(
                     "/api/node/artifacts/uploads/{id}/complete",
-                    post(move || {
-                        let ch = ch.clone();
-                        async move {
-                            let n = ch.fetch_add(1, Ordering::SeqCst);
-                            if n == 0 {
-                                return (
-                                    AxumStatus::TOO_MANY_REQUESTS,
-                                    [(header::RETRY_AFTER, "0")],
-                                )
-                                    .into_response();
+                    post({
+                        let ch = complete_hits.clone();
+                        move || {
+                            let ch = ch.clone();
+                            async move {
+                                match ch.fetch_add(1, Ordering::SeqCst) {
+                                    0 => (
+                                        AxumStatus::TOO_MANY_REQUESTS,
+                                        [(header::RETRY_AFTER, "0")],
+                                    )
+                                        .into_response(),
+                                    1 => AxumStatus::BAD_GATEWAY.into_response(),
+                                    _ => AxumStatus::OK.into_response(),
+                                }
                             }
-                            if n == 1 {
-                                return AxumStatus::BAD_GATEWAY.into_response();
-                            }
-                            AxumStatus::OK.into_response()
                         }
                     }),
                 ),
         )
         .await;
 
-        let tmp = tempfile::tempdir().unwrap();
-        let file = tmp.path().join("win11.qcow2");
-        std::fs::write(&file, vec![42u8; 1500]).unwrap();
-
-        let mut cfg = ArtifactClientConfig::new(&ctrl_server.base, "labnode_tok");
-        cfg.welcome_storage_origin = Some(r2_origin.clone());
-        cfg.allow_storage_origin = Some(r2_origin);
-        cfg.max_retries = 4;
-        cfg.retry_min_delay = Duration::from_millis(1);
-        cfg.retry_max_delay = Duration::from_millis(2);
-        let clients = ArtifactHttpClients::new(cfg).unwrap();
-
+        let (_tmp, file) = write_tmp_file("win11.qcow2", &vec![42u8; 1500]);
+        let clients = fast_clients(&ctrl_server.base, "labnode_tok", Some(&r2_origin), 4);
         let spec = UploadSpec::new(&file, UploadPurpose::Golden, Uuid::new_v4(), 4096);
         let res = upload_artifact(
             &clients,
@@ -1607,46 +1470,36 @@ mod tests {
         .unwrap();
 
         assert_eq!(res.upload_id, upload_id.to_string());
-        assert_eq!(start_hits.load(Ordering::SeqCst), 3);
-        assert_eq!(parts_hits.load(Ordering::SeqCst), 2);
-        assert_eq!(complete_hits.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            (
+                start_hits.load(Ordering::SeqCst),
+                parts_hits.load(Ordering::SeqCst),
+                complete_hits.load(Ordering::SeqCst),
+            ),
+            (3, 2, 3)
+        );
     }
 
     #[tokio::test]
     async fn start_upload_formats_api_error_cleanly_when_retries_exhaust_or_4xx() {
         let hits = Arc::new(AtomicUsize::new(0));
-        let h = hits.clone();
         let ctrl_server = spawn_mock_server(Router::new().route(
             "/api/node/artifacts/uploads",
-            post(move || {
-                let h = h.clone();
-                async move {
-                    h.fetch_add(1, Ordering::SeqCst);
-                    (
-                        AxumStatus::TOO_MANY_REQUESTS,
-                        [(header::RETRY_AFTER, "0")],
-                        Json(ApiError {
-                            code: "rate_limited".into(),
-                            message: "Too many failed node authentication attempts".into(),
-                            hint: Some("Try again in 3 seconds.".into()),
-                            field: None,
-                        }),
-                    )
+            post({
+                let h = hits.clone();
+                move || {
+                    let h = h.clone();
+                    async move {
+                        h.fetch_add(1, Ordering::SeqCst);
+                        rate_limit_json_resp()
+                    }
                 }
             }),
         ))
         .await;
 
-        let tmp = tempfile::tempdir().unwrap();
-        let file = tmp.path().join("disk.qcow2");
-        std::fs::write(&file, b"hello").unwrap();
-
-        let mut cfg = ArtifactClientConfig::new(&ctrl_server.base, "tok");
-        cfg.max_retries = 2;
-        cfg.retry_min_delay = Duration::from_millis(1);
-        cfg.retry_max_delay = Duration::from_millis(2);
-        let clients = ArtifactHttpClients::new(cfg).unwrap();
-
+        let (_tmp, file) = write_tmp_file("disk.qcow2", b"hello");
+        let clients = fast_clients(&ctrl_server.base, "tok", None, 2);
         let spec = UploadSpec::new(&file, UploadPurpose::Golden, Uuid::new_v4(), 4096);
         let err = upload_artifact(
             &clients,
@@ -1656,89 +1509,75 @@ mod tests {
         )
         .await
         .unwrap_err();
-        // 1 initial attempt + 2 retries = 3 hits.
         assert_eq!(hits.load(Ordering::SeqCst), 3);
-        match err {
-            LabError::Backend { message, hint } => {
-                assert_eq!(
-                    message,
-                    "Controller rejected upload start (429 Too Many Requests): Too many failed node authentication attempts"
-                );
-                assert!(!message.contains('{'));
-                assert_eq!(hint.as_deref(), Some("Try again in 3 seconds."));
-            }
-            other => panic!("expected Backend error, got {other:?}"),
-        }
+        let LabError::Backend { message, hint } = err else {
+            panic!("expected Backend error, got {err:?}");
+        };
+        assert_eq!(
+            message,
+            "Controller rejected upload start (429 Too Many Requests): Too many failed node authentication attempts"
+        );
+        assert!(!message.contains('{'));
+        assert_eq!(hint.as_deref(), Some("Try again in 3 seconds."));
     }
 
     #[tokio::test]
     async fn upload_chunked_skips_head_probe_on_429() {
         let upload_id = Uuid::new_v4();
-        let patch_hits = Arc::new(AtomicUsize::new(0));
-        let head_hits = Arc::new(AtomicUsize::new(0));
+        let (patch_hits, head_hits) =
+            (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
         let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
 
-        let ph = patch_hits.clone();
-        let hh = head_hits.clone();
-        let b = buf.clone();
-        let ctrl_server = spawn_mock_server(
-            Router::new()
-                .route(
-                    "/api/node/artifacts/uploads",
-                    post(move || async move {
-                        Json(StartUploadResponse {
-                            upload_id,
-                            mode: UploadMode::Chunked,
-                            part_size_bytes: 1024,
-                            expires_at: OffsetDateTime::now_utc(),
-                        })
-                    }),
-                )
-                .route(
-                    "/api/node/artifacts/uploads/{id}",
-                    head(move || {
-                        let hh = hh.clone();
-                        async move {
-                            hh.fetch_add(1, Ordering::SeqCst);
-                            (AxumStatus::OK, [("Upload-Offset", "0")]).into_response()
-                        }
-                    })
-                    .patch(move |body: Bytes| {
-                        let ph = ph.clone();
-                        let b = b.clone();
-                        async move {
-                            let n = ph.fetch_add(1, Ordering::SeqCst);
-                            if n == 0 {
-                                return (
-                                    AxumStatus::TOO_MANY_REQUESTS,
-                                    [(header::RETRY_AFTER, "0")],
-                                    "rate limited",
-                                )
-                                    .into_response();
+        let ctrl_server =
+            spawn_mock_server(
+                Router::new()
+                    .route(
+                        "/api/node/artifacts/uploads",
+                        post(move || async move {
+                            Json(start_resp(upload_id, UploadMode::Chunked, 1024))
+                        }),
+                    )
+                    .route(
+                        "/api/node/artifacts/uploads/{id}",
+                        head({
+                            let hh = head_hits.clone();
+                            move || {
+                                let hh = hh.clone();
+                                async move {
+                                    hh.fetch_add(1, Ordering::SeqCst);
+                                    (AxumStatus::OK, [("Upload-Offset", "0")]).into_response()
+                                }
                             }
-                            b.lock().unwrap().extend_from_slice(&body);
-                            AxumStatus::NO_CONTENT.into_response()
-                        }
-                    }),
-                )
-                .route(
-                    "/api/node/artifacts/uploads/{id}/complete",
-                    post(|| async { AxumStatus::OK }),
-                ),
-        )
-        .await;
+                        })
+                        .patch({
+                            let (ph, b) = (patch_hits.clone(), buf.clone());
+                            move |body: Bytes| {
+                                let (ph, b) = (ph.clone(), b.clone());
+                                async move {
+                                    if ph.fetch_add(1, Ordering::SeqCst) == 0 {
+                                        return (
+                                            AxumStatus::TOO_MANY_REQUESTS,
+                                            [(header::RETRY_AFTER, "0")],
+                                            "rate limited",
+                                        )
+                                            .into_response();
+                                    }
+                                    b.lock().unwrap().extend_from_slice(&body);
+                                    AxumStatus::NO_CONTENT.into_response()
+                                }
+                            }
+                        }),
+                    )
+                    .route(
+                        "/api/node/artifacts/uploads/{id}/complete",
+                        post(|| async { AxumStatus::OK }),
+                    ),
+            )
+            .await;
 
-        let tmp = tempfile::tempdir().unwrap();
-        let file = tmp.path().join("chunked.qcow2");
         let payload = vec![7u8; 512];
-        std::fs::write(&file, &payload).unwrap();
-
-        let mut cfg = ArtifactClientConfig::new(&ctrl_server.base, "tok");
-        cfg.max_retries = 3;
-        cfg.retry_min_delay = Duration::from_millis(1);
-        cfg.retry_max_delay = Duration::from_millis(2);
-        let clients = ArtifactHttpClients::new(cfg).unwrap();
-
+        let (_tmp, file) = write_tmp_file("chunked.qcow2", &payload);
+        let clients = fast_clients(&ctrl_server.base, "tok", None, 3);
         let spec = UploadSpec::new(&file, UploadPurpose::Golden, Uuid::new_v4(), 4096);
         upload_artifact(
             &clients,
@@ -1750,11 +1589,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(patch_hits.load(Ordering::SeqCst), 2);
-        assert_eq!(
-            head_hits.load(Ordering::SeqCst),
-            0,
-            "429 on PATCH must not issue a redundant HEAD resume probe"
-        );
+        assert_eq!(head_hits.load(Ordering::SeqCst), 0);
         assert_eq!(*buf.lock().unwrap(), payload);
     }
 }

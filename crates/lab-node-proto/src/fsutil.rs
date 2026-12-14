@@ -7,11 +7,14 @@
 //! promotion.
 
 use std::fs::File;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use lab_core::{LabError, LabResult};
+use uuid::Uuid;
 
 const GIB_BYTES: u128 = 1024 * 1024 * 1024;
+const STAT_BLOCK_BYTES: u64 = 512;
 
 /// Filesystem capacity snapshot returned by [`probe_disk_space`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -322,6 +325,163 @@ pub fn sync_parent_dir(path: &Path) {
     }
     #[cfg(not(unix))]
     let _ = path;
+}
+
+/// RAII cleanup guard that best-effort removes tracked temporary files or directories on drop
+/// unless [`Self::disarm`] is called first.
+#[derive(Debug, Default)]
+pub struct TempPathGuard {
+    paths: Vec<PathBuf>,
+    armed: bool,
+}
+
+impl TempPathGuard {
+    /// Create an armed empty guard; register paths with [`Self::track`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            paths: Vec::new(),
+            armed: true,
+        }
+    }
+
+    /// Create an armed guard tracking a single temporary file or directory.
+    #[must_use]
+    pub fn single(path: PathBuf) -> Self {
+        Self {
+            paths: vec![path],
+            armed: true,
+        }
+    }
+
+    /// Register an additional temporary file or directory to clean up on drop.
+    pub fn track(&mut self, path: PathBuf) {
+        self.paths.push(path);
+    }
+
+    /// Disarm the guard so tracked paths are preserved on drop.
+    pub const fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    /// First tracked path (convenience helper for single-path guards).
+    pub fn path(&self) -> Option<&Path> {
+        self.paths.first().map(PathBuf::as_path)
+    }
+}
+
+impl Drop for TempPathGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        for path in self.paths.iter().rev() {
+            if let Ok(meta) = std::fs::symlink_metadata(path) {
+                if meta.file_type().is_dir() {
+                    let _ = std::fs::remove_dir_all(path);
+                } else {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+    }
+}
+
+/// Write `contents` to a unique sibling temp file (`O_CREAT | O_EXCL`), apply `mode` on Unix,
+/// `sync_all()`, atomically rename over `path`, and best-effort `fsync` the parent directory.
+pub fn write_atomic_file(path: &Path, contents: &[u8], mode: u32) -> std::io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+
+    let tmp_path = parent.join(format!(".testlab-tmp-{}", Uuid::new_v4().simple()));
+    let mut guard = TempPathGuard::single(tmp_path.clone());
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(mode);
+    }
+    let mut file = opts.open(&tmp_path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+    }
+    file.write_all(contents)?;
+    file.sync_all()?;
+    drop(file);
+
+    std::fs::rename(&tmp_path, path)?;
+    guard.disarm();
+    sync_parent_dir(path);
+    Ok(())
+}
+
+/// Recursively sum actual host bytes allocated on disk for all regular files inside `dir`.
+///
+/// Returns `None` if `dir` does not exist or is not a real directory (symlinks are skipped).
+pub fn dir_disk_used_bytes(dir: &Path) -> Option<u64> {
+    let root_meta = std::fs::symlink_metadata(dir).ok()?;
+    if !root_meta.file_type().is_dir() {
+        return None;
+    }
+    let mut total: u64 = 0;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&current) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                stack.push(path);
+            } else if ft.is_file() {
+                total = total.saturating_add(file_allocated_bytes(&meta));
+            }
+        }
+    }
+    Some(total)
+}
+
+/// Actual bytes allocated on disk for a file (`st_blocks * 512` on Unix, logical length elsewhere).
+pub fn file_allocated_bytes(meta: &std::fs::Metadata) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        meta.blocks().saturating_mul(STAT_BLOCK_BYTES)
+    }
+    #[cfg(not(unix))]
+    {
+        meta.len()
+    }
+}
+
+/// Returns `true` when `name` is a single safe path component without traversal or NUL bytes.
+pub fn is_safe_child_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains('\0')
+}
+
+/// Parse a finite, non-negative `f32` metric value.
+pub fn parse_non_negative_f32(raw: &str) -> Option<f32> {
+    let v = raw.parse::<f32>().ok()?;
+    (v.is_finite() && v >= 0.0).then_some(v)
 }
 
 #[cfg(test)]

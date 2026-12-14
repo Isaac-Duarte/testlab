@@ -323,11 +323,13 @@ impl GatedLibvirtProvider {
 macro_rules! gate_async_impl {
     (
         impl $trait:ident for GatedLibvirtProvider {
+            $( sync { $( $sync_item:item )* } )?
             $( fn $name:ident ( &self $(, $arg:ident : $ty:ty )* $(,)? ) -> $ret:ty ; )*
         }
     ) => {
         #[async_trait]
         impl $trait for GatedLibvirtProvider {
+            $( $( $sync_item )* )?
             $(
                 async fn $name(&self $(, $arg: $ty )*) -> $ret {
                     self.require_ready()?.$name($($arg),*).await
@@ -337,82 +339,29 @@ macro_rules! gate_async_impl {
     };
 }
 
-#[async_trait]
-impl Provider for GatedLibvirtProvider {
-    fn kind(&self) -> ProviderKind {
-        ProviderKind::Libvirt
-    }
-
-    async fn list(&self) -> LabResult<Vec<DiscoveredMachine>> {
-        self.require_ready()?.list().await
-    }
-
-    async fn state(&self, backend_ref: &str) -> LabResult<MachineState> {
-        self.require_ready()?.state(backend_ref).await
-    }
-
-    async fn create(&self, spec: &CreateSpec) -> LabResult<String> {
-        self.require_ready()?.create(spec).await
-    }
-
-    async fn start(&self, backend_ref: &str) -> LabResult<()> {
-        self.require_ready()?.start(backend_ref).await
-    }
-
-    async fn stop(&self, backend_ref: &str, force: bool) -> LabResult<()> {
-        self.require_ready()?.stop(backend_ref, force).await
-    }
-
-    async fn reboot(&self, backend_ref: &str) -> LabResult<()> {
-        self.require_ready()?.reboot(backend_ref).await
-    }
-
-    async fn delete(&self, backend_ref: &str) -> LabResult<()> {
-        self.require_ready()?.delete(backend_ref).await
-    }
-
-    async fn consoles(&self, backend_ref: &str) -> LabResult<Vec<ConsoleEndpoint>> {
-        self.require_ready()?.consoles(backend_ref).await
-    }
-
-    async fn ip_address(&self, backend_ref: &str) -> LabResult<Option<String>> {
-        self.require_ready()?.ip_address(backend_ref).await
-    }
-
-    async fn claim(&self, backend_ref: &str) -> LabResult<()> {
-        self.require_ready()?.claim(backend_ref).await
-    }
-
-    async fn domain_stats(&self) -> LabResult<HashMap<String, DomainSample>> {
-        self.require_ready()?.domain_stats().await
-    }
-
-    fn as_snapshots(&self) -> Option<&dyn SnapshotProvider> {
-        Some(self)
-    }
-
-    fn as_machine_ops(&self) -> Option<&dyn MachineOpsProvider> {
-        Some(self)
-    }
-
-    fn as_guest(&self) -> Option<&dyn GuestProvider> {
-        Some(self)
-    }
-
-    fn as_cua(&self) -> Option<&dyn CuaProvider> {
-        Some(self)
-    }
-
-    fn as_archive(&self) -> Option<&dyn ArchiveProvider> {
-        Some(self)
-    }
-
-    fn as_network(&self) -> Option<&dyn NetworkProvider> {
-        Some(self)
-    }
-
-    fn as_media(&self) -> Option<&dyn MediaProvider> {
-        Some(self)
+gate_async_impl! {
+    impl Provider for GatedLibvirtProvider {
+        sync {
+            fn kind(&self) -> ProviderKind { ProviderKind::Libvirt }
+            fn as_snapshots(&self) -> Option<&dyn SnapshotProvider> { Some(self) }
+            fn as_machine_ops(&self) -> Option<&dyn MachineOpsProvider> { Some(self) }
+            fn as_guest(&self) -> Option<&dyn GuestProvider> { Some(self) }
+            fn as_cua(&self) -> Option<&dyn CuaProvider> { Some(self) }
+            fn as_archive(&self) -> Option<&dyn ArchiveProvider> { Some(self) }
+            fn as_network(&self) -> Option<&dyn NetworkProvider> { Some(self) }
+            fn as_media(&self) -> Option<&dyn MediaProvider> { Some(self) }
+        }
+        fn list(&self) -> LabResult<Vec<DiscoveredMachine>>;
+        fn state(&self, backend_ref: &str) -> LabResult<MachineState>;
+        fn create(&self, spec: &CreateSpec) -> LabResult<String>;
+        fn start(&self, backend_ref: &str) -> LabResult<()>;
+        fn stop(&self, backend_ref: &str, force: bool) -> LabResult<()>;
+        fn reboot(&self, backend_ref: &str) -> LabResult<()>;
+        fn delete(&self, backend_ref: &str) -> LabResult<()>;
+        fn consoles(&self, backend_ref: &str) -> LabResult<Vec<ConsoleEndpoint>>;
+        fn ip_address(&self, backend_ref: &str) -> LabResult<Option<String>>;
+        fn claim(&self, backend_ref: &str) -> LabResult<()>;
+        fn domain_stats(&self) -> LabResult<HashMap<String, DomainSample>>;
     }
 }
 

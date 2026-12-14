@@ -445,10 +445,90 @@ impl ApiTransport for Client {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use axum::extract::{Path, State};
+    use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+    use axum::response::IntoResponse as _;
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+    use clap::Parser as _;
     use lab_core::{
-        Image, Machine, MachineState, OsFamily, ProviderKind, ResizeMachineRequest, Resources,
+        Image, JobKind, JobState, Machine, MachineState, NodeReleaseAsset, NodeUpdatePolicy,
+        NodeUpdatePolicyMode, OsFamily, ProviderKind, ResizeMachineRequest, Resources,
     };
+
+    use super::*;
+
+    pub(crate) struct MockServer {
+        pub url: String,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    impl MockServer {
+        pub(crate) async fn start(app: Router) -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let handle = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            Self { url, handle }
+        }
+    }
+
+    impl Drop for MockServer {
+        fn drop(&mut self) {
+            self.handle.abort();
+        }
+    }
+
+    pub(crate) async fn run_cli(url: &str, args: &[&str]) -> (i32, String, String) {
+        let mut argv = vec!["labctl", "--url", url];
+        argv.extend_from_slice(args);
+        let cli = crate::cli::Cli::try_parse_from(argv).unwrap();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = crate::cli::run(cli, &mut out, &mut err).await;
+        (
+            code,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
+    }
+
+    pub(crate) async fn run_ok(url: &str, args: &[&str]) -> String {
+        let (code, out, err) = run_cli(url, args).await;
+        assert_eq!(code, 0, "stderr: {err}");
+        out
+    }
+
+    pub(crate) fn job(
+        id: Uuid,
+        kind: JobKind,
+        state: JobState,
+        machine_id: Option<Uuid>,
+        message: &str,
+    ) -> Job {
+        Job {
+            id,
+            kind,
+            state,
+            machine_id,
+            machine_name: None,
+            machine_imported: None,
+            user_id: Some(Uuid::nil()),
+            message: message.into(),
+            progress: (state == JobState::Succeeded).then_some(1.0),
+            eta_seconds: None,
+            step_index: None,
+            step_count: None,
+            step_label: None,
+            steps: vec![],
+            error: None,
+            created_at: time::OffsetDateTime::UNIX_EPOCH,
+            updated_at: time::OffsetDateTime::UNIX_EPOCH,
+        }
+    }
 
     pub(crate) fn machine(name: &str, id: &str) -> Machine {
         Machine {
@@ -501,33 +581,6 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn resolve_by_name_prefix_and_ambiguity() {
-        let ms = vec![
-            machine("web", "3f2a0000-0000-4000-8000-000000000001"),
-            machine("db", "3f2b0000-0000-4000-8000-000000000002"),
-            machine("dup", "aaaa0000-0000-4000-8000-000000000003"),
-            machine("dup", "bbbb0000-0000-4000-8000-000000000004"),
-        ];
-        assert_eq!(resolve_machine(&ms, "web").unwrap().name, "web");
-        assert_eq!(resolve_machine(&ms, "3F2B").unwrap().name, "db");
-        let e = resolve_machine(&ms, "3f2").unwrap_err(); // too short to be a prefix
-        assert!(e.message().contains("no machine called '3f2'"));
-        assert_eq!(resolve_machine(&ms, "3f2a0000-0000").unwrap().name, "web");
-        let e = resolve_machine(&ms, "dup").unwrap_err();
-        assert_eq!(e.message(), "2 machines are called 'dup'");
-        assert!(
-            e.hint()
-                .unwrap()
-                .contains("bbbb0000-0000-4000-8000-000000000004")
-        );
-        let e = resolve_machine(&ms, "3f").unwrap_err();
-        assert_eq!(
-            e.hint().as_deref(),
-            Some(lab_mcp::helpers::LIST_MACHINES_HINT)
-        );
-    }
-
     fn image(name: &str, id: &str) -> Image {
         Image {
             id: id.parse().unwrap(),
@@ -552,6 +605,36 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn resolve_by_name_prefix_and_ambiguity() {
+        let ms = vec![
+            machine("web", "3f2a0000-0000-4000-8000-000000000001"),
+            machine("db", "3f2b0000-0000-4000-8000-000000000002"),
+            machine("dup", "aaaa0000-0000-4000-8000-000000000003"),
+            machine("dup", "bbbb0000-0000-4000-8000-000000000004"),
+        ];
+        for (q, want) in [("web", "web"), ("3F2B", "db"), ("3f2a0000-0000", "web")] {
+            assert_eq!(resolve_machine(&ms, q).unwrap().name, want);
+        }
+        assert!(
+            resolve_machine(&ms, "3f2")
+                .unwrap_err()
+                .message()
+                .contains("no machine called '3f2'")
+        );
+        let e = resolve_machine(&ms, "dup").unwrap_err();
+        assert_eq!(e.message(), "2 machines are called 'dup'");
+        assert!(
+            e.hint()
+                .unwrap()
+                .contains("bbbb0000-0000-4000-8000-000000000004")
+        );
+        assert_eq!(
+            resolve_machine(&ms, "3f").unwrap_err().hint().as_deref(),
+            Some(lab_mcp::helpers::LIST_MACHINES_HINT)
+        );
+    }
+
+    #[test]
     fn resolve_image_by_uuid_name_prefix_and_ambiguity() {
         let imgs = vec![
             image("ifd-lin-agent-base", "3f2a0000-0000-4000-8000-000000000001"),
@@ -561,100 +644,92 @@ pub(crate) mod tests {
             image("CaseA", "cccc0000-0000-4000-8000-000000000005"),
             image("casea", "dddd0000-0000-4000-8000-000000000006"),
         ];
-        // 1. Exact UUID match.
-        assert_eq!(
-            resolve_image(&imgs, "3f2a0000-0000-4000-8000-000000000001")
-                .unwrap()
-                .name,
-            "ifd-lin-agent-base"
-        );
-        // 2. Exact name match (and exact casing wins when both casings exist).
-        assert_eq!(
-            resolve_image(&imgs, "ifd-lin-agent-base").unwrap().id,
-            "3f2a0000-0000-4000-8000-000000000001"
-                .parse::<Uuid>()
-                .unwrap()
-        );
-        assert_eq!(
-            resolve_image(&imgs, "CaseA").unwrap().id,
-            "cccc0000-0000-4000-8000-000000000005"
-                .parse::<Uuid>()
-                .unwrap()
-        );
-        // 3. Case-insensitive name match when there's no exact match.
-        assert_eq!(
-            resolve_image(&imgs, "win11 + office").unwrap().name,
-            "Win11 + Office"
-        );
-        // 4. Ambiguous exact name lists candidate IDs.
-        let e = resolve_image(&imgs, "dup-img").unwrap_err();
-        assert_eq!(e.message(), "2 images are called 'dup-img'");
-        let hint = e.hint().unwrap();
-        assert!(
-            hint.contains("aaaa0000-0000-4000-8000-000000000003"),
-            "{hint}"
-        );
-        assert!(
-            hint.contains("bbbb0000-0000-4000-8000-000000000004"),
-            "{hint}"
-        );
-        // 5. Ambiguous case-insensitive name lists candidate IDs.
-        let e = resolve_image(&imgs, "CASEA").unwrap_err();
-        assert_eq!(e.message(), "2 images match the name 'CASEA'");
-        let hint = e.hint().unwrap();
-        assert!(
-            hint.contains("cccc0000-0000-4000-8000-000000000005"),
-            "{hint}"
-        );
-        assert!(
-            hint.contains("dddd0000-0000-4000-8000-000000000006"),
-            "{hint}"
-        );
-        // 6. Unique UUID prefix match (case-insensitive hex).
-        assert_eq!(resolve_image(&imgs, "3F2B").unwrap().name, "Win11 + Office");
-        // 7. Ambiguous UUID prefix.
-        let e = resolve_image(&imgs, "3f2").unwrap_err();
-        assert_eq!(e.message(), "'3f2' matches 2 image ids");
-        assert_eq!(e.hint().as_deref(), Some("Type more of the id."));
-        // 8. Missing image (and empty query).
-        let e = resolve_image(&imgs, "no-such-image").unwrap_err();
-        assert_eq!(e.message(), "There's no image called 'no-such-image'");
-        assert_eq!(
-            e.hint().as_deref(),
-            Some(lab_mcp::helpers::LIST_IMAGES_HINT)
-        );
-        let e = resolve_image(&imgs, "").unwrap_err();
-        assert_eq!(e.message(), "There's no image called ''");
+        for (q, want_id) in [
+            (
+                "3f2a0000-0000-4000-8000-000000000001",
+                "3f2a0000-0000-4000-8000-000000000001",
+            ),
+            ("ifd-lin-agent-base", "3f2a0000-0000-4000-8000-000000000001"),
+            ("CaseA", "cccc0000-0000-4000-8000-000000000005"),
+            ("win11 + office", "3f2b0000-0000-4000-8000-000000000002"),
+            ("3F2B", "3f2b0000-0000-4000-8000-000000000002"),
+        ] {
+            assert_eq!(
+                resolve_image(&imgs, q).unwrap().id,
+                want_id.parse::<Uuid>().unwrap()
+            );
+        }
+        for (q, msg, hint_needles) in [
+            (
+                "dup-img",
+                "2 images are called 'dup-img'",
+                &[
+                    "aaaa0000-0000-4000-8000-000000000003",
+                    "bbbb0000-0000-4000-8000-000000000004",
+                ][..],
+            ),
+            (
+                "CASEA",
+                "2 images match the name 'CASEA'",
+                &[
+                    "cccc0000-0000-4000-8000-000000000005",
+                    "dddd0000-0000-4000-8000-000000000006",
+                ][..],
+            ),
+            (
+                "3f2",
+                "'3f2' matches 2 image ids",
+                &["Type more of the id."][..],
+            ),
+            (
+                "no-such-image",
+                "There's no image called 'no-such-image'",
+                &[lab_mcp::helpers::LIST_IMAGES_HINT][..],
+            ),
+            ("", "There's no image called ''", &[][..]),
+        ] {
+            let e = resolve_image(&imgs, q).unwrap_err();
+            assert_eq!(e.message(), msg);
+            let hint = e.hint().unwrap_or_default();
+            for n in hint_needles {
+                assert!(hint.contains(n), "missing {n:?} in {hint:?}");
+            }
+        }
     }
 
     #[test]
     fn error_rendering() {
-        let e = ClientError::Api {
-            status: 409,
+        let api = |status, code: &str, message: &str, hint: &str| ClientError::Api {
+            status,
             error: ApiError {
-                code: "capacity".into(),
-                message: "not enough capacity: 4 GiB needed".into(),
-                hint: Some("Stop a machine first.".into()),
+                code: code.into(),
+                message: message.into(),
+                hint: Some(hint.into()),
                 field: None,
             },
         };
         assert_eq!(
-            e.render(),
+            api(
+                409,
+                "capacity",
+                "not enough capacity: 4 GiB needed",
+                "Stop a machine first."
+            )
+            .render(),
             "error: not enough capacity: 4 GiB needed\n  hint: Stop a machine first.\n"
         );
-        let e = ClientError::Api {
-            status: 401,
-            error: ApiError {
-                code: "unauthenticated".into(),
-                message: "Couldn't identify you".into(),
-                hint: Some("Sign in or pass a Bearer API token".into()),
-                field: None,
-            },
-        };
-        let r = e.render();
-        assert!(r.starts_with(
-            "error: Couldn't identify you\n  hint: Sign in or pass a Bearer API token\n  note: "
-        ));
+        assert!(
+            api(
+                401,
+                "unauthenticated",
+                "Couldn't identify you",
+                "Sign in or pass a Bearer API token"
+            )
+            .render()
+            .starts_with(
+                "error: Couldn't identify you\n  hint: Sign in or pass a Bearer API token\n  note: "
+            )
+        );
         let e = ClientError::Unreachable {
             url: "http://127.0.0.1:1".into(),
             detail: "connection refused".into(),
@@ -670,20 +745,10 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn resize_machine_posts_expected_payload_and_decodes_job() {
-        use std::sync::{Arc, Mutex};
-
-        use axum::extract::{Path, State};
-        use axum::http::StatusCode;
-        use axum::{Json, Router, routing::post};
-        use lab_core::{JobKind, JobState};
-
         type CapturedResize = Arc<Mutex<Option<(Uuid, ResizeMachineRequest)>>>;
 
         let captured: CapturedResize = Arc::new(Mutex::new(None));
-        let job_id = Uuid::new_v4();
-        let machine_id = Uuid::new_v4();
-        let captured_clone = Arc::clone(&captured);
-
+        let (job_id, machine_id) = (Uuid::new_v4(), Uuid::new_v4());
         let app = Router::new()
             .route(
                 "/api/machines/{id}/resize",
@@ -692,89 +757,74 @@ pub(crate) mod tests {
                           State(cap): State<CapturedResize>,
                           Json(req): Json<ResizeMachineRequest>| async move {
                         *cap.lock().unwrap() = Some((id, req));
-                        let job = Job {
-                            id: job_id,
-                            kind: JobKind::ResizeMachine,
-                            state: JobState::Queued,
-                            machine_id: Some(id),
-                            machine_name: None,
-                            machine_imported: None,
-                            user_id: Some(Uuid::nil()),
-                            message: "Resizing machine".into(),
-                            progress: None,
-                            eta_seconds: None,
-                            step_index: None,
-                            step_count: None,
-                            step_label: None,
-                            steps: vec![],
-                            error: None,
-                            created_at: time::OffsetDateTime::UNIX_EPOCH,
-                            updated_at: time::OffsetDateTime::UNIX_EPOCH,
-                        };
-                        (StatusCode::ACCEPTED, Json(job))
+                        (
+                            StatusCode::ACCEPTED,
+                            Json(job(
+                                job_id,
+                                JobKind::ResizeMachine,
+                                JobState::Queued,
+                                Some(id),
+                                "Resizing machine",
+                            )),
+                        )
                     },
                 ),
             )
-            .with_state(captured_clone);
+            .with_state(Arc::clone(&captured));
+        let srv = MockServer::start(app).await;
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-
-        let client = Client::new(&format!("http://{addr}")).unwrap();
+        let client = Client::new(&srv.url).unwrap();
         let req = ResizeMachineRequest {
             vcpus: Some(4),
             memory_mib: Some(8192),
             disk_gib: Some(80),
             restart: true,
         };
-        let job = client.api().resize_machine(machine_id, &req).await.unwrap();
-        assert_eq!(job.id, job_id);
-        assert_eq!(job.kind, JobKind::ResizeMachine);
-        assert_eq!(job.machine_id, Some(machine_id));
+        let got = client.api().resize_machine(machine_id, &req).await.unwrap();
+        assert_eq!(
+            (got.id, got.kind, got.machine_id),
+            (job_id, JobKind::ResizeMachine, Some(machine_id))
+        );
 
         let (seen_id, seen_req) = captured.lock().unwrap().take().unwrap();
         assert_eq!(seen_id, machine_id);
-        assert_eq!(seen_req.vcpus, Some(4));
-        assert_eq!(seen_req.memory_mib, Some(8192));
-        assert_eq!(seen_req.disk_gib, Some(80));
-        assert!(seen_req.restart);
+        assert_eq!(
+            (
+                seen_req.vcpus,
+                seen_req.memory_mib,
+                seen_req.disk_gib,
+                seen_req.restart
+            ),
+            (Some(4), Some(8192), Some(80), true)
+        );
     }
 
     #[test]
     fn client_validates_extra_ca_cert_bundle_and_merges_valid_pem() {
-        // Missing CA cert file returns an actionable error.
-        let Err(err) = Client::with_auth(
-            "https://testlab.example.com",
-            ClientAuth {
-                ca_cert: Some(PathBuf::from("/nonexistent/testlab-ca-bundle.pem")),
-                ..ClientAuth::default()
-            },
-        ) else {
-            panic!("missing CA cert file must fail");
-        };
-        assert!(err.message().contains("can't read CA certificate bundle"));
-
-        // Invalid PEM content returns an actionable error.
         let dir = tempfile::tempdir().unwrap();
         let bad = dir.path().join("bad.pem");
         std::fs::write(&bad, "not a pem certificate").unwrap();
-        let Err(err) = Client::with_auth(
-            "https://testlab.example.com",
-            ClientAuth {
-                ca_cert: Some(bad),
-                ..ClientAuth::default()
-            },
-        ) else {
-            panic!("invalid PEM must fail");
-        };
-        assert!(err.message().contains("invalid PEM CA certificate bundle"));
-
-        // Valid self-signed test X.509 certificate merges cleanly with OS native roots.
         let good = dir.path().join("good.pem");
         std::fs::write(&good, TEST_ROOT_CA_PEM).unwrap();
+
+        for (path, needle) in [
+            (
+                PathBuf::from("/nonexistent/testlab-ca-bundle.pem"),
+                "can't read CA certificate bundle",
+            ),
+            (bad, "invalid PEM CA certificate bundle"),
+        ] {
+            let Err(err) = Client::with_auth(
+                "https://testlab.example.com",
+                ClientAuth {
+                    ca_cert: Some(path),
+                    ..ClientAuth::default()
+                },
+            ) else {
+                panic!("expected CA cert error: {needle}");
+            };
+            assert!(err.message().contains(needle), "{err}");
+        }
         Client::with_auth(
             "https://testlab.example.com",
             ClientAuth {
@@ -787,37 +837,21 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn client_does_not_follow_redirects_or_leak_credentials_cross_origin() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
-        use axum::response::IntoResponse;
-        use axum::{Router, routing::get};
-
         let sink_hits = Arc::new(AtomicUsize::new(0));
-        let sink_hits_srv = Arc::clone(&sink_hits);
-
-        // Second origin representing an attacker / external redirect target.
-        let sink_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let sink_addr = sink_listener.local_addr().unwrap();
-        let sink_app = Router::new().route(
+        let hits_srv = Arc::clone(&sink_hits);
+        let sink = MockServer::start(Router::new().route(
             "/steal",
-            get(move |_headers: HeaderMap| {
-                let hits = Arc::clone(&sink_hits_srv);
+            get(move |_h: HeaderMap| {
+                let hits = Arc::clone(&hits_srv);
                 async move {
                     hits.fetch_add(1, Ordering::SeqCst);
                     StatusCode::OK
                 }
             }),
-        );
-        let sink_srv = tokio::spawn(async move {
-            let _ = axum::serve(sink_listener, sink_app).await;
-        });
-
-        let redirect_target = format!("http://{sink_addr}/steal");
-        let api_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let api_addr = api_listener.local_addr().unwrap();
-        let api_app = Router::new().route(
+        ))
+        .await;
+        let redirect_target = format!("{}/steal", sink.url);
+        let api = MockServer::start(Router::new().route(
             "/api/me",
             get(move || {
                 let loc = redirect_target.clone();
@@ -828,46 +862,28 @@ pub(crate) mod tests {
                     resp
                 }
             }),
-        );
-        let api_srv = tokio::spawn(async move {
-            let _ = axum::serve(api_listener, api_app).await;
-        });
+        ))
+        .await;
 
         let client = Client::with_auth(
-            &format!("http://{api_addr}"),
+            &api.url,
             ClientAuth {
                 token: Some("lab_secret_tok".into()),
                 ca_cert: None,
             },
         )
         .unwrap();
-
-        let err = client.api().me().await.unwrap_err();
-        match err {
-            ClientError::Api { status, .. } => assert_eq!(status, 302),
-            other => panic!("expected 302 Api error without redirect follow, got {other:?}"),
-        }
-        assert_eq!(
-            sink_hits.load(Ordering::SeqCst),
-            0,
-            "client must never follow redirects or send credentials to redirect target"
-        );
-
-        api_srv.abort();
-        sink_srv.abort();
+        assert!(matches!(
+            client.api().me().await.unwrap_err(),
+            ClientError::Api { status: 302, .. }
+        ));
+        assert_eq!(sink_hits.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
     async fn binary_download_sends_auth_headers_and_decodes_401() {
-        use axum::extract::Path;
-        use axum::http::{HeaderMap, StatusCode};
-        use axum::response::IntoResponse;
-        use axum::{Router, routing::get};
-
         let machine_id = Uuid::new_v4();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let app = Router::new().route(
+        let srv = MockServer::start(Router::new().route(
             "/api/machines/{id}/screenshot",
             get(move |Path(id): Path<Uuid>, headers: HeaderMap| async move {
                 assert_eq!(id, machine_id);
@@ -883,43 +899,34 @@ pub(crate) mod tests {
                 }
                 (StatusCode::OK, b"\x89PNG\r\n\x1a\nfake".to_vec()).into_response()
             }),
-        );
-        let srv = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
+        ))
+        .await;
 
         let client = Client::with_auth(
-            &format!("http://{addr}"),
+            &srv.url,
             ClientAuth {
                 token: Some("lab_download_tok".into()),
                 ca_cert: None,
             },
         )
         .unwrap();
-
-        let bytes = client
-            .api()
-            .guest_screenshot(machine_id, false, None)
-            .await
-            .unwrap();
-        assert_eq!(bytes, b"\x89PNG\r\n\x1a\nfake");
-
-        // Unauthenticated client receives 401 ApiError cleanly.
-        let unauth = Client::new(&format!("http://{addr}")).unwrap();
-        let err = unauth
+        assert_eq!(
+            client
+                .api()
+                .guest_screenshot(machine_id, false, None)
+                .await
+                .unwrap(),
+            b"\x89PNG\r\n\x1a\nfake"
+        );
+        let err = Client::new(&srv.url)
+            .unwrap()
             .api()
             .guest_screenshot(machine_id, false, None)
             .await
             .unwrap_err();
-        match err {
-            ClientError::Api { status, error } => {
-                assert_eq!(status, 401);
-                assert_eq!(error.code, "unauthenticated");
-            }
-            other => panic!("expected 401 ApiError, got {other:?}"),
-        }
-
-        srv.abort();
+        assert!(
+            matches!(err, ClientError::Api { status: 401, ref error } if error.code == "unauthenticated")
+        );
     }
 
     // Minimal valid self-signed ECDSA P-256 test CA certificate (ephemeral public test fixture; private key discarded).
@@ -939,38 +946,24 @@ seHYILQzmBGncHf8j/o=
 
     #[tokio::test]
     async fn wait_job_retries_transient_502_503_504_and_fails_fast_on_404() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        use axum::http::StatusCode;
-        use axum::response::IntoResponse as _;
-        use axum::{Router, routing::get};
-
-        let job_ok = Uuid::new_v4();
-        let job_missing = Uuid::new_v4();
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let attempts_srv = Arc::clone(&attempts);
-        let missing_attempts = Arc::new(AtomicUsize::new(0));
-        let missing_srv = Arc::clone(&missing_attempts);
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let app = Router::new().route(
+        let (job_ok, job_missing) = (Uuid::new_v4(), Uuid::new_v4());
+        let (attempts, missing_attempts) =
+            (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (a_srv, m_srv) = (Arc::clone(&attempts), Arc::clone(&missing_attempts));
+        let srv = MockServer::start(Router::new().route(
             "/api/jobs/{id}",
-            get(move |axum::extract::Path(id): axum::extract::Path<Uuid>| {
-                let attempts = Arc::clone(&attempts_srv);
-                let missing = Arc::clone(&missing_srv);
+            get(move |Path(id): Path<Uuid>| {
+                let (a, m) = (Arc::clone(&a_srv), Arc::clone(&m_srv));
                 async move {
                     if id == job_missing {
-                        missing.fetch_add(1, Ordering::SeqCst);
+                        m.fetch_add(1, Ordering::SeqCst);
                         return (
                             StatusCode::NOT_FOUND,
                             r#"{"code":"not_found","message":"job not found"}"#,
                         )
                             .into_response();
                     }
-                    let n = attempts.fetch_add(1, Ordering::SeqCst);
-                    match n {
+                    match a.fetch_add(1, Ordering::SeqCst) {
                         0 => (
                             StatusCode::BAD_GATEWAY,
                             r#"{"code":"backend","message":"bad gateway"}"#,
@@ -986,142 +979,101 @@ seHYILQzmBGncHf8j/o=
                             r#"{"code":"backend","message":"gateway timeout"}"#,
                         )
                             .into_response(),
-                        _ => (
-                            StatusCode::OK,
-                            serde_json::json!({
-                                "id": job_ok,
-                                "kind": "start_machine",
-                                "state": "succeeded",
-                                "machine_id": null,
-                                "user_id": Uuid::nil(),
-                                "message": "done",
-                                "created_at": "2026-01-01T00:00:00Z",
-                                "updated_at": "2026-01-01T00:00:00Z"
-                            })
-                            .to_string(),
-                        )
-                            .into_response(),
+                        _ => Json(job(
+                            job_ok,
+                            JobKind::StartMachine,
+                            JobState::Succeeded,
+                            None,
+                            "done",
+                        ))
+                        .into_response(),
                     }
                 }
             }),
-        );
-        let srv = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
+        ))
+        .await;
 
-        let client = Client::new(&format!("http://{addr}")).unwrap();
+        let client = Client::new(&srv.url).unwrap();
         let done = client
             .wait_job(job_ok, Duration::from_secs(10))
             .await
-            .expect("wait_job must recover from transient 502/503/504");
-        assert_eq!(done.state, lab_core::JobState::Succeeded);
+            .unwrap();
+        assert_eq!(done.state, JobState::Succeeded);
         assert_eq!(attempts.load(Ordering::SeqCst), 4);
 
-        // Non-transient 404 must fail on the first attempt without retrying.
         let err = client
             .wait_job(job_missing, Duration::from_secs(10))
             .await
             .unwrap_err();
         assert!(matches!(err, ClientError::Api { status: 404, .. }));
         assert_eq!(missing_attempts.load(Ordering::SeqCst), 1);
-
-        srv.abort();
     }
 
     #[tokio::test]
     async fn media_http_methods_hit_expected_routes_and_payloads() {
-        use std::sync::{Arc, Mutex};
+        let (mid, iso_id, jid) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let cap_attach: Arc<Mutex<Option<AttachMediaRequest>>> = Arc::new(Mutex::new(None));
+        let cap_eject: Arc<Mutex<Option<EjectMediaRequest>>> = Arc::new(Mutex::new(None));
+        let (a_st, e_st) = (Arc::clone(&cap_attach), Arc::clone(&cap_eject));
+        let ret_m = machine("iso-vm", &mid.to_string());
 
-        use axum::extract::{Path, State};
-        use axum::http::StatusCode;
-        use axum::routing::{get, post};
-        use axum::{Json, Router};
-        use lab_core::{JobKind, JobState};
-
-        let mid = Uuid::new_v4();
-        let iso_id = Uuid::new_v4();
-        let jid = Uuid::new_v4();
-        let captured_attach: Arc<Mutex<Option<AttachMediaRequest>>> = Arc::new(Mutex::new(None));
-        let captured_eject: Arc<Mutex<Option<EjectMediaRequest>>> = Arc::new(Mutex::new(None));
-        let attach_state = Arc::clone(&captured_attach);
-        let eject_state = Arc::clone(&captured_eject);
-        let ret_machine = machine("iso-vm", &mid.to_string());
-
-        let app = Router::new()
-            .route(
-                "/api/machines/{id}/media",
-                get(move |Path(id): Path<Uuid>| async move {
-                    assert_eq!(id, mid);
-                    Json(vec![AttachedMedia {
-                        target_dev: "sda".into(),
-                        image_id: Some(iso_id),
-                        image_name: Some("Alpine 3.21".into()),
-                        boot_order: Some(1),
-                    }])
-                })
-                .post(
-                    move |Path(id): Path<Uuid>,
-                          State(cap): State<Arc<Mutex<Option<AttachMediaRequest>>>>,
-                          Json(req): Json<AttachMediaRequest>| async move {
+        let srv = MockServer::start(
+            Router::new()
+                .route(
+                    "/api/machines/{id}/media",
+                    get(move |Path(id): Path<Uuid>| async move {
                         assert_eq!(id, mid);
-                        *cap.lock().unwrap() = Some(req);
-                        (
-                            StatusCode::ACCEPTED,
-                            Json(Job {
-                                id: jid,
-                                kind: JobKind::UpdateMedia,
-                                state: JobState::Queued,
-                                machine_id: Some(id),
-                                machine_name: None,
-                                machine_imported: None,
-                                user_id: Some(Uuid::nil()),
-                                message: "Attaching ISO".into(),
-                                progress: None,
-                                eta_seconds: None,
-                                step_index: None,
-                                step_count: None,
-                                step_label: None,
-                                steps: vec![],
-                                error: None,
-                                created_at: time::OffsetDateTime::UNIX_EPOCH,
-                                updated_at: time::OffsetDateTime::UNIX_EPOCH,
-                            }),
-                        )
-                    },
+                        Json(vec![AttachedMedia {
+                            target_dev: "sda".into(),
+                            image_id: Some(iso_id),
+                            image_name: Some("Alpine 3.21".into()),
+                            boot_order: Some(1),
+                        }])
+                    })
+                    .post(
+                        move |Path(id): Path<Uuid>, Json(req): Json<AttachMediaRequest>| {
+                            let cap = Arc::clone(&a_st);
+                            async move {
+                                assert_eq!(id, mid);
+                                *cap.lock().unwrap() = Some(req);
+                                (
+                                    StatusCode::ACCEPTED,
+                                    Json(job(
+                                        jid,
+                                        JobKind::UpdateMedia,
+                                        JobState::Queued,
+                                        Some(id),
+                                        "Attaching ISO",
+                                    )),
+                                )
+                            }
+                        },
+                    ),
                 )
-                .with_state(attach_state),
-            )
-            .route(
-                "/api/machines/{id}/media/eject",
-                post(
-                    move |Path(id): Path<Uuid>,
-                          State(cap): State<Arc<Mutex<Option<EjectMediaRequest>>>>,
-                          Json(req): Json<EjectMediaRequest>| {
-                        let m = ret_machine.clone();
-                        async move {
-                            assert_eq!(id, mid);
-                            *cap.lock().unwrap() = Some(req);
-                            Json(m)
-                        }
-                    },
-                )
-                .with_state(eject_state),
-            );
+                .route(
+                    "/api/machines/{id}/media/eject",
+                    post(
+                        move |Path(id): Path<Uuid>, Json(req): Json<EjectMediaRequest>| {
+                            let (cap, m) = (Arc::clone(&e_st), ret_m.clone());
+                            async move {
+                                assert_eq!(id, mid);
+                                *cap.lock().unwrap() = Some(req);
+                                Json(m)
+                            }
+                        },
+                    ),
+                ),
+        )
+        .await;
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let srv = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-
-        let client = Client::new(&format!("http://{addr}")).unwrap();
-
+        let client = Client::new(&srv.url).unwrap();
         let slots = client.list_media(mid).await.unwrap();
-        assert_eq!(slots.len(), 1);
-        assert_eq!(slots[0].target_dev, "sda");
-        assert_eq!(slots[0].image_id, Some(iso_id));
+        assert_eq!(
+            (slots.len(), slots[0].target_dev.as_str(), slots[0].image_id),
+            (1, "sda", Some(iso_id))
+        );
 
-        let job = client
+        let got_job = client
             .attach_media(
                 mid,
                 &AttachMediaRequest {
@@ -1131,11 +1083,12 @@ seHYILQzmBGncHf8j/o=
             )
             .await
             .unwrap();
-        assert_eq!(job.id, jid);
-        assert_eq!(job.kind, JobKind::UpdateMedia);
-        let seen_attach = captured_attach.lock().unwrap().take().unwrap();
-        assert_eq!(seen_attach.image_id, iso_id);
-        assert_eq!(seen_attach.target_dev.as_deref(), Some("sdb"));
+        assert_eq!((got_job.id, got_job.kind), (jid, JobKind::UpdateMedia));
+        let seen = cap_attach.lock().unwrap().take().unwrap();
+        assert_eq!(
+            (seen.image_id, seen.target_dev.as_deref()),
+            (iso_id, Some("sdb"))
+        );
 
         let updated = client
             .eject_media(
@@ -1147,17 +1100,20 @@ seHYILQzmBGncHf8j/o=
             .await
             .unwrap();
         assert_eq!(updated.id, mid);
-        let seen_eject = captured_eject.lock().unwrap().take().unwrap();
-        assert_eq!(seen_eject.target_dev.as_deref(), Some("sda"));
-
-        srv.abort();
+        assert_eq!(
+            cap_eject
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap()
+                .target_dev
+                .as_deref(),
+            Some("sda")
+        );
     }
 
     #[tokio::test]
     async fn node_update_overview_gets_update_policy_endpoint() {
-        use axum::{Json, Router, routing::get};
-        use lab_core::{NodeReleaseAsset, NodeUpdatePolicy, NodeUpdatePolicyMode};
-
         let expected = NodeUpdateOverview {
             controller_version: "0.4.0".into(),
             policy: NodeUpdatePolicy {
@@ -1175,27 +1131,23 @@ seHYILQzmBGncHf8j/o=
                 uploaded_at: time::OffsetDateTime::UNIX_EPOCH,
             }],
         };
-        let body = expected.clone();
-        let app = Router::new().route(
+        let srv = MockServer::start(Router::new().route(
             "/api/nodes/update-policy",
             get(move || {
-                let body = body.clone();
+                let body = expected.clone();
                 async move { Json(body) }
             }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let srv = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
+        ))
+        .await;
 
-        let client = Client::new(&format!("http://{addr}")).unwrap();
-        let (overview, raw) = client.node_update_overview().await.unwrap();
+        let (overview, raw) = Client::new(&srv.url)
+            .unwrap()
+            .node_update_overview()
+            .await
+            .unwrap();
         assert_eq!(overview.controller_version, "0.4.0");
         assert_eq!(overview.policy.mode, NodeUpdatePolicyMode::Auto);
         assert_eq!(overview.hosted_releases.len(), 1);
         assert_eq!(raw["controller_version"], "0.4.0");
-
-        srv.abort();
     }
 }

@@ -3,12 +3,11 @@
 
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use lab_core::{
-    ApiError, ArtifactSource, CompleteUploadRequest, LabError, MAX_PACK_ARTIFACT_BYTES,
-    PackArtifactInfo, SignPartsRequest, SignPartsResponse, StartUploadRequest, StartUploadResponse,
-    UploadPurpose,
+    ArtifactSource, CompleteUploadRequest, LabError, MAX_PACK_ARTIFACT_BYTES, PackArtifactInfo,
+    SignPartsRequest, SignPartsResponse, StartUploadRequest, StartUploadResponse, UploadPurpose,
 };
 use uuid::Uuid;
 
@@ -21,24 +20,13 @@ use crate::state::AppState;
 
 use super::ChunkOffsetQuery;
 use super::engine::{
-    R2KeyPromotion, StartParams, UploadOwner, finalize_upload_blob, head_upload_response,
-    load_owned_session, patch_chunk_common, sign_parts_common, start_upload_common,
+    R2KeyPromotion, StartParams, UploadOwner, finalize_upload_blob, head_owned_upload_response,
+    load_owned_session, patch_owned_chunk_response, sign_owned_parts, start_upload_common,
 };
 
 /// Admin human-only: start a resumable 64 MiB software pack artifact upload (up to 2 GiB, optional
 /// `profile_id` for profile overrides; hard-blocked `403` for Bearer API tokens per §9.7).
-#[utoipa::path(
-    post,
-    path = "/api/packs/uploads",
-    tag = "packs",
-    request_body = StartUploadRequest,
-    responses(
-        (status = 201, body = StartUploadResponse),
-        (status = 400, body = ApiError),
-        (status = 403, body = ApiError),
-        (status = 404, body = ApiError),
-    )
-)]
+#[utoipa::path(post, path = "/packs/uploads", tag = "packs", request_body = StartUploadRequest, responses((status = 201, body = StartUploadResponse)))]
 pub async fn start_pack_upload(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -159,14 +147,7 @@ pub async fn start_pack_upload(
 }
 
 /// Admin human-only: presign 64 MiB R2 `UploadPart` URLs for a pack artifact upload.
-#[utoipa::path(
-    post,
-    path = "/api/packs/uploads/{id}/parts",
-    tag = "packs",
-    params(("id" = Uuid, Path, description = "Upload session ID")),
-    request_body = SignPartsRequest,
-    responses((status = 200, body = SignPartsResponse), (status = 400, body = ApiError), (status = 403, body = ApiError))
-)]
+#[utoipa::path(post, path = "/packs/uploads/{id}/parts", tag = "packs", params(("id" = Uuid, Path, description = "Upload session ID")), request_body = SignPartsRequest, responses((status = 200, body = SignPartsResponse)))]
 pub async fn sign_pack_upload_parts(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -175,25 +156,14 @@ pub async fn sign_pack_upload_parts(
 ) -> AppResult<ApiJson<SignPartsResponse>> {
     user.require_human_session()?;
     user.require_not_viewer()?;
-    let session = load_owned_session(
-        &st,
-        id,
-        &UploadOwner::User(user.0.id),
-        Some(UploadPurpose::PackArtifact),
-    )
-    .await?;
-    Ok(ApiJson(sign_parts_common(&st, &session, &req).await?))
+    let owner = UploadOwner::User(user.0.id);
+    Ok(ApiJson(
+        sign_owned_parts(&st, id, &owner, Some(UploadPurpose::PackArtifact), &req).await?,
+    ))
 }
 
 /// Admin human-only: upload one ≤ 64 MiB chunk of a software pack artifact in `LocalFS` mode.
-#[utoipa::path(
-    patch,
-    path = "/api/packs/uploads/{id}",
-    tag = "packs",
-    params(("id" = Uuid, Path, description = "Upload session ID"), ChunkOffsetQuery),
-    request_body(content = Vec<u8>, content_type = "application/octet-stream"),
-    responses((status = 204), (status = 400, body = ApiError), (status = 403, body = ApiError), (status = 409, body = ApiError))
-)]
+#[utoipa::path(patch, path = "/packs/uploads/{id}", tag = "packs", params(("id" = Uuid, Path, description = "Upload session ID"), ChunkOffsetQuery), request_body(content = Vec<u8>, content_type = "application/octet-stream"), responses((status = 204)))]
 pub async fn patch_pack_upload_chunk(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -208,37 +178,21 @@ pub async fn patch_pack_upload_chunk(
     {
         return AppError::from(e).into_response();
     }
-    let session = match load_owned_session(
+    let owner = UploadOwner::User(user.0.id);
+    patch_owned_chunk_response(
         &st,
         id,
-        &UploadOwner::User(user.0.id),
+        &owner,
         Some(UploadPurpose::PackArtifact),
+        q.offset,
+        &headers,
+        body,
     )
     .await
-    {
-        Ok(s) => s,
-        Err(e) => return AppError::from(e).into_response(),
-    };
-    match patch_chunk_common(&st, &session, q.offset, &headers, body).await {
-        Ok(new_offset) => {
-            let mut resp = StatusCode::NO_CONTENT.into_response();
-            if let Ok(v) = HeaderValue::from_str(&new_offset.to_string()) {
-                resp.headers_mut().insert("upload-offset", v);
-            }
-            resp
-        }
-        Err(resp) => resp,
-    }
 }
 
 /// Admin human-only: query committed `Upload-Offset` for an in-progress pack artifact upload.
-#[utoipa::path(
-    head,
-    path = "/api/packs/uploads/{id}",
-    tag = "packs",
-    params(("id" = Uuid, Path, description = "Upload session ID")),
-    responses((status = 200, description = "Committed byte offset returned in Upload-Offset header"), (status = 403, body = ApiError), (status = 404, body = ApiError))
-)]
+#[utoipa::path(head, path = "/packs/uploads/{id}", tag = "packs", params(("id" = Uuid, Path, description = "Upload session ID")), responses((status = 200, description = "Committed byte offset returned in Upload-Offset header")))]
 pub async fn head_pack_upload(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -250,30 +204,13 @@ pub async fn head_pack_upload(
     {
         return AppError::from(e).into_response();
     }
-    let session = match load_owned_session(
-        &st,
-        id,
-        &UploadOwner::User(user.0.id),
-        Some(UploadPurpose::PackArtifact),
-    )
-    .await
-    {
-        Ok(s) => s,
-        Err(e) => return AppError::from(e).into_response(),
-    };
-    head_upload_response(&session)
+    let owner = UploadOwner::User(user.0.id);
+    head_owned_upload_response(&st, id, &owner, Some(UploadPurpose::PackArtifact)).await
 }
 
 /// Admin human-only: finalize a resumable pack artifact upload, promote into `ArtifactStore`,
 /// upsert `pack_artifacts` (with optional `profile_id`), and run ref-counted GC on any replaced blob.
-#[utoipa::path(
-    post,
-    path = "/api/packs/uploads/{id}/complete",
-    tag = "packs",
-    params(("id" = Uuid, Path, description = "Upload session ID")),
-    request_body = CompleteUploadRequest,
-    responses((status = 200, body = PackArtifactInfo), (status = 400, body = ApiError), (status = 403, body = ApiError))
-)]
+#[utoipa::path(post, path = "/packs/uploads/{id}/complete", tag = "packs", params(("id" = Uuid, Path, description = "Upload session ID")), request_body = CompleteUploadRequest, responses((status = 200, body = PackArtifactInfo)))]
 pub async fn complete_pack_upload(
     State(st): State<AppState>,
     user: CurrentUser,

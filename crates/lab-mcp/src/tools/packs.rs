@@ -3,26 +3,23 @@
 use std::collections::BTreeMap;
 use std::io::{Cursor, Read as _};
 
-use lab_core::{InstallPackRequest, JobState, OsFamily, RunPackActionRequest, RunRunbookRequest};
+use lab_core::{InstallPackRequest, JobState, RunPackActionRequest, RunRunbookRequest};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::polling::poll_job;
 use super::{
-    DEFAULT_WAIT_SECS, decode_utf8_prefix, default_true, parse_args, resolve_target_machine,
-    wait_timeout,
+    DEFAULT_WAIT_SECS, OsFilterArgs, ToolErr, ToolResult, decode_utf8_prefix, default_true,
+    parse_args, resolve_target_machine, wait_timeout,
 };
 use crate::McpConfig;
 use crate::helpers::{resolve_pack, resolve_pack_profile, resolve_runbook};
 use crate::protocol::{CallToolResult, ProgressSink};
 use crate::transport::{ApiClient, ApiTransport};
 
-/// Maximum bytes read from any single file inside a logs/bundle zip returned via MCP.
 const MAX_ZIP_FILE_BYTES: usize = 64 * 1024;
-/// Maximum total extracted bytes across all files in a logs/bundle zip returned via MCP.
 const MAX_ZIP_TOTAL_BYTES: usize = 256 * 1024;
-/// Maximum number of file entries returned from a logs/bundle zip.
 const MAX_ZIP_ENTRIES: usize = 100;
 
 /// One extracted entry from a pack logs or runbook bundle zip.
@@ -50,8 +47,8 @@ pub struct ExtractedZip {
 /// Extract bounded UTF-8 text excerpts from a logs/bundle zip archive (`64 KiB/file`,
 /// `256 KiB` total).
 pub fn extract_logs_zip(bytes: &[u8]) -> Result<ExtractedZip, String> {
-    let reader = Cursor::new(bytes);
-    let mut archive = zip::ZipArchive::new(reader).map_err(|e| format!("Invalid zip: {e}"))?;
+    let mut archive =
+        zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| format!("Invalid zip: {e}"))?;
     let total_entries = archive.len();
     let mut files = Vec::new();
     let mut total_extracted = 0usize;
@@ -89,8 +86,8 @@ pub fn extract_logs_zip(bytes: &[u8]) -> Result<ExtractedZip, String> {
 
         let budget = MAX_ZIP_FILE_BYTES.min(remaining_total);
         let mut buf = Vec::with_capacity(budget.min(size_bytes as usize));
-        let mut limited = (&mut entry).take((budget + 1) as u64);
-        limited
+        (&mut entry)
+            .take((budget + 1) as u64)
             .read_to_end(&mut buf)
             .map_err(|e| format!("Failed decompressing '{path}': {e}"))?;
         let file_truncated = buf.len() > budget;
@@ -101,9 +98,7 @@ pub fn extract_logs_zip(bytes: &[u8]) -> Result<ExtractedZip, String> {
         match decode_utf8_prefix(&buf, file_truncated) {
             Some(text) => {
                 total_extracted += text.len();
-                if file_truncated {
-                    truncated = true;
-                }
+                truncated |= file_truncated;
                 files.push(ExtractedZipFile {
                     path,
                     size_bytes,
@@ -131,31 +126,33 @@ pub fn extract_logs_zip(bytes: &[u8]) -> Result<ExtractedZip, String> {
     })
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ListPacksArgs {
-    os: Option<OsFamily>,
+fn attach_extracted_zip(
+    payload: &mut Value,
+    ok_key: &str,
+    err_key: &str,
+    zip_res: crate::error::ClientResult<Vec<u8>>,
+) {
+    match zip_res {
+        Ok(bytes) => match extract_logs_zip(&bytes) {
+            Ok(extracted) => payload[ok_key] = json!(extracted),
+            Err(e) => payload[err_key] = json!(e),
+        },
+        Err(e) => payload[err_key] = json!(e.message()),
+    }
 }
 
 pub(super) async fn list_packs<T: ApiTransport + ?Sized>(
     client: &ApiClient<'_, T>,
     args: Value,
-) -> CallToolResult {
-    let args: ListPacksArgs = match parse_args(args) {
-        Ok(a) => a,
-        Err(r) => return r,
-    };
-    let mut packs = match client.packs().await {
-        Ok(v) => v,
-        Err(e) => return CallToolResult::from_client_error(&e),
-    };
+) -> ToolResult {
+    let args: OsFilterArgs = parse_args(args)?;
+    let mut packs = client.packs().await?;
     if let Some(os) = args.os {
         packs.retain(|p| p.supported_os.contains(&os));
     }
-    CallToolResult::json(&json!({
-        "count": packs.len(),
-        "packs": packs,
-    }))
+    Ok(CallToolResult::json(
+        &json!({ "count": packs.len(), "packs": packs }),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -167,58 +164,87 @@ struct ListPackProfilesArgs {
 pub(super) async fn list_pack_profiles<T: ApiTransport + ?Sized>(
     client: &ApiClient<'_, T>,
     args: Value,
-) -> CallToolResult {
-    let args: ListPackProfilesArgs = match parse_args(args) {
-        Ok(a) => a,
-        Err(r) => return r,
-    };
+) -> ToolResult {
+    let args: ListPackProfilesArgs = parse_args(args)?;
     let pack_id = match &args.pack {
         Some(q) => {
-            let packs = match client.packs().await {
-                Ok(v) => v,
-                Err(e) => return CallToolResult::from_client_error(&e),
-            };
-            match resolve_pack(&packs, q) {
-                Ok(p) => Some(p.id),
-                Err(e) => return CallToolResult::from_client_error(&e),
-            }
+            let packs = client.packs().await?;
+            Some(resolve_pack(&packs, q)?.id)
         }
         None => None,
     };
-    match client.pack_profiles(pack_id).await {
-        Ok(profiles) => CallToolResult::json(&json!({
-            "count": profiles.len(),
-            "profiles": profiles,
-        })),
-        Err(e) => CallToolResult::from_client_error(&e),
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ListRunbooksArgs {
-    os: Option<OsFamily>,
+    let profiles = client.pack_profiles(pack_id).await?;
+    Ok(CallToolResult::json(
+        &json!({ "count": profiles.len(), "profiles": profiles }),
+    ))
 }
 
 pub(super) async fn list_runbooks<T: ApiTransport + ?Sized>(
     client: &ApiClient<'_, T>,
     args: Value,
-) -> CallToolResult {
-    let args: ListRunbooksArgs = match parse_args(args) {
-        Ok(a) => a,
-        Err(r) => return r,
-    };
-    let mut runbooks = match client.runbooks().await {
-        Ok(v) => v,
-        Err(e) => return CallToolResult::from_client_error(&e),
-    };
+) -> ToolResult {
+    let args: OsFilterArgs = parse_args(args)?;
+    let mut runbooks = client.runbooks().await?;
     if let Some(os) = args.os {
         runbooks.retain(|r| r.manifest.os.get(os).is_some());
     }
-    CallToolResult::json(&json!({
-        "count": runbooks.len(),
-        "runbooks": runbooks,
-    }))
+    Ok(CallToolResult::json(
+        &json!({ "count": runbooks.len(), "runbooks": runbooks }),
+    ))
+}
+
+async fn resolve_machine_and_pack<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    config: &McpConfig,
+    machine_query: &str,
+    pack_query: &str,
+) -> Result<(lab_core::Machine, lab_core::SoftwarePackSummary), ToolErr> {
+    let m = resolve_target_machine(client, config, machine_query).await?;
+    let packs = client.packs().await?;
+    let pack = resolve_pack(&packs, pack_query)?.clone();
+    Ok((m, pack))
+}
+
+async fn finish_pack_job<T: ApiTransport + ?Sized>(
+    client: &ApiClient<'_, T>,
+    machine_id: Uuid,
+    pack: &lab_core::SoftwarePackSummary,
+    action: Option<&str>,
+    job: lab_core::Job,
+    wait_timeout: Option<std::time::Duration>,
+    progress: Option<&ProgressSink>,
+) -> ToolResult {
+    let Some(timeout) = wait_timeout else {
+        let mut payload = json!({
+            "machine_id": machine_id,
+            "pack_id": pack.id,
+            "pack_slug": pack.slug,
+            "job": job,
+        });
+        if let Some(a) = action {
+            payload["action"] = json!(a);
+        }
+        return Ok(CallToolResult::json(&payload));
+    };
+    let (done, logs) = poll_job(client, job.id, timeout, progress).await?;
+    let failed = done.state != JobState::Succeeded;
+    let pack_state = client
+        .machine_packs(machine_id)
+        .await
+        .ok()
+        .and_then(|list| list.into_iter().find(|p| p.pack_id == pack.id));
+    let mut payload = json!({
+        "machine_id": machine_id,
+        "pack_id": pack.id,
+        "pack_slug": pack.slug,
+        "pack": pack_state,
+        "job": done,
+        "logs": logs,
+    });
+    if let Some(a) = action {
+        payload["action"] = json!(a);
+    }
+    Ok(CallToolResult::json_with_error(&payload, failed))
 }
 
 #[derive(Deserialize)]
@@ -234,97 +260,21 @@ struct InstallPackArgs {
     timeout_secs: Option<u64>,
 }
 
-async fn resolve_machine_and_pack<T: ApiTransport + ?Sized>(
-    client: &ApiClient<'_, T>,
-    config: &McpConfig,
-    machine_query: &str,
-    pack_query: &str,
-) -> Result<(lab_core::Machine, lab_core::SoftwarePackSummary), CallToolResult> {
-    let m = resolve_target_machine(client, config, machine_query).await?;
-    let packs = client
-        .packs()
-        .await
-        .map_err(|e| CallToolResult::from_client_error(&e))?;
-    let pack = resolve_pack(&packs, pack_query)
-        .map_err(|e| CallToolResult::from_client_error(&e))?
-        .clone();
-    Ok((m, pack))
-}
-
-async fn finish_pack_job<T: ApiTransport + ?Sized>(
-    client: &ApiClient<'_, T>,
-    machine_id: Uuid,
-    pack: &lab_core::SoftwarePackSummary,
-    action: Option<&str>,
-    job: lab_core::Job,
-    wait_timeout: Option<std::time::Duration>,
-    progress: Option<&ProgressSink>,
-) -> CallToolResult {
-    let Some(timeout) = wait_timeout else {
-        let mut payload = json!({
-            "machine_id": machine_id,
-            "pack_id": pack.id,
-            "pack_slug": pack.slug,
-            "job": job,
-        });
-        if let Some(a) = action {
-            payload["action"] = json!(a);
-        }
-        return CallToolResult::json(&payload);
-    };
-    match poll_job(client, job.id, timeout, progress).await {
-        Ok((done, logs)) => {
-            let failed = done.state != JobState::Succeeded;
-            let pack_state = fetch_machine_pack(client, machine_id, pack.id).await;
-            let mut payload = json!({
-                "machine_id": machine_id,
-                "pack_id": pack.id,
-                "pack_slug": pack.slug,
-                "pack": pack_state,
-                "job": done,
-                "logs": logs,
-            });
-            if let Some(a) = action {
-                payload["action"] = json!(a);
-            }
-            CallToolResult::json_with_error(&payload, failed)
-        }
-        Err(e) => CallToolResult::from_client_error(&e),
-    }
-}
-
 pub(super) async fn install_pack<T: ApiTransport + ?Sized>(
     client: &ApiClient<'_, T>,
     config: &McpConfig,
     args: Value,
     progress: Option<&ProgressSink>,
-) -> CallToolResult {
-    let args: InstallPackArgs = match parse_args(args) {
-        Ok(a) => a,
-        Err(r) => return r,
-    };
-    let timeout = match wait_timeout(config, args.timeout_secs, 900) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
-    let (m, pack) = match resolve_machine_and_pack(client, config, &args.machine, &args.pack).await
-    {
-        Ok(pair) => pair,
-        Err(r) => return r,
-    };
-    let profile_id = match resolve_optional_profile(client, pack.id, args.profile.as_deref()).await
-    {
-        Ok(id) => id,
-        Err(r) => return r,
-    };
+) -> ToolResult {
+    let args: InstallPackArgs = parse_args(args)?;
+    let timeout = wait_timeout(config, args.timeout_secs, 900)?;
+    let (m, pack) = resolve_machine_and_pack(client, config, &args.machine, &args.pack).await?;
+    let profile_id = resolve_optional_profile(client, pack.id, args.profile.as_deref()).await?;
     let req = InstallPackRequest {
         profile_id,
         options: args.options,
     };
-    let job = match client.install_pack(m.id, pack.id, &req).await {
-        Ok(j) => j,
-        Err(e) => return CallToolResult::from_client_error(&e),
-    };
+    let job = client.install_pack(m.id, pack.id, &req).await?;
     finish_pack_job(
         client,
         m.id,
@@ -352,24 +302,11 @@ pub(super) async fn uninstall_pack<T: ApiTransport + ?Sized>(
     config: &McpConfig,
     args: Value,
     progress: Option<&ProgressSink>,
-) -> CallToolResult {
-    let args: UninstallPackArgs = match parse_args(args) {
-        Ok(a) => a,
-        Err(r) => return r,
-    };
-    let timeout = match wait_timeout(config, args.timeout_secs, DEFAULT_WAIT_SECS) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
-    let (m, pack) = match resolve_machine_and_pack(client, config, &args.machine, &args.pack).await
-    {
-        Ok(pair) => pair,
-        Err(r) => return r,
-    };
-    let job = match client.uninstall_pack(m.id, pack.id).await {
-        Ok(j) => j,
-        Err(e) => return CallToolResult::from_client_error(&e),
-    };
+) -> ToolResult {
+    let args: UninstallPackArgs = parse_args(args)?;
+    let timeout = wait_timeout(config, args.timeout_secs, DEFAULT_WAIT_SECS)?;
+    let (m, pack) = resolve_machine_and_pack(client, config, &args.machine, &args.pack).await?;
+    let job = client.uninstall_pack(m.id, pack.id).await?;
     finish_pack_job(
         client,
         m.id,
@@ -399,40 +336,25 @@ pub(super) async fn check_pack_health<T: ApiTransport + ?Sized>(
     config: &McpConfig,
     args: Value,
     progress: Option<&ProgressSink>,
-) -> CallToolResult {
-    let args: CheckPackHealthArgs = match parse_args(args) {
-        Ok(a) => a,
-        Err(r) => return r,
-    };
-    let (m, pack) = match resolve_machine_and_pack(client, config, &args.machine, &args.pack).await
-    {
-        Ok(pair) => pair,
-        Err(r) => return r,
-    };
-
+) -> ToolResult {
+    let args: CheckPackHealthArgs = parse_args(args)?;
+    let (m, pack) = resolve_machine_and_pack(client, config, &args.machine, &args.pack).await?;
     if args.cached {
-        let list = match client.machine_packs(m.id).await {
-            Ok(v) => v,
-            Err(e) => return CallToolResult::from_client_error(&e),
-        };
-        let pack_state = list.into_iter().find(|p| p.pack_id == pack.id);
-        return CallToolResult::json(&json!({
+        let pack_state = client
+            .machine_packs(m.id)
+            .await?
+            .into_iter()
+            .find(|p| p.pack_id == pack.id);
+        return Ok(CallToolResult::json(&json!({
             "machine_id": m.id,
             "pack_id": pack.id,
             "pack_slug": pack.slug,
             "cached": true,
             "pack": pack_state,
-        }));
+        })));
     }
-
-    let timeout = match wait_timeout(config, args.timeout_secs, 120) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
-    let job = match client.check_pack_health(m.id, pack.id).await {
-        Ok(j) => j,
-        Err(e) => return CallToolResult::from_client_error(&e),
-    };
+    let timeout = wait_timeout(config, args.timeout_secs, 120)?;
+    let job = client.check_pack_health(m.id, pack.id).await?;
     finish_pack_job(
         client,
         m.id,
@@ -462,63 +384,38 @@ pub(super) async fn collect_pack_logs<T: ApiTransport + ?Sized>(
     config: &McpConfig,
     args: Value,
     progress: Option<&ProgressSink>,
-) -> CallToolResult {
-    let args: CollectPackLogsArgs = match parse_args(args) {
-        Ok(a) => a,
-        Err(r) => return r,
-    };
-    let timeout = match wait_timeout(config, args.timeout_secs, 300) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
-    let (m, pack) = match resolve_machine_and_pack(client, config, &args.machine, &args.pack).await
-    {
-        Ok(pair) => pair,
-        Err(r) => return r,
-    };
-
-    let job = match client.collect_pack_logs(m.id, pack.id).await {
-        Ok(j) => j,
-        Err(e) => return CallToolResult::from_client_error(&e),
-    };
+) -> ToolResult {
+    let args: CollectPackLogsArgs = parse_args(args)?;
+    let timeout = wait_timeout(config, args.timeout_secs, 300)?;
+    let (m, pack) = resolve_machine_and_pack(client, config, &args.machine, &args.pack).await?;
+    let job = client.collect_pack_logs(m.id, pack.id).await?;
     if !args.wait {
-        return CallToolResult::json(&json!({
+        return Ok(CallToolResult::json(&json!({
             "machine_id": m.id,
             "pack_id": pack.id,
             "pack_slug": pack.slug,
             "job": job,
-        }));
+        })));
     }
-    match poll_job(client, job.id, timeout, progress).await {
-        Ok((done, logs)) => {
-            let failed = done.state != JobState::Succeeded;
-            let mut payload = json!({
-                "machine_id": m.id,
-                "pack_id": pack.id,
-                "pack_slug": pack.slug,
-                "job": done,
-                "logs": logs,
-                "download_path": format!("/api/machines/{}/packs/{}/logs/{}", m.id, pack.id, job.id),
-            });
-            if !failed && args.include_files {
-                match client.pack_logs_zip(m.id, pack.id, job.id).await {
-                    Ok(bytes) => match extract_logs_zip(&bytes) {
-                        Ok(extracted) => {
-                            payload["archive"] = json!(extracted);
-                        }
-                        Err(e) => {
-                            payload["archive_error"] = json!(e);
-                        }
-                    },
-                    Err(e) => {
-                        payload["archive_error"] = json!(e.message());
-                    }
-                }
-            }
-            CallToolResult::json_with_error(&payload, failed)
-        }
-        Err(e) => CallToolResult::from_client_error(&e),
+    let (done, logs) = poll_job(client, job.id, timeout, progress).await?;
+    let failed = done.state != JobState::Succeeded;
+    let mut payload = json!({
+        "machine_id": m.id,
+        "pack_id": pack.id,
+        "pack_slug": pack.slug,
+        "job": done,
+        "logs": logs,
+        "download_path": format!("/api/machines/{}/packs/{}/logs/{}", m.id, pack.id, job.id),
+    });
+    if !failed && args.include_files {
+        attach_extracted_zip(
+            &mut payload,
+            "archive",
+            "archive_error",
+            client.pack_logs_zip(m.id, pack.id, job.id).await,
+        );
     }
+    Ok(CallToolResult::json_with_error(&payload, failed))
 }
 
 #[derive(Deserialize)]
@@ -539,33 +436,19 @@ pub(super) async fn run_pack_action<T: ApiTransport + ?Sized>(
     config: &McpConfig,
     args: Value,
     progress: Option<&ProgressSink>,
-) -> CallToolResult {
-    let args: RunPackActionArgs = match parse_args(args) {
-        Ok(a) => a,
-        Err(r) => return r,
-    };
+) -> ToolResult {
+    let args: RunPackActionArgs = parse_args(args)?;
     if args.action.trim().is_empty() {
-        return CallToolResult::error("'action' must not be empty.");
+        return Err(ToolErr::msg("'action' must not be empty."));
     }
-    let timeout = match wait_timeout(config, args.timeout_secs, 300) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
-    let (m, pack) = match resolve_machine_and_pack(client, config, &args.machine, &args.pack).await
-    {
-        Ok(pair) => pair,
-        Err(r) => return r,
-    };
+    let timeout = wait_timeout(config, args.timeout_secs, 300)?;
+    let (m, pack) = resolve_machine_and_pack(client, config, &args.machine, &args.pack).await?;
     let req = RunPackActionRequest {
         params: args.params,
     };
-    let job = match client
+    let job = client
         .run_pack_action(m.id, pack.id, &args.action, &req)
-        .await
-    {
-        Ok(j) => j,
-        Err(e) => return CallToolResult::from_client_error(&e),
-    };
+        .await?;
     finish_pack_job(
         client,
         m.id,
@@ -597,77 +480,47 @@ pub(super) async fn run_runbook<T: ApiTransport + ?Sized>(
     config: &McpConfig,
     args: Value,
     progress: Option<&ProgressSink>,
-) -> CallToolResult {
-    let args: RunRunbookArgs = match parse_args(args) {
-        Ok(a) => a,
-        Err(r) => return r,
-    };
-    let timeout = match wait_timeout(config, args.timeout_secs, DEFAULT_WAIT_SECS) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
-    let m = match resolve_target_machine(client, config, &args.machine).await {
-        Ok(m) => m,
-        Err(r) => return r,
-    };
-    let runbooks = match client.runbooks().await {
-        Ok(v) => v,
-        Err(e) => return CallToolResult::from_client_error(&e),
-    };
-    let rb = match resolve_runbook(&runbooks, &args.runbook) {
-        Ok(r) => r,
-        Err(e) => return CallToolResult::from_client_error(&e),
-    };
-
+) -> ToolResult {
+    let args: RunRunbookArgs = parse_args(args)?;
+    let timeout = wait_timeout(config, args.timeout_secs, DEFAULT_WAIT_SECS)?;
+    let m = resolve_target_machine(client, config, &args.machine).await?;
+    let runbooks = client.runbooks().await?;
+    let rb = resolve_runbook(&runbooks, &args.runbook)?;
     let req = RunRunbookRequest {
         params: args.params,
     };
-    let job = match client.run_runbook(m.id, &rb.slug, &req).await {
-        Ok(j) => j,
-        Err(e) => return CallToolResult::from_client_error(&e),
-    };
+    let job = client.run_runbook(m.id, &rb.slug, &req).await?;
     if !args.wait {
-        return CallToolResult::json(&json!({
+        return Ok(CallToolResult::json(&json!({
             "machine_id": m.id,
             "runbook_slug": rb.slug,
             "job": job,
-        }));
+        })));
     }
-    match poll_job(client, job.id, timeout, progress).await {
-        Ok((done, logs)) => {
-            let failed = done.state != JobState::Succeeded;
-            let result = client.runbook_result(m.id, job.id).await.ok();
-            let mut payload = json!({
-                "machine_id": m.id,
-                "runbook_slug": rb.slug,
-                "job": done,
-                "logs": logs,
-                "result": result,
-            });
-            if args.include_bundle
-                && result
-                    .as_ref()
-                    .and_then(|r| r.bundle_url.as_ref())
-                    .is_some()
-            {
-                match client.runbook_bundle_zip(m.id, job.id).await {
-                    Ok(bytes) => match extract_logs_zip(&bytes) {
-                        Ok(extracted) => {
-                            payload["bundle"] = json!(extracted);
-                        }
-                        Err(e) => {
-                            payload["bundle_error"] = json!(e);
-                        }
-                    },
-                    Err(e) => {
-                        payload["bundle_error"] = json!(e.message());
-                    }
-                }
-            }
-            CallToolResult::json_with_error(&payload, failed)
-        }
-        Err(e) => CallToolResult::from_client_error(&e),
+    let (done, logs) = poll_job(client, job.id, timeout, progress).await?;
+    let failed = done.state != JobState::Succeeded;
+    let result = client.runbook_result(m.id, job.id).await.ok();
+    let mut payload = json!({
+        "machine_id": m.id,
+        "runbook_slug": rb.slug,
+        "job": done,
+        "logs": logs,
+        "result": result,
+    });
+    if args.include_bundle
+        && result
+            .as_ref()
+            .and_then(|r| r.bundle_url.as_ref())
+            .is_some()
+    {
+        attach_extracted_zip(
+            &mut payload,
+            "bundle",
+            "bundle_error",
+            client.runbook_bundle_zip(m.id, job.id).await,
+        );
     }
+    Ok(CallToolResult::json_with_error(&payload, failed))
 }
 
 /// Resolve an optional pack profile reference for `pack_id`:
@@ -677,30 +530,10 @@ pub(super) async fn resolve_optional_profile<T: ApiTransport + ?Sized>(
     client: &ApiClient<'_, T>,
     pack_id: Uuid,
     profile_query: Option<&str>,
-) -> Result<Option<Uuid>, CallToolResult> {
-    let profiles = client
-        .pack_profiles(Some(pack_id))
-        .await
-        .map_err(|e| CallToolResult::from_client_error(&e))?;
+) -> Result<Option<Uuid>, ToolErr> {
+    let profiles = client.pack_profiles(Some(pack_id)).await?;
     if let Some(q) = profile_query {
-        let p = resolve_pack_profile(&profiles, Some(q))
-            .map_err(|e| CallToolResult::from_client_error(&e))?;
-        return Ok(Some(p.id));
+        return Ok(Some(resolve_pack_profile(&profiles, Some(q))?.id));
     }
-    if profiles.len() == 1 {
-        return Ok(Some(profiles[0].id));
-    }
-    Ok(None)
-}
-
-async fn fetch_machine_pack<T: ApiTransport + ?Sized>(
-    client: &ApiClient<'_, T>,
-    machine_id: Uuid,
-    pack_id: Uuid,
-) -> Option<lab_core::MachinePackDetail> {
-    client
-        .machine_packs(machine_id)
-        .await
-        .ok()
-        .and_then(|list| list.into_iter().find(|p| p.pack_id == pack_id))
+    Ok((profiles.len() == 1).then(|| profiles[0].id))
 }

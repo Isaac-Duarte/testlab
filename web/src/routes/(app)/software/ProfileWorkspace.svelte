@@ -3,8 +3,7 @@
 	// Renders param `help_md` inline, nests `requires_param` children directly beneath their parent,
 	// provides a single flipping Reveal/Hide toggle + audited Copy, and exposes per-OS overrides + uploads.
 	import { untrack } from 'svelte';
-	import { beforeNavigate, goto } from '$app/navigation';
-	import { page } from '$app/state';
+	import { goto } from '$app/navigation';
 	import { packsApi, uploadPackOrProfileArtifact } from '#lib/api/packs.js';
 	import type { ArtifactSource } from '#lib/api/types/ArtifactSource.js';
 	import type { OsFamily } from '#lib/api/types/OsFamily.js';
@@ -12,9 +11,6 @@
 	import type { PackOsOverrides } from '#lib/api/types/PackOsOverrides.js';
 	import type { PackProfile } from '#lib/api/types/PackProfile.js';
 	import type { ParamDef } from '#lib/api/types/ParamDef.js';
-	import type { ResourceScope } from '#lib/api/types/ResourceScope.js';
-	import type { ResourceVisibility } from '#lib/api/types/ResourceVisibility.js';
-	import type { Role } from '#lib/api/types/Role.js';
 	import type { SoftwarePack } from '#lib/api/types/SoftwarePack.js';
 	import type { UploadProgress } from '#lib/api/uploads.js';
 	import { attempt, refresh } from '#lib/data/actions.js';
@@ -24,9 +20,11 @@
 	import { fileSize } from '#lib/domain/images.js';
 	import { PACK_OSES, packModeLabel } from '#lib/domain/packs.js';
 	import { resourceScopeLabel, resourceVisibilityLabel } from '#lib/domain/roles.js';
-	import ResourceSharingEditor from '#lib/software/ResourceSharingEditor.svelte';
+	import LeaveGuardDialog from '#lib/software/LeaveGuardDialog.svelte';
+	import SharingCard from '#lib/software/SharingCard.svelte';
+	import { SharingState } from '#lib/software/sharing-state.svelte.js';
+	import ActionDialog from '#lib/ui/ActionDialog.svelte';
 	import CopyButton from '#lib/ui/CopyButton.svelte';
-	import Dialog from '#lib/ui/Dialog.svelte';
 	import ErrorNote from '#lib/ui/ErrorNote.svelte';
 	import Icon from '#lib/ui/Icon.svelte';
 	import Markdown from '#lib/ui/Markdown.svelte';
@@ -91,25 +89,15 @@
 			profile ? (JSON.parse(JSON.stringify(profile.os_overrides)) as PackOsOverrides) : {}
 		)
 	);
-	let scope = $state<ResourceScope>(
-		untrack(() => profile?.scope ?? (session.canManageInfra ? 'global' : 'user'))
-	);
-	let visibility = $state<ResourceVisibility>(
-		untrack(() => profile?.visibility ?? (session.canManageInfra ? 'everyone' : 'private'))
-	);
-	let allowedRoles = $state<Role[]>(untrack(() => (profile ? [...profile.allowed_roles] : [])));
-	let allowedGroupIds = $state<string[]>(
-		untrack(() => (profile ? [...profile.allowed_group_ids] : []))
-	);
-	let sharedUserIds = $state<string[]>(
-		untrack(() => (profile ? [...profile.shared_user_ids] : []))
+	const sharing = new SharingState(
+		untrack(() => profile),
+		untrack(() => session.canManageInfra)
 	);
 	let osTab = $state<OsFamily>('windows');
 
 	let busy = $state(false);
 	let error = $state<unknown>(null);
 	let deleting = $state(false);
-	let deleteBusy = $state(false);
 
 	let artBusy = $state(false);
 	let artProgress = $state<UploadProgress | null>(null);
@@ -117,8 +105,7 @@
 	let artAbort = $state.raw<AbortController | null>(null);
 
 	let baselineJson = $state(untrack(() => snapshotState()));
-	let pendingNavUrl = $state<URL | null>(null);
-	let bypassGuard = false;
+	let bypassGuard = $state(false);
 
 	function snapshotState() {
 		return JSON.stringify({
@@ -128,21 +115,8 @@
 			clearSecrets,
 			helpOverrides,
 			osOverrides,
-			scope,
-			visibility,
-			allowedRoles: visibility === 'scoped' ? [...allowedRoles].sort() : [],
-			allowedGroupIds: visibility === 'scoped' ? [...allowedGroupIds].sort() : [],
-			sharedUserIds: visibility === 'scoped' ? [...sharedUserIds].sort() : []
+			sharing: sharing.snapshot()
 		});
-	}
-
-	function sharingPayload() {
-		return {
-			visibility,
-			allowed_roles: visibility === 'scoped' ? allowedRoles : [],
-			allowed_group_ids: visibility === 'scoped' ? allowedGroupIds : [],
-			shared_user_ids: visibility === 'scoped' ? sharedUserIds : []
-		};
 	}
 
 	// Re-seed if switching profiles by URL.
@@ -164,11 +138,7 @@
 				osOverrides = profile
 					? (JSON.parse(JSON.stringify(profile.os_overrides)) as PackOsOverrides)
 					: {};
-				scope = profile?.scope ?? (session.canManageInfra ? 'global' : 'user');
-				visibility = profile?.visibility ?? (session.canManageInfra ? 'everyone' : 'private');
-				allowedRoles = profile ? [...profile.allowed_roles] : [];
-				allowedGroupIds = profile ? [...profile.allowed_group_ids] : [];
-				sharedUserIds = profile ? [...profile.shared_user_ids] : [];
+				sharing.sync(profile, session.canManageInfra);
 				baselineJson = snapshotState();
 				error = null;
 			});
@@ -184,21 +154,6 @@
 			badge: profile?.artifacts.some((a) => a.os === item.os) ? 'Custom' : undefined
 		}))
 	);
-
-	beforeNavigate((nav) => {
-		if (bypassGuard || !isDirty || !nav.to) return;
-		if (nav.to.url.pathname === page.url.pathname) return;
-		nav.cancel();
-		pendingNavUrl = nav.to.url;
-	});
-
-	function confirmLeave() {
-		const dest = pendingNavUrl;
-		pendingNavUrl = null;
-		if (!dest) return;
-		bypassGuard = true;
-		void goto(dest);
-	}
 
 	function asText(v: unknown): string {
 		return typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean'
@@ -340,7 +295,7 @@
 					...(toClear.length > 0 ? { clear_secrets: toClear } : {}),
 					help_overrides: cleanHelp,
 					os_overrides: osOverrides,
-					...sharingPayload()
+					...sharing.payload()
 				});
 				toasts.success(`Updated profile “${saved.name}”`);
 				void refresh(keys.packProfile(saved.id));
@@ -349,10 +304,7 @@
 				void refresh(keys.packs);
 				secrets = {};
 				clearSecrets = {};
-				visibility = saved.visibility;
-				allowedRoles = [...saved.allowed_roles];
-				allowedGroupIds = [...saved.allowed_group_ids];
-				sharedUserIds = [...saved.shared_user_ids];
+				sharing.sync(saved, session.canManageInfra);
 				baselineJson = snapshotState();
 			} else {
 				const saved = await packsApi.createProfile({
@@ -362,8 +314,8 @@
 					secrets: cleanSecrets,
 					help_overrides: cleanHelp,
 					os_overrides: osOverrides,
-					scope,
-					...sharingPayload()
+					scope: sharing.scope,
+					...sharing.payload()
 				});
 				toasts.success(`Created profile “${saved.name}”`);
 				void refresh(keys.packProfiles());
@@ -380,22 +332,18 @@
 	}
 
 	async function confirmDelete() {
-		if (!profile || deleteBusy) return;
-		deleteBusy = true;
+		if (!profile) return false;
 		const ok = await attempt(async () => {
 			await packsApi.deleteProfile(profile.id);
 			return true;
 		}, `Couldn’t delete profile “${profile.name}”`);
-		deleteBusy = false;
-		if (ok) {
-			deleting = false;
-			toasts.success(`Deleted profile “${profile.name}”`);
-			void refresh(keys.packProfiles());
-			void refresh(keys.packProfiles(pack.id));
-			void refresh(keys.packs);
-			bypassGuard = true;
-			await goto(`/software/packs/${pack.id}`);
-		}
+		if (!ok) return false;
+		toasts.success(`Deleted profile “${profile.name}”`);
+		void refresh(keys.packProfiles());
+		void refresh(keys.packProfiles(pack.id));
+		void refresh(keys.packs);
+		bypassGuard = true;
+		await goto(`/software/packs/${pack.id}`);
 	}
 </script>
 
@@ -792,66 +740,28 @@
 		</div>
 	</section>
 
-	<section class="card pad stack g-14" aria-labelledby="pf-share-h">
-		<h2 id="pf-share-h" class="sec-title">Access &amp; sharing</h2>
-		<ResourceSharingEditor
-			bind:scope
-			canChooseScope={isNew}
-			ownerName={profileOwnerName}
-			bind:visibility
-			bind:allowedRoles
-			bind:allowedGroupIds
-			bind:sharedUserIds
-			disabled={readOnly}
-			resourceLabel="profile"
-		/>
-	</section>
+	<SharingCard
+		id="pf-share-h"
+		{sharing}
+		canChooseScope={isNew}
+		ownerName={profileOwnerName}
+		disabled={readOnly}
+		resourceLabel="profile"
+	/>
 </form>
 
-<Dialog
+<ActionDialog
 	bind:open={deleting}
 	alert
 	title={profile ? `Delete profile “${profile.name}”?` : 'Delete profile?'}
 	description="Deletes this profile and its sealed secrets. Existing machines keep their installed software."
->
-	{#snippet actions()}
-		<button
-			type="button"
-			class="btn btn-gh"
-			disabled={deleteBusy}
-			onclick={() => (deleting = false)}
-		>
-			Cancel
-		</button>
-		<button
-			type="button"
-			class="btn btn-des"
-			disabled={deleteBusy}
-			onclick={() => void confirmDelete()}
-		>
-			{deleteBusy ? 'Deleting…' : 'Delete profile'}
-		</button>
-	{/snippet}
-</Dialog>
+	confirmLabel="Delete profile"
+	busyLabel="Deleting…"
+	confirmVariant="des"
+	onconfirm={confirmDelete}
+/>
 
-<Dialog
-	bind:open={
-		() => !!pendingNavUrl,
-		(v) => {
-			if (!v) pendingNavUrl = null;
-		}
-	}
-	alert
-	title="Discard unsaved changes?"
-	description="You have unsaved edits to this profile. Leaving this page will discard them."
->
-	{#snippet actions()}
-		<button type="button" class="btn btn-gh" onclick={() => (pendingNavUrl = null)}>
-			Stay on page
-		</button>
-		<button type="button" class="btn btn-des" onclick={confirmLeave}>Discard &amp; leave</button>
-	{/snippet}
-</Dialog>
+<LeaveGuardDialog dirty={isDirty} bypass={bypassGuard} subject="profile" />
 
 <style>
 	.two-col {

@@ -11,7 +11,6 @@ use std::collections::HashMap;
 use std::fmt;
 use std::time::Duration;
 
-use base64::engine::general_purpose::STANDARD as B64;
 use bytes::{BufMut as _, Bytes, BytesMut};
 use lab_core::{
     CdromSlot, CloneSpec, ConsoleEndpoint, ConsoleProtocol, CreateSpec, DiscoveredMachine,
@@ -101,6 +100,16 @@ pub struct RpcError {
     pub hint: Option<String>,
 }
 
+macro_rules! rpc_error_ctors {
+    ($( $fn_name:ident => $code:ident ),* $(,)?) => {
+        $(
+            pub fn $fn_name(message: impl Into<String>, hint: Option<&str>) -> Self {
+                Self::new(RpcErrorCode::$code, message, hint)
+            }
+        )*
+    };
+}
+
 impl RpcError {
     /// Construct an [`RpcError`] with an explicit category, message, and optional hint.
     pub fn new(code: RpcErrorCode, message: impl Into<String>, hint: Option<&str>) -> Self {
@@ -115,36 +124,18 @@ impl RpcError {
         Self::new(RpcErrorCode::NotFound, what, None)
     }
 
-    pub fn invalid(message: impl Into<String>, hint: Option<&str>) -> Self {
-        Self::new(RpcErrorCode::Invalid, message, hint)
-    }
-
-    pub fn forbidden(message: impl Into<String>, hint: Option<&str>) -> Self {
-        Self::new(RpcErrorCode::Forbidden, message, hint)
-    }
-
-    pub fn capacity(message: impl Into<String>, hint: Option<&str>) -> Self {
-        Self::new(RpcErrorCode::Capacity, message, hint)
-    }
-
-    pub fn conflict(message: impl Into<String>, hint: Option<&str>) -> Self {
-        Self::new(RpcErrorCode::Conflict, message, hint)
-    }
-
-    pub fn unsupported(action: impl Into<String>, hint: Option<&str>) -> Self {
-        Self::new(RpcErrorCode::Unsupported, action, hint)
-    }
-
-    pub fn backend(message: impl Into<String>, hint: Option<&str>) -> Self {
-        Self::new(RpcErrorCode::Backend, message, hint)
-    }
-
-    pub fn timeout(message: impl Into<String>, hint: Option<&str>) -> Self {
-        Self::new(RpcErrorCode::Timeout, message, hint)
-    }
-
     pub fn cancelled(message: impl Into<String>) -> Self {
         Self::new(RpcErrorCode::Cancelled, message, None)
+    }
+
+    rpc_error_ctors! {
+        invalid => Invalid,
+        forbidden => Forbidden,
+        capacity => Capacity,
+        conflict => Conflict,
+        unsupported => Unsupported,
+        backend => Backend,
+        timeout => Timeout,
     }
 
     /// Convert this wire error back into a domain [`LabError`].
@@ -409,326 +400,181 @@ pub enum StreamTarget {
     Screenshot { backend_ref: String },
 }
 
-/// Remote procedure calls dispatched from `labd` to a compute worker node (full `Provider` parity).
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
-pub enum NodeRpcOp {
+/// Declaratively defines [`NodeRpcOp`] alongside its stable [`NodeRpcOp::op_name`] and
+/// [`NodeRpcOp::backend_ref`] extractors from a single source table.
+macro_rules! define_rpc_ops {
+    (
+        $(
+            $(#[$meta:meta])*
+            $variant:ident => $name:literal, $ref_kind:ident
+                $( { $( $(#[$fmeta:meta])* $field:ident : $fty:ty ),* $(,)? } )?
+        ),* $(,)?
+    ) => {
+        /// Remote procedure calls dispatched from `labd` to a compute worker node (full `Provider` parity).
+        #[derive(Clone, Serialize, Deserialize)]
+        #[serde(tag = "op", rename_all = "snake_case")]
+        pub enum NodeRpcOp {
+            $(
+                $(#[$meta])*
+                $variant $( { $( $(#[$fmeta])* $field: $fty ),* } )?,
+            )*
+        }
+
+        impl NodeRpcOp {
+            /// Stable operation name safe for structured logging (never includes secrets or argv).
+            pub const fn op_name(&self) -> &'static str {
+                match self {
+                    $( define_rpc_ops!(@pat $variant $( { $($field),* } )?) => $name, )*
+                }
+            }
+
+            /// Returns `true` when this RPC is permitted during an `update_only` version-skew
+            /// recovery session (or while a node is quiescing for an update restart).
+            pub const fn allowed_in_update_only(&self) -> bool {
+                matches!(
+                    self,
+                    Self::StageUpdate { .. }
+                        | Self::ApplyUpdate { .. }
+                        | Self::ConfirmUpdate { .. }
+                        | Self::RollbackUpdate { .. }
+                        | Self::Doctor
+                )
+            }
+
+            /// Target machine backend reference if this op addresses a single machine.
+            pub fn backend_ref(&self) -> Option<&str> {
+                define_rpc_ops!(@bref_match self, []; $( $variant => $ref_kind ),*)
+            }
+        }
+    };
+    (@pat $variant:ident) => { Self::$variant };
+    (@pat $variant:ident { $($field:ident),* }) => { Self::$variant { .. } };
+    (@bref_match $val:expr, [ $( $arm:tt )* ]; ) => {
+        match $val { $( $arm )* }
+    };
+    (@bref_match $val:expr, [ $( $arm:tt )* ]; $v:ident => none $( , $rv:ident => $rk:ident )* ) => {
+        define_rpc_ops!(@bref_match $val, [ $( $arm )* Self::$v { .. } => None, ]; $( $rv => $rk ),*)
+    };
+    (@bref_match $val:expr, [ $( $arm:tt )* ]; $v:ident => unit $( , $rv:ident => $rk:ident )* ) => {
+        define_rpc_ops!(@bref_match $val, [ $( $arm )* Self::$v => None, ]; $( $rv => $rk ),*)
+    };
+    (@bref_match $val:expr, [ $( $arm:tt )* ]; $v:ident => direct $( , $rv:ident => $rk:ident )* ) => {
+        define_rpc_ops!(@bref_match $val, [ $( $arm )* Self::$v { backend_ref, .. } => Some(backend_ref), ]; $( $rv => $rk ),*)
+    };
+    (@bref_match $val:expr, [ $( $arm:tt )* ]; $v:ident => create_spec $( , $rv:ident => $rk:ident )* ) => {
+        define_rpc_ops!(@bref_match $val, [ $( $arm )* Self::$v { spec } => Some(&spec.backend_name), ]; $( $rv => $rk ),*)
+    };
+    (@bref_match $val:expr, [ $( $arm:tt )* ]; $v:ident => clone_spec $( , $rv:ident => $rk:ident )* ) => {
+        define_rpc_ops!(@bref_match $val, [ $( $arm )* Self::$v { spec } => Some(&spec.target_backend_name), ]; $( $rv => $rk ),*)
+    };
+    (@bref_match $val:expr, [ $( $arm:tt )* ]; $v:ident => export_ref $( , $rv:ident => $rk:ident )* ) => {
+        define_rpc_ops!(@bref_match $val, [ $( $arm )* Self::$v { export, .. } => Some(&export.backend_ref), ]; $( $rv => $rk ),*)
+    };
+}
+
+define_rpc_ops! {
     // Discovery & stats
-    List,
-    State {
-        backend_ref: String,
-    },
-    Claim {
-        backend_ref: String,
-    },
-    DomainStats,
+    List => "list", unit,
+    State => "state", direct { backend_ref: String },
+    Claim => "claim", direct { backend_ref: String },
+    DomainStats => "domain_stats", unit,
 
     // Lifecycle
-    Create {
-        spec: RemoteCreateSpec,
-    },
-    Clone {
-        spec: CloneSpec,
-    },
-    Start {
-        backend_ref: String,
-    },
-    Stop {
-        backend_ref: String,
-        force: bool,
-        timeout_secs: u64,
-    },
-    Hibernate {
-        backend_ref: String,
-    },
-    Reboot {
-        backend_ref: String,
-    },
-    Delete {
-        backend_ref: String,
-    },
-    Resize {
-        backend_ref: String,
-        resources: Resources,
-    },
+    Create => "create", create_spec { spec: RemoteCreateSpec },
+    Clone => "clone", clone_spec { spec: CloneSpec },
+    Start => "start", direct { backend_ref: String },
+    Stop => "stop", direct { backend_ref: String, force: bool, timeout_secs: u64 },
+    Hibernate => "hibernate", direct { backend_ref: String },
+    Reboot => "reboot", direct { backend_ref: String },
+    Delete => "delete", direct { backend_ref: String },
+    Resize => "resize", direct { backend_ref: String, resources: Resources },
 
     // Snapshots
-    Snapshots {
-        backend_ref: String,
-    },
-    Snapshot {
-        backend_ref: String,
-        name: String,
-        description: String,
-    },
-    Revert {
-        backend_ref: String,
-        name: String,
-    },
-    DeleteSnapshot {
-        backend_ref: String,
-        name: String,
-    },
+    Snapshots => "snapshots", direct { backend_ref: String },
+    Snapshot => "snapshot", direct { backend_ref: String, name: String, description: String },
+    Revert => "revert", direct { backend_ref: String, name: String },
+    DeleteSnapshot => "delete_snapshot", direct { backend_ref: String, name: String },
 
     // Guest & input
-    IpAddress {
-        backend_ref: String,
-    },
-    GuestPing {
-        backend_ref: String,
-    },
-    SyncTime {
-        backend_ref: String,
-    },
-    Exec {
-        backend_ref: String,
-        program: String,
-        args: Vec<String>,
-        timeout_secs: u64,
-    },
-    Screenshot {
-        backend_ref: String,
-    },
-    SendKey {
-        backend_ref: String,
-        keycodes: Vec<u32>,
-    },
-    SendKeySequence {
+    IpAddress => "ip_address", direct { backend_ref: String },
+    GuestPing => "guest_ping", direct { backend_ref: String },
+    SyncTime => "sync_time", direct { backend_ref: String },
+    Exec => "exec", direct { backend_ref: String, program: String, args: Vec<String>, timeout_secs: u64 },
+    SendKey => "send_key", direct { backend_ref: String, keycodes: Vec<u32> },
+    SendKeySequence => "send_key_sequence", direct {
         backend_ref: String,
         steps: Vec<KeyChordStep>,
         #[serde(default)]
         default_delay_ms: u32,
     },
-    SendMouseSequence {
-        backend_ref: String,
-        steps: Vec<MouseStep>,
-    },
-    DisplayGeometry {
-        backend_ref: String,
-    },
-    ReleaseAllInputs {
-        backend_ref: String,
-    },
-    ExecuteGuestAct {
-        backend_ref: String,
-        req: GuestActRequest,
-    },
+    SendMouseSequence => "send_mouse_sequence", direct { backend_ref: String, steps: Vec<MouseStep> },
+    DisplayGeometry => "display_geometry", direct { backend_ref: String },
+    ReleaseAllInputs => "release_all_inputs", direct { backend_ref: String },
+    ExecuteGuestAct => "execute_guest_act", direct { backend_ref: String, req: GuestActRequest },
 
     // Consoles (logical endpoints only; TcpBridge binds lazily on connect)
-    Consoles {
-        backend_ref: String,
-    },
+    Consoles => "consoles", direct { backend_ref: String },
 
     // Networking
-    Nic {
-        backend_ref: String,
-    },
-    ApplyNetwork {
-        backend_ref: String,
-        plan: NetworkPlan,
-    },
+    Nic => "nic", direct { backend_ref: String },
+    ApplyNetwork => "apply_network", direct { backend_ref: String, plan: NetworkPlan },
 
     // Optical media (CD-ROM)
-    ListMedia {
-        backend_ref: String,
-    },
-    AttachMedia {
+    ListMedia => "list_media", direct { backend_ref: String },
+    AttachMedia => "attach_media", direct {
         backend_ref: String,
         media: ImageRef,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target_dev: Option<String>,
     },
-    EjectMedia {
+    EjectMedia => "eject_media", direct {
         backend_ref: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target_dev: Option<String>,
     },
 
     // Artifacts & archives
-    EnsureImage {
-        image: ImageRef,
-    },
-    EvictImage {
-        sha256: String,
-    },
-    EvictCache {
+    EnsureImage => "ensure_image", none { image: ImageRef },
+    EvictImage => "evict_image", none { sha256: String },
+    EvictCache => "evict_cache", none {
         #[serde(default)]
         sha256s: Vec<String>,
         #[serde(default)]
         all_unused: bool,
     },
     /// Run host diagnostics (`lab-node doctor`) on the remote worker node.
-    Doctor,
-    FlattenAndUpload {
-        backend_ref: String,
-        upload: UploadGrant,
-    },
-    ExportAndUpload {
-        backend_ref: String,
-        upload: UploadGrant,
-    },
-    ImportFromArtifact {
+    Doctor => "doctor", unit,
+    FlattenAndUpload => "flatten_and_upload", direct { backend_ref: String, upload: UploadGrant },
+    ExportAndUpload => "export_and_upload", direct { backend_ref: String, upload: UploadGrant },
+    ImportFromArtifact => "import_from_artifact", export_ref {
         export: MachineExport,
         artifact: ArtifactRef,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         base_image: Option<ImageRef>,
     },
-    ExportSize {
-        backend_ref: String,
-    },
-    RemoveExported {
-        backend_ref: String,
-    },
-    DiscardExport {
-        export: MachineExport,
-    },
+    ExportSize => "export_size", direct { backend_ref: String },
+    RemoveExported => "remove_exported", direct { backend_ref: String },
+    DiscardExport => "discard_export", export_ref { export: MachineExport },
 
     // Remote worker binary self-update (strictly `target > current`; no wire downgrade flag)
     /// Download and cryptographically verify a target `lab-node` binary into staging.
-    StageUpdate {
+    StageUpdate => "stage_update", none {
         update_id: Uuid,
         target_version: String,
         #[serde(default)]
         retry_failed: bool,
     },
     /// Atomically swap the verified staged binary and schedule worker service restart.
-    ApplyUpdate {
+    ApplyUpdate => "apply_update", none {
         update_id: Uuid,
         target_version: String,
         expected_sha256: String,
         restart_delay_ms: u64,
     },
     /// Confirm Level 2 verification succeeded so rollback backups can be removed.
-    ConfirmUpdate {
-        update_id: Uuid,
-    },
+    ConfirmUpdate => "confirm_update", none { update_id: Uuid },
     /// Immediately restore `.lab-node.prev` after a failed Level 2 verification.
-    RollbackUpdate {
-        update_id: Uuid,
-        reason: String,
-    },
-}
-
-impl NodeRpcOp {
-    /// Stable operation name safe for structured logging (never includes secrets or argv).
-    pub const fn op_name(&self) -> &'static str {
-        match self {
-            Self::List => "list",
-            Self::State { .. } => "state",
-            Self::Claim { .. } => "claim",
-            Self::DomainStats => "domain_stats",
-            Self::Create { .. } => "create",
-            Self::Clone { .. } => "clone",
-            Self::Start { .. } => "start",
-            Self::Stop { .. } => "stop",
-            Self::Hibernate { .. } => "hibernate",
-            Self::Reboot { .. } => "reboot",
-            Self::Delete { .. } => "delete",
-            Self::Resize { .. } => "resize",
-            Self::Snapshots { .. } => "snapshots",
-            Self::Snapshot { .. } => "snapshot",
-            Self::Revert { .. } => "revert",
-            Self::DeleteSnapshot { .. } => "delete_snapshot",
-            Self::IpAddress { .. } => "ip_address",
-            Self::GuestPing { .. } => "guest_ping",
-            Self::SyncTime { .. } => "sync_time",
-            Self::Exec { .. } => "exec",
-            Self::Screenshot { .. } => "screenshot",
-            Self::SendKey { .. } => "send_key",
-            Self::SendKeySequence { .. } => "send_key_sequence",
-            Self::SendMouseSequence { .. } => "send_mouse_sequence",
-            Self::DisplayGeometry { .. } => "display_geometry",
-            Self::ReleaseAllInputs { .. } => "release_all_inputs",
-            Self::ExecuteGuestAct { .. } => "execute_guest_act",
-            Self::Consoles { .. } => "consoles",
-            Self::Nic { .. } => "nic",
-            Self::ApplyNetwork { .. } => "apply_network",
-            Self::ListMedia { .. } => "list_media",
-            Self::AttachMedia { .. } => "attach_media",
-            Self::EjectMedia { .. } => "eject_media",
-            Self::EnsureImage { .. } => "ensure_image",
-            Self::EvictImage { .. } => "evict_image",
-            Self::EvictCache { .. } => "evict_cache",
-            Self::Doctor => "doctor",
-            Self::FlattenAndUpload { .. } => "flatten_and_upload",
-            Self::ExportAndUpload { .. } => "export_and_upload",
-            Self::ImportFromArtifact { .. } => "import_from_artifact",
-            Self::ExportSize { .. } => "export_size",
-            Self::RemoveExported { .. } => "remove_exported",
-            Self::DiscardExport { .. } => "discard_export",
-            Self::StageUpdate { .. } => "stage_update",
-            Self::ApplyUpdate { .. } => "apply_update",
-            Self::ConfirmUpdate { .. } => "confirm_update",
-            Self::RollbackUpdate { .. } => "rollback_update",
-        }
-    }
-
-    /// Returns `true` when this RPC is permitted during an `update_only` version-skew recovery
-    /// session (or while a node is quiescing for an update restart).
-    pub const fn allowed_in_update_only(&self) -> bool {
-        matches!(
-            self,
-            Self::StageUpdate { .. }
-                | Self::ApplyUpdate { .. }
-                | Self::ConfirmUpdate { .. }
-                | Self::RollbackUpdate { .. }
-                | Self::Doctor
-        )
-    }
-
-    /// Target machine backend reference if this op addresses a single machine.
-    pub fn backend_ref(&self) -> Option<&str> {
-        match self {
-            Self::State { backend_ref }
-            | Self::Claim { backend_ref }
-            | Self::Start { backend_ref }
-            | Self::Stop { backend_ref, .. }
-            | Self::Hibernate { backend_ref }
-            | Self::Reboot { backend_ref }
-            | Self::Delete { backend_ref }
-            | Self::Resize { backend_ref, .. }
-            | Self::Snapshots { backend_ref }
-            | Self::Snapshot { backend_ref, .. }
-            | Self::Revert { backend_ref, .. }
-            | Self::DeleteSnapshot { backend_ref, .. }
-            | Self::IpAddress { backend_ref }
-            | Self::GuestPing { backend_ref }
-            | Self::SyncTime { backend_ref }
-            | Self::Exec { backend_ref, .. }
-            | Self::Screenshot { backend_ref }
-            | Self::SendKey { backend_ref, .. }
-            | Self::SendKeySequence { backend_ref, .. }
-            | Self::SendMouseSequence { backend_ref, .. }
-            | Self::DisplayGeometry { backend_ref }
-            | Self::ReleaseAllInputs { backend_ref }
-            | Self::ExecuteGuestAct { backend_ref, .. }
-            | Self::Consoles { backend_ref }
-            | Self::Nic { backend_ref }
-            | Self::ApplyNetwork { backend_ref, .. }
-            | Self::ListMedia { backend_ref }
-            | Self::AttachMedia { backend_ref, .. }
-            | Self::EjectMedia { backend_ref, .. }
-            | Self::FlattenAndUpload { backend_ref, .. }
-            | Self::ExportAndUpload { backend_ref, .. }
-            | Self::ExportSize { backend_ref }
-            | Self::RemoveExported { backend_ref } => Some(backend_ref),
-            Self::Create { spec } => Some(&spec.backend_name),
-            Self::Clone { spec } => Some(&spec.target_backend_name),
-            Self::ImportFromArtifact { export, .. } | Self::DiscardExport { export } => {
-                Some(&export.backend_ref)
-            }
-            Self::List
-            | Self::DomainStats
-            | Self::EnsureImage { .. }
-            | Self::EvictImage { .. }
-            | Self::EvictCache { .. }
-            | Self::Doctor
-            | Self::StageUpdate { .. }
-            | Self::ApplyUpdate { .. }
-            | Self::ConfirmUpdate { .. }
-            | Self::RollbackUpdate { .. } => None,
-        }
-    }
+    RollbackUpdate => "rollback_update", none { update_id: Uuid, reason: String },
 }
 
 impl fmt::Debug for NodeRpcOp {
@@ -792,8 +638,6 @@ pub enum NodeRpcResult {
     OptString(Option<String>),
     Bool(bool),
     U64(u64),
-    /// Binary payload (e.g. legacy PNG screenshot), base64-encoded inside JSON.
-    Bytes(#[serde(with = "base64_bytes")] Vec<u8>),
     MachineState(MachineState),
     Machines(Vec<DiscoveredMachine>),
     DomainStats(HashMap<String, DomainSample>),
@@ -821,7 +665,6 @@ impl fmt::Debug for NodeRpcResult {
             Self::OptString(s) => f.debug_tuple("OptString").field(s).finish(),
             Self::Bool(b) => f.debug_tuple("Bool").field(b).finish(),
             Self::U64(n) => f.debug_tuple("U64").field(n).finish(),
-            Self::Bytes(b) => f.debug_struct("Bytes").field("len", &b.len()).finish(),
             Self::MachineState(s) => f.debug_tuple("MachineState").field(s).finish(),
             Self::Machines(m) => f.debug_struct("Machines").field("count", &m.len()).finish(),
             Self::DomainStats(s) => f
@@ -867,22 +710,6 @@ impl fmt::Debug for NodeRpcResult {
             Self::UpdateStaged(info) => f.debug_tuple("UpdateStaged").field(info).finish(),
             Self::UpdateApplying(ack) => f.debug_tuple("UpdateApplying").field(ack).finish(),
         }
-    }
-}
-
-mod base64_bytes {
-    use super::B64;
-    use base64::Engine as _;
-    use serde::{Deserialize, Deserializer, Serializer};
-
-    pub(super) fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(&B64.encode(bytes))
-    }
-
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
-        let encoded = String::deserialize(d)?;
-        B64.decode(encoded.as_bytes())
-            .map_err(serde::de::Error::custom)
     }
 }
 

@@ -18,6 +18,7 @@ pub mod client;
 pub mod diff;
 pub mod frame;
 pub mod keysym;
+pub mod pool;
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -36,6 +37,7 @@ pub use diff::{
 };
 pub use frame::{PixelFormat, Rect, RgbFrame, blit_raw_rect};
 pub use keysym::{chord_to_keysyms, evdev_to_keysym, is_modifier_evdev, unicode_to_keysym};
+pub use pool::RfbSessionPool;
 
 /// RFB 3.8 protocol banner (`"RFB 003.008\n"`).
 pub const RFB_VERSION_3_8: &[u8; 12] = b"RFB 003.008\n";

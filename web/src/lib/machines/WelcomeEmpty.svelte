@@ -1,7 +1,5 @@
 <script lang="ts">
-	// First day: say what a machine is, show the three steps, offer one main action. Right
-	// after install nothing can be created yet: admins are sent to Images to prepare a base
-	// image first, members are told an admin has to.
+	// First day: say what a machine is, show the three steps, offer one main action.
 	import { catalogQuery, getSession } from '#lib/data/queries.svelte.js';
 	import Icon from '#lib/ui/Icon.svelte';
 
@@ -9,7 +7,6 @@
 		$props();
 	const session = getSession();
 	const cat = catalogQuery();
-	// Unknown while loading: assume machines can be created (the usual case).
 	const nothingYet = $derived(!!cat.data && !cat.data.os.some((o) => o.available));
 	const quickest = $derived(
 		cat.data?.os.filter((o) => o.available).sort((a, b) => a.minutes - b.minutes)[0]
@@ -17,7 +14,7 @@
 </script>
 
 <section class="card welcome-card" aria-labelledby="welcome-t">
-	<div class="stack welcome-copy" style="gap:18px">
+	<div class="stack min-0" style="gap:18px">
 		<span
 			class="chip accent"
 			style="align-self:flex-start;height:auto;min-height:22px;white-space:normal;padding:3px 10px"
@@ -74,63 +71,96 @@
 	</div>
 
 	<div class="vm-stage" aria-hidden="true">
-		<div class="vm-grid"></div>
-		<span class="vm-tick tl"></span>
-		<span class="vm-tick tr"></span>
-		<span class="vm-tick bl"></span>
-		<span class="vm-tick br"></span>
-
-		<div class="vm-monitor">
-			<div class="vm-screen">
-				<div class="vm-screen-grid"></div>
-				<div class="vm-horizon"></div>
-				<div class="vm-scan"></div>
-
-				<div class="vm-os-win">
-					<div class="vm-win-bar">
-						<span class="vm-dot"></span>
-						<span class="vm-dot"></span>
-						<span class="vm-dot"></span>
-						<span class="vm-win-title"></span>
-					</div>
-					<div class="vm-win-body">
-						<div class="vm-win-side">
-							<span></span>
-							<span></span>
-							<span></span>
-						</div>
-						<div class="vm-win-main">
-							<span class="b1"></span>
-							<span class="b2"></span>
-							<span class="b3"></span>
-						</div>
-					</div>
-				</div>
-
-				<div class="vm-term">
-					<div class="vm-term-bar">
-						<span class="vm-term-dot"></span>
-						<span class="vm-term-dot"></span>
-						<span class="vm-term-led"></span>
-					</div>
-					<div class="vm-term-lines">
-						<span class="tl tl-cmd"></span>
-						<span class="tl tl-out1"></span>
-						<span class="tl tl-out2"></span>
-						<span class="tl-prompt">
-							<span class="tl tl-in"></span>
-							<span class="vm-cursor"></span>
-						</span>
-					</div>
-				</div>
-
-				<div class="vm-dock">
-					<span class="vm-dock-pill"></span>
-					<span class="vm-dock-dot"></span>
-				</div>
-			</div>
-			<div class="vm-stand"></div>
-		</div>
+		<svg viewBox="0 0 360 270" width="100%" height="100%" aria-hidden="true">
+			<!-- Monitor frame -->
+			<rect
+				x="44"
+				y="34"
+				width="272"
+				height="178"
+				rx="12"
+				fill="var(--card)"
+				stroke="var(--border)"
+				stroke-width="1.5"
+			/>
+			<rect
+				x="54"
+				y="44"
+				width="252"
+				height="158"
+				rx="7"
+				fill="var(--background)"
+				stroke="var(--border)"
+			/>
+			<!-- OS window -->
+			<rect
+				x="68"
+				y="58"
+				width="144"
+				height="92"
+				rx="6"
+				fill="var(--card)"
+				stroke="var(--border)"
+			/>
+			<line x1="68" y1="74" x2="212" y2="74" stroke="var(--border)" />
+			<circle cx="78" cy="66" r="2.5" fill="var(--muted-foreground)" opacity="0.5" />
+			<circle cx="87" cy="66" r="2.5" fill="var(--muted-foreground)" opacity="0.5" />
+			<circle cx="96" cy="66" r="2.5" fill="var(--muted-foreground)" opacity="0.5" />
+			<rect x="78" y="84" width="32" height="54" rx="3" fill="var(--muted)" />
+			<rect x="118" y="86" width="80" height="8" rx="2" fill="var(--muted)" />
+			<rect x="118" y="100" width="60" height="8" rx="2" fill="var(--muted)" />
+			<rect x="118" y="114" width="72" height="8" rx="2" fill="var(--muted)" />
+			<!-- Terminal overlay -->
+			<rect
+				x="156"
+				y="104"
+				width="136"
+				height="82"
+				rx="6"
+				fill="var(--console-background)"
+				stroke="var(--console-border)"
+			/>
+			<circle cx="168" cy="116" r="2.5" fill="var(--console-status-running)" />
+			<rect
+				x="168"
+				y="128"
+				width="68"
+				height="5"
+				rx="2"
+				fill="var(--console-foreground)"
+				opacity="0.7"
+			/>
+			<rect
+				x="168"
+				y="140"
+				width="96"
+				height="5"
+				rx="2"
+				fill="var(--console-muted)"
+				opacity="0.6"
+			/>
+			<rect
+				x="168"
+				y="152"
+				width="54"
+				height="5"
+				rx="2"
+				fill="var(--console-muted)"
+				opacity="0.5"
+			/>
+			<rect
+				x="168"
+				y="164"
+				width="40"
+				height="5"
+				rx="2"
+				fill="var(--console-status-running)"
+				opacity="0.85"
+			/>
+			<!-- Stand -->
+			<rect x="158" y="212" width="44" height="14" fill="var(--border)" />
+			<rect x="132" y="226" width="96" height="6" rx="3" fill="var(--border)" />
+		</svg>
 	</div>
 </section>
 
@@ -142,357 +172,18 @@
 		gap: 40px;
 		align-items: center;
 	}
-	.welcome-copy {
-		min-width: 0;
-		animation: tl-fade-in 140ms var(--ease-enter) both;
-	}
 	.vm-stage {
-		position: relative;
 		aspect-ratio: 4 / 3;
 		border-radius: 14px;
-		background: var(--muted);
 		border: 1px solid var(--border);
+		background:
+			radial-gradient(color-mix(in srgb, var(--foreground) 8%, transparent) 1px, transparent 1px) 0
+				0 / 18px 18px,
+			var(--muted);
 		overflow: hidden;
 		pointer-events: none;
-		animation: tl-fade-in 140ms var(--ease-enter) both;
 	}
-	.vm-grid {
-		position: absolute;
-		inset: 0;
-		background-image:
-			linear-gradient(
-				to right,
-				color-mix(in srgb, var(--foreground) 6%, transparent) 1px,
-				transparent 1px
-			),
-			linear-gradient(
-				to bottom,
-				color-mix(in srgb, var(--foreground) 6%, transparent) 1px,
-				transparent 1px
-			);
-		background-size: 20px 20px;
-		mask-image: radial-gradient(ellipse 85% 85% at 50% 50%, #000 45%, transparent 100%);
-	}
-	.vm-tick {
-		position: absolute;
-		width: 8px;
-		height: 8px;
-		border-color: color-mix(in srgb, var(--foreground) 24%, transparent);
-		border-style: solid;
-		border-width: 0;
-	}
-	.vm-tick.tl {
-		top: 10px;
-		left: 10px;
-		border-top-width: 1.5px;
-		border-left-width: 1.5px;
-	}
-	.vm-tick.tr {
-		top: 10px;
-		right: 10px;
-		border-top-width: 1.5px;
-		border-right-width: 1.5px;
-	}
-	.vm-tick.bl {
-		bottom: 10px;
-		left: 10px;
-		border-bottom-width: 1.5px;
-		border-left-width: 1.5px;
-	}
-	.vm-tick.br {
-		bottom: 10px;
-		right: 10px;
-		border-bottom-width: 1.5px;
-		border-right-width: 1.5px;
-	}
-	.vm-monitor {
-		position: absolute;
-		left: 9%;
-		top: 11%;
-		width: 82%;
-		height: 78%;
-	}
-	.vm-screen {
-		position: absolute;
-		inset: 0 0 14% 0;
-		border-radius: 13px;
-		border: 3px solid var(--foreground);
-		background: var(--card);
-		overflow: hidden;
-		box-shadow: var(--shadow-md);
-	}
-	.vm-screen-grid {
-		position: absolute;
-		inset: 0;
-		background-image: radial-gradient(
-			circle,
-			color-mix(in srgb, var(--foreground) 12%, transparent) 1px,
-			transparent 1px
-		);
-		background-size: 14px 14px;
-		opacity: 0.6;
-	}
-	.vm-horizon {
-		position: absolute;
-		left: 0;
-		right: 0;
-		bottom: 0;
-		height: 34%;
-		background: color-mix(in srgb, var(--primary) 10%, var(--card));
-		border-top: 1px solid color-mix(in srgb, var(--foreground) 10%, transparent);
-	}
-	.vm-scan {
-		position: absolute;
-		left: 0;
-		right: 0;
-		top: -36%;
-		height: 36%;
-		background: linear-gradient(
-			180deg,
-			transparent 0%,
-			color-mix(in srgb, var(--foreground) 7%, transparent) 50%,
-			transparent 100%
-		);
-		animation: vm-scan 6.8s ease-in-out infinite;
-	}
-	.vm-os-win {
-		position: absolute;
-		left: 7%;
-		top: 11%;
-		width: 54%;
-		height: 54%;
-		border-radius: 7px;
-		background: var(--card);
-		border: 1px solid var(--border);
-		box-shadow: var(--shadow-sm);
-		display: flex;
-		flex-direction: column;
-		overflow: hidden;
-	}
-	.vm-win-bar {
-		height: 14px;
-		padding: 0 6px;
-		background: var(--muted);
-		border-bottom: 1px solid var(--border);
-		display: flex;
-		align-items: center;
-		gap: 3px;
-		flex: none;
-	}
-	.vm-dot {
-		width: 4px;
-		height: 4px;
-		border-radius: 9999px;
-		background: color-mix(in srgb, var(--foreground) 28%, transparent);
-	}
-	.vm-win-title {
-		width: 34%;
-		height: 3px;
-		margin-left: 5px;
-		border-radius: 9999px;
-		background: color-mix(in srgb, var(--foreground) 16%, transparent);
-	}
-	.vm-win-body {
-		flex: 1;
-		display: grid;
-		grid-template-columns: 28% 1fr;
-		gap: 6px;
-		padding: 7px;
-	}
-	.vm-win-side {
-		display: flex;
-		flex-direction: column;
-		gap: 4px;
-		padding-right: 6px;
-		border-right: 1px solid var(--border);
-	}
-	.vm-win-side span {
-		height: 4px;
-		border-radius: 2px;
-		background: color-mix(in srgb, var(--foreground) 14%, transparent);
-	}
-	.vm-win-side span:first-child {
-		width: 85%;
-		background: color-mix(in srgb, var(--foreground) 32%, transparent);
-	}
-	.vm-win-side span:nth-child(2) {
-		width: 65%;
-	}
-	.vm-win-side span:nth-child(3) {
-		width: 72%;
-	}
-	.vm-win-main {
-		display: flex;
-		flex-direction: column;
-		gap: 5px;
-	}
-	.vm-win-main span {
-		height: 5px;
-		border-radius: 2px;
-		background: var(--muted);
-	}
-	.vm-win-main .b1 {
-		width: 58%;
-		background: color-mix(in srgb, var(--foreground) 24%, transparent);
-	}
-	.vm-win-main .b2 {
-		width: 88%;
-	}
-	.vm-win-main .b3 {
-		width: 70%;
-	}
-	.vm-term {
-		position: absolute;
-		right: 6%;
-		bottom: 18%;
-		width: 48%;
-		height: 50%;
-		border-radius: 7px;
-		background: var(--console-background);
-		border: 1px solid var(--console-border);
-		box-shadow: var(--shadow-md);
-		display: flex;
-		flex-direction: column;
-		overflow: hidden;
-	}
-	.vm-term-bar {
-		height: 13px;
-		padding: 0 6px;
-		background: var(--console-toolbar);
-		border-bottom: 1px solid var(--console-border);
-		display: flex;
-		align-items: center;
-		gap: 3px;
-		flex: none;
-	}
-	.vm-term-dot {
-		width: 3.5px;
-		height: 3.5px;
-		border-radius: 9999px;
-		background: color-mix(in srgb, var(--console-foreground) 30%, transparent);
-	}
-	.vm-term-led {
-		width: 4px;
-		height: 4px;
-		border-radius: 9999px;
-		margin-left: auto;
-		background: var(--console-status-running);
-	}
-	.vm-term-lines {
-		flex: 1;
-		padding: 7px 8px;
-		display: flex;
-		flex-direction: column;
-		justify-content: center;
-		gap: 5px;
-	}
-	.tl {
+	.vm-stage svg {
 		display: block;
-		height: 3.5px;
-		border-radius: 2px;
-		background: color-mix(in srgb, var(--console-foreground) 38%, transparent);
-	}
-	.tl-cmd {
-		width: 56%;
-		background: color-mix(in srgb, var(--console-foreground-strong) 72%, transparent);
-	}
-	.tl-out1 {
-		width: 78%;
-	}
-	.tl-out2 {
-		width: 44%;
-	}
-	.tl-prompt {
-		display: flex;
-		align-items: center;
-		gap: 4px;
-	}
-	.tl-in {
-		width: 38%;
-		background: var(--console-status-running);
-	}
-	.vm-cursor {
-		width: 5px;
-		height: 8px;
-		border-radius: 1px;
-		background: var(--console-foreground-strong);
-		flex: none;
-		animation: vm-blink 1.1s steps(2, start) infinite;
-	}
-	.vm-dock {
-		position: absolute;
-		left: 0;
-		right: 0;
-		bottom: 0;
-		height: 13%;
-		padding: 0 10px;
-		background: color-mix(in srgb, var(--foreground) 8%, var(--card));
-		border-top: 1px solid color-mix(in srgb, var(--foreground) 10%, transparent);
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-	}
-	.vm-dock-pill {
-		width: 24%;
-		height: 4px;
-		border-radius: 9999px;
-		background: color-mix(in srgb, var(--foreground) 24%, transparent);
-	}
-	.vm-dock-dot {
-		width: 5px;
-		height: 5px;
-		border-radius: 9999px;
-		background: var(--status-running);
-	}
-	.vm-stand {
-		position: absolute;
-		left: 34%;
-		right: 34%;
-		bottom: 0;
-		height: 5px;
-		border-radius: 9999px;
-		background: var(--foreground);
-	}
-	@keyframes vm-scan {
-		0%,
-		15% {
-			transform: translateY(0);
-			opacity: 0;
-		}
-		30% {
-			opacity: 1;
-		}
-		75% {
-			opacity: 0.9;
-		}
-		90%,
-		100% {
-			transform: translateY(420%);
-			opacity: 0;
-		}
-	}
-	@keyframes vm-blink {
-		0%,
-		49% {
-			opacity: 1;
-		}
-		50%,
-		100% {
-			opacity: 0;
-		}
-	}
-	@media (prefers-reduced-motion: reduce) {
-		.welcome-copy,
-		.vm-stage,
-		.vm-scan,
-		.vm-cursor {
-			animation: none;
-		}
-		.vm-scan {
-			display: none;
-		}
-		.vm-cursor {
-			opacity: 1;
-		}
 	}
 </style>

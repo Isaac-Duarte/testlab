@@ -8,47 +8,31 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::polling::emit_progress;
-use super::{parse_args, resolve_target_machine};
+use super::{MachineOnlyArgs, ToolErr, ToolResult, parse_args, resolve_target_machine};
 use crate::McpConfig;
 use crate::protocol::{CallToolResult, ProgressSink};
 use crate::transport::{ApiClient, ApiTransport};
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct GuestUnlockArgs {
-    machine: String,
-}
 
 pub(super) async fn guest_unlock<T: ApiTransport + ?Sized>(
     client: &ApiClient<'_, T>,
     config: &McpConfig,
     args: Value,
     progress: Option<&ProgressSink>,
-) -> CallToolResult {
-    let args: GuestUnlockArgs = match parse_args(args) {
-        Ok(a) => a,
-        Err(r) => return r,
-    };
-    let m = match resolve_target_machine(client, config, &args.machine).await {
-        Ok(m) => m,
-        Err(r) => return r,
-    };
+) -> ToolResult {
+    let args: MachineOnlyArgs = parse_args(args)?;
+    let m = resolve_target_machine(client, config, &args.machine).await?;
     emit_progress(
         progress,
         None,
         format!("Unlocking console desktop for '{}'...", m.name),
     );
-    match client.guest_unlock(m.id).await {
-        Ok(resp) => {
-            emit_progress(
-                progress,
-                None,
-                format!("Unlock finished ({}): {}", resp.method, resp.detail),
-            );
-            CallToolResult::json(&resp)
-        }
-        Err(e) => CallToolResult::from_client_error(&e),
-    }
+    let resp = client.guest_unlock(m.id).await?;
+    emit_progress(
+        progress,
+        None,
+        format!("Unlock finished ({}): {}", resp.method, resp.detail),
+    );
+    Ok(CallToolResult::json(&resp))
 }
 
 #[derive(Deserialize)]
@@ -79,16 +63,15 @@ pub(super) async fn guest_send_keys<T: ApiTransport + ?Sized>(
     client: &ApiClient<'_, T>,
     config: &McpConfig,
     args: Value,
-) -> CallToolResult {
-    let args: GuestSendKeysArgs = match parse_args(args) {
-        Ok(a) => a,
-        Err(r) => return r,
-    };
-    let release_only = args.release_all == Some(true);
-    if !release_only && args.keys.is_empty() && args.text.as_deref().is_none_or(str::is_empty) {
-        return CallToolResult::error(
+) -> ToolResult {
+    let args: GuestSendKeysArgs = parse_args(args)?;
+    if args.release_all != Some(true)
+        && args.keys.is_empty()
+        && args.text.as_deref().is_none_or(str::is_empty)
+    {
+        return Err(ToolErr::msg(
             "Provide at least one key in 'keys', non-empty 'text', or set release_all=true.",
-        );
+        ));
     }
     let key_action = match (args.action, args.hold_ms) {
         (Some(SendKeysActionArg::Press), _) => Some(KeyAction::Press),
@@ -98,15 +81,12 @@ pub(super) async fn guest_send_keys<T: ApiTransport + ?Sized>(
             Some(KeyAction::Hold { hold_ms: ms })
         }
         (Some(SendKeysActionArg::Hold), _) => {
-            return CallToolResult::error("action='hold' requires hold_ms >= 1.");
+            return Err(ToolErr::msg("action='hold' requires hold_ms >= 1."));
         }
         (None, Some(ms)) if ms > 0 => Some(KeyAction::Hold { hold_ms: ms }),
         (None, _) => None,
     };
-    let m = match resolve_target_machine(client, config, &args.machine).await {
-        Ok(m) => m,
-        Err(r) => return r,
-    };
+    let m = resolve_target_machine(client, config, &args.machine).await?;
     let req = SendKeysRequest {
         keys: args.keys,
         text: args.text,
@@ -117,10 +97,9 @@ pub(super) async fn guest_send_keys<T: ApiTransport + ?Sized>(
         release_all: args.release_all,
         intent: args.intent,
     };
-    match client.guest_send_keys(m.id, &req).await {
-        Ok(resp) => CallToolResult::json(&resp),
-        Err(e) => CallToolResult::from_client_error(&e),
-    }
+    Ok(CallToolResult::json(
+        &client.guest_send_keys(m.id, &req).await?,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -147,11 +126,8 @@ pub(super) async fn guest_mouse<T: ApiTransport + ?Sized>(
     client: &ApiClient<'_, T>,
     config: &McpConfig,
     args: Value,
-) -> CallToolResult {
-    let args: GuestMouseArgs = match parse_args(args) {
-        Ok(a) => a,
-        Err(r) => return r,
-    };
+) -> ToolResult {
+    let args: GuestMouseArgs = parse_args(args)?;
     let has_ref = args
         .target_ref
         .as_deref()
@@ -160,15 +136,12 @@ pub(super) async fn guest_mouse<T: ApiTransport + ?Sized>(
         (Some(x), Some(y), _) => (x, y),
         (None, None, true) => (0, 0),
         _ => {
-            return CallToolResult::error(
+            return Err(ToolErr::msg(
                 "Provide either both 'x' and 'y' pixel coordinates or a non-empty 'target_ref' from guest_ui_tree.",
-            );
+            ));
         }
     };
-    let m = match resolve_target_machine(client, config, &args.machine).await {
-        Ok(m) => m,
-        Err(r) => return r,
-    };
+    let m = resolve_target_machine(client, config, &args.machine).await?;
     let req = MouseRequest {
         action: args.action,
         x,
@@ -184,38 +157,22 @@ pub(super) async fn guest_mouse<T: ApiTransport + ?Sized>(
         screen_width: args.screen_width,
         screen_height: args.screen_height,
     };
-    match client.guest_mouse(m.id, &req).await {
-        Ok(resp) => CallToolResult::json(&resp),
-        Err(e) => CallToolResult::from_client_error(&e),
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct GuestReleaseInputsArgs {
-    machine: String,
+    Ok(CallToolResult::json(&client.guest_mouse(m.id, &req).await?))
 }
 
 pub(super) async fn guest_release_inputs<T: ApiTransport + ?Sized>(
     client: &ApiClient<'_, T>,
     config: &McpConfig,
     args: Value,
-) -> CallToolResult {
-    let args: GuestReleaseInputsArgs = match parse_args(args) {
-        Ok(a) => a,
-        Err(r) => return r,
-    };
-    let m = match resolve_target_machine(client, config, &args.machine).await {
-        Ok(m) => m,
-        Err(r) => return r,
-    };
-    match client.guest_release_inputs(m.id).await {
-        Ok(Value::Null) => CallToolResult::json_structured(&json!({
+) -> ToolResult {
+    let args: MachineOnlyArgs = parse_args(args)?;
+    let m = resolve_target_machine(client, config, &args.machine).await?;
+    match client.guest_release_inputs(m.id).await? {
+        Value::Null => Ok(CallToolResult::json_structured(&json!({
             "machine": m.name,
             "released": true,
-        })),
-        Ok(resp) => CallToolResult::json_structured(&resp),
-        Err(e) => CallToolResult::from_client_error(&e),
+        }))),
+        resp => Ok(CallToolResult::json_structured(&resp)),
     }
 }
 
@@ -232,22 +189,15 @@ pub(super) async fn guest_clipboard<T: ApiTransport + ?Sized>(
     client: &ApiClient<'_, T>,
     config: &McpConfig,
     args: Value,
-) -> CallToolResult {
-    let args: GuestClipboardArgs = match parse_args(args) {
-        Ok(a) => a,
-        Err(r) => return r,
-    };
-    let m = match resolve_target_machine(client, config, &args.machine).await {
-        Ok(m) => m,
-        Err(r) => return r,
-    };
+) -> ToolResult {
+    let args: GuestClipboardArgs = parse_args(args)?;
+    let m = resolve_target_machine(client, config, &args.machine).await?;
     let req = ClipboardRequest {
         action: args.action,
         text: args.text,
         paste: args.paste,
     };
-    match client.guest_clipboard(m.id, &req).await {
-        Ok(resp) => CallToolResult::json(&resp),
-        Err(e) => CallToolResult::from_client_error(&e),
-    }
+    Ok(CallToolResult::json(
+        &client.guest_clipboard(m.id, &req).await?,
+    ))
 }

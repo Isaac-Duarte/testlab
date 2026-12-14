@@ -89,6 +89,63 @@ pub trait ApiTransport: Send + Sync {
     }
 }
 
+macro_rules! api_endpoints {
+    ($(
+        $kind:ident $name:ident ($($arg:ident : $aty:ty),* $(,)?) $(-> $ret:ty)? => $path:expr
+        $(, query $qvar:ident = $qkey:literal)?
+        $(, body $body:expr)?
+        $(, timeout $secs:expr)?;
+    )*) => {
+        $(api_endpoints!(@one $kind $name ($($arg : $aty),*) $(-> $ret)? => $path $(, query $qvar = $qkey)? $(, body $body)? $(, timeout $secs)?);)*
+    };
+    (@opt_timeout) => { None };
+    (@opt_timeout $secs:expr) => { Some(Duration::from_secs($secs)) };
+    (@opt_body) => { None };
+    (@opt_body $body:expr) => { Some($body) };
+    (@one get $name:ident ($($arg:ident : $aty:ty),*) -> $ret:ty => $path:expr $(, timeout $secs:expr)?) => {
+        pub async fn $name(&self, $($arg: $aty),*) -> ClientResult<$ret> {
+            self.decode(HttpMethod::Get, &$path, None, api_endpoints!(@opt_timeout $($secs)?)).await
+        }
+    };
+    (@one get_q $name:ident ($($arg:ident : $aty:ty),*) -> $ret:ty => $path:expr, query $qvar:ident = $qkey:literal $(, timeout $secs:expr)?) => {
+        pub async fn $name(&self, $($arg: $aty),*) -> ClientResult<$ret> {
+            let path = Self::with_opt_query(&$path, $qkey, $qvar);
+            self.decode(HttpMethod::Get, &path, None, api_endpoints!(@opt_timeout $($secs)?)).await
+        }
+    };
+    (@one post_empty $name:ident ($($arg:ident : $aty:ty),*) -> $ret:ty => $path:expr $(, timeout $secs:expr)?) => {
+        pub async fn $name(&self, $($arg: $aty),*) -> ClientResult<$ret> {
+            self.decode(HttpMethod::Post, &$path, None, api_endpoints!(@opt_timeout $($secs)?)).await
+        }
+    };
+    (@one post $name:ident ($($arg:ident : $aty:ty),*) -> $ret:ty => $path:expr, body $body:expr $(, timeout $secs:expr)?) => {
+        pub async fn $name(&self, $($arg: $aty),*) -> ClientResult<$ret> {
+            self.send_json(HttpMethod::Post, &$path, $body, api_endpoints!(@opt_timeout $($secs)?)).await
+        }
+    };
+    (@one put $name:ident ($($arg:ident : $aty:ty),*) -> $ret:ty => $path:expr, body $body:expr $(, timeout $secs:expr)?) => {
+        pub async fn $name(&self, $($arg: $aty),*) -> ClientResult<$ret> {
+            self.send_json(HttpMethod::Put, &$path, $body, api_endpoints!(@opt_timeout $($secs)?)).await
+        }
+    };
+    (@one patch $name:ident ($($arg:ident : $aty:ty),*) -> $ret:ty => $path:expr, body $body:expr $(, timeout $secs:expr)?) => {
+        pub async fn $name(&self, $($arg: $aty),*) -> ClientResult<$ret> {
+            self.send_json(HttpMethod::Patch, &$path, $body, api_endpoints!(@opt_timeout $($secs)?)).await
+        }
+    };
+    (@one delete $name:ident ($($arg:ident : $aty:ty),*) -> $ret:ty => $path:expr $(, body $body:expr)? $(, timeout $secs:expr)?) => {
+        pub async fn $name(&self, $($arg: $aty),*) -> ClientResult<$ret> {
+            let body: Option<Value> = api_endpoints!(@opt_body $($body)?);
+            self.decode(HttpMethod::Delete, &$path, body, api_endpoints!(@opt_timeout $($secs)?)).await
+        }
+    };
+    (@one bytes $name:ident ($($arg:ident : $aty:ty),*) => $path:expr, timeout $secs:expr) => {
+        pub async fn $name(&self, $($arg: $aty),*) -> ClientResult<Vec<u8>> {
+            self.transport.get_bytes(&$path, Some(Duration::from_secs($secs))).await
+        }
+    };
+}
+
 /// Typed Testlab API wrapper backed by any [`ApiTransport`].
 pub struct ApiClient<'a, T: ApiTransport + ?Sized> {
     transport: &'a T,
@@ -103,6 +160,13 @@ impl<'a, T: ApiTransport + ?Sized> ApiClient<'a, T> {
     fn encode_body<B: Serialize>(req: &B) -> ClientResult<Value> {
         serde_json::to_value(req)
             .map_err(|e| ClientError::local(format!("couldn't encode request: {e}"), None))
+    }
+
+    fn with_opt_query<V: std::fmt::Display>(base: &str, key: &str, val: Option<V>) -> String {
+        match val {
+            Some(v) => format!("{base}?{key}={v}"),
+            None => base.to_owned(),
+        }
     }
 
     async fn decode<R: DeserializeOwned>(
@@ -121,14 +185,6 @@ impl<'a, T: ApiTransport + ?Sized> ApiClient<'a, T> {
         })
     }
 
-    async fn get<R: DeserializeOwned>(&self, path: &str) -> ClientResult<R> {
-        self.decode(HttpMethod::Get, path, None, None).await
-    }
-
-    async fn post_empty<R: DeserializeOwned>(&self, path: &str) -> ClientResult<R> {
-        self.decode(HttpMethod::Post, path, None, None).await
-    }
-
     async fn send_json<B: Serialize, R: DeserializeOwned>(
         &self,
         method: HttpMethod,
@@ -140,61 +196,73 @@ impl<'a, T: ApiTransport + ?Sized> ApiClient<'a, T> {
         self.decode(method, path, Some(body), timeout).await
     }
 
-    pub async fn me(&self) -> ClientResult<User> {
-        self.get("/api/me").await
-    }
-
-    pub async fn capacity(&self) -> ClientResult<HostCapacity> {
-        self.get("/api/host/capacity").await
-    }
-
-    pub async fn nodes(&self) -> ClientResult<Vec<NodeInfo>> {
-        self.get("/api/nodes").await
-    }
-
-    pub async fn groups(&self) -> ClientResult<Vec<Group>> {
-        self.get("/api/groups").await
-    }
-
-    pub async fn node_metrics(
-        &self,
-        node_id: &str,
-        limit: Option<u32>,
-    ) -> ClientResult<NodeMetricsHistory> {
-        let base = format!("/api/nodes/{}/metrics", encode_segment(node_id));
-        let path = match limit {
-            Some(n) => format!("{base}?limit={n}"),
-            None => base,
-        };
-        self.get(&path).await
-    }
-
-    pub async fn catalog(&self) -> ClientResult<CatalogResponse> {
-        self.get("/api/catalog").await
-    }
-
-    pub async fn images(&self) -> ClientResult<Vec<Image>> {
-        self.get("/api/images").await
-    }
-
-    pub async fn packs(&self) -> ClientResult<Vec<SoftwarePackSummary>> {
-        self.get("/api/packs").await
-    }
-
-    pub async fn pack(&self, id: Uuid) -> ClientResult<SoftwarePack> {
-        self.get(&format!("/api/packs/{id}")).await
-    }
-
-    pub async fn pack_profiles(&self, pack_id: Option<Uuid>) -> ClientResult<Vec<PackProfile>> {
-        let path = match pack_id {
-            Some(pid) => format!("/api/pack-profiles?pack_id={pid}"),
-            None => "/api/pack-profiles".to_owned(),
-        };
-        self.get(&path).await
-    }
-
-    pub async fn runbooks(&self) -> ClientResult<Vec<RunbookScript>> {
-        self.get("/api/runbooks").await
+    api_endpoints! {
+        get me() -> User => "/api/me";
+        get capacity() -> HostCapacity => "/api/host/capacity";
+        get nodes() -> Vec<NodeInfo> => "/api/nodes";
+        get groups() -> Vec<Group> => "/api/groups";
+        get_q node_metrics(node_id: &str, limit: Option<u32>) -> NodeMetricsHistory => format!("/api/nodes/{}/metrics", encode_segment(node_id)), query limit = "limit";
+        get catalog() -> CatalogResponse => "/api/catalog";
+        get images() -> Vec<Image> => "/api/images";
+        get packs() -> Vec<SoftwarePackSummary> => "/api/packs";
+        get pack(id: Uuid) -> SoftwarePack => format!("/api/packs/{id}");
+        get_q pack_profiles(pack_id: Option<Uuid>) -> Vec<PackProfile> => "/api/pack-profiles", query pack_id = "pack_id";
+        get runbooks() -> Vec<RunbookScript> => "/api/runbooks";
+        get machine(id: Uuid) -> Machine => format!("/api/machines/{id}");
+        get snapshots(id: Uuid) -> Vec<Snapshot> => format!("/api/machines/{id}/snapshots");
+        get recordings(id: Uuid) -> Vec<ConsoleRecording> => format!("/api/machines/{id}/recordings");
+        get_q machine_metrics(id: Uuid, limit: Option<u32>) -> MachineMetricsHistory => format!("/api/machines/{id}/metrics"), query limit = "limit";
+        post move_machine(id: Uuid, req: &MoveMachineRequest) -> Job => format!("/api/machines/{id}/move"), body req;
+        get_q jobs(machine_id: Option<Uuid>) -> Vec<Job> => "/api/jobs", query machine_id = "machine_id";
+        get job(id: Uuid) -> Job => format!("/api/jobs/{id}");
+        get_q job_log(id: Uuid, tail: Option<u32>) -> Vec<JobLogLine> => format!("/api/jobs/{id}/log"), query tail = "limit";
+        post_empty cancel_job(id: Uuid) -> Job => format!("/api/jobs/{id}/cancel");
+        post create_machine(req: &CreateMachineRequest) -> CreateMachineResponse => "/api/machines", body req;
+        post create_machines(req: &CreateMachinesRequest) -> CreateMachinesResponse => "/api/machines/batch", body req;
+        put set_expiry(id: Uuid, req: &SetExpiryRequest) -> Machine => format!("/api/machines/{id}/expiry"), body req;
+        put set_keep_running(id: Uuid, req: &KeepRunningRequest) -> Machine => format!("/api/machines/{id}/keep-running"), body req;
+        patch update_machine(id: Uuid, req: &UpdateMachineRequest) -> Machine => format!("/api/machines/{id}"), body req;
+        post_empty start(id: Uuid) -> Job => format!("/api/machines/{id}/start");
+        post stop(id: Uuid, force: bool) -> Job => format!("/api/machines/{id}/stop"), body &json!({ "force": force });
+        post_empty hibernate(id: Uuid) -> Job => format!("/api/machines/{id}/hibernate");
+        post_empty reboot(id: Uuid) -> Job => format!("/api/machines/{id}/reboot");
+        post resize_machine(id: Uuid, req: &ResizeMachineRequest) -> Job => format!("/api/machines/{id}/resize"), body req;
+        post clone_machine(id: Uuid, req: &CloneMachineRequest) -> CreateMachineResponse => format!("/api/machines/{id}/clone"), body req;
+        get list_media(id: Uuid) -> Vec<AttachedMedia> => format!("/api/machines/{id}/media");
+        post attach_media(id: Uuid, req: &AttachMediaRequest) -> Job => format!("/api/machines/{id}/media"), body req;
+        post eject_media(id: Uuid, req: &EjectMediaRequest) -> Machine => format!("/api/machines/{id}/media/eject"), body req;
+        delete delete_machine(id: Uuid, confirm_name: &str) -> Job => format!("/api/machines/{id}"), body json!({ "confirm_name": confirm_name });
+        post snapshot(id: Uuid, name: &str, description: &str) -> Job => format!("/api/machines/{id}/snapshots"), body &json!({ "name": name, "description": description });
+        post_empty revert(id: Uuid, name: &str) -> Job => format!("/api/machines/{id}/snapshots/{}/revert", encode_segment(name));
+        delete delete_snapshot(id: Uuid, name: &str) -> Job => format!("/api/machines/{id}/snapshots/{}", encode_segment(name));
+        post make_image(id: Uuid, req: &MakeImageRequest) -> MakeImageResponse => format!("/api/machines/{id}/make-image"), body req;
+        get network_options() -> NetworkOptions => "/api/network-conditions";
+        put set_network(id: Uuid, cond: &NetworkCondition) -> Machine => format!("/api/machines/{id}/network"), body cond;
+        get machine_packs(id: Uuid) -> Vec<MachinePackDetail> => format!("/api/machines/{id}/packs");
+        post install_pack(machine_id: Uuid, pack_id: Uuid, req: &InstallPackRequest) -> Job => format!("/api/machines/{machine_id}/packs/{pack_id}/install"), body req;
+        post_empty uninstall_pack(machine_id: Uuid, pack_id: Uuid) -> Job => format!("/api/machines/{machine_id}/packs/{pack_id}/uninstall");
+        post_empty check_pack_health(machine_id: Uuid, pack_id: Uuid) -> Job => format!("/api/machines/{machine_id}/packs/{pack_id}/check");
+        post_empty collect_pack_logs(machine_id: Uuid, pack_id: Uuid) -> Job => format!("/api/machines/{machine_id}/packs/{pack_id}/logs");
+        bytes pack_logs_zip(machine_id: Uuid, pack_id: Uuid, job_id: Uuid) => format!("/api/machines/{machine_id}/packs/{pack_id}/logs/{job_id}"), timeout 120;
+        post run_pack_action(machine_id: Uuid, pack_id: Uuid, action_slug: &str, req: &RunPackActionRequest) -> Job => format!("/api/machines/{machine_id}/packs/{pack_id}/actions/{}", encode_segment(action_slug)), body req;
+        post run_runbook(machine_id: Uuid, slug: &str, req: &RunRunbookRequest) -> Job => format!("/api/machines/{machine_id}/runbooks/{}/run", encode_segment(slug)), body req;
+        get runbook_result(machine_id: Uuid, job_id: Uuid) -> RunbookRunResult => format!("/api/machines/{machine_id}/runbooks/runs/{job_id}");
+        bytes runbook_bundle_zip(machine_id: Uuid, job_id: Uuid) => format!("/api/machines/{machine_id}/runbooks/bundles/{job_id}"), timeout 120;
+        post guest_pull_file(id: Uuid, req: &GuestPullFileRequest) -> GuestPullFileResponse => format!("/api/machines/{id}/files/pull"), body req, timeout 120;
+        post_empty guest_unlock(id: Uuid) -> UnlockGuestResponse => format!("/api/machines/{id}/unlock"), timeout 60;
+        post guest_send_keys(id: Uuid, req: &SendKeysRequest) -> SendKeysResponse => format!("/api/machines/{id}/keys"), body req, timeout 60;
+        post guest_mouse(id: Uuid, req: &MouseRequest) -> MouseResponse => format!("/api/machines/{id}/mouse"), body req, timeout 60;
+        post guest_ui_tree(id: Uuid, req: &UiTreeRequest) -> UiTreeResponse => format!("/api/machines/{id}/ui-tree"), body req, timeout 60;
+        post guest_clipboard(id: Uuid, req: &ClipboardRequest) -> ClipboardResponse => format!("/api/machines/{id}/clipboard"), body req, timeout 45;
+        post_empty guest_release_inputs(id: Uuid) -> Value => format!("/api/machines/{id}/release-inputs"), timeout 30;
+        post guest_focus_window(id: Uuid, req: &FocusWindowRequest) -> Value => format!("/api/machines/{id}/focus-window"), body req, timeout 45;
+        post guest_type_secret(id: Uuid, req: &GuestTypeSecretRequest) -> Value => format!("/api/machines/{id}/type-secret"), body req, timeout 60;
+        post guest_request_human(id: Uuid, req: &HitlRequest) -> HitlApproval => format!("/api/machines/{id}/hitl/request"), body req, timeout 30;
+        get guest_check_human(id: Uuid, approval_id: Uuid) -> HitlApproval => format!("/api/machines/{id}/hitl/{approval_id}"), timeout 30;
+        post guest_recording_start(id: Uuid) -> Value => format!("/api/machines/{id}/recordings/headless/start"), body &json!({}), timeout 30;
+        post guest_recording_stop(id: Uuid) -> Value => format!("/api/machines/{id}/recordings/headless/stop"), body &json!({}), timeout 30;
+        get_q machine_trajectory(id: Uuid, limit: Option<u32>) -> Vec<TrajectoryEvent> => format!("/api/machines/{id}/trajectory"), query limit = "limit", timeout 30;
+        get_q recording_trajectory(id: Uuid, limit: Option<u32>) -> Vec<TrajectoryEvent> => format!("/api/recordings/{id}/trajectory"), query limit = "limit", timeout 30;
     }
 
     pub async fn machines(&self, all: bool) -> ClientResult<Vec<Machine>> {
@@ -234,11 +302,7 @@ impl<'a, T: ApiTransport + ?Sized> ApiClient<'a, T> {
         } else {
             format!("/api/machines?{}", params.join("&"))
         };
-        self.get(&path).await
-    }
-
-    pub async fn machine(&self, id: Uuid) -> ClientResult<Machine> {
-        self.get(&format!("/api/machines/{id}")).await
+        self.decode(HttpMethod::Get, &path, None, None).await
     }
 
     /// Resolve a machine by full UUID, exact name, or unique UUID prefix.
@@ -250,357 +314,11 @@ impl<'a, T: ApiTransport + ?Sized> ApiClient<'a, T> {
         resolve_machine(&list, query).cloned()
     }
 
-    pub async fn snapshots(&self, id: Uuid) -> ClientResult<Vec<Snapshot>> {
-        self.get(&format!("/api/machines/{id}/snapshots")).await
-    }
-
-    pub async fn recordings(&self, id: Uuid) -> ClientResult<Vec<ConsoleRecording>> {
-        self.get(&format!("/api/machines/{id}/recordings")).await
-    }
-
-    pub async fn machine_metrics(
-        &self,
-        id: Uuid,
-        limit: Option<u32>,
-    ) -> ClientResult<MachineMetricsHistory> {
-        let path = match limit {
-            Some(n) => format!("/api/machines/{id}/metrics?limit={n}"),
-            None => format!("/api/machines/{id}/metrics"),
-        };
-        self.get(&path).await
-    }
-
-    pub async fn move_machine(&self, id: Uuid, req: &MoveMachineRequest) -> ClientResult<Job> {
-        self.send_json(
-            HttpMethod::Post,
-            &format!("/api/machines/{id}/move"),
-            req,
-            None,
-        )
-        .await
-    }
-
-    pub async fn jobs(&self, machine_id: Option<Uuid>) -> ClientResult<Vec<Job>> {
-        let path = match machine_id {
-            Some(id) => format!("/api/jobs?machine_id={id}"),
-            None => "/api/jobs".to_owned(),
-        };
-        self.get(&path).await
-    }
-
-    pub async fn job(&self, id: Uuid) -> ClientResult<Job> {
-        self.get(&format!("/api/jobs/{id}")).await
-    }
-
-    pub async fn job_log(&self, id: Uuid, tail: Option<u32>) -> ClientResult<Vec<JobLogLine>> {
-        let path = match tail {
-            Some(n) => format!("/api/jobs/{id}/log?limit={n}"),
-            None => format!("/api/jobs/{id}/log"),
-        };
-        self.get(&path).await
-    }
-
-    pub async fn cancel_job(&self, id: Uuid) -> ClientResult<Job> {
-        self.post_empty(&format!("/api/jobs/{id}/cancel")).await
-    }
-
-    pub async fn create_machine(
-        &self,
-        req: &CreateMachineRequest,
-    ) -> ClientResult<CreateMachineResponse> {
-        self.send_json(HttpMethod::Post, "/api/machines", req, None)
-            .await
-    }
-
-    pub async fn create_machines(
-        &self,
-        req: &CreateMachinesRequest,
-    ) -> ClientResult<CreateMachinesResponse> {
-        self.send_json(HttpMethod::Post, "/api/machines/batch", req, None)
-            .await
-    }
-
-    pub async fn set_expiry(&self, id: Uuid, req: &SetExpiryRequest) -> ClientResult<Machine> {
-        self.send_json(
-            HttpMethod::Put,
-            &format!("/api/machines/{id}/expiry"),
-            req,
-            None,
-        )
-        .await
-    }
-
-    pub async fn set_keep_running(
-        &self,
-        id: Uuid,
-        req: &KeepRunningRequest,
-    ) -> ClientResult<Machine> {
-        self.send_json(
-            HttpMethod::Put,
-            &format!("/api/machines/{id}/keep-running"),
-            req,
-            None,
-        )
-        .await
-    }
-
-    pub async fn update_machine(
-        &self,
-        id: Uuid,
-        req: &UpdateMachineRequest,
-    ) -> ClientResult<Machine> {
-        self.send_json(HttpMethod::Patch, &format!("/api/machines/{id}"), req, None)
-            .await
-    }
-
-    pub async fn start(&self, id: Uuid) -> ClientResult<Job> {
-        self.post_empty(&format!("/api/machines/{id}/start")).await
-    }
-
-    pub async fn stop(&self, id: Uuid, force: bool) -> ClientResult<Job> {
-        self.decode(
-            HttpMethod::Post,
-            &format!("/api/machines/{id}/stop"),
-            Some(json!({ "force": force })),
-            None,
-        )
-        .await
-    }
-
-    pub async fn hibernate(&self, id: Uuid) -> ClientResult<Job> {
-        self.post_empty(&format!("/api/machines/{id}/hibernate"))
-            .await
-    }
-
-    pub async fn reboot(&self, id: Uuid) -> ClientResult<Job> {
-        self.post_empty(&format!("/api/machines/{id}/reboot")).await
-    }
-
-    pub async fn resize_machine(&self, id: Uuid, req: &ResizeMachineRequest) -> ClientResult<Job> {
-        self.send_json(
-            HttpMethod::Post,
-            &format!("/api/machines/{id}/resize"),
-            req,
-            None,
-        )
-        .await
-    }
-
-    pub async fn clone_machine(
-        &self,
-        id: Uuid,
-        req: &CloneMachineRequest,
-    ) -> ClientResult<CreateMachineResponse> {
-        self.send_json(
-            HttpMethod::Post,
-            &format!("/api/machines/{id}/clone"),
-            req,
-            None,
-        )
-        .await
-    }
-
-    pub async fn list_media(&self, id: Uuid) -> ClientResult<Vec<AttachedMedia>> {
-        self.get(&format!("/api/machines/{id}/media")).await
-    }
-
-    pub async fn attach_media(&self, id: Uuid, req: &AttachMediaRequest) -> ClientResult<Job> {
-        self.send_json(
-            HttpMethod::Post,
-            &format!("/api/machines/{id}/media"),
-            req,
-            None,
-        )
-        .await
-    }
-
-    pub async fn eject_media(&self, id: Uuid, req: &EjectMediaRequest) -> ClientResult<Machine> {
-        self.send_json(
-            HttpMethod::Post,
-            &format!("/api/machines/{id}/media/eject"),
-            req,
-            None,
-        )
-        .await
-    }
-
-    pub async fn delete_machine(&self, id: Uuid, confirm_name: &str) -> ClientResult<Job> {
-        self.decode(
-            HttpMethod::Delete,
-            &format!("/api/machines/{id}"),
-            Some(json!({ "confirm_name": confirm_name })),
-            None,
-        )
-        .await
-    }
-
-    pub async fn snapshot(&self, id: Uuid, name: &str, description: &str) -> ClientResult<Job> {
-        self.decode(
-            HttpMethod::Post,
-            &format!("/api/machines/{id}/snapshots"),
-            Some(json!({ "name": name, "description": description })),
-            None,
-        )
-        .await
-    }
-
-    pub async fn revert(&self, id: Uuid, name: &str) -> ClientResult<Job> {
-        let seg = encode_segment(name);
-        self.post_empty(&format!("/api/machines/{id}/snapshots/{seg}/revert"))
-            .await
-    }
-
-    pub async fn delete_snapshot(&self, id: Uuid, name: &str) -> ClientResult<Job> {
-        let seg = encode_segment(name);
-        self.decode(
-            HttpMethod::Delete,
-            &format!("/api/machines/{id}/snapshots/{seg}"),
-            None,
-            None,
-        )
-        .await
-    }
-
-    pub async fn make_image(
-        &self,
-        id: Uuid,
-        req: &MakeImageRequest,
-    ) -> ClientResult<MakeImageResponse> {
-        self.send_json(
-            HttpMethod::Post,
-            &format!("/api/machines/{id}/make-image"),
-            req,
-            None,
-        )
-        .await
-    }
-
     pub async fn delete_image(&self, id: Uuid) -> ClientResult<()> {
         self.transport
             .request_json(HttpMethod::Delete, &format!("/api/images/{id}"), None, None)
             .await?;
         Ok(())
-    }
-
-    pub async fn network_options(&self) -> ClientResult<NetworkOptions> {
-        self.get("/api/network-conditions").await
-    }
-
-    pub async fn set_network(&self, id: Uuid, cond: &NetworkCondition) -> ClientResult<Machine> {
-        self.send_json(
-            HttpMethod::Put,
-            &format!("/api/machines/{id}/network"),
-            cond,
-            None,
-        )
-        .await
-    }
-
-    pub async fn machine_packs(&self, id: Uuid) -> ClientResult<Vec<MachinePackDetail>> {
-        self.get(&format!("/api/machines/{id}/packs")).await
-    }
-
-    pub async fn install_pack(
-        &self,
-        machine_id: Uuid,
-        pack_id: Uuid,
-        req: &InstallPackRequest,
-    ) -> ClientResult<Job> {
-        self.send_json(
-            HttpMethod::Post,
-            &format!("/api/machines/{machine_id}/packs/{pack_id}/install"),
-            req,
-            None,
-        )
-        .await
-    }
-
-    pub async fn uninstall_pack(&self, machine_id: Uuid, pack_id: Uuid) -> ClientResult<Job> {
-        self.post_empty(&format!(
-            "/api/machines/{machine_id}/packs/{pack_id}/uninstall"
-        ))
-        .await
-    }
-
-    pub async fn check_pack_health(&self, machine_id: Uuid, pack_id: Uuid) -> ClientResult<Job> {
-        self.post_empty(&format!("/api/machines/{machine_id}/packs/{pack_id}/check"))
-            .await
-    }
-
-    pub async fn collect_pack_logs(&self, machine_id: Uuid, pack_id: Uuid) -> ClientResult<Job> {
-        self.post_empty(&format!("/api/machines/{machine_id}/packs/{pack_id}/logs"))
-            .await
-    }
-
-    pub async fn pack_logs_zip(
-        &self,
-        machine_id: Uuid,
-        pack_id: Uuid,
-        job_id: Uuid,
-    ) -> ClientResult<Vec<u8>> {
-        self.transport
-            .get_bytes(
-                &format!("/api/machines/{machine_id}/packs/{pack_id}/logs/{job_id}"),
-                Some(Duration::from_secs(120)),
-            )
-            .await
-    }
-
-    pub async fn run_pack_action(
-        &self,
-        machine_id: Uuid,
-        pack_id: Uuid,
-        action_slug: &str,
-        req: &RunPackActionRequest,
-    ) -> ClientResult<Job> {
-        let seg = encode_segment(action_slug);
-        self.send_json(
-            HttpMethod::Post,
-            &format!("/api/machines/{machine_id}/packs/{pack_id}/actions/{seg}"),
-            req,
-            None,
-        )
-        .await
-    }
-
-    pub async fn run_runbook(
-        &self,
-        machine_id: Uuid,
-        slug: &str,
-        req: &RunRunbookRequest,
-    ) -> ClientResult<Job> {
-        let seg = encode_segment(slug);
-        self.send_json(
-            HttpMethod::Post,
-            &format!("/api/machines/{machine_id}/runbooks/{seg}/run"),
-            req,
-            None,
-        )
-        .await
-    }
-
-    pub async fn runbook_result(
-        &self,
-        machine_id: Uuid,
-        job_id: Uuid,
-    ) -> ClientResult<RunbookRunResult> {
-        self.get(&format!(
-            "/api/machines/{machine_id}/runbooks/runs/{job_id}"
-        ))
-        .await
-    }
-
-    pub async fn runbook_bundle_zip(
-        &self,
-        machine_id: Uuid,
-        job_id: Uuid,
-    ) -> ClientResult<Vec<u8>> {
-        self.transport
-            .get_bytes(
-                &format!("/api/machines/{machine_id}/runbooks/bundles/{job_id}"),
-                Some(Duration::from_secs(120)),
-            )
-            .await
     }
 
     pub async fn guest_exec(
@@ -674,54 +392,6 @@ impl<'a, T: ApiTransport + ?Sized> ApiClient<'a, T> {
         Ok(())
     }
 
-    pub async fn guest_pull_file(
-        &self,
-        id: Uuid,
-        req: &GuestPullFileRequest,
-    ) -> ClientResult<GuestPullFileResponse> {
-        self.send_json(
-            HttpMethod::Post,
-            &format!("/api/machines/{id}/files/pull"),
-            req,
-            Some(Duration::from_secs(120)),
-        )
-        .await
-    }
-
-    pub async fn guest_unlock(&self, id: Uuid) -> ClientResult<UnlockGuestResponse> {
-        self.decode(
-            HttpMethod::Post,
-            &format!("/api/machines/{id}/unlock"),
-            None,
-            Some(Duration::from_secs(60)),
-        )
-        .await
-    }
-
-    pub async fn guest_send_keys(
-        &self,
-        id: Uuid,
-        req: &SendKeysRequest,
-    ) -> ClientResult<SendKeysResponse> {
-        self.send_json(
-            HttpMethod::Post,
-            &format!("/api/machines/{id}/keys"),
-            req,
-            Some(Duration::from_secs(60)),
-        )
-        .await
-    }
-
-    pub async fn guest_mouse(&self, id: Uuid, req: &MouseRequest) -> ClientResult<MouseResponse> {
-        self.send_json(
-            HttpMethod::Post,
-            &format!("/api/machines/{id}/mouse"),
-            req,
-            Some(Duration::from_secs(60)),
-        )
-        .await
-    }
-
     pub async fn wait_guest(
         &self,
         id: Uuid,
@@ -736,61 +406,6 @@ impl<'a, T: ApiTransport + ?Sized> ApiClient<'a, T> {
             Some(http_timeout),
         )
         .await
-    }
-
-    pub async fn guest_ui_tree(
-        &self,
-        id: Uuid,
-        req: &UiTreeRequest,
-    ) -> ClientResult<UiTreeResponse> {
-        self.send_json(
-            HttpMethod::Post,
-            &format!("/api/machines/{id}/ui-tree"),
-            req,
-            Some(Duration::from_secs(60)),
-        )
-        .await
-    }
-
-    pub async fn guest_clipboard(
-        &self,
-        id: Uuid,
-        req: &ClipboardRequest,
-    ) -> ClientResult<ClipboardResponse> {
-        self.send_json(
-            HttpMethod::Post,
-            &format!("/api/machines/{id}/clipboard"),
-            req,
-            Some(Duration::from_secs(45)),
-        )
-        .await
-    }
-
-    pub async fn guest_release_inputs(&self, id: Uuid) -> ClientResult<Value> {
-        self.transport
-            .request_json(
-                HttpMethod::Post,
-                &format!("/api/machines/{id}/release-inputs"),
-                None,
-                Some(Duration::from_secs(30)),
-            )
-            .await
-    }
-
-    pub async fn guest_focus_window(
-        &self,
-        id: Uuid,
-        req: &FocusWindowRequest,
-    ) -> ClientResult<Value> {
-        let body = Self::encode_body(req)?;
-        self.transport
-            .request_json(
-                HttpMethod::Post,
-                &format!("/api/machines/{id}/focus-window"),
-                Some(body),
-                Some(Duration::from_secs(45)),
-            )
-            .await
     }
 
     pub async fn guest_act(
@@ -841,97 +456,5 @@ impl<'a, T: ApiTransport + ?Sized> ApiClient<'a, T> {
             Some(http_timeout),
         )
         .await
-    }
-
-    pub async fn guest_type_secret(
-        &self,
-        id: Uuid,
-        req: &GuestTypeSecretRequest,
-    ) -> ClientResult<Value> {
-        let body = Self::encode_body(req)?;
-        self.transport
-            .request_json(
-                HttpMethod::Post,
-                &format!("/api/machines/{id}/type-secret"),
-                Some(body),
-                Some(Duration::from_secs(60)),
-            )
-            .await
-    }
-
-    pub async fn guest_request_human(
-        &self,
-        id: Uuid,
-        req: &HitlRequest,
-    ) -> ClientResult<HitlApproval> {
-        self.send_json(
-            HttpMethod::Post,
-            &format!("/api/machines/{id}/hitl/request"),
-            req,
-            Some(Duration::from_secs(30)),
-        )
-        .await
-    }
-
-    pub async fn guest_check_human(
-        &self,
-        id: Uuid,
-        approval_id: Uuid,
-    ) -> ClientResult<HitlApproval> {
-        self.decode(
-            HttpMethod::Get,
-            &format!("/api/machines/{id}/hitl/{approval_id}"),
-            None,
-            Some(Duration::from_secs(30)),
-        )
-        .await
-    }
-
-    pub async fn guest_recording_start(&self, id: Uuid) -> ClientResult<Value> {
-        self.transport
-            .request_json(
-                HttpMethod::Post,
-                &format!("/api/machines/{id}/recordings/headless/start"),
-                Some(json!({})),
-                Some(Duration::from_secs(30)),
-            )
-            .await
-    }
-
-    pub async fn guest_recording_stop(&self, id: Uuid) -> ClientResult<Value> {
-        self.transport
-            .request_json(
-                HttpMethod::Post,
-                &format!("/api/machines/{id}/recordings/headless/stop"),
-                Some(json!({})),
-                Some(Duration::from_secs(30)),
-            )
-            .await
-    }
-
-    pub async fn machine_trajectory(
-        &self,
-        id: Uuid,
-        limit: Option<u32>,
-    ) -> ClientResult<Vec<TrajectoryEvent>> {
-        let path = match limit {
-            Some(n) => format!("/api/machines/{id}/trajectory?limit={n}"),
-            None => format!("/api/machines/{id}/trajectory"),
-        };
-        self.decode(HttpMethod::Get, &path, None, Some(Duration::from_secs(30)))
-            .await
-    }
-
-    pub async fn recording_trajectory(
-        &self,
-        id: Uuid,
-        limit: Option<u32>,
-    ) -> ClientResult<Vec<TrajectoryEvent>> {
-        let path = match limit {
-            Some(n) => format!("/api/recordings/{id}/trajectory?limit={n}"),
-            None => format!("/api/recordings/{id}/trajectory"),
-        };
-        self.decode(HttpMethod::Get, &path, None, Some(Duration::from_secs(30)))
-            .await
     }
 }

@@ -14,20 +14,7 @@ use crate::state::AppState;
 
 /// Execute a sequential batch of guest input steps on the worker node with optional visual-settle
 /// gating and a single post-action screenshot.
-#[utoipa::path(
-    post,
-    path = "/api/machines/{id}/act",
-    tag = "machines",
-    params(("id" = Uuid, Path, description = "Machine id")),
-    request_body = GuestActRequest,
-    responses(
-        (status = 200, body = GuestActResponse),
-        (status = 400, body = lab_core::ApiError, description = "Invalid or empty steps, dimensions, or screenshot options"),
-        (status = 403, body = lab_core::ApiError, description = "Not owner/admin/shared, or imported machine"),
-        (status = 404, body = lab_core::ApiError, description = "Machine not found"),
-        (status = 409, body = lab_core::ApiError, description = "Machine not running or stale_ref"),
-    )
-)]
+#[utoipa::path(post, path = "/machines/{id}/act", tag = "machines", params(("id" = Uuid, Path, description = "Machine id")), request_body = GuestActRequest, responses((status = 200, body = GuestActResponse)))]
 pub async fn act(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -39,20 +26,7 @@ pub async fn act(
 
 /// Wait until a visual (`screen_change`, `screen_settle`), UI (`ui_element`, `window`),
 /// TCP `port`, or `process` condition holds on a running machine.
-#[utoipa::path(
-    post,
-    path = "/api/machines/{id}/wait-for",
-    tag = "machines",
-    params(("id" = Uuid, Path, description = "Machine id")),
-    request_body = GuestWaitForRequest,
-    responses(
-        (status = 200, body = GuestWaitForResponse),
-        (status = 400, body = lab_core::ApiError, description = "Invalid wait condition or parameters"),
-        (status = 403, body = lab_core::ApiError, description = "Not owner/admin/shared, or imported machine"),
-        (status = 404, body = lab_core::ApiError, description = "Machine not found"),
-        (status = 409, body = lab_core::ApiError, description = "Machine is archived or not running"),
-    )
-)]
+#[utoipa::path(post, path = "/machines/{id}/wait-for", tag = "machines", params(("id" = Uuid, Path, description = "Machine id")), request_body = GuestWaitForRequest, responses((status = 200, body = GuestWaitForResponse)))]
 pub async fn wait_for(
     State(st): State<AppState>,
     user: CurrentUser,

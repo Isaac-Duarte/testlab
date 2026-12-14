@@ -23,8 +23,8 @@ use crate::bridge::TcpBridge;
 use crate::session::{NodeSession, RpcOptions, StreamEvent};
 use lab_node_proto::protocol::{
     ArtifactRef, DEFAULT_MAX_PULL_FILE_BYTES, DEFAULT_MAX_SCREENSHOT_BYTES, ImageRef,
-    MAX_STREAM_CHUNK_BYTES, NodeRpcOp, NodeRpcResult, RemoteCreateSpec, StreamTarget, UploadGrant,
-    UploadedArtifact,
+    MAX_STREAM_CHUNK_BYTES, NodeRpcOp, NodeRpcResult, RemoteCreateSpec, RpcError, StreamTarget,
+    UploadGrant, UploadedArtifact,
 };
 
 const QUICK_RPC_TIMEOUT: Duration = Duration::from_secs(30);
@@ -38,6 +38,28 @@ const FILE_STREAM_OPEN_TIMEOUT: Duration = Duration::from_secs(60);
 const FILE_TRANSFER_TIMEOUT: Duration = Duration::from_mins(15);
 const SCREENSHOT_STREAM_TIMEOUT: Duration = Duration::from_secs(60);
 const GUEST_ACT_RPC_TIMEOUT: Duration = Duration::from_secs(90);
+
+macro_rules! call_expect {
+    ($self:expr, $op:expr, $timeout:expr, $opts:expr, Unit) => {{
+        let op = $op;
+        let name = op.op_name();
+        match $self.session.call_with_options(op, $timeout, $opts).await? {
+            NodeRpcResult::Unit => Ok(()),
+            other => Err($self.unexpected_reply(name, &other)),
+        }
+    }};
+    ($self:expr, $op:expr, $timeout:expr, $opts:expr, $variant:ident) => {{
+        let op = $op;
+        let name = op.op_name();
+        match $self.session.call_with_options(op, $timeout, $opts).await? {
+            NodeRpcResult::$variant(val) => Ok(val),
+            other => Err($self.unexpected_reply(name, &other)),
+        }
+    }};
+    ($self:expr, $op:expr, $timeout:expr, $variant:ident) => {
+        call_expect!($self, $op, $timeout, RpcOptions::default(), $variant)
+    };
+}
 
 /// Provider-agnostic [`Provider`] driving any remote compute worker over [`NodeSession`].
 #[derive(Clone)]
@@ -125,18 +147,14 @@ impl RemoteProvider {
                     StreamEvent::Data(bytes) => {
                         let next_written = written.saturating_add(bytes.len() as u64);
                         if next_written > max_bytes {
+                            let msg = format!(
+                                "Guest file {guest_path} exceeded the {max_bytes} byte pull limit"
+                            );
                             stream
-                                .close(Some(crate::protocol::RpcError::invalid(
-                                    format!(
-                                        "Guest file {guest_path} exceeded the {max_bytes} byte pull limit"
-                                    ),
-                                    None,
-                                )))
+                                .close(Some(RpcError::invalid(msg.clone(), None)))
                                 .await;
                             return Err(LabError::invalid(
-                                format!(
-                                    "Guest file {guest_path} exceeded the {max_bytes} byte pull limit"
-                                ),
+                                msg,
                                 Some("Pull a smaller file or increase max_bytes."),
                             ));
                         }
@@ -200,26 +218,24 @@ impl RemoteProvider {
         spec: RemoteCreateSpec,
         opts: RpcOptions<'_>,
     ) -> LabResult<String> {
-        match self
-            .session
-            .call_with_options(NodeRpcOp::Create { spec }, CREATE_RPC_TIMEOUT, opts)
-            .await?
-        {
-            NodeRpcResult::String(name) => Ok(name),
-            other => Err(self.unexpected_reply("create", &other)),
-        }
+        call_expect!(
+            self,
+            NodeRpcOp::Create { spec },
+            CREATE_RPC_TIMEOUT,
+            opts,
+            String
+        )
     }
 
     /// Pre-warm an image into the worker node's local cache.
     pub async fn ensure_image(&self, image: ImageRef, opts: RpcOptions<'_>) -> LabResult<()> {
-        match self
-            .session
-            .call_with_options(NodeRpcOp::EnsureImage { image }, ARTIFACT_RPC_TIMEOUT, opts)
-            .await?
-        {
-            NodeRpcResult::Unit => Ok(()),
-            other => Err(self.unexpected_reply("ensure_image", &other)),
-        }
+        call_expect!(
+            self,
+            NodeRpcOp::EnsureImage { image },
+            ARTIFACT_RPC_TIMEOUT,
+            opts,
+            Unit
+        )
     }
 
     /// Best-effort targeted eviction of a single content-addressed image `sha256` from the
@@ -235,21 +251,16 @@ impl RemoteProvider {
         upload: UploadGrant,
         opts: RpcOptions<'_>,
     ) -> LabResult<UploadedArtifact> {
-        match self
-            .session
-            .call_with_options(
-                NodeRpcOp::FlattenAndUpload {
-                    backend_ref: backend_ref.to_owned(),
-                    upload,
-                },
-                ARTIFACT_RPC_TIMEOUT,
-                opts,
-            )
-            .await?
-        {
-            NodeRpcResult::Uploaded(u) => Ok(u),
-            other => Err(self.unexpected_reply("flatten_and_upload", &other)),
-        }
+        call_expect!(
+            self,
+            NodeRpcOp::FlattenAndUpload {
+                backend_ref: backend_ref.to_owned(),
+                upload,
+            },
+            ARTIFACT_RPC_TIMEOUT,
+            opts,
+            Uploaded
+        )
     }
 
     /// Export a stopped VM archive bundle on the worker and upload it under `upload`.
@@ -259,21 +270,16 @@ impl RemoteProvider {
         upload: UploadGrant,
         opts: RpcOptions<'_>,
     ) -> LabResult<UploadedArtifact> {
-        match self
-            .session
-            .call_with_options(
-                NodeRpcOp::ExportAndUpload {
-                    backend_ref: backend_ref.to_owned(),
-                    upload,
-                },
-                ARTIFACT_RPC_TIMEOUT,
-                opts,
-            )
-            .await?
-        {
-            NodeRpcResult::Uploaded(u) => Ok(u),
-            other => Err(self.unexpected_reply("export_and_upload", &other)),
-        }
+        call_expect!(
+            self,
+            NodeRpcOp::ExportAndUpload {
+                backend_ref: backend_ref.to_owned(),
+                upload,
+            },
+            ARTIFACT_RPC_TIMEOUT,
+            opts,
+            Uploaded
+        )
     }
 
     /// Restore an archived VM onto this worker node from a content-addressed artifact.
@@ -284,27 +290,21 @@ impl RemoteProvider {
         base_image: Option<ImageRef>,
         opts: RpcOptions<'_>,
     ) -> LabResult<String> {
-        match self
-            .session
-            .call_with_options(
-                NodeRpcOp::ImportFromArtifact {
-                    export,
-                    artifact,
-                    base_image,
-                },
-                ARTIFACT_RPC_TIMEOUT,
-                opts,
-            )
-            .await?
-        {
-            NodeRpcResult::String(name) => Ok(name),
-            other => Err(self.unexpected_reply("import_from_artifact", &other)),
-        }
+        call_expect!(
+            self,
+            NodeRpcOp::ImportFromArtifact {
+                export,
+                artifact,
+                base_image,
+            },
+            ARTIFACT_RPC_TIMEOUT,
+            opts,
+            String
+        )
     }
 
     /// Attach or swap an ISO [`ImageRef`] into a CD-ROM slot on this worker node with streaming
-    /// progress, logs, and cancellation (uses [`ARTIFACT_RPC_TIMEOUT`] so multi-GB ISO downloads
-    /// into the node cache can complete).
+    /// progress, logs, and cancellation.
     pub async fn attach_media_remote(
         &self,
         backend_ref: &str,
@@ -312,22 +312,17 @@ impl RemoteProvider {
         target_dev: Option<&str>,
         opts: RpcOptions<'_>,
     ) -> LabResult<CdromSlot> {
-        match self
-            .session
-            .call_with_options(
-                NodeRpcOp::AttachMedia {
-                    backend_ref: backend_ref.to_owned(),
-                    media,
-                    target_dev: target_dev.map(str::to_owned),
-                },
-                ARTIFACT_RPC_TIMEOUT,
-                opts,
-            )
-            .await?
-        {
-            NodeRpcResult::MediaSlot(slot) => Ok(slot),
-            other => Err(self.unexpected_reply("attach_media", &other)),
-        }
+        call_expect!(
+            self,
+            NodeRpcOp::AttachMedia {
+                backend_ref: backend_ref.to_owned(),
+                media,
+                target_dev: target_dev.map(str::to_owned),
+            },
+            ARTIFACT_RPC_TIMEOUT,
+            opts,
+            MediaSlot
+        )
     }
 
     fn unexpected_reply(&self, op: &str, got: &NodeRpcResult) -> LabError {
@@ -339,13 +334,6 @@ impl RemoteProvider {
             None,
         )
     }
-
-    async fn call_unit(&self, op_name: &str, op: NodeRpcOp, timeout: Duration) -> LabResult<()> {
-        match self.session.call(op, timeout).await? {
-            NodeRpcResult::Unit => Ok(()),
-            other => Err(self.unexpected_reply(op_name, &other)),
-        }
-    }
 }
 
 #[async_trait]
@@ -355,30 +343,18 @@ impl Provider for RemoteProvider {
     }
 
     async fn list(&self) -> LabResult<Vec<DiscoveredMachine>> {
-        match self
-            .session
-            .call(NodeRpcOp::List, QUICK_RPC_TIMEOUT)
-            .await?
-        {
-            NodeRpcResult::Machines(ms) => Ok(ms),
-            other => Err(self.unexpected_reply("list", &other)),
-        }
+        call_expect!(self, NodeRpcOp::List, QUICK_RPC_TIMEOUT, Machines)
     }
 
     async fn state(&self, backend_ref: &str) -> LabResult<MachineState> {
-        match self
-            .session
-            .call(
-                NodeRpcOp::State {
-                    backend_ref: backend_ref.to_owned(),
-                },
-                QUICK_RPC_TIMEOUT,
-            )
-            .await?
-        {
-            NodeRpcResult::MachineState(s) => Ok(s),
-            other => Err(self.unexpected_reply("state", &other)),
-        }
+        call_expect!(
+            self,
+            NodeRpcOp::State {
+                backend_ref: backend_ref.to_owned()
+            },
+            QUICK_RPC_TIMEOUT,
+            MachineState
+        )
     }
 
     async fn create(&self, spec: &CreateSpec) -> LabResult<String> {
@@ -387,132 +363,108 @@ impl Provider for RemoteProvider {
     }
 
     async fn start(&self, backend_ref: &str) -> LabResult<()> {
-        self.call_unit(
-            "start",
+        call_expect!(
+            self,
             NodeRpcOp::Start {
-                backend_ref: backend_ref.to_owned(),
+                backend_ref: backend_ref.to_owned()
             },
             START_RPC_TIMEOUT,
+            Unit
         )
-        .await
     }
 
     async fn stop(&self, backend_ref: &str, force: bool) -> LabResult<()> {
         let timeout_secs = if force { 10 } else { self.stop_timeout_secs };
         let rpc_timeout = Duration::from_secs(timeout_secs.saturating_add(15));
-        self.call_unit(
-            "stop",
+        call_expect!(
+            self,
             NodeRpcOp::Stop {
                 backend_ref: backend_ref.to_owned(),
                 force,
                 timeout_secs,
             },
             rpc_timeout,
+            Unit
         )
-        .await
     }
 
     async fn reboot(&self, backend_ref: &str) -> LabResult<()> {
-        self.call_unit(
-            "reboot",
+        call_expect!(
+            self,
             NodeRpcOp::Reboot {
-                backend_ref: backend_ref.to_owned(),
+                backend_ref: backend_ref.to_owned()
             },
             START_RPC_TIMEOUT,
+            Unit
         )
-        .await
     }
 
     async fn delete(&self, backend_ref: &str) -> LabResult<()> {
-        self.call_unit(
-            "delete",
+        call_expect!(
+            self,
             NodeRpcOp::Delete {
-                backend_ref: backend_ref.to_owned(),
+                backend_ref: backend_ref.to_owned()
             },
             Duration::from_secs(120),
+            Unit
         )
-        .await
     }
 
-    /// Return purely logical console endpoints without eagerly binding any [`TcpBridge`] port.
     async fn consoles(&self, backend_ref: &str) -> LabResult<Vec<ConsoleEndpoint>> {
-        match self
-            .session
-            .call(
-                NodeRpcOp::Consoles {
-                    backend_ref: backend_ref.to_owned(),
-                },
-                QUICK_RPC_TIMEOUT,
-            )
-            .await?
-        {
-            NodeRpcResult::Consoles(endpoints) => Ok(endpoints),
-            other => Err(self.unexpected_reply("consoles", &other)),
-        }
+        call_expect!(
+            self,
+            NodeRpcOp::Consoles {
+                backend_ref: backend_ref.to_owned()
+            },
+            QUICK_RPC_TIMEOUT,
+            Consoles
+        )
     }
 
     async fn ip_address(&self, backend_ref: &str) -> LabResult<Option<String>> {
-        match self
-            .session
-            .call(
-                NodeRpcOp::IpAddress {
-                    backend_ref: backend_ref.to_owned(),
-                },
-                QUICK_RPC_TIMEOUT,
-            )
-            .await?
-        {
-            NodeRpcResult::OptString(ip) => Ok(ip),
-            other => Err(self.unexpected_reply("ip_address", &other)),
-        }
+        call_expect!(
+            self,
+            NodeRpcOp::IpAddress {
+                backend_ref: backend_ref.to_owned()
+            },
+            QUICK_RPC_TIMEOUT,
+            OptString
+        )
     }
 
     async fn claim(&self, backend_ref: &str) -> LabResult<()> {
-        self.call_unit(
-            "claim",
+        call_expect!(
+            self,
             NodeRpcOp::Claim {
-                backend_ref: backend_ref.to_owned(),
+                backend_ref: backend_ref.to_owned()
             },
             QUICK_RPC_TIMEOUT,
+            Unit
         )
-        .await
     }
 
     async fn domain_stats(&self) -> LabResult<HashMap<String, DomainSample>> {
-        match self
-            .session
-            .call(NodeRpcOp::DomainStats, QUICK_RPC_TIMEOUT)
-            .await?
-        {
-            NodeRpcResult::DomainStats(stats) => Ok(stats),
-            other => Err(self.unexpected_reply("domain_stats", &other)),
-        }
+        call_expect!(self, NodeRpcOp::DomainStats, QUICK_RPC_TIMEOUT, DomainStats)
     }
 
     fn as_snapshots(&self) -> Option<&dyn SnapshotProvider> {
         Some(self)
     }
-
     fn as_machine_ops(&self) -> Option<&dyn MachineOpsProvider> {
         Some(self)
     }
-
     fn as_guest(&self) -> Option<&dyn GuestProvider> {
         Some(self)
     }
-
     fn as_cua(&self) -> Option<&dyn CuaProvider> {
         Some(self)
     }
-
     fn as_archive(&self) -> Option<&dyn ArchiveProvider> {
         Some(self)
     }
-
     fn as_network(&self) -> Option<&dyn NetworkProvider> {
         Some(self)
     }
-
     fn as_media(&self) -> Option<&dyn MediaProvider> {
         Some(self)
     }
@@ -521,82 +473,77 @@ impl Provider for RemoteProvider {
 #[async_trait]
 impl SnapshotProvider for RemoteProvider {
     async fn snapshots(&self, backend_ref: &str) -> LabResult<Vec<Snapshot>> {
-        match self
-            .session
-            .call(
-                NodeRpcOp::Snapshots {
-                    backend_ref: backend_ref.to_owned(),
-                },
-                QUICK_RPC_TIMEOUT,
-            )
-            .await?
-        {
-            NodeRpcResult::Snapshots(list) => Ok(list),
-            other => Err(self.unexpected_reply("snapshots", &other)),
-        }
+        call_expect!(
+            self,
+            NodeRpcOp::Snapshots {
+                backend_ref: backend_ref.to_owned()
+            },
+            QUICK_RPC_TIMEOUT,
+            Snapshots
+        )
     }
 
     async fn snapshot(&self, backend_ref: &str, name: &str, description: &str) -> LabResult<()> {
-        self.call_unit(
-            "snapshot",
+        call_expect!(
+            self,
             NodeRpcOp::Snapshot {
                 backend_ref: backend_ref.to_owned(),
                 name: name.to_owned(),
                 description: description.to_owned(),
             },
             Duration::from_secs(120),
+            Unit
         )
-        .await
     }
 
     async fn revert(&self, backend_ref: &str, name: &str) -> LabResult<()> {
-        self.call_unit(
-            "revert",
+        call_expect!(
+            self,
             NodeRpcOp::Revert {
                 backend_ref: backend_ref.to_owned(),
                 name: name.to_owned(),
             },
             Duration::from_secs(120),
+            Unit
         )
-        .await
     }
 
     async fn delete_snapshot(&self, backend_ref: &str, name: &str) -> LabResult<()> {
-        self.call_unit(
-            "delete_snapshot",
+        call_expect!(
+            self,
             NodeRpcOp::DeleteSnapshot {
                 backend_ref: backend_ref.to_owned(),
                 name: name.to_owned(),
             },
             Duration::from_secs(60),
+            Unit
         )
-        .await
     }
 }
 
 #[async_trait]
 impl MachineOpsProvider for RemoteProvider {
     async fn hibernate(&self, backend_ref: &str) -> LabResult<()> {
-        self.call_unit(
-            "hibernate",
+        call_expect!(
+            self,
             NodeRpcOp::Hibernate {
-                backend_ref: backend_ref.to_owned(),
+                backend_ref: backend_ref.to_owned()
             },
             HIBERNATE_RPC_TIMEOUT,
+            Unit
         )
-        .await
     }
 
     async fn resize(&self, backend_ref: &str, resources: &Resources) -> LabResult<()> {
-        self.call_unit(
-            "resize",
+        call_expect!(
+            self,
             NodeRpcOp::Resize {
                 backend_ref: backend_ref.to_owned(),
                 resources: resources.clone(),
             },
             Duration::from_secs(60),
+            Unit
         )
-        .await
     }
 
     async fn clone_machine(&self, spec: &CloneSpec, progress: ProgressFn<'_>) -> LabResult<String> {
@@ -605,48 +552,38 @@ impl MachineOpsProvider for RemoteProvider {
             on_log: None,
             cancel: None,
         };
-        match self
-            .session
-            .call_with_options(
-                NodeRpcOp::Clone { spec: spec.clone() },
-                CLONE_RPC_TIMEOUT,
-                opts,
-            )
-            .await?
-        {
-            NodeRpcResult::String(name) => Ok(name),
-            other => Err(self.unexpected_reply("clone_machine", &other)),
-        }
+        call_expect!(
+            self,
+            NodeRpcOp::Clone { spec: spec.clone() },
+            CLONE_RPC_TIMEOUT,
+            opts,
+            String
+        )
     }
 }
 
 #[async_trait]
 impl GuestProvider for RemoteProvider {
     async fn guest_ping(&self, backend_ref: &str) -> LabResult<bool> {
-        match self
-            .session
-            .call(
-                NodeRpcOp::GuestPing {
-                    backend_ref: backend_ref.to_owned(),
-                },
-                Duration::from_secs(15),
-            )
-            .await?
-        {
-            NodeRpcResult::Bool(ok) => Ok(ok),
-            other => Err(self.unexpected_reply("guest_ping", &other)),
-        }
+        call_expect!(
+            self,
+            NodeRpcOp::GuestPing {
+                backend_ref: backend_ref.to_owned()
+            },
+            Duration::from_secs(15),
+            Bool
+        )
     }
 
     async fn sync_time(&self, backend_ref: &str) -> LabResult<()> {
-        self.call_unit(
-            "sync_time",
+        call_expect!(
+            self,
             NodeRpcOp::SyncTime {
-                backend_ref: backend_ref.to_owned(),
+                backend_ref: backend_ref.to_owned()
             },
             QUICK_RPC_TIMEOUT,
+            Unit
         )
-        .await
     }
 
     async fn exec(
@@ -659,22 +596,17 @@ impl GuestProvider for RemoteProvider {
         let timeout = timeout.unwrap_or(DEFAULT_EXEC_TIMEOUT);
         let timeout_secs = timeout.as_secs().max(1);
         let rpc_timeout = timeout.saturating_add(Duration::from_secs(15));
-        match self
-            .session
-            .call(
-                NodeRpcOp::Exec {
-                    backend_ref: backend_ref.to_owned(),
-                    program: program.to_owned(),
-                    args: args.to_vec(),
-                    timeout_secs,
-                },
-                rpc_timeout,
-            )
-            .await?
-        {
-            NodeRpcResult::Exec(out) => Ok(out),
-            other => Err(self.unexpected_reply("exec", &other)),
-        }
+        call_expect!(
+            self,
+            NodeRpcOp::Exec {
+                backend_ref: backend_ref.to_owned(),
+                program: program.to_owned(),
+                args: args.to_vec(),
+                timeout_secs,
+            },
+            rpc_timeout,
+            Exec
+        )
     }
 
     async fn push_file(&self, backend_ref: &str, local: &Path, guest_path: &str) -> LabResult<u64> {
@@ -684,13 +616,16 @@ impl GuestProvider for RemoteProvider {
                 None,
             )
         })?;
-        let meta = file.metadata().await.map_err(|e| {
-            LabError::backend(
-                format!("Couldn't stat local file {}: {e}", local.display()),
-                None,
-            )
-        })?;
-        let size_bytes = meta.len();
+        let size_bytes = file
+            .metadata()
+            .await
+            .map_err(|e| {
+                LabError::backend(
+                    format!("Couldn't stat local file {}: {e}", local.display()),
+                    None,
+                )
+            })?
+            .len();
 
         let mut stream = self
             .session
@@ -745,10 +680,7 @@ impl GuestProvider for RemoteProvider {
             res
         } else {
             stream
-                .close(Some(crate::protocol::RpcError::timeout(
-                    "File push timed out",
-                    None,
-                )))
+                .close(Some(RpcError::timeout("File push timed out", None)))
                 .await;
             Err(LabError::backend(
                 format!(
@@ -786,20 +718,11 @@ impl CuaProvider for RemoteProvider {
                     StreamEvent::Data(bytes) => {
                         let next_len = (png.len() as u64).saturating_add(bytes.len() as u64);
                         if next_len > DEFAULT_MAX_SCREENSHOT_BYTES {
-                            stream
-                                .close(Some(crate::protocol::RpcError::invalid(
-                                    format!(
-                                        "Screenshot stream exceeded the {DEFAULT_MAX_SCREENSHOT_BYTES} byte limit"
-                                    ),
-                                    None,
-                                )))
-                                .await;
-                            return Err(LabError::invalid(
-                                format!(
-                                    "Screenshot exceeded the {DEFAULT_MAX_SCREENSHOT_BYTES} byte stream limit"
-                                ),
-                                None,
-                            ));
+                            let msg = format!(
+                                "Screenshot exceeded the {DEFAULT_MAX_SCREENSHOT_BYTES} byte stream limit"
+                            );
+                            stream.close(Some(RpcError::invalid(msg.clone(), None))).await;
+                            return Err(LabError::invalid(msg, None));
                         }
                         png.extend_from_slice(&bytes);
                     }
@@ -835,15 +758,15 @@ impl CuaProvider for RemoteProvider {
     }
 
     async fn send_key(&self, backend_ref: &str, keycodes: &[u32]) -> LabResult<()> {
-        self.call_unit(
-            "send_key",
+        call_expect!(
+            self,
             NodeRpcOp::SendKey {
                 backend_ref: backend_ref.to_owned(),
                 keycodes: keycodes.to_vec(),
             },
             QUICK_RPC_TIMEOUT,
+            Unit
         )
-        .await
     }
 
     async fn send_key_sequence(
@@ -863,16 +786,16 @@ impl CuaProvider for RemoteProvider {
             })
             .fold(0u64, u64::saturating_add);
         let timeout = QUICK_RPC_TIMEOUT.max(Duration::from_millis(est_ms.saturating_add(30_000)));
-        self.call_unit(
-            "send_key_sequence",
+        call_expect!(
+            self,
             NodeRpcOp::SendKeySequence {
                 backend_ref: backend_ref.to_owned(),
                 steps: steps.to_vec(),
                 default_delay_ms,
             },
             timeout,
+            Unit
         )
-        .await
     }
 
     async fn send_mouse_sequence(&self, backend_ref: &str, steps: &[MouseStep]) -> LabResult<()> {
@@ -881,42 +804,37 @@ impl CuaProvider for RemoteProvider {
             .map(|s| u64::from(s.dwell_ms.unwrap_or(0)))
             .fold(0u64, u64::saturating_add);
         let timeout = QUICK_RPC_TIMEOUT.max(Duration::from_millis(est_ms.saturating_add(30_000)));
-        self.call_unit(
-            "send_mouse_sequence",
+        call_expect!(
+            self,
             NodeRpcOp::SendMouseSequence {
                 backend_ref: backend_ref.to_owned(),
                 steps: steps.to_vec(),
             },
             timeout,
+            Unit
         )
-        .await
     }
 
     async fn display_geometry(&self, backend_ref: &str) -> LabResult<DisplayGeometry> {
-        match self
-            .session
-            .call(
-                NodeRpcOp::DisplayGeometry {
-                    backend_ref: backend_ref.to_owned(),
-                },
-                QUICK_RPC_TIMEOUT,
-            )
-            .await?
-        {
-            NodeRpcResult::DisplayGeometry(geom) => Ok(geom),
-            other => Err(self.unexpected_reply("display_geometry", &other)),
-        }
+        call_expect!(
+            self,
+            NodeRpcOp::DisplayGeometry {
+                backend_ref: backend_ref.to_owned()
+            },
+            QUICK_RPC_TIMEOUT,
+            DisplayGeometry
+        )
     }
 
     async fn release_all_inputs(&self, backend_ref: &str) -> LabResult<()> {
-        self.call_unit(
-            "release_all_inputs",
+        call_expect!(
+            self,
             NodeRpcOp::ReleaseAllInputs {
-                backend_ref: backend_ref.to_owned(),
+                backend_ref: backend_ref.to_owned()
             },
             QUICK_RPC_TIMEOUT,
+            Unit
         )
-        .await
     }
 
     async fn execute_guest_act(
@@ -943,116 +861,91 @@ impl CuaProvider for RemoteProvider {
         let timeout = GUEST_ACT_RPC_TIMEOUT
             .max(est_timeout)
             .min(Duration::from_secs(300));
-        match self
-            .session
-            .call(
-                NodeRpcOp::ExecuteGuestAct {
-                    backend_ref: backend_ref.to_owned(),
-                    req: req.clone(),
-                },
-                timeout,
-            )
-            .await?
-        {
-            NodeRpcResult::GuestAct(resp) => Ok(resp),
-            other => Err(self.unexpected_reply("execute_guest_act", &other)),
-        }
+        call_expect!(
+            self,
+            NodeRpcOp::ExecuteGuestAct {
+                backend_ref: backend_ref.to_owned(),
+                req: req.clone(),
+            },
+            timeout,
+            GuestAct
+        )
     }
 }
 
 #[async_trait]
 impl ArchiveProvider for RemoteProvider {
     async fn export_size(&self, backend_ref: &str) -> LabResult<u64> {
-        match self
-            .session
-            .call(
-                NodeRpcOp::ExportSize {
-                    backend_ref: backend_ref.to_owned(),
-                },
-                QUICK_RPC_TIMEOUT,
-            )
-            .await?
-        {
-            NodeRpcResult::U64(bytes) => Ok(bytes),
-            other => Err(self.unexpected_reply("export_size", &other)),
-        }
+        call_expect!(
+            self,
+            NodeRpcOp::ExportSize {
+                backend_ref: backend_ref.to_owned()
+            },
+            QUICK_RPC_TIMEOUT,
+            U64
+        )
     }
 
     async fn remove_exported(&self, backend_ref: &str) -> LabResult<()> {
-        self.call_unit(
-            "remove_exported",
+        call_expect!(
+            self,
             NodeRpcOp::RemoveExported {
-                backend_ref: backend_ref.to_owned(),
+                backend_ref: backend_ref.to_owned()
             },
             Duration::from_secs(120),
+            Unit
         )
-        .await
     }
 
     async fn discard_export(&self, export: &MachineExport) -> LabResult<()> {
-        self.call_unit(
-            "discard_export",
+        call_expect!(
+            self,
             NodeRpcOp::DiscardExport {
-                export: export.clone(),
+                export: export.clone()
             },
             QUICK_RPC_TIMEOUT,
+            Unit
         )
-        .await
     }
 }
 
 #[async_trait]
 impl NetworkProvider for RemoteProvider {
     async fn nic(&self, backend_ref: &str) -> LabResult<NicInfo> {
-        match self
-            .session
-            .call(
-                NodeRpcOp::Nic {
-                    backend_ref: backend_ref.to_owned(),
-                },
-                QUICK_RPC_TIMEOUT,
-            )
-            .await?
-        {
-            NodeRpcResult::Nic(info) => Ok(info),
-            other => Err(self.unexpected_reply("nic", &other)),
-        }
+        call_expect!(
+            self,
+            NodeRpcOp::Nic {
+                backend_ref: backend_ref.to_owned()
+            },
+            QUICK_RPC_TIMEOUT,
+            Nic
+        )
     }
 
     async fn apply_network(&self, backend_ref: &str, plan: &NetworkPlan) -> LabResult<NicInfo> {
-        match self
-            .session
-            .call(
-                NodeRpcOp::ApplyNetwork {
-                    backend_ref: backend_ref.to_owned(),
-                    plan: plan.clone(),
-                },
-                QUICK_RPC_TIMEOUT,
-            )
-            .await?
-        {
-            NodeRpcResult::Nic(info) => Ok(info),
-            other => Err(self.unexpected_reply("apply_network", &other)),
-        }
+        call_expect!(
+            self,
+            NodeRpcOp::ApplyNetwork {
+                backend_ref: backend_ref.to_owned(),
+                plan: plan.clone(),
+            },
+            QUICK_RPC_TIMEOUT,
+            Nic
+        )
     }
 }
 
 #[async_trait]
 impl MediaProvider for RemoteProvider {
     async fn list_media(&self, backend_ref: &str) -> LabResult<Vec<CdromSlot>> {
-        match self
-            .session
-            .call(
-                NodeRpcOp::ListMedia {
-                    backend_ref: backend_ref.to_owned(),
-                },
-                QUICK_RPC_TIMEOUT,
-            )
-            .await?
-        {
-            NodeRpcResult::MediaSlots(slots) => Ok(slots),
-            other => Err(self.unexpected_reply("list_media", &other)),
-        }
+        call_expect!(
+            self,
+            NodeRpcOp::ListMedia {
+                backend_ref: backend_ref.to_owned()
+            },
+            QUICK_RPC_TIMEOUT,
+            MediaSlots
+        )
     }
 
     async fn attach_media(
@@ -1077,19 +970,14 @@ impl MediaProvider for RemoteProvider {
         backend_ref: &str,
         target_dev: Option<&str>,
     ) -> LabResult<CdromSlot> {
-        match self
-            .session
-            .call(
-                NodeRpcOp::EjectMedia {
-                    backend_ref: backend_ref.to_owned(),
-                    target_dev: target_dev.map(str::to_owned),
-                },
-                QUICK_RPC_TIMEOUT,
-            )
-            .await?
-        {
-            NodeRpcResult::MediaSlot(slot) => Ok(slot),
-            other => Err(self.unexpected_reply("eject_media", &other)),
-        }
+        call_expect!(
+            self,
+            NodeRpcOp::EjectMedia {
+                backend_ref: backend_ref.to_owned(),
+                target_dev: target_dev.map(str::to_owned),
+            },
+            QUICK_RPC_TIMEOUT,
+            MediaSlot
+        )
     }
 }

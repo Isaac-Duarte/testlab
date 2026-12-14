@@ -5,7 +5,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
-    parse_args, reject_unknown_keys, resolve_target_machine, validate_settle_options_value,
+    ToolErr, ToolResult, parse_args, reject_unknown_keys, resolve_target_machine,
+    validate_settle_options_value,
 };
 use crate::McpConfig;
 use crate::protocol::{
@@ -15,7 +16,7 @@ use crate::transport::{ApiClient, ApiTransport};
 
 const MAX_ACT_STEPS: usize = 64;
 
-fn validate_act_nested_fields(raw: &Value) -> Result<(), CallToolResult> {
+fn validate_act_nested_fields(raw: &Value) -> Result<(), ToolErr> {
     let Some(obj) = raw.as_object() else {
         return Ok(());
     };
@@ -92,27 +93,21 @@ pub(super) async fn guest_act<T: ApiTransport + ?Sized>(
     client: &ApiClient<'_, T>,
     config: &McpConfig,
     args: Value,
-) -> CallToolResult {
-    if let Err(r) = validate_act_nested_fields(&args) {
-        return r;
-    }
-    let args: GuestActArgs = match parse_args(args) {
-        Ok(a) => a,
-        Err(r) => return r,
-    };
+) -> ToolResult {
+    validate_act_nested_fields(&args)?;
+    let args: GuestActArgs = parse_args(args)?;
     if args.steps.is_empty() {
-        return CallToolResult::error("guest_act requires at least one step in 'steps'.");
-    }
-    if args.steps.len() > MAX_ACT_STEPS {
-        return CallToolResult::error(format!(
-            "guest_act accepts at most {MAX_ACT_STEPS} steps (got {}).",
-            args.steps.len()
+        return Err(ToolErr::msg(
+            "guest_act requires at least one step in 'steps'.",
         ));
     }
-    let m = match resolve_target_machine(client, config, &args.machine).await {
-        Ok(m) => m,
-        Err(r) => return r,
-    };
+    if args.steps.len() > MAX_ACT_STEPS {
+        return Err(ToolErr::msg(format!(
+            "guest_act accepts at most {MAX_ACT_STEPS} steps (got {}).",
+            args.steps.len()
+        )));
+    }
+    let m = resolve_target_machine(client, config, &args.machine).await?;
     let mut settle = args.settle;
     if let Some(cap_secs) = config.max_sync_wait_secs() {
         let cap_ms = u32::try_from(cap_secs.saturating_mul(1000))
@@ -141,10 +136,7 @@ pub(super) async fn guest_act<T: ApiTransport + ?Sized>(
         screen_width: args.screen_width,
         screen_height: args.screen_height,
     };
-    let resp = match client.guest_act(m.id, &req).await {
-        Ok(r) => r,
-        Err(e) => return CallToolResult::from_client_error(&e),
-    };
+    let resp = client.guest_act(m.id, &req).await?;
 
     let is_error = resp.failed_step.is_some();
     let mut structured_map = serde_json::Map::new();
@@ -191,5 +183,7 @@ pub(super) async fn guest_act<T: ApiTransport + ?Sized>(
     }
     content.push(ContentBlock::Text { text: summary_text });
 
-    CallToolResult::blocks_with_structured(content, structured, is_error)
+    Ok(CallToolResult::blocks_with_structured(
+        content, structured, is_error,
+    ))
 }

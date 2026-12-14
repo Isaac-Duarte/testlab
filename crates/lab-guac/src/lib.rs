@@ -65,6 +65,81 @@ pub(crate) async fn disconnect_guacd<S: tokio::io::AsyncWrite + Unpin>(guacd: &m
     .await;
 }
 
+/// Tear down a `guacd` stream cleanly: send `disconnect` unless writes were already dirty or the
+/// remote side already closed, otherwise perform a bounded TCP shutdown.
+pub(crate) async fn teardown_guacd<S: tokio::io::AsyncWrite + Unpin>(
+    guacd: &mut S,
+    write_dirty: bool,
+    already_closed: bool,
+) {
+    use tokio::io::AsyncWriteExt as _;
+    if !write_dirty && !already_closed {
+        disconnect_guacd(guacd).await;
+    } else {
+        let _ = tokio::time::timeout(TEARDOWN_TIMEOUT, guacd.shutdown()).await;
+    }
+}
+
+/// Failure modes for bounded writes to `guacd`.
+pub(crate) enum GuacdWriteError {
+    Stopped,
+    Idle,
+    Io(String),
+}
+
+/// Write `bytes` to `guacd` under `timeout` while racing against `stop`.
+pub(crate) async fn write_guacd_bounded<S, Stop>(
+    guacd: &mut S,
+    bytes: &[u8],
+    timeout: std::time::Duration,
+    stop: &mut std::pin::Pin<&mut Stop>,
+) -> Result<(), GuacdWriteError>
+where
+    S: tokio::io::AsyncWrite + Unpin,
+    Stop: std::future::Future<Output = ()>,
+{
+    tokio::select! {
+        biased;
+        () = &mut *stop => Err(GuacdWriteError::Stopped),
+        res = tokio::time::timeout(timeout, write_and_flush(guacd, bytes)) => match res {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(GuacdWriteError::Io(e.to_string())),
+            Err(_) => Err(GuacdWriteError::Idle),
+        },
+    }
+}
+
+/// Failure modes for a `guacd.read(...)` result fed into a [`Parser`].
+pub(crate) enum GuacdReadError {
+    Closed,
+    Protocol(String),
+    Io(String),
+}
+
+/// Handle a `guacd.read` result: detect clean EOF vs mid-instruction EOF, reset `deadline`, and
+/// push received bytes into `parser`.
+pub(crate) fn ingest_guacd_read(
+    read: std::io::Result<usize>,
+    buf: &[u8],
+    parser: &mut Parser,
+    deadline: std::pin::Pin<&mut tokio::time::Sleep>,
+    idle: std::time::Duration,
+) -> Result<(), GuacdReadError> {
+    let n = match read {
+        Ok(0) if parser.buffered() > 0 => {
+            return Err(GuacdReadError::Protocol(
+                "guacd closed mid-instruction".into(),
+            ));
+        }
+        Ok(0) => return Err(GuacdReadError::Closed),
+        Ok(n) => n,
+        Err(e) => return Err(GuacdReadError::Io(e.to_string())),
+    };
+    deadline.reset(tokio::time::Instant::now() + idle);
+    parser.push(&buf[..n]);
+    Ok(())
+}
+
 /// Poll an optional pinned [`tokio::time::Sleep`], pending forever when `None`.
 pub(crate) async fn wait_optional_sleep(sleep: std::pin::Pin<&mut Option<tokio::time::Sleep>>) {
     match sleep.as_pin_mut() {

@@ -122,12 +122,7 @@ pub struct StreamRecordingQuery {
 }
 
 /// List recorded console sessions for a machine, newest first.
-#[utoipa::path(get, path = "/api/machines/{id}/recordings", tag = "machines",
-    params(("id" = Uuid, Path, description = "Machine id")),
-    responses(
-        (status = 200, body = Vec<ConsoleRecording>),
-        (status = 404, body = lab_core::ApiError),
-    ))]
+#[utoipa::path(get, path = "/machines/{id}/recordings", tag = "machines", params(("id" = Uuid, Path, description = "Machine id")), responses((status = 200, body = Vec<ConsoleRecording>)))]
 pub async fn list_recordings(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -142,18 +137,7 @@ pub async fn list_recordings(
 ///
 /// Restricted to human browser sessions and callers permitted to open the machine's console
 /// (owner, admin, or any member when the machine is shared). Supports HTTP `Range` requests.
-#[utoipa::path(get, path = "/api/recordings/{id}/stream", tag = "machines",
-    params(
-        ("id" = Uuid, Path, description = "Recording id"),
-        StreamRecordingQuery,
-    ),
-    responses(
-        (status = 200, description = "Raw Guacamole protocol recording (.guac)", content_type = "application/octet-stream"),
-        (status = 206, description = "Partial .guac byte range", content_type = "application/octet-stream"),
-        (status = 403, body = lab_core::ApiError, description = "Human session required, or private machine"),
-        (status = 404, body = lab_core::ApiError, description = "Recording not found"),
-        (status = 416, description = "Requested byte range not satisfiable"),
-    ))]
+#[utoipa::path(get, path = "/recordings/{id}/stream", tag = "machines", params(("id" = Uuid, Path, description = "Recording id"), StreamRecordingQuery), responses((status = 200, description = "Raw Guacamole protocol recording (.guac)", content_type = "application/octet-stream"), (status = 206, description = "Partial .guac byte range", content_type = "application/octet-stream")))]
 pub async fn stream_recording(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -256,14 +240,7 @@ pub async fn stream_recording(
 }
 
 /// Delete a console recording (owner of the machine or admin; human session only).
-#[utoipa::path(delete, path = "/api/recordings/{id}", tag = "machines",
-    params(("id" = Uuid, Path, description = "Recording id")),
-    responses(
-        (status = 204, description = "Recording deleted"),
-        (status = 403, body = lab_core::ApiError, description = "Not owner/admin or API token"),
-        (status = 404, body = lab_core::ApiError),
-        (status = 409, body = lab_core::ApiError, description = "Recording is still in progress"),
-    ))]
+#[utoipa::path(delete, path = "/recordings/{id}", tag = "machines", params(("id" = Uuid, Path, description = "Recording id")), responses((status = 204, description = "Recording deleted")))]
 pub async fn delete_recording(
     State(st): State<AppState>,
     user: CurrentUser,

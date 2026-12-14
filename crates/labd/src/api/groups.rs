@@ -3,8 +3,8 @@
 use axum::extract::State;
 use axum::http::StatusCode;
 use lab_core::{
-    AddGroupMemberRequest, ApiError, CreateGroupRequest, Group, GroupMember, GroupQuota, LabError,
-    LabResult, UpdateGroupMemberRequest, UpdateGroupRequest,
+    AddGroupMemberRequest, CreateGroupRequest, Group, GroupMember, GroupQuota, LabError, LabResult,
+    UpdateGroupMemberRequest, UpdateGroupRequest,
 };
 use uuid::Uuid;
 
@@ -85,12 +85,7 @@ fn require_group_manager_or_admin(user: &CurrentUser, group_id: Uuid) -> LabResu
 }
 
 /// List project/team groups with member and machine counts.
-#[utoipa::path(
-    get,
-    path = "/api/groups",
-    tag = "groups",
-    responses((status = 200, body = Vec<Group>))
-)]
+#[utoipa::path(get, path = "/groups", tag = "groups", responses((status = 200, body = Vec<Group>)))]
 pub async fn list_groups(
     State(st): State<AppState>,
     _user: CurrentUser,
@@ -99,18 +94,7 @@ pub async fn list_groups(
 }
 
 /// Admins: create a new project/team group.
-#[utoipa::path(
-    post,
-    path = "/api/groups",
-    tag = "groups",
-    request_body = CreateGroupRequest,
-    responses(
-        (status = 201, body = Group),
-        (status = 400, body = ApiError),
-        (status = 403, body = ApiError),
-        (status = 409, body = ApiError, description = "Slug already taken")
-    )
-)]
+#[utoipa::path(post, path = "/groups", tag = "groups", request_body = CreateGroupRequest, responses((status = 201, body = Group)))]
 pub async fn create_group(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -140,16 +124,7 @@ pub async fn create_group(
 }
 
 /// Fetch one project/team group by ID.
-#[utoipa::path(
-    get,
-    path = "/api/groups/{id}",
-    tag = "groups",
-    params(("id" = Uuid, Path, description = "Group ID")),
-    responses(
-        (status = 200, body = Group),
-        (status = 404, body = ApiError)
-    )
-)]
+#[utoipa::path(get, path = "/groups/{id}", tag = "groups", params(("id" = Uuid, Path, description = "Group ID")), responses((status = 200, body = Group)))]
 pub async fn get_group(
     State(st): State<AppState>,
     _user: CurrentUser,
@@ -162,20 +137,7 @@ pub async fn get_group(
 }
 
 /// Admins: update a group's slug, name, description, or optional quota caps.
-#[utoipa::path(
-    patch,
-    path = "/api/groups/{id}",
-    tag = "groups",
-    params(("id" = Uuid, Path, description = "Group ID")),
-    request_body = UpdateGroupRequest,
-    responses(
-        (status = 200, body = Group),
-        (status = 400, body = ApiError),
-        (status = 403, body = ApiError),
-        (status = 404, body = ApiError),
-        (status = 409, body = ApiError, description = "Slug already taken")
-    )
-)]
+#[utoipa::path(patch, path = "/groups/{id}", tag = "groups", params(("id" = Uuid, Path, description = "Group ID")), request_body = UpdateGroupRequest, responses((status = 200, body = Group)))]
 pub async fn update_group(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -233,17 +195,7 @@ pub async fn update_group(
 }
 
 /// Admins: delete a group (machines keep existing ownership with `group_id` cleared).
-#[utoipa::path(
-    delete,
-    path = "/api/groups/{id}",
-    tag = "groups",
-    params(("id" = Uuid, Path, description = "Group ID")),
-    responses(
-        (status = 204),
-        (status = 403, body = ApiError),
-        (status = 404, body = ApiError)
-    )
-)]
+#[utoipa::path(delete, path = "/groups/{id}", tag = "groups", params(("id" = Uuid, Path, description = "Group ID")), responses((status = 204)))]
 pub async fn delete_group(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -271,16 +223,7 @@ pub async fn delete_group(
 }
 
 /// List members of a project/team group.
-#[utoipa::path(
-    get,
-    path = "/api/groups/{id}/members",
-    tag = "groups",
-    params(("id" = Uuid, Path, description = "Group ID")),
-    responses(
-        (status = 200, body = Vec<GroupMember>),
-        (status = 404, body = ApiError)
-    )
-)]
+#[utoipa::path(get, path = "/groups/{id}/members", tag = "groups", params(("id" = Uuid, Path, description = "Group ID")), responses((status = 200, body = Vec<GroupMember>)))]
 pub async fn list_group_members(
     State(st): State<AppState>,
     _user: CurrentUser,
@@ -293,19 +236,7 @@ pub async fn list_group_members(
 }
 
 /// Admins or group managers: add a user to a group (or update their group role).
-#[utoipa::path(
-    post,
-    path = "/api/groups/{id}/members",
-    tag = "groups",
-    params(("id" = Uuid, Path, description = "Group ID")),
-    request_body = AddGroupMemberRequest,
-    responses(
-        (status = 201, body = GroupMember),
-        (status = 400, body = ApiError),
-        (status = 403, body = ApiError),
-        (status = 404, body = ApiError)
-    )
-)]
+#[utoipa::path(post, path = "/groups/{id}/members", tag = "groups", params(("id" = Uuid, Path, description = "Group ID")), request_body = AddGroupMemberRequest, responses((status = 201, body = GroupMember)))]
 pub async fn add_group_member(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -350,21 +281,7 @@ pub async fn add_group_member(
 }
 
 /// Admins or group managers: change an existing member's role within a group.
-#[utoipa::path(
-    patch,
-    path = "/api/groups/{id}/members/{user_id}",
-    tag = "groups",
-    params(
-        ("id" = Uuid, Path, description = "Group ID"),
-        ("user_id" = Uuid, Path, description = "Member user ID")
-    ),
-    request_body = UpdateGroupMemberRequest,
-    responses(
-        (status = 200, body = GroupMember),
-        (status = 403, body = ApiError),
-        (status = 404, body = ApiError)
-    )
-)]
+#[utoipa::path(patch, path = "/groups/{id}/members/{user_id}", tag = "groups", params(("id" = Uuid, Path, description = "Group ID"), ("user_id" = Uuid, Path, description = "Member user ID")), request_body = UpdateGroupMemberRequest, responses((status = 200, body = GroupMember)))]
 pub async fn update_group_member(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -399,20 +316,7 @@ pub async fn update_group_member(
 }
 
 /// Admins or group managers: remove a user from a group.
-#[utoipa::path(
-    delete,
-    path = "/api/groups/{id}/members/{user_id}",
-    tag = "groups",
-    params(
-        ("id" = Uuid, Path, description = "Group ID"),
-        ("user_id" = Uuid, Path, description = "Member user ID")
-    ),
-    responses(
-        (status = 204),
-        (status = 403, body = ApiError),
-        (status = 404, body = ApiError)
-    )
-)]
+#[utoipa::path(delete, path = "/groups/{id}/members/{user_id}", tag = "groups", params(("id" = Uuid, Path, description = "Group ID"), ("user_id" = Uuid, Path, description = "Member user ID")), responses((status = 204)))]
 pub async fn remove_group_member(
     State(st): State<AppState>,
     user: CurrentUser,

@@ -15,7 +15,7 @@ lab-core.workspace = true
 lab-node-proto.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
-futures-util.workspace = true
+futures-util = { workspace = true, features = ["sink"] }
 serde_json.workspace = true
 time.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "net", "sync", "time"] }

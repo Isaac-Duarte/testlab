@@ -11,7 +11,6 @@
 //! - [`TartWelcomeHooks`]: implements [`lab_node_proto::NodeHooks`] to bind `labd_instance_id`
 //!   and `effective_max_vms` from `Welcome` and handle `EnsureImage` (`ImageRef::Oci`) pre-pulls.
 
-mod act;
 mod adapters;
 mod rfb_session;
 
@@ -22,7 +21,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -35,12 +34,12 @@ use lab_core::{
 };
 use uuid::Uuid;
 
-use self::rfb_session::RfbSlot;
 use crate::node::host_metrics::{MacPerfSampler, TartCpuAccumulator, tart_vm_disk_used_bytes};
 use crate::node::runner::{
     Access, RealTartRunner, create_private_file, ensure_private_dir, open_regular_nofollow_sync,
 };
 use crate::{MAX_MACOS_CONCURRENT_VMS, RpcError};
+use lab_rfb::RfbSessionPool;
 
 pub use adapters::{MacNodeMetricsProbe, TartConsoleDialer, TartWelcomeHooks};
 
@@ -55,7 +54,7 @@ pub struct LocalTartProvider {
     runner: Arc<RealTartRunner>,
     instance_id: RwLock<Option<String>>,
     effective_max_vms: AtomicU32,
-    rfb_sessions: Mutex<HashMap<String, RfbSlot>>,
+    rfb_pool: RfbSessionPool,
     perf_sampler: MacPerfSampler,
     cpu_accum: TartCpuAccumulator,
 }
@@ -70,7 +69,7 @@ impl LocalTartProvider {
             runner,
             instance_id: RwLock::new(None),
             effective_max_vms: AtomicU32::new(max_vms.clamp(1, MAX_MACOS_CONCURRENT_VMS)),
-            rfb_sessions: Mutex::new(HashMap::new()),
+            rfb_pool: RfbSessionPool::new(),
             perf_sampler,
             cpu_accum: TartCpuAccumulator::new(),
         }

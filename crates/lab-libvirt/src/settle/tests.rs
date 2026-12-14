@@ -13,7 +13,6 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
 
 use super::*;
-use crate::input::DisplayGeometryCache;
 use crate::inspect::{DomainFacts, GraphicsFacts};
 
 fn solid_frame(w: u32, h: u32, rgb: [u8; 3]) -> RgbFrame {
@@ -230,7 +229,7 @@ fn extract_loopback_vnc_target_enforces_loopback_and_redacts_password_debug() {
 #[tokio::test]
 async fn display_geometry_uses_cache_then_loopback_rfb_then_screenshot_fallback() {
     let provider = MockProvider::new(64, 48);
-    let cache = DisplayGeometryCache::new();
+    let pool = RfbSessionPool::with_timeout(RFB_CONNECT_TIMEOUT);
 
     // 1. Cache miss with live loopback RFB populates cache without calling screenshot().
     let frame = solid_frame(80, 60, [10, 20, 30]);
@@ -242,7 +241,7 @@ async fn display_geometry_uses_cache_then_loopback_rfb_then_screenshot_fallback(
             addr,
             password: Some("pass1234".into()),
         }),
-        &cache,
+        &pool,
     )
     .await
     .unwrap();
@@ -250,21 +249,21 @@ async fn display_geometry_uses_cache_then_loopback_rfb_then_screenshot_fallback(
     assert_eq!(provider.screenshot_calls.load(Ordering::SeqCst), 0);
 
     // 2. Cache hit returns immediately with zero RFB/screenshot calls.
-    let cached = display_geometry_with_rfb(&provider, "tl-vm1", None, &cache)
+    let cached = display_geometry_with_rfb(&provider, "tl-vm1", None, &pool)
         .await
         .unwrap();
     assert_eq!(cached, DisplayGeometry::from_physical(80, 60));
     assert_eq!(provider.screenshot_calls.load(Ordering::SeqCst), 0);
 
     // 3. After invalidation with no VNC, falls back to provider.screenshot() and re-caches.
-    cache.invalidate("tl-vm1");
-    let fallback = display_geometry_with_rfb(&provider, "tl-vm1", None, &cache)
+    pool.invalidate("tl-vm1").await;
+    let fallback = display_geometry_with_rfb(&provider, "tl-vm1", None, &pool)
         .await
         .unwrap();
     assert_eq!(fallback, DisplayGeometry::from_physical(64, 48));
     assert_eq!(provider.screenshot_calls.load(Ordering::SeqCst), 1);
     assert_eq!(
-        cache.get("tl-vm1"),
+        pool.cached_geometry("tl-vm1"),
         Some(DisplayGeometry::from_physical(64, 48))
     );
 }
@@ -290,7 +289,7 @@ async fn execute_guest_act_with_rfb_settles_and_returns_screenshot_without_vir_s
     .await;
 
     let provider = MockProvider::new(40, 20);
-    let cache = DisplayGeometryCache::new();
+    let pool = RfbSessionPool::with_timeout(RFB_CONNECT_TIMEOUT);
     let req = GuestActRequest {
         steps: vec![
             GuestActStep::Click {
@@ -326,7 +325,7 @@ async fn execute_guest_act_with_rfb_settles_and_returns_screenshot_without_vir_s
             addr,
             password: Some("vncpass1".into()),
         }),
-        Some(&cache),
+        &pool,
     )
     .await
     .unwrap();
@@ -359,7 +358,7 @@ async fn execute_guest_act_with_rfb_settles_and_returns_screenshot_without_vir_s
         .unwrap();
     assert_eq!(lab_core::mouse::png_dimensions(&raw_png), Some((40, 20)));
     assert_eq!(
-        cache.get("tl-vm1"),
+        pool.cached_geometry("tl-vm1"),
         Some(DisplayGeometry::from_physical(40, 20))
     );
 }
@@ -396,6 +395,7 @@ async fn execute_guest_act_fails_fast_releases_inputs_and_attaches_failure_scree
         ..Default::default()
     };
 
+    let pool = RfbSessionPool::with_timeout(RFB_CONNECT_TIMEOUT);
     let resp = execute_guest_act_with_rfb(
         &provider,
         "tl-vm1",
@@ -404,7 +404,7 @@ async fn execute_guest_act_fails_fast_releases_inputs_and_attaches_failure_scree
             addr,
             password: None,
         }),
-        None,
+        &pool,
     )
     .await
     .unwrap();
@@ -429,7 +429,7 @@ async fn execute_guest_act_fails_fast_releases_inputs_and_attaches_failure_scree
 #[tokio::test]
 async fn execute_guest_act_falls_back_cleanly_when_vnc_is_unavailable() {
     let provider = MockProvider::new(64, 48);
-    let cache = DisplayGeometryCache::new();
+    let pool = RfbSessionPool::with_timeout(RFB_CONNECT_TIMEOUT);
     let req = GuestActRequest {
         steps: vec![
             GuestActStep::Key {
@@ -443,7 +443,7 @@ async fn execute_guest_act_falls_back_cleanly_when_vnc_is_unavailable() {
         ..Default::default()
     };
 
-    let resp = execute_guest_act_with_rfb(&provider, "tl-vm1", &req, None, Some(&cache))
+    let resp = execute_guest_act_with_rfb(&provider, "tl-vm1", &req, None, &pool)
         .await
         .unwrap();
 
@@ -453,7 +453,7 @@ async fn execute_guest_act_falls_back_cleanly_when_vnc_is_unavailable() {
     assert!(resp.screenshot_base64.is_some());
     assert_eq!(provider.screenshot_calls.load(Ordering::SeqCst), 1);
     assert_eq!(
-        cache.get("tl-vm1"),
+        pool.cached_geometry("tl-vm1"),
         Some(DisplayGeometry::from_physical(64, 48))
     );
 }

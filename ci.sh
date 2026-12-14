@@ -18,13 +18,13 @@ done
 [[ "${CI_SKIP_E2E:-}" == 1 ]] && e2e=0
 
 # Shell scripts checked by `bash -n` and `shellcheck`.
-SHELL_SCRIPTS=(ci.sh deploy/backup.sh deploy/install-node.sh deploy/release-node.sh deploy/libexec/testlab-docker-user)
+SHELL_SCRIPTS=(ci.sh deploy/lib/common.sh deploy/backup.sh deploy/install-node.sh deploy/release-node.sh deploy/libexec/testlab-docker-user)
 
 for s in "${SHELL_SCRIPTS[@]}"; do
   bash -n "$s"
 done
 if command -v shellcheck >/dev/null 2>&1; then
-  shellcheck "${SHELL_SCRIPTS[@]}"
+  shellcheck -x -P SCRIPTDIR "${SHELL_SCRIPTS[@]}"
 elif [[ "${CI:-}" == "1" || "${CI:-}" == "true" ]]; then
   echo "ci.sh: shellcheck is required when CI is set" >&2
   exit 1
@@ -93,11 +93,10 @@ for m in "${FAKE_MODE_MARKERS[@]}"; do
 done
 
 if [[ -f design/tokens.css && -f web/src/app.css ]]; then
-  diff -u design/tokens.css <(head -n "$(wc -l < design/tokens.css)" web/src/app.css)
-fi
-
-if [[ -d docs/diagrams && -d docs-site/public/images ]]; then
-  diff -rq docs/diagrams/ docs-site/public/images/
+  grep -qE "@import[[:space:]]+['\"]\.\./\.\./design/tokens\.css['\"]" web/src/app.css || {
+    echo "ci.sh: web/src/app.css must @import '../../design/tokens.css'" >&2
+    exit 1
+  }
 fi
 
 if [[ -f web/package.json ]]; then

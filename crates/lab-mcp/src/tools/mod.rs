@@ -14,7 +14,7 @@ mod snapshots;
 
 use std::time::Duration;
 
-use lab_core::Machine;
+use lab_core::{Machine, OsFamily};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -30,6 +30,30 @@ use crate::transport::{ApiClient, ApiTransport};
 
 pub(super) const DEFAULT_WAIT_SECS: u64 = 600;
 const MAX_WAIT_SECS: u64 = 3600;
+
+/// Error wrapper for internal MCP tool handlers enabling `?` propagation of both
+/// validation errors (`CallToolResult`) and API errors (`ClientError`).
+pub(super) struct ToolErr(pub(super) CallToolResult);
+
+pub(super) type ToolResult = Result<CallToolResult, ToolErr>;
+
+impl ToolErr {
+    pub(super) fn msg(msg: impl Into<String>) -> Self {
+        Self(CallToolResult::error(msg))
+    }
+}
+
+impl From<CallToolResult> for ToolErr {
+    fn from(r: CallToolResult) -> Self {
+        Self(r)
+    }
+}
+
+impl From<ClientError> for ToolErr {
+    fn from(e: ClientError) -> Self {
+        Self(CallToolResult::from_client_error(&e))
+    }
+}
 
 /// Result of dispatching `tools/call`: either a normal MCP [`CallToolResult`] or an
 /// unknown-tool error that the JSON-RPC layer reports as `-32602 Invalid params`.
@@ -67,13 +91,13 @@ pub(crate) async fn dispatch<T: ApiTransport + ?Sized>(
         }
     };
 
-    let result = match name {
+    let res: ToolResult = match name {
         // Discovery & Jobs
-        "host_capacity" => discovery::host_capacity(client, args).await,
+        "host_capacity" => empty_tool(args, client.capacity()).await,
         "list_nodes" => discovery::list_nodes(client, args).await,
         "get_node_metrics" => discovery::get_node_metrics(client, args).await,
-        "list_catalog" => discovery::list_catalog(client, args).await,
-        "list_images" => discovery::list_images(client, args).await,
+        "list_catalog" => empty_tool(args, client.catalog()).await,
+        "list_images" => empty_tool(args, client.images()).await,
         "list_packs" => packs::list_packs(client, args).await,
         "list_pack_profiles" => packs::list_pack_profiles(client, args).await,
         "list_runbooks" => packs::list_runbooks(client, args).await,
@@ -83,15 +107,15 @@ pub(crate) async fn dispatch<T: ApiTransport + ?Sized>(
         "list_recordings" => discovery::list_recordings(client, config, args).await,
         "get_job" => discovery::get_job(client, config, args).await,
         "get_job_logs" => discovery::get_job_logs(client, config, args).await,
-        "wait_for_job" => discovery::wait_for_job(client, config, args, progress).await,
+        "wait_for_job" => Ok(discovery::wait_for_job(client, config, args, progress).await),
         "cancel_job" => discovery::cancel_job(client, config, args).await,
         // VM Lifecycle
         "create_machine" => create::create_machine(client, config, args, progress).await,
         "create_machines" => create::create_machines(client, config, args, progress).await,
-        "start_machine" => lifecycle::start_machine(client, config, args, progress).await,
+        "start_machine" => lifecycle::boot_machine(client, config, args, progress, false).await,
         "stop_machine" => lifecycle::stop_machine(client, config, args, progress).await,
         "hibernate_machine" => lifecycle::hibernate_machine(client, config, args, progress).await,
-        "restart_machine" => lifecycle::restart_machine(client, config, args, progress).await,
+        "restart_machine" => lifecycle::boot_machine(client, config, args, progress, true).await,
         "resize_machine" => lifecycle::resize_machine(client, config, args, progress).await,
         "clone_machine" => lifecycle::clone_machine(client, config, args, progress).await,
         "move_machine" => lifecycle::move_machine(client, config, args, progress).await,
@@ -109,7 +133,7 @@ pub(crate) async fn dispatch<T: ApiTransport + ?Sized>(
         "make_base_image" => snapshots::make_base_image(client, config, args, progress).await,
         "delete_image" => snapshots::delete_image(client, config, args).await,
         // Network Conditions
-        "get_network_options" => network::get_network_options(client, args).await,
+        "get_network_options" => empty_tool(args, client.network_options()).await,
         "set_network_condition" => network::set_network_condition(client, config, args).await,
         // Software Packs & Standalone Runbooks
         "install_pack" => packs::install_pack(client, config, args, progress).await,
@@ -145,28 +169,41 @@ pub(crate) async fn dispatch<T: ApiTransport + ?Sized>(
         other => return DispatchOutcome::UnknownTool(other.to_owned()),
     };
 
-    DispatchOutcome::Result(result)
+    DispatchOutcome::Result(res.unwrap_or_else(|e| e.0))
 }
 
-pub(super) fn parse_args<T: DeserializeOwned>(args: Value) -> Result<T, CallToolResult> {
-    serde_json::from_value(args)
-        .map_err(|e| CallToolResult::error(format!("Invalid arguments: {e}")))
+async fn empty_tool<R: serde::Serialize>(
+    args: Value,
+    fut: impl std::future::Future<Output = crate::error::ClientResult<R>>,
+) -> ToolResult {
+    let _: EmptyArgs = parse_args(args)?;
+    Ok(CallToolResult::json(&fut.await?))
 }
 
-pub(super) fn parse_uuid(raw: &str, field: &str) -> Result<Uuid, CallToolResult> {
-    raw.trim().parse::<Uuid>().map_err(|_| {
-        CallToolResult::error(format!("Invalid {field}: '{raw}' is not a valid UUID."))
-    })
+pub(super) fn parse_args<T: DeserializeOwned>(args: Value) -> Result<T, ToolErr> {
+    serde_json::from_value(args).map_err(|e| ToolErr::msg(format!("Invalid arguments: {e}")))
+}
+
+pub(super) fn parse_uuid(raw: &str, field: &str) -> Result<Uuid, ToolErr> {
+    raw.trim()
+        .parse::<Uuid>()
+        .map_err(|_| ToolErr::msg(format!("Invalid {field}: '{raw}' is not a valid UUID.")))
+}
+
+pub(super) fn trim_opt(opt: Option<&str>) -> Option<String> {
+    opt.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
 }
 
 pub(super) fn wait_timeout(
     config: &McpConfig,
     timeout_secs: Option<u64>,
     default_secs: u64,
-) -> Result<Duration, CallToolResult> {
+) -> Result<Duration, ToolErr> {
     let mut secs = timeout_secs.unwrap_or(default_secs);
     if secs == 0 || secs > MAX_WAIT_SECS {
-        return Err(CallToolResult::error(format!(
+        return Err(ToolErr::msg(format!(
             "timeout_secs must be between 1 and {MAX_WAIT_SECS} (got {secs})."
         )));
     }
@@ -176,31 +213,37 @@ pub(super) fn wait_timeout(
     Ok(Duration::from_secs(secs))
 }
 
-pub(super) fn check_create_prefix(config: &McpConfig, name: &str) -> Result<(), CallToolResult> {
+pub(super) fn check_create_prefix(config: &McpConfig, name: &str) -> Result<(), ToolErr> {
     if let Some(prefix) = config.prefix()
         && !name.starts_with(prefix)
     {
-        return Err(CallToolResult::error(format!(
+        return Err(ToolErr::msg(format!(
             "Refused: machine name '{name}' does not start with the required --prefix '{prefix}'."
         )));
     }
     Ok(())
 }
 
-/// True when `query` looks like a full UUID or a hex UUID prefix (at least 4 hex/dash
-/// characters, matching `resolve_machine`).
 fn looks_like_uuid_query(query: &str) -> bool {
-    if query.parse::<Uuid>().is_ok() {
-        return true;
-    }
-    query.len() >= 4 && query.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+    query.parse::<Uuid>().is_ok()
+        || (query.len() >= 4 && query.chars().all(|c| c.is_ascii_hexdigit() || c == '-'))
 }
 
-fn prefixed_uuid_not_found_or_refused(query: &str, prefix: &str) -> CallToolResult {
-    CallToolResult::error(format!(
+pub(super) fn prefixed_target_refused(query: &str, prefix: &str) -> ToolErr {
+    ToolErr::msg(format!(
         "Refused or not found: target '{query}' was not found or is outside the allowed --prefix '{prefix}' \
          (this MCP server only operates on '{prefix}*' machines)."
     ))
+}
+
+fn refuse_if_imported(machine: &Machine) -> Result<(), ToolErr> {
+    if machine.imported {
+        return Err(ToolErr::msg(format!(
+            "Refused: '{}' ({}) is an imported machine and cannot be targeted through MCP.",
+            machine.name, machine.id
+        )));
+    }
+    Ok(())
 }
 
 /// Resolve a machine by name, UUID, or UUID prefix and enforce MCP safety guardrails:
@@ -210,10 +253,10 @@ pub(super) async fn resolve_target_machine<T: ApiTransport + ?Sized>(
     client: &ApiClient<'_, T>,
     config: &McpConfig,
     query: &str,
-) -> Result<Machine, CallToolResult> {
+) -> Result<Machine, ToolErr> {
     if let Some(prefix) = config.prefix() {
         if !query.starts_with(prefix) && !looks_like_uuid_query(query) {
-            return Err(CallToolResult::error(format!(
+            return Err(ToolErr::msg(format!(
                 "Refused: machine name '{query}' is outside the allowed --prefix '{prefix}' \
                  (this MCP server only operates on '{prefix}*' machines)."
             )));
@@ -222,18 +265,12 @@ pub(super) async fn resolve_target_machine<T: ApiTransport + ?Sized>(
             match client.machine(id).await {
                 Ok(m) => m,
                 Err(ClientError::Api { status: 404, .. }) => {
-                    return Err(prefixed_uuid_not_found_or_refused(query, prefix));
+                    return Err(prefixed_target_refused(query, prefix));
                 }
-                Err(e) => return Err(CallToolResult::from_client_error(&e)),
+                Err(e) => return Err(e.into()),
             }
         } else {
-            // Restrict candidate list to in-prefix machines before matching so out-of-prefix
-            // hex names cannot shadow in-prefix UUID prefixes and out-of-prefix UUID prefixes
-            // cannot be distinguished from nonexistent ones.
-            let mut list = client
-                .machines(true)
-                .await
-                .map_err(|e| CallToolResult::from_client_error(&e))?;
+            let mut list = client.machines(true).await?;
             list.retain(|m| m.name.starts_with(prefix));
             match crate::helpers::resolve_machine(&list, query) {
                 Ok(m) => m.clone(),
@@ -241,36 +278,22 @@ pub(super) async fn resolve_target_machine<T: ApiTransport + ?Sized>(
                     if !query.starts_with(prefix)
                         && e.message().starts_with("There's no machine called")
                     {
-                        return Err(prefixed_uuid_not_found_or_refused(query, prefix));
+                        return Err(prefixed_target_refused(query, prefix));
                     }
-                    return Err(CallToolResult::from_client_error(&e));
+                    return Err(e.into());
                 }
             }
         };
-        // Enforce prefix BEFORE imported check so out-of-prefix imported machines never leak
-        // their real name or UUID, and return the same message as a nonexistent UUID.
+        // Enforce prefix BEFORE imported check so out-of-prefix imported machines never leak.
         if !machine.name.starts_with(prefix) {
-            return Err(prefixed_uuid_not_found_or_refused(query, prefix));
+            return Err(prefixed_target_refused(query, prefix));
         }
-        if machine.imported {
-            return Err(CallToolResult::error(format!(
-                "Refused: '{}' ({}) is an imported machine and cannot be targeted through MCP.",
-                machine.name, machine.id
-            )));
-        }
+        refuse_if_imported(&machine)?;
         return Ok(machine);
     }
 
-    let machine = client
-        .resolve(query)
-        .await
-        .map_err(|e| CallToolResult::from_client_error(&e))?;
-    if machine.imported {
-        return Err(CallToolResult::error(format!(
-            "Refused: '{}' ({}) is an imported machine and cannot be targeted through MCP.",
-            machine.name, machine.id
-        )));
-    }
+    let machine = client.resolve(query).await?;
+    refuse_if_imported(&machine)?;
     Ok(machine)
 }
 
@@ -290,6 +313,18 @@ pub(super) struct MachineOnlyArgs {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(super) struct JobIdArgs {
+    pub(super) job_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct OsFilterArgs {
+    pub(super) os: Option<OsFamily>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct MachineWaitArgs {
     pub(super) machine: String,
     #[serde(default = "default_true")]
@@ -302,10 +337,10 @@ pub(super) fn reject_unknown_keys(
     context: &str,
     obj: &serde_json::Map<String, Value>,
     allowed: &[&str],
-) -> Result<(), CallToolResult> {
+) -> Result<(), ToolErr> {
     for key in obj.keys() {
         if !allowed.contains(&key.as_str()) {
-            return Err(CallToolResult::error(format!(
+            return Err(ToolErr::msg(format!(
                 "Invalid arguments: unknown field '{key}' in {context}; expected one of: {}",
                 allowed.join(", ")
             )));
@@ -315,10 +350,7 @@ pub(super) fn reject_unknown_keys(
 }
 
 /// Validate that a raw JSON `settle` object contains only known `SettleOptions` fields.
-pub(super) fn validate_settle_options_value(
-    context: &str,
-    val: &Value,
-) -> Result<(), CallToolResult> {
+pub(super) fn validate_settle_options_value(context: &str, val: &Value) -> Result<(), ToolErr> {
     const ALLOWED: &[&str] = &[
         "grace_ms",
         "poll_ms",

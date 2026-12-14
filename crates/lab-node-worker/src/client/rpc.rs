@@ -5,153 +5,128 @@ use std::time::Duration;
 
 use lab_core::Provider;
 
-use super::{NodeHooks, RpcContext};
+use super::{DoctorHook, NodeHooks, RpcContext, UpdateHook};
 use lab_node_proto::protocol::{ImageRef, NodeRpcOp, NodeRpcResult, RpcError};
+
+macro_rules! rpc_map {
+    ($fut:expr, Unit) => {
+        $fut.await
+            .map(|()| NodeRpcResult::Unit)
+            .map_err(RpcError::from)
+    };
+    ($fut:expr, $variant:ident) => {
+        $fut.await
+            .map(NodeRpcResult::$variant)
+            .map_err(RpcError::from)
+    };
+}
+
+macro_rules! sub_rpc {
+    ($provider:expr, $req:ident, $method:ident ( $($arg:expr),* ), $res:ident) => {
+        rpc_map!($provider.$req().map_err(RpcError::from)?.$method($($arg),*), $res)
+    };
+}
 
 pub(super) async fn dispatch_rpc(
     provider: &dyn Provider,
     hooks: &dyn NodeHooks,
+    doctor_hook: Option<&dyn DoctorHook>,
+    update_hook: Option<&dyn UpdateHook>,
     op: NodeRpcOp,
     ctx: &RpcContext,
 ) -> Result<NodeRpcResult, RpcError> {
     match op {
-        NodeRpcOp::List => provider
-            .list()
-            .await
-            .map(NodeRpcResult::Machines)
-            .map_err(RpcError::from),
-        NodeRpcOp::State { backend_ref } => provider
-            .state(&backend_ref)
-            .await
-            .map(NodeRpcResult::MachineState)
-            .map_err(RpcError::from),
-        NodeRpcOp::Claim { backend_ref } => provider
-            .claim(&backend_ref)
-            .await
-            .map(|()| NodeRpcResult::Unit)
-            .map_err(RpcError::from),
-        NodeRpcOp::DomainStats => provider
-            .domain_stats()
-            .await
-            .map(NodeRpcResult::DomainStats)
-            .map_err(RpcError::from),
+        NodeRpcOp::List => rpc_map!(provider.list(), Machines),
+        NodeRpcOp::State { backend_ref } => rpc_map!(provider.state(&backend_ref), MachineState),
+        NodeRpcOp::Claim { backend_ref } => rpc_map!(provider.claim(&backend_ref), Unit),
+        NodeRpcOp::DomainStats => rpc_map!(provider.domain_stats(), DomainStats),
 
         NodeRpcOp::Create { spec } => {
             if let Some(created) = hooks.create_remote(&spec, ctx).await? {
                 return Ok(NodeRpcResult::String(created));
             }
             let local_spec = spec.try_into_local_create_spec()?;
-            provider
-                .create(&local_spec)
-                .await
-                .map(NodeRpcResult::String)
-                .map_err(RpcError::from)
+            rpc_map!(provider.create(&local_spec), String)
         }
         NodeRpcOp::Clone { spec } => {
             let progress_ctx = ctx.clone();
-            let progress_cb = move |p: f32| {
-                progress_ctx.try_progress(p);
-            };
-            provider
-                .require_machine_ops()
-                .map_err(RpcError::from)?
-                .clone_machine(&spec, &progress_cb)
-                .await
-                .map(NodeRpcResult::String)
-                .map_err(RpcError::from)
+            let progress_cb = move |p: f32| progress_ctx.try_progress(p);
+            sub_rpc!(
+                provider,
+                require_machine_ops,
+                clone_machine(&spec, &progress_cb),
+                String
+            )
         }
-        NodeRpcOp::Start { backend_ref } => provider
-            .start(&backend_ref)
-            .await
-            .map(|()| NodeRpcResult::Unit)
-            .map_err(RpcError::from),
+        NodeRpcOp::Start { backend_ref } => rpc_map!(provider.start(&backend_ref), Unit),
         NodeRpcOp::Stop {
             backend_ref, force, ..
-        } => provider
-            .stop(&backend_ref, force)
-            .await
-            .map(|()| NodeRpcResult::Unit)
-            .map_err(RpcError::from),
-        NodeRpcOp::Hibernate { backend_ref } => provider
-            .require_machine_ops()
-            .map_err(RpcError::from)?
-            .hibernate(&backend_ref)
-            .await
-            .map(|()| NodeRpcResult::Unit)
-            .map_err(RpcError::from),
-        NodeRpcOp::Reboot { backend_ref } => provider
-            .reboot(&backend_ref)
-            .await
-            .map(|()| NodeRpcResult::Unit)
-            .map_err(RpcError::from),
-        NodeRpcOp::Delete { backend_ref } => provider
-            .delete(&backend_ref)
-            .await
-            .map(|()| NodeRpcResult::Unit)
-            .map_err(RpcError::from),
+        } => {
+            rpc_map!(provider.stop(&backend_ref, force), Unit)
+        }
+        NodeRpcOp::Hibernate { backend_ref } => {
+            sub_rpc!(provider, require_machine_ops, hibernate(&backend_ref), Unit)
+        }
+        NodeRpcOp::Reboot { backend_ref } => rpc_map!(provider.reboot(&backend_ref), Unit),
+        NodeRpcOp::Delete { backend_ref } => rpc_map!(provider.delete(&backend_ref), Unit),
         NodeRpcOp::Resize {
             backend_ref,
             resources,
-        } => provider
-            .require_machine_ops()
-            .map_err(RpcError::from)?
-            .resize(&backend_ref, &resources)
-            .await
-            .map(|()| NodeRpcResult::Unit)
-            .map_err(RpcError::from),
+        } => {
+            sub_rpc!(
+                provider,
+                require_machine_ops,
+                resize(&backend_ref, &resources),
+                Unit
+            )
+        }
 
-        NodeRpcOp::Snapshots { backend_ref } => provider
-            .require_snapshots()
-            .map_err(RpcError::from)?
-            .snapshots(&backend_ref)
-            .await
-            .map(NodeRpcResult::Snapshots)
-            .map_err(RpcError::from),
+        NodeRpcOp::Snapshots { backend_ref } => {
+            sub_rpc!(
+                provider,
+                require_snapshots,
+                snapshots(&backend_ref),
+                Snapshots
+            )
+        }
         NodeRpcOp::Snapshot {
             backend_ref,
             name,
             description,
-        } => provider
-            .require_snapshots()
-            .map_err(RpcError::from)?
-            .snapshot(&backend_ref, &name, &description)
-            .await
-            .map(|()| NodeRpcResult::Unit)
-            .map_err(RpcError::from),
-        NodeRpcOp::Revert { backend_ref, name } => provider
-            .require_snapshots()
-            .map_err(RpcError::from)?
-            .revert(&backend_ref, &name)
-            .await
-            .map(|()| NodeRpcResult::Unit)
-            .map_err(RpcError::from),
-        NodeRpcOp::DeleteSnapshot { backend_ref, name } => provider
-            .require_snapshots()
-            .map_err(RpcError::from)?
-            .delete_snapshot(&backend_ref, &name)
-            .await
-            .map(|()| NodeRpcResult::Unit)
-            .map_err(RpcError::from),
+        } => {
+            sub_rpc!(
+                provider,
+                require_snapshots,
+                snapshot(&backend_ref, &name, &description),
+                Unit
+            )
+        }
+        NodeRpcOp::Revert { backend_ref, name } => {
+            sub_rpc!(
+                provider,
+                require_snapshots,
+                revert(&backend_ref, &name),
+                Unit
+            )
+        }
+        NodeRpcOp::DeleteSnapshot { backend_ref, name } => {
+            sub_rpc!(
+                provider,
+                require_snapshots,
+                delete_snapshot(&backend_ref, &name),
+                Unit
+            )
+        }
 
-        NodeRpcOp::IpAddress { backend_ref } => provider
-            .ip_address(&backend_ref)
-            .await
-            .map(NodeRpcResult::OptString)
-            .map_err(RpcError::from),
-        NodeRpcOp::GuestPing { backend_ref } => provider
-            .require_guest()
-            .map_err(RpcError::from)?
-            .guest_ping(&backend_ref)
-            .await
-            .map(NodeRpcResult::Bool)
-            .map_err(RpcError::from),
-        NodeRpcOp::SyncTime { backend_ref } => provider
-            .require_guest()
-            .map_err(RpcError::from)?
-            .sync_time(&backend_ref)
-            .await
-            .map(|()| NodeRpcResult::Unit)
-            .map_err(RpcError::from),
+        NodeRpcOp::IpAddress { backend_ref } => {
+            rpc_map!(provider.ip_address(&backend_ref), OptString)
+        }
+        NodeRpcOp::GuestPing { backend_ref } => {
+            sub_rpc!(provider, require_guest, guest_ping(&backend_ref), Bool)
+        }
+        NodeRpcOp::SyncTime { backend_ref } => {
+            sub_rpc!(provider, require_guest, sync_time(&backend_ref), Unit)
+        }
         NodeRpcOp::Exec {
             backend_ref,
             program,
@@ -159,97 +134,85 @@ pub(super) async fn dispatch_rpc(
             timeout_secs,
         } => {
             let timeout = (timeout_secs > 0).then(|| Duration::from_secs(timeout_secs));
-            provider
-                .require_guest()
-                .map_err(RpcError::from)?
-                .exec(&backend_ref, &program, &args, timeout)
-                .await
-                .map(NodeRpcResult::Exec)
-                .map_err(RpcError::from)
+            sub_rpc!(
+                provider,
+                require_guest,
+                exec(&backend_ref, &program, &args, timeout),
+                Exec
+            )
         }
-        NodeRpcOp::Screenshot { backend_ref } => provider
-            .require_cua()
-            .map_err(RpcError::from)?
-            .screenshot(&backend_ref)
-            .await
-            .map(NodeRpcResult::Bytes)
-            .map_err(RpcError::from),
         NodeRpcOp::SendKey {
             backend_ref,
             keycodes,
-        } => provider
-            .require_cua()
-            .map_err(RpcError::from)?
-            .send_key(&backend_ref, &keycodes)
-            .await
-            .map(|()| NodeRpcResult::Unit)
-            .map_err(RpcError::from),
+        } => {
+            sub_rpc!(
+                provider,
+                require_cua,
+                send_key(&backend_ref, &keycodes),
+                Unit
+            )
+        }
         NodeRpcOp::SendKeySequence {
             backend_ref,
             steps,
             default_delay_ms,
-        } => provider
-            .require_cua()
-            .map_err(RpcError::from)?
-            .send_key_sequence(&backend_ref, &steps, default_delay_ms)
-            .await
-            .map(|()| NodeRpcResult::Unit)
-            .map_err(RpcError::from),
-        NodeRpcOp::SendMouseSequence { backend_ref, steps } => provider
-            .require_cua()
-            .map_err(RpcError::from)?
-            .send_mouse_sequence(&backend_ref, &steps)
-            .await
-            .map(|()| NodeRpcResult::Unit)
-            .map_err(RpcError::from),
-        NodeRpcOp::DisplayGeometry { backend_ref } => provider
-            .require_cua()
-            .map_err(RpcError::from)?
-            .display_geometry(&backend_ref)
-            .await
-            .map(NodeRpcResult::DisplayGeometry)
-            .map_err(RpcError::from),
-        NodeRpcOp::ReleaseAllInputs { backend_ref } => provider
-            .require_cua()
-            .map_err(RpcError::from)?
-            .release_all_inputs(&backend_ref)
-            .await
-            .map(|()| NodeRpcResult::Unit)
-            .map_err(RpcError::from),
-        NodeRpcOp::ExecuteGuestAct { backend_ref, req } => provider
-            .require_cua()
-            .map_err(RpcError::from)?
-            .execute_guest_act(&backend_ref, &req)
-            .await
-            .map(NodeRpcResult::GuestAct)
-            .map_err(RpcError::from),
+        } => {
+            sub_rpc!(
+                provider,
+                require_cua,
+                send_key_sequence(&backend_ref, &steps, default_delay_ms),
+                Unit
+            )
+        }
+        NodeRpcOp::SendMouseSequence { backend_ref, steps } => {
+            sub_rpc!(
+                provider,
+                require_cua,
+                send_mouse_sequence(&backend_ref, &steps),
+                Unit
+            )
+        }
+        NodeRpcOp::DisplayGeometry { backend_ref } => {
+            sub_rpc!(
+                provider,
+                require_cua,
+                display_geometry(&backend_ref),
+                DisplayGeometry
+            )
+        }
+        NodeRpcOp::ReleaseAllInputs { backend_ref } => {
+            sub_rpc!(
+                provider,
+                require_cua,
+                release_all_inputs(&backend_ref),
+                Unit
+            )
+        }
+        NodeRpcOp::ExecuteGuestAct { backend_ref, req } => {
+            sub_rpc!(
+                provider,
+                require_cua,
+                execute_guest_act(&backend_ref, &req),
+                GuestAct
+            )
+        }
 
-        NodeRpcOp::Consoles { backend_ref } => provider
-            .consoles(&backend_ref)
-            .await
-            .map(NodeRpcResult::Consoles)
-            .map_err(RpcError::from),
+        NodeRpcOp::Consoles { backend_ref } => rpc_map!(provider.consoles(&backend_ref), Consoles),
+        NodeRpcOp::Nic { backend_ref } => {
+            sub_rpc!(provider, require_network, nic(&backend_ref), Nic)
+        }
+        NodeRpcOp::ApplyNetwork { backend_ref, plan } => {
+            rpc_map!(provider.apply_network_or_normal(&backend_ref, &plan), Nic)
+        }
 
-        NodeRpcOp::Nic { backend_ref } => provider
-            .require_network()
-            .map_err(RpcError::from)?
-            .nic(&backend_ref)
-            .await
-            .map(NodeRpcResult::Nic)
-            .map_err(RpcError::from),
-        NodeRpcOp::ApplyNetwork { backend_ref, plan } => provider
-            .apply_network_or_normal(&backend_ref, &plan)
-            .await
-            .map(NodeRpcResult::Nic)
-            .map_err(RpcError::from),
-
-        NodeRpcOp::ListMedia { backend_ref } => provider
-            .require_media()
-            .map_err(RpcError::from)?
-            .list_media(&backend_ref)
-            .await
-            .map(NodeRpcResult::MediaSlots)
-            .map_err(RpcError::from),
+        NodeRpcOp::ListMedia { backend_ref } => {
+            sub_rpc!(
+                provider,
+                require_media,
+                list_media(&backend_ref),
+                MediaSlots
+            )
+        }
         NodeRpcOp::AttachMedia {
             backend_ref,
             media,
@@ -276,24 +239,24 @@ pub(super) async fn dispatch_rpc(
                     ));
                 }
             };
-            provider
-                .require_media()
-                .map_err(RpcError::from)?
-                .attach_media(&backend_ref, iso_path, target_dev.as_deref())
-                .await
-                .map(NodeRpcResult::MediaSlot)
-                .map_err(RpcError::from)
+            sub_rpc!(
+                provider,
+                require_media,
+                attach_media(&backend_ref, iso_path, target_dev.as_deref()),
+                MediaSlot
+            )
         }
         NodeRpcOp::EjectMedia {
             backend_ref,
             target_dev,
-        } => provider
-            .require_media()
-            .map_err(RpcError::from)?
-            .eject_media(&backend_ref, target_dev.as_deref())
-            .await
-            .map(NodeRpcResult::MediaSlot)
-            .map_err(RpcError::from),
+        } => {
+            sub_rpc!(
+                provider,
+                require_media,
+                eject_media(&backend_ref, target_dev.as_deref()),
+                MediaSlot
+            )
+        }
 
         NodeRpcOp::EnsureImage { image } => {
             hooks.ensure_image(&image, ctx).await?;
@@ -310,7 +273,13 @@ pub(super) async fn dispatch_rpc(
             .evict_cache(&sha256s, all_unused, ctx)
             .await
             .map(NodeRpcResult::EvictCache),
-        NodeRpcOp::Doctor => hooks.doctor(ctx).await.map(NodeRpcResult::Doctor),
+        NodeRpcOp::Doctor => {
+            let res = match doctor_hook {
+                Some(h) => h.doctor(ctx).await,
+                None => hooks.doctor(ctx).await,
+            };
+            res.map(NodeRpcResult::Doctor)
+        }
         NodeRpcOp::FlattenAndUpload {
             backend_ref,
             upload,
@@ -333,26 +302,19 @@ pub(super) async fn dispatch_rpc(
             .import_from_artifact(&export, &artifact, base_image.as_ref(), ctx)
             .await
             .map(NodeRpcResult::String),
-        NodeRpcOp::ExportSize { backend_ref } => provider
-            .require_archive()
-            .map_err(RpcError::from)?
-            .export_size(&backend_ref)
-            .await
-            .map(NodeRpcResult::U64)
-            .map_err(RpcError::from),
-        NodeRpcOp::RemoveExported { backend_ref } => provider
-            .require_archive()
-            .map_err(RpcError::from)?
-            .remove_exported(&backend_ref)
-            .await
-            .map(|()| NodeRpcResult::Unit)
-            .map_err(RpcError::from),
+        NodeRpcOp::ExportSize { backend_ref } => {
+            sub_rpc!(provider, require_archive, export_size(&backend_ref), U64)
+        }
+        NodeRpcOp::RemoveExported { backend_ref } => {
+            sub_rpc!(
+                provider,
+                require_archive,
+                remove_exported(&backend_ref),
+                Unit
+            )
+        }
         NodeRpcOp::DiscardExport { export } => match provider.as_archive() {
-            Some(arch) => arch
-                .discard_export(&export)
-                .await
-                .map(|()| NodeRpcResult::Unit)
-                .map_err(RpcError::from),
+            Some(arch) => rpc_map!(arch.discard_export(&export), Unit),
             None => Ok(NodeRpcResult::Unit),
         },
 
@@ -360,31 +322,63 @@ pub(super) async fn dispatch_rpc(
             update_id,
             target_version,
             retry_failed,
-        } => hooks
-            .stage_update(update_id, &target_version, retry_failed, ctx)
-            .await
-            .map(NodeRpcResult::UpdateStaged),
+        } => {
+            let res = match update_hook {
+                Some(u) => {
+                    u.stage_update(update_id, &target_version, retry_failed, ctx)
+                        .await
+                }
+                None => {
+                    hooks
+                        .stage_update(update_id, &target_version, retry_failed, ctx)
+                        .await
+                }
+            };
+            res.map(NodeRpcResult::UpdateStaged)
+        }
         NodeRpcOp::ApplyUpdate {
             update_id,
             target_version,
             expected_sha256,
             restart_delay_ms,
-        } => hooks
-            .apply_update(
-                update_id,
-                &target_version,
-                &expected_sha256,
-                restart_delay_ms,
-                ctx,
-            )
-            .await
-            .map(NodeRpcResult::UpdateApplying),
+        } => {
+            let res = match update_hook {
+                Some(u) => {
+                    u.apply_update(
+                        update_id,
+                        &target_version,
+                        &expected_sha256,
+                        restart_delay_ms,
+                        ctx,
+                    )
+                    .await
+                }
+                None => {
+                    hooks
+                        .apply_update(
+                            update_id,
+                            &target_version,
+                            &expected_sha256,
+                            restart_delay_ms,
+                            ctx,
+                        )
+                        .await
+                }
+            };
+            res.map(NodeRpcResult::UpdateApplying)
+        }
         NodeRpcOp::ConfirmUpdate { update_id } => {
-            hooks.confirm_update(update_id, ctx).await?;
+            match update_hook {
+                Some(u) => u.confirm_update(update_id, ctx).await?,
+                None => hooks.confirm_update(update_id, ctx).await?,
+            }
             Ok(NodeRpcResult::Unit)
         }
         NodeRpcOp::RollbackUpdate { update_id, reason } => {
-            hooks.rollback_update(update_id, &reason, ctx).await?;
+            match update_hook {
+                Some(u) => u.rollback_update(update_id, &reason, ctx).await?,
+                None => hooks.rollback_update(update_id, &reason, ctx).await?,
+            }
             Ok(NodeRpcResult::Unit)
         }
     }
@@ -449,7 +443,7 @@ mod tests {
     struct TestDoctorHook;
 
     #[async_trait]
-    impl NodeHooks for TestDoctorHook {
+    impl DoctorHook for TestDoctorHook {
         async fn doctor(&self, _ctx: &RpcContext) -> Result<NodeDoctorResponse, RpcError> {
             Ok(NodeDoctorResponse::from_checks(
                 "node-test-1",
@@ -490,7 +484,7 @@ mod tests {
 
         let provider: Arc<dyn Provider> = Arc::new(DummyProvider);
         let hooks = ArtifactNodeHooks::new(
-            Arc::new(TestDoctorHook),
+            Arc::new(lab_node_proto::DefaultNodeHooks),
             provider.clone(),
             clients,
             cache,
@@ -503,10 +497,17 @@ mod tests {
         let (tx, _rx) = mpsc::channel(8);
         let ctx = RpcContext::new(1, tx, CancellationToken::new());
 
-        // 1. NodeRpcOp::Doctor forwards through ArtifactNodeHooks to inner hook.
-        let doc_res = dispatch_rpc(provider.as_ref(), &hooks, NodeRpcOp::Doctor, &ctx)
-            .await
-            .unwrap();
+        // 1. NodeRpcOp::Doctor dispatches directly to standalone DoctorHook.
+        let doc_res = dispatch_rpc(
+            provider.as_ref(),
+            &hooks,
+            Some(&TestDoctorHook),
+            None,
+            NodeRpcOp::Doctor,
+            &ctx,
+        )
+        .await
+        .unwrap();
         match doc_res {
             NodeRpcResult::Doctor(resp) => {
                 assert_eq!(resp.node_id, "node-test-1");
@@ -521,6 +522,8 @@ mod tests {
         let evict_res = dispatch_rpc(
             provider.as_ref(),
             &hooks,
+            Some(&TestDoctorHook),
+            None,
             NodeRpcOp::EvictCache {
                 sha256s: Vec::new(),
                 all_unused: true,

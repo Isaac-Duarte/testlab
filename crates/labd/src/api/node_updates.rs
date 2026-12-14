@@ -17,12 +17,12 @@
 //!   `labjoin_...`, streams bytes directly with `200 OK` and zero redirects)
 
 use axum::body::Body;
-use axum::extract::{Request, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::extract::multipart::MultipartRejection;
+use axum::extract::{Multipart, Request, State};
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use futures_util::StreamExt as _;
 use lab_core::{
-    ApiError, Job, LabError, LabResult, NodeReleaseAsset, NodeRolloutStatus, NodeRolloutTrigger,
+    Job, LabError, LabResult, NodeReleaseAsset, NodeRolloutStatus, NodeRolloutTrigger,
     NodeUpdateOverview, NodeUpdatePolicy, NodeUpdateTrigger, StartNodeRolloutRequest,
     TriggerNodeUpdateRequest, UpdateNodeUpdatePolicyRequest,
 };
@@ -46,17 +46,9 @@ use crate::state::AppState;
 pub const MAX_RELEASE_MULTIPART_BODY_BYTES: usize =
     (MAX_RELEASE_BINARY_BYTES as usize) + MAX_RELEASE_MINISIG_BYTES + 256 * 1024;
 
-/// Maximum header block size per multipart part (16 KiB).
-const MAX_PART_HEADER_BYTES: usize = 16 * 1024;
-
 /// Inspect controller version, global node update policy, active/paused rollout, recent per-node
 /// update history, and controller-hosted signed releases (`lab:read` allowed).
-#[utoipa::path(
-    get,
-    path = "/api/nodes/update-policy",
-    tag = "host",
-    responses((status = 200, body = NodeUpdateOverview))
-)]
+#[utoipa::path(get, path = "/nodes/update-policy", tag = "host", responses((status = 200, body = NodeUpdateOverview)))]
 pub async fn get_node_update_policy(
     State(st): State<AppState>,
     _user: CurrentUser,
@@ -79,17 +71,7 @@ pub async fn get_node_update_policy(
 }
 
 /// Admin human-only: update the global fleet worker node update policy.
-#[utoipa::path(
-    patch,
-    path = "/api/nodes/update-policy",
-    tag = "host",
-    request_body = UpdateNodeUpdatePolicyRequest,
-    responses(
-        (status = 200, body = NodeUpdatePolicy),
-        (status = 400, body = ApiError),
-        (status = 403, body = ApiError),
-    )
-)]
+#[utoipa::path(patch, path = "/nodes/update-policy", tag = "host", request_body = UpdateNodeUpdatePolicyRequest, responses((status = 200, body = NodeUpdatePolicy)))]
 pub async fn update_node_update_policy(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -139,21 +121,7 @@ pub async fn update_node_update_policy(
 }
 
 /// Admin human-only: trigger an update on a single remote worker node (`202 Accepted` + [`Job`]).
-#[utoipa::path(
-    post,
-    path = "/api/nodes/{id}/update",
-    tag = "host",
-    params(("id" = String, Path, description = "Compute node id")),
-    request_body = TriggerNodeUpdateRequest,
-    responses(
-        (status = 202, body = Job),
-        (status = 400, body = ApiError),
-        (status = 403, body = ApiError),
-        (status = 404, body = ApiError),
-        (status = 409, body = ApiError),
-        (status = 501, body = ApiError),
-    )
-)]
+#[utoipa::path(post, path = "/nodes/{id}/update", tag = "host", params(("id" = String, Path, description = "Compute node id")), request_body = TriggerNodeUpdateRequest, responses((status = 202, body = Job)))]
 pub async fn trigger_node_update(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -176,19 +144,7 @@ pub async fn trigger_node_update(
 }
 
 /// Admin human-only: start a rolling fleet worker update across eligible outdated nodes (`202 Accepted`).
-#[utoipa::path(
-    post,
-    path = "/api/nodes/updates/rollout",
-    tag = "host",
-    request_body = StartNodeRolloutRequest,
-    responses(
-        (status = 202, body = NodeRolloutStatus),
-        (status = 400, body = ApiError),
-        (status = 403, body = ApiError),
-        (status = 404, body = ApiError),
-        (status = 409, body = ApiError),
-    )
-)]
+#[utoipa::path(post, path = "/nodes/updates/rollout", tag = "host", request_body = StartNodeRolloutRequest, responses((status = 202, body = NodeRolloutStatus)))]
 pub async fn start_node_rollout(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -203,16 +159,7 @@ pub async fn start_node_rollout(
 }
 
 /// Admin human-only: pause the active fleet node update rollout.
-#[utoipa::path(
-    post,
-    path = "/api/nodes/updates/rollout/pause",
-    tag = "host",
-    responses(
-        (status = 200, body = NodeRolloutStatus),
-        (status = 403, body = ApiError),
-        (status = 409, body = ApiError),
-    )
-)]
+#[utoipa::path(post, path = "/nodes/updates/rollout/pause", tag = "host", responses((status = 200, body = NodeRolloutStatus)))]
 pub async fn pause_node_rollout(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -225,16 +172,7 @@ pub async fn pause_node_rollout(
 }
 
 /// Admin human-only: resume a paused fleet node update rollout.
-#[utoipa::path(
-    post,
-    path = "/api/nodes/updates/rollout/resume",
-    tag = "host",
-    responses(
-        (status = 200, body = NodeRolloutStatus),
-        (status = 403, body = ApiError),
-        (status = 409, body = ApiError),
-    )
-)]
+#[utoipa::path(post, path = "/nodes/updates/rollout/resume", tag = "host", responses((status = 200, body = NodeRolloutStatus)))]
 pub async fn resume_node_rollout(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -247,16 +185,7 @@ pub async fn resume_node_rollout(
 }
 
 /// Admin human-only: cancel the active or paused fleet node update rollout.
-#[utoipa::path(
-    post,
-    path = "/api/nodes/updates/rollout/cancel",
-    tag = "host",
-    responses(
-        (status = 200, body = NodeRolloutStatus),
-        (status = 403, body = ApiError),
-        (status = 409, body = ApiError),
-    )
-)]
+#[utoipa::path(post, path = "/nodes/updates/rollout/cancel", tag = "host", responses((status = 200, body = NodeRolloutStatus)))]
 pub async fn cancel_node_rollout(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -269,12 +198,7 @@ pub async fn cancel_node_rollout(
 }
 
 /// List all signed `lab-node` release binaries hosted directly by the controller (`lab:read` allowed).
-#[utoipa::path(
-    get,
-    path = "/api/nodes/releases",
-    tag = "host",
-    responses((status = 200, body = Vec<NodeReleaseAsset>))
-)]
+#[utoipa::path(get, path = "/nodes/releases", tag = "host", responses((status = 200, body = Vec<NodeReleaseAsset>)))]
 pub async fn list_node_releases(
     State(st): State<AppState>,
     _user: CurrentUser,
@@ -284,27 +208,22 @@ pub async fn list_node_releases(
 
 /// Admin human-only: upload a signed `lab-node` release binary and its `.minisig` signature as
 /// `multipart/form-data` (`binary` + `minisig` fields) for zero-CI self-hosted updates.
-#[utoipa::path(
-    post,
-    path = "/api/nodes/releases",
-    tag = "host",
-    responses(
-        (status = 201, body = NodeReleaseAsset),
-        (status = 400, body = ApiError),
-        (status = 403, body = ApiError),
-    )
-)]
+#[utoipa::path(post, path = "/nodes/releases", tag = "host", responses((status = 201, body = NodeReleaseAsset)))]
 pub async fn upload_node_release(
     State(st): State<AppState>,
     user: CurrentUser,
-    headers: HeaderMap,
-    body: Body,
+    multipart: Result<Multipart, MultipartRejection>,
 ) -> AppResult<(StatusCode, ApiJson<NodeReleaseAsset>)> {
     user.require_human_session()?;
     user.require_operator_or_admin()?;
 
-    let boundary = extract_multipart_boundary(&headers)?;
-    let parsed = parse_release_multipart(&boundary, body).await?;
+    let multipart = multipart.map_err(|e| {
+        LabError::invalid(
+            format!("Invalid multipart upload: {}", e.body_text()),
+            Some("Upload releases as multipart/form-data with 'binary' and 'minisig' fields."),
+        )
+    })?;
+    let parsed = parse_release_multipart(multipart).await?;
     let asset = store_node_release_from_paths(
         &st.db,
         &st.artifacts,
@@ -335,21 +254,7 @@ pub async fn upload_node_release(
 }
 
 /// Admin human-only: delete a controller-hosted signed `lab-node` release binary and its `.minisig`.
-#[utoipa::path(
-    delete,
-    path = "/api/nodes/releases/{version}/{target_triple}",
-    tag = "host",
-    params(
-        ("version" = String, Path, description = "Release semver version without leading 'v'"),
-        ("target_triple" = String, Path, description = "Target triple (e.g. x86_64-unknown-linux-gnu)"),
-    ),
-    responses(
-        (status = 204, description = "Release removed"),
-        (status = 400, body = ApiError),
-        (status = 403, body = ApiError),
-        (status = 404, body = ApiError),
-    )
-)]
+#[utoipa::path(delete, path = "/nodes/releases/{version}/{target_triple}", tag = "host", params(("version" = String, Path, description = "Release semver version without leading 'v'"), ("target_triple" = String, Path, description = "Target triple (e.g. x86_64-unknown-linux-gnu)")), responses((status = 204, description = "Release removed")))]
 pub async fn delete_node_release(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -416,19 +321,7 @@ pub struct LatestReleaseResponse {
 /// Mounted outside `require_user`; authenticates with `Authorization: Bearer labnode_...` or an
 /// unused `labjoin_...` join token, rejects any `Origin` header (`403`), and enforces
 /// `node_auth_failures` IP rate limiting.
-#[utoipa::path(
-    get,
-    path = "/api/node/releases/latest",
-    tag = "host",
-    params(LatestReleaseQuery),
-    responses(
-        (status = 200, body = LatestReleaseResponse),
-        (status = 400, body = ApiError),
-        (status = 401, body = ApiError),
-        (status = 403, body = ApiError),
-        (status = 404, body = ApiError),
-    )
-)]
+#[utoipa::path(get, path = "/node/releases/latest", tag = "host", params(LatestReleaseQuery), responses((status = 200, body = LatestReleaseResponse)))]
 pub async fn node_latest_release(
     State(st): State<AppState>,
     OptionalPeer(peer): OptionalPeer,
@@ -484,22 +377,7 @@ pub async fn node_latest_release(
 /// Mounted outside `require_user`; authenticates strictly with `Authorization: Bearer labnode_...`
 /// or an unused `labjoin_...` join token, rejects any `Origin` header (`403`), enforces
 /// `node_auth_failures` IP rate limiting, and streams bytes directly (`200 OK`, zero redirects).
-#[utoipa::path(
-    get,
-    path = "/api/node/releases/{version}/{asset}",
-    tag = "host",
-    params(
-        ("version" = String, Path, description = "Release version prefixed with 'v' (e.g. v0.4.0)"),
-        ("asset" = String, Path, description = "Release asset filename (lab-node-v<ver>-<triple>[.minisig])"),
-    ),
-    responses(
-        (status = 200, content_type = "application/octet-stream", description = "Signed release binary or .minisig stream"),
-        (status = 400, body = ApiError),
-        (status = 401, body = ApiError),
-        (status = 403, body = ApiError),
-        (status = 404, body = ApiError),
-    )
-)]
+#[utoipa::path(get, path = "/node/releases/{version}/{asset}", tag = "host", params(("version" = String, Path, description = "Release version prefixed with 'v' (e.g. v0.4.0)"), ("asset" = String, Path, description = "Release asset filename (lab-node-v<ver>-<triple>[.minisig])")), responses((status = 200, content_type = "application/octet-stream", description = "Signed release binary or .minisig stream")))]
 pub async fn node_download_release(
     State(st): State<AppState>,
     OptionalPeer(peer): OptionalPeer,
@@ -553,7 +431,7 @@ pub async fn node_download_release(
 }
 
 // =========================================================================================
-// Zero-dependency streaming RFC 7578 `multipart/form-data` parser for `POST /api/nodes/releases`
+// Streaming `multipart/form-data` extraction for `POST /api/nodes/releases`
 // =========================================================================================
 
 struct ParsedReleaseUpload {
@@ -562,211 +440,17 @@ struct ParsedReleaseUpload {
     minisig_bytes: Vec<u8>,
 }
 
-fn extract_multipart_boundary(headers: &HeaderMap) -> LabResult<String> {
-    let raw = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .ok_or_else(|| {
-            LabError::invalid(
-                "Missing Content-Type header",
-                Some("Upload releases as multipart/form-data with 'binary' and 'minisig' fields."),
-            )
-        })?;
-    let mut parts = raw.split(';');
-    let media = parts.next().map_or("", str::trim);
-    if !media.eq_ignore_ascii_case("multipart/form-data") {
-        return Err(LabError::invalid(
-            "Content-Type must be multipart/form-data",
-            Some("Upload releases using multipart/form-data with 'binary' and 'minisig' fields."),
-        ));
-    }
-    for param in parts {
-        let param = param.trim();
-        if let Some((k, v)) = param.split_once('=')
-            && k.trim().eq_ignore_ascii_case("boundary")
-        {
-            let b = v.trim().trim_matches('"');
-            if !b.is_empty() && b.len() <= 200 && b.is_ascii() {
-                return Ok(b.to_owned());
-            }
-        }
-    }
-    Err(LabError::invalid(
-        "Missing or invalid multipart boundary parameter",
-        None,
-    ))
-}
-
-fn parse_content_disposition(headers_str: &str) -> (Option<String>, Option<String>) {
-    let mut name = None;
-    let mut filename = None;
-    for line in headers_str.split("\r\n") {
-        let Some((hdr_name, hdr_val)) = line.split_once(':') else {
-            continue;
-        };
-        if !hdr_name.trim().eq_ignore_ascii_case("content-disposition") {
-            continue;
-        }
-        for param in hdr_val.split(';').skip(1) {
-            let Some((k, v)) = param.trim().split_once('=') else {
-                continue;
-            };
-            let val = v.trim().trim_matches('"').to_owned();
-            if k.trim().eq_ignore_ascii_case("name") {
-                name = Some(val);
-            } else if k.trim().eq_ignore_ascii_case("filename") {
-                filename = Some(val);
-            }
-        }
-    }
-    (name, filename)
-}
-
-fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return None;
-    }
-    haystack.windows(needle.len()).position(|w| w == needle)
-}
-
-enum PartSink {
-    Binary { file: tokio::fs::File, written: u64 },
-    Minisig(Vec<u8>),
-    Discard,
-}
-
-impl PartSink {
-    async fn write_chunk(&mut self, data: &[u8]) -> LabResult<()> {
-        match self {
-            Self::Binary { file, written } => {
-                let next = written.saturating_add(data.len() as u64);
-                if next > MAX_RELEASE_BINARY_BYTES {
-                    return Err(LabError::invalid(
-                        format!(
-                            "Release binary exceeds maximum allowed size of {MAX_RELEASE_BINARY_BYTES} bytes"
-                        ),
-                        None,
-                    ));
-                }
-                file.write_all(data).await.map_err(|e| {
-                    LabError::backend(format!("Couldn't write staged release binary: {e}"), None)
-                })?;
-                *written = next;
-                Ok(())
-            }
-            Self::Minisig(buf) => {
-                if buf.len().saturating_add(data.len()) > MAX_RELEASE_MINISIG_BYTES {
-                    return Err(LabError::invalid(
-                        format!(
-                            "Minisign file exceeds maximum allowed size of {MAX_RELEASE_MINISIG_BYTES} bytes"
-                        ),
-                        None,
-                    ));
-                }
-                buf.extend_from_slice(data);
-                Ok(())
-            }
-            Self::Discard => Ok(()),
-        }
-    }
-}
-
-async fn parse_release_multipart(boundary: &str, body: Body) -> LabResult<ParsedReleaseUpload> {
-    let first_delim = format!("--{boundary}").into_bytes();
-    let next_delim = format!("\r\n--{boundary}").into_bytes();
-    let mut stream = body.into_data_stream();
-
-    let mut buf: Vec<u8> = Vec::with_capacity(64 * 1024);
-    let mut eof = false;
-
-    macro_rules! fill_more {
-        () => {
-            if !eof {
-                match stream.next().await {
-                    Some(Ok(chunk)) => buf.extend_from_slice(&chunk),
-                    Some(Err(e)) => {
-                        return Err(LabError::invalid(
-                            format!("Failed reading upload body: {e}"),
-                            None,
-                        ));
-                    }
-                    None => eof = true,
-                }
-            }
-        };
-    }
-
-    // 1. Seek to opening boundary `--<boundary>`
-    loop {
-        if let Some(pos) = find_bytes(&buf, &first_delim) {
-            buf.drain(..pos + first_delim.len());
-            break;
-        }
-        if buf.len() > MAX_PART_HEADER_BYTES {
-            return Err(LabError::invalid(
-                "Malformed multipart upload: opening boundary not found",
-                None,
-            ));
-        }
-        if eof {
-            return Err(LabError::invalid(
-                "Malformed multipart upload: unexpected end of body",
-                None,
-            ));
-        }
-        fill_more!();
-    }
-
+async fn parse_release_multipart(mut multipart: Multipart) -> LabResult<ParsedReleaseUpload> {
     let mut binary_tmp: Option<tempfile::NamedTempFile> = None;
     let mut binary_filename: Option<String> = None;
     let mut minisig_bytes: Option<Vec<u8>> = None;
 
-    // 2. Parse parts until closing `--`
-    loop {
-        while buf.len() < 2 && !eof {
-            fill_more!();
-        }
-        if buf.starts_with(b"--") {
-            break;
-        }
-        if buf.starts_with(b"\r\n") {
-            buf.drain(..2);
-        } else if buf.starts_with(b"\n") {
-            buf.drain(..1);
-        } else {
-            return Err(LabError::invalid(
-                "Malformed multipart upload: expected CRLF after boundary",
-                None,
-            ));
-        }
-
-        // Read part headers terminated by `\r\n\r\n`.
-        let header_end = loop {
-            if let Some(pos) = find_bytes(&buf, b"\r\n\r\n") {
-                break pos;
-            }
-            if buf.len() > MAX_PART_HEADER_BYTES {
-                return Err(LabError::invalid(
-                    "Multipart part headers exceeded size limit",
-                    None,
-                ));
-            }
-            if eof {
-                return Err(LabError::invalid(
-                    "Malformed multipart upload: unterminated part headers",
-                    None,
-                ));
-            }
-            fill_more!();
-        };
-
-        let headers_raw = std::str::from_utf8(&buf[..header_end])
-            .map_err(|_| LabError::invalid("Multipart part headers must be valid UTF-8", None))?;
-        let (field_name, filename) = parse_content_disposition(headers_raw);
-        buf.drain(..header_end + 4);
-
-        let mut current_tmp: Option<tempfile::NamedTempFile> = None;
-        let mut sink = match field_name.as_deref() {
+    while let Some(mut field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| LabError::invalid(format!("Malformed multipart upload: {e}"), None))?
+    {
+        match field.name() {
             Some("binary") => {
                 if binary_tmp.is_some() {
                     return Err(LabError::invalid(
@@ -774,6 +458,7 @@ async fn parse_release_multipart(boundary: &str, body: Body) -> LabResult<Parsed
                         None,
                     ));
                 }
+                binary_filename = field.file_name().map(str::to_owned);
                 let tmp =
                     tokio::task::spawn_blocking(|| -> std::io::Result<tempfile::NamedTempFile> {
                         let tmp = tempfile::NamedTempFile::new()?;
@@ -795,7 +480,7 @@ async fn parse_release_multipart(boundary: &str, body: Body) -> LabResult<Parsed
                             None,
                         )
                     })?;
-                let file = tokio::fs::OpenOptions::new()
+                let mut file = tokio::fs::OpenOptions::new()
                     .write(true)
                     .open(tmp.path())
                     .await
@@ -805,9 +490,33 @@ async fn parse_release_multipart(boundary: &str, body: Body) -> LabResult<Parsed
                             None,
                         )
                     })?;
-                current_tmp = Some(tmp);
-                binary_filename = filename;
-                PartSink::Binary { file, written: 0 }
+                let mut written = 0u64;
+                while let Some(chunk) = field.chunk().await.map_err(|e| {
+                    LabError::invalid(format!("Failed reading upload body: {e}"), None)
+                })? {
+                    written = written.saturating_add(chunk.len() as u64);
+                    if written > MAX_RELEASE_BINARY_BYTES {
+                        return Err(LabError::invalid(
+                            format!(
+                                "Release binary exceeds maximum allowed size of {MAX_RELEASE_BINARY_BYTES} bytes"
+                            ),
+                            None,
+                        ));
+                    }
+                    file.write_all(&chunk).await.map_err(|e| {
+                        LabError::backend(
+                            format!("Couldn't write staged release binary: {e}"),
+                            None,
+                        )
+                    })?;
+                }
+                file.flush().await.map_err(|e| {
+                    LabError::backend(format!("Couldn't flush release temp file: {e}"), None)
+                })?;
+                file.sync_all().await.map_err(|e| {
+                    LabError::backend(format!("Couldn't sync release temp file: {e}"), None)
+                })?;
+                binary_tmp = Some(tmp);
             }
             Some("minisig") => {
                 if minisig_bytes.is_some() {
@@ -816,50 +525,23 @@ async fn parse_release_multipart(boundary: &str, body: Body) -> LabResult<Parsed
                         None,
                     ));
                 }
-                PartSink::Minisig(Vec::new())
-            }
-            _ => PartSink::Discard,
-        };
-
-        // Stream part body until `\r\n--<boundary>`.
-        loop {
-            if let Some(pos) = find_bytes(&buf, &next_delim) {
-                if pos > 0 {
-                    sink.write_chunk(&buf[..pos]).await?;
+                let mut buf = Vec::new();
+                while let Some(chunk) = field.chunk().await.map_err(|e| {
+                    LabError::invalid(format!("Failed reading upload body: {e}"), None)
+                })? {
+                    if buf.len().saturating_add(chunk.len()) > MAX_RELEASE_MINISIG_BYTES {
+                        return Err(LabError::invalid(
+                            format!(
+                                "Minisign file exceeds maximum allowed size of {MAX_RELEASE_MINISIG_BYTES} bytes"
+                            ),
+                            None,
+                        ));
+                    }
+                    buf.extend_from_slice(&chunk);
                 }
-                buf.drain(..pos + next_delim.len());
-                break;
+                minisig_bytes = Some(buf);
             }
-            if eof {
-                return Err(LabError::invalid(
-                    "Malformed multipart upload: missing closing boundary",
-                    None,
-                ));
-            }
-            // Flush safe prefix leaving `next_delim.len() - 1` tail bytes in case delimiter spans chunks.
-            let keep = next_delim.len().saturating_sub(1);
-            if buf.len() > keep {
-                let flush_len = buf.len() - keep;
-                sink.write_chunk(&buf[..flush_len]).await?;
-                buf.drain(..flush_len);
-            }
-            fill_more!();
-        }
-
-        match sink {
-            PartSink::Binary { mut file, .. } => {
-                file.flush().await.map_err(|e| {
-                    LabError::backend(format!("Couldn't flush release temp file: {e}"), None)
-                })?;
-                file.sync_all().await.map_err(|e| {
-                    LabError::backend(format!("Couldn't sync release temp file: {e}"), None)
-                })?;
-                binary_tmp = current_tmp;
-            }
-            PartSink::Minisig(bytes) => {
-                minisig_bytes = Some(bytes);
-            }
-            PartSink::Discard => {}
+            _ => {}
         }
     }
 

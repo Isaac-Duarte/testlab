@@ -15,15 +15,7 @@ use crate::lifecycle::retention::{self, RetentionReport};
 use crate::state::AppState;
 
 /// Admins: inspect effective automatic retention and orphan artifact GC settings.
-#[utoipa::path(
-    get,
-    path = "/api/host/retention",
-    tag = "host",
-    responses(
-        (status = 200, body = RetentionSettings),
-        (status = 403, body = lab_core::ApiError),
-    )
-)]
+#[utoipa::path(get, path = "/host/retention", tag = "host", responses((status = 200, body = RetentionSettings)))]
 pub async fn get_retention(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -36,17 +28,7 @@ pub async fn get_retention(
 
 /// Admin human-only: update data retention day limits (`0` = keep forever, max `3650`) and toggle
 /// orphan artifact garbage collection. Persisted in PostgreSQL and audit-logged.
-#[utoipa::path(
-    patch,
-    path = "/api/host/retention",
-    tag = "host",
-    request_body = UpdateRetentionRequest,
-    responses(
-        (status = 200, body = RetentionSettings),
-        (status = 400, body = lab_core::ApiError, description = "Invalid retention day limit"),
-        (status = 403, body = lab_core::ApiError, description = "Admin human session required"),
-    )
-)]
+#[utoipa::path(patch, path = "/host/retention", tag = "host", request_body = UpdateRetentionRequest, responses((status = 200, body = RetentionSettings)))]
 pub async fn update_retention(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -78,15 +60,7 @@ pub async fn update_retention(
 
 /// Admin human-only: run a retention pruning and orphan artifact GC pass immediately and return
 /// counts of pruned records and files.
-#[utoipa::path(
-    post,
-    path = "/api/host/retention/run",
-    tag = "host",
-    responses(
-        (status = 200, body = RetentionReport),
-        (status = 403, body = lab_core::ApiError, description = "Admin human session required"),
-    )
-)]
+#[utoipa::path(post, path = "/host/retention/run", tag = "host", responses((status = 200, body = RetentionReport)))]
 pub async fn run_retention(
     State(st): State<AppState>,
     user: CurrentUser,

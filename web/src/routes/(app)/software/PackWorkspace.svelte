@@ -3,18 +3,14 @@
 	// Replaces PackEditorDialog and TomlImportDialog with dedicated tabbed views and CodeMirror 6.
 	import { Tabs } from 'bits-ui';
 	import { untrack } from 'svelte';
-	import { beforeNavigate, goto } from '$app/navigation';
+	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { packsApi } from '#lib/api/packs.js';
 	import type { OsFamily } from '#lib/api/types/OsFamily.js';
 	import type { PackManifest } from '#lib/api/types/PackManifest.js';
 	import type { PackProfile } from '#lib/api/types/PackProfile.js';
-	import type { ResourceScope } from '#lib/api/types/ResourceScope.js';
-	import type { ResourceVisibility } from '#lib/api/types/ResourceVisibility.js';
-	import type { Role } from '#lib/api/types/Role.js';
 	import type { SoftwarePack } from '#lib/api/types/SoftwarePack.js';
 	import { attempt, refresh } from '#lib/data/actions.js';
-	import { copyToClipboard } from '#lib/data/clipboard.js';
 	import { downloadTextFile } from '#lib/data/download.js';
 	import { getSession, packProfilesQuery } from '#lib/data/queries.svelte.js';
 	import { keys } from '#lib/data/query.js';
@@ -22,9 +18,12 @@
 	import { fileSize } from '#lib/domain/images.js';
 	import { emptyPackManifest, PACK_OSES, packModeLabel } from '#lib/domain/packs.js';
 	import { resourceScopeLabel, resourceVisibilityLabel } from '#lib/domain/roles.js';
-	import ResourceSharingEditor from '#lib/software/ResourceSharingEditor.svelte';
+	import LeaveGuardDialog from '#lib/software/LeaveGuardDialog.svelte';
+	import SharingCard from '#lib/software/SharingCard.svelte';
+	import { SharingState } from '#lib/software/sharing-state.svelte.js';
+	import TomlTabPanel from '#lib/software/TomlTabPanel.svelte';
+	import ActionDialog from '#lib/ui/ActionDialog.svelte';
 	import CodeEditor from '#lib/ui/CodeEditor.svelte';
-	import Dialog from '#lib/ui/Dialog.svelte';
 	import ErrorNote from '#lib/ui/ErrorNote.svelte';
 	import Icon from '#lib/ui/Icon.svelte';
 	import Segmented from '#lib/ui/Segmented.svelte';
@@ -93,39 +92,14 @@
 	let manifest = $state<PackManifest>(
 		untrack(() => (pack ? cloneManifest(pack.manifest) : emptyPackManifest()))
 	);
-	let scope = $state<ResourceScope>(
-		untrack(() => pack?.scope ?? (session.canManageInfra ? 'global' : 'user'))
+	const sharing = new SharingState(
+		untrack(() => pack),
+		untrack(() => session.canManageInfra)
 	);
-	let visibility = $state<ResourceVisibility>(
-		untrack(() => pack?.visibility ?? (session.canManageInfra ? 'everyone' : 'private'))
-	);
-	let allowedRoles = $state<Role[]>(untrack(() => (pack ? [...pack.allowed_roles] : [])));
-	let allowedGroupIds = $state<string[]>(untrack(() => (pack ? [...pack.allowed_group_ids] : [])));
-	let sharedUserIds = $state<string[]>(untrack(() => (pack ? [...pack.shared_user_ids] : [])));
-
-	function snapshotSharing() {
-		return JSON.stringify({
-			scope,
-			visibility,
-			allowedRoles: visibility === 'scoped' ? [...allowedRoles].sort() : [],
-			allowedGroupIds: visibility === 'scoped' ? [...allowedGroupIds].sort() : [],
-			sharedUserIds: visibility === 'scoped' ? [...sharedUserIds].sort() : []
-		});
-	}
-
-	function sharingPayload() {
-		return {
-			visibility,
-			allowed_roles: visibility === 'scoped' ? allowedRoles : [],
-			allowed_group_ids: visibility === 'scoped' ? allowedGroupIds : [],
-			shared_user_ids: visibility === 'scoped' ? sharedUserIds : []
-		};
-	}
 
 	let baselineJson = $state<string>(
 		untrack(() => JSON.stringify(sanitizePackManifest(pack ? pack.manifest : emptyPackManifest())))
 	);
-	let baselineSharingJson = $state<string>(untrack(() => snapshotSharing()));
 	let tomlText = $state<string>('');
 	let tomlDirty = $state(false);
 	let tomlError = $state<string | null>(null);
@@ -136,12 +110,8 @@
 	let error = $state<unknown>(null);
 
 	let deletingPack = $state(false);
-	let deletePackBusy = $state(false);
 	let deletingProfile = $state<PackProfile | null>(null);
-	let deleteProfileBusy = $state(false);
-
-	let pendingNavUrl = $state<URL | null>(null);
-	let bypassGuard = false;
+	let bypassGuard = $state(false);
 
 	// Seed editor state when loading/switching packs without clobbering active user edits.
 	let loadedPackId = $state<string | null>(untrack(() => pack?.id ?? null));
@@ -155,13 +125,8 @@
 				loadedUpdatedAt = nextUpdated;
 				const nextManifest = pack ? cloneManifest(pack.manifest) : emptyPackManifest();
 				manifest = nextManifest;
-				scope = pack?.scope ?? (session.canManageInfra ? 'global' : 'user');
-				visibility = pack?.visibility ?? (session.canManageInfra ? 'everyone' : 'private');
-				allowedRoles = pack ? [...pack.allowed_roles] : [];
-				allowedGroupIds = pack ? [...pack.allowed_group_ids] : [];
-				sharedUserIds = pack ? [...pack.shared_user_ids] : [];
+				sharing.sync(pack, session.canManageInfra);
 				baselineJson = JSON.stringify(sanitizePackManifest(nextManifest));
-				baselineSharingJson = snapshotSharing();
 				tomlText = packManifestToToml(nextManifest);
 				tomlDirty = false;
 				tomlError = null;
@@ -189,7 +154,7 @@
 		});
 	});
 
-	const sharingDirty = $derived(canEditSharing && snapshotSharing() !== baselineSharingJson);
+	const sharingDirty = $derived(canEditSharing && sharing.dirty);
 	const isDirty = $derived.by(() => {
 		if (!canEditManifest && !canEditSharing) return false;
 		if (isNew && createMode === 'toml') return importTomlText.trim().length > 0 || sharingDirty;
@@ -212,21 +177,6 @@
 		if (!isNew || isDirty) return packManifestToToml(manifest).trim();
 		return '';
 	});
-
-	beforeNavigate((nav) => {
-		if (bypassGuard || !isDirty || !nav.to) return;
-		if (nav.to.url.pathname === page.url.pathname) return;
-		nav.cancel();
-		pendingNavUrl = nav.to.url;
-	});
-
-	function confirmLeave() {
-		const dest = pendingNavUrl;
-		pendingNavUrl = null;
-		if (!dest) return;
-		bypassGuard = true;
-		void goto(dest);
-	}
 
 	function switchTab(next: PackEditorSection) {
 		if (next === activeTab) return;
@@ -256,13 +206,8 @@
 	function discardChanges() {
 		const reset = pack ? cloneManifest(pack.manifest) : emptyPackManifest();
 		manifest = reset;
-		scope = pack?.scope ?? (session.canManageInfra ? 'global' : 'user');
-		visibility = pack?.visibility ?? (session.canManageInfra ? 'everyone' : 'private');
-		allowedRoles = pack ? [...pack.allowed_roles] : [];
-		allowedGroupIds = pack ? [...pack.allowed_group_ids] : [];
-		sharedUserIds = pack ? [...pack.shared_user_ids] : [];
+		sharing.sync(pack, session.canManageInfra);
 		baselineJson = JSON.stringify(sanitizePackManifest(reset));
-		baselineSharingJson = snapshotSharing();
 		tomlText = packManifestToToml(reset);
 		tomlDirty = false;
 		tomlError = null;
@@ -354,8 +299,8 @@
 			if (isNew && createMode === 'toml') {
 				const saved = await packsApi.importPackToml({
 					toml: importTomlText,
-					scope,
-					...sharingPayload()
+					scope: sharing.scope,
+					...sharing.payload()
 				});
 				toasts.success(`Imported ${saved.name}`);
 				void refresh(keys.packs);
@@ -365,15 +310,11 @@
 			}
 
 			if (pack && readOnly && canEditSharing) {
-				const saved = await packsApi.updatePack(pack.id, sharingPayload());
+				const saved = await packsApi.updatePack(pack.id, sharing.payload());
 				toasts.success(`Updated access for ${saved.name}`);
 				void refresh(keys.packs);
 				void refresh(keys.pack(saved.id));
-				visibility = saved.visibility;
-				allowedRoles = [...saved.allowed_roles];
-				allowedGroupIds = [...saved.allowed_group_ids];
-				sharedUserIds = [...saved.shared_user_ids];
-				baselineSharingJson = snapshotSharing();
+				sharing.sync(saved, session.canManageInfra);
 				return;
 			}
 
@@ -390,19 +331,18 @@
 			}
 			const clean = sanitizePackManifest(toSave);
 			const saved = pack
-				? await packsApi.updatePack(pack.id, { manifest: clean, ...sharingPayload() })
-				: await packsApi.createPack({ manifest: clean, scope, ...sharingPayload() });
+				? await packsApi.updatePack(pack.id, { manifest: clean, ...sharing.payload() })
+				: await packsApi.createPack({
+						manifest: clean,
+						scope: sharing.scope,
+						...sharing.payload()
+					});
 			toasts.success(pack ? `Updated ${saved.name}` : `Created ${saved.name}`);
 			void refresh(keys.packs);
 			void refresh(keys.pack(saved.id));
 			baselineJson = JSON.stringify(sanitizePackManifest(saved.manifest));
 			manifest = cloneManifest(saved.manifest);
-			scope = saved.scope;
-			visibility = saved.visibility;
-			allowedRoles = [...saved.allowed_roles];
-			allowedGroupIds = [...saved.allowed_group_ids];
-			sharedUserIds = [...saved.shared_user_ids];
-			baselineSharingJson = snapshotSharing();
+			sharing.sync(saved, session.canManageInfra);
 			tomlText = packManifestToToml(saved.manifest);
 			tomlDirty = false;
 			if (!pack) {
@@ -417,42 +357,35 @@
 	}
 
 	async function confirmDeletePack() {
-		if (!pack || deletePackBusy) return;
-		deletePackBusy = true;
+		if (!pack) return false;
 		const ok = await attempt(async () => {
 			await packsApi.deletePack(pack.id);
 			return true;
 		}, `Couldn’t delete ${pack.name}`);
-		deletePackBusy = false;
-		if (ok) {
-			deletingPack = false;
-			toasts.success(`Deleted ${pack.name}`);
-			void refresh(keys.packs);
-			void refresh(keys.packProfiles());
-			bypassGuard = true;
-			await goto('/software');
-		}
+		if (!ok) return false;
+		toasts.success(`Deleted ${pack.name}`);
+		void refresh(keys.packs);
+		void refresh(keys.packProfiles());
+		bypassGuard = true;
+		await goto('/software');
 	}
 
 	async function confirmDeleteProfile() {
 		const target = deletingProfile;
-		if (!target || deleteProfileBusy) return;
-		deleteProfileBusy = true;
+		if (!target) return false;
 		const ok = await attempt(async () => {
 			await packsApi.deleteProfile(target.id);
 			return true;
 		}, `Couldn’t delete profile “${target.name}”`);
-		deleteProfileBusy = false;
-		if (ok) {
-			deletingProfile = null;
-			toasts.success(`Deleted profile “${target.name}”`);
-			void refresh(keys.packProfiles());
-			if (pack) {
-				void refresh(keys.packProfiles(pack.id));
-				void refresh(keys.pack(pack.id));
-			}
-			void refresh(keys.packs);
+		if (!ok) return false;
+		deletingProfile = null;
+		toasts.success(`Deleted profile “${target.name}”`);
+		void refresh(keys.packProfiles());
+		if (pack) {
+			void refresh(keys.packProfiles(pack.id));
+			void refresh(keys.pack(pack.id));
 		}
+		void refresh(keys.packs);
 	}
 
 	function profileOwnerName(prof: PackProfile): string | undefined {
@@ -623,18 +556,7 @@
 	{/if}
 
 	{#if isNew && createMode === 'toml'}
-		<section class="card pad stack g-14" aria-labelledby="imp-share-h">
-			<h2 id="imp-share-h" class="sec-title">Access &amp; sharing</h2>
-			<ResourceSharingEditor
-				bind:scope
-				canChooseScope={true}
-				bind:visibility
-				bind:allowedRoles
-				bind:allowedGroupIds
-				bind:sharedUserIds
-				resourceLabel="pack"
-			/>
-		</section>
+		<SharingCard id="imp-share-h" {sharing} canChooseScope resourceLabel="pack" />
 
 		<section class="card pad stack g-14" aria-label="Import software pack TOML">
 			<div class="between">
@@ -846,21 +768,14 @@
 						<PackGeneralSection bind:manifest {readOnly} {isNew} />
 					</section>
 
-					<!-- Access & Sharing -->
-					<section class="card pad stack g-14" aria-labelledby="ov-share-h">
-						<h2 id="ov-share-h" class="sec-title">Access &amp; sharing</h2>
-						<ResourceSharingEditor
-							bind:scope
-							canChooseScope={isNew}
-							ownerName={packOwnerName}
-							bind:visibility
-							bind:allowedRoles
-							bind:allowedGroupIds
-							bind:sharedUserIds
-							disabled={!canEditSharing}
-							resourceLabel="pack"
-						/>
-					</section>
+					<SharingCard
+						id="ov-share-h"
+						{sharing}
+						canChooseScope={isNew}
+						ownerName={packOwnerName}
+						disabled={!canEditSharing}
+						resourceLabel="pack"
+					/>
 				</Tabs.Content>
 
 				<!-- TAB 2: PLATFORMS -->
@@ -881,54 +796,25 @@
 
 				<!-- TAB 5: LIVE TOML -->
 				<Tabs.Content value="toml" class="tab-panel stack g-12">
-					<div class="between">
-						<p class="xs muted">
-							{#if readOnly}
-								Canonical TOML manifest (read-only).
-							{:else}
-								Live-synced with visual tabs. Edit directly or drop a <code class="mono">
-									.pack.toml
-								</code>
-								file, then click <strong>{isNew ? 'Create pack' : 'Save changes'}</strong>.
-							{/if}
-						</p>
-						<div class="row g-8">
-							{#if !readOnly}
-								<label class="btn btn-sec btn-sm file-pick">
-									<Icon name="upload" size={14} />Upload .pack.toml
-									<input
-										type="file"
-										accept=".toml,text/plain"
-										class="sr-only"
-										onchange={(e) => void loadTomlFile(e, 'tab')}
-									/>
-								</label>
-								<button type="button" class="btn btn-sec btn-sm" onclick={validateCurrentToml}>
-									Validate syntax
-								</button>
-							{/if}
-							<button
-								type="button"
-								class="btn btn-sec btn-sm"
-								onclick={() => void copyToClipboard(tomlText, 'TOML manifest')}
-							>
-								<Icon name="clipboard" size={14} />Copy TOML
-							</button>
-						</div>
-					</div>
-
-					{#if tomlError}
-						<ErrorNote error={tomlError} context="Invalid TOML syntax" />
-					{/if}
-
-					<CodeEditor
+					<TomlTabPanel
 						bind:value={tomlText}
-						language="toml"
 						{readOnly}
+						ext=".pack.toml"
 						label="Pack TOML manifest"
 						headerLabel="{manifest.slug || 'pack'}.pack.toml"
+						hint={readOnly
+							? 'Canonical TOML manifest (read-only).'
+							: `Live-synced with visual tabs. Edit directly or drop a .pack.toml file, then click ${isNew ? 'Create pack' : 'Save changes'}.`}
+						copyToast="TOML manifest"
+						error={tomlError}
 						minHeight="400px"
 						maxHeight="66vh"
+						onupload={(content: string) => {
+							tomlText = content;
+							tomlDirty = true;
+							tomlError = null;
+						}}
+						onvalidate={validateCurrentToml}
 						onchange={() => {
 							tomlDirty = true;
 							tomlError = null;
@@ -940,84 +826,34 @@
 	{/if}
 </div>
 
-<!-- Delete Pack Confirmation -->
-<Dialog
+<ActionDialog
 	bind:open={deletingPack}
 	alert
 	title={pack ? `Delete pack “${pack.name}”?` : 'Delete pack?'}
 	description="Removes the software pack definition. Existing machines keep their guest files."
->
-	{#snippet actions()}
-		<button
-			type="button"
-			class="btn btn-gh"
-			disabled={deletePackBusy}
-			onclick={() => (deletingPack = false)}
-		>
-			Cancel
-		</button>
-		<button
-			type="button"
-			class="btn btn-des"
-			disabled={deletePackBusy}
-			onclick={() => void confirmDeletePack()}
-		>
-			{deletePackBusy ? 'Deleting…' : 'Delete pack'}
-		</button>
-	{/snippet}
-</Dialog>
+	confirmLabel="Delete pack"
+	busyLabel="Deleting…"
+	confirmVariant="des"
+	onconfirm={confirmDeletePack}
+/>
 
-<!-- Delete Profile Confirmation -->
-<Dialog
+<ActionDialog
 	bind:open={
 		() => !!deletingProfile,
 		(v) => {
-			if (!v && !deleteProfileBusy) deletingProfile = null;
+			if (!v) deletingProfile = null;
 		}
 	}
 	alert
 	title={deletingProfile ? `Delete profile “${deletingProfile.name}”?` : 'Delete profile?'}
 	description="Deletes this profile and its sealed secrets. Existing machines keep their installed software."
->
-	{#snippet actions()}
-		<button
-			type="button"
-			class="btn btn-gh"
-			disabled={deleteProfileBusy}
-			onclick={() => (deletingProfile = null)}
-		>
-			Cancel
-		</button>
-		<button
-			type="button"
-			class="btn btn-des"
-			disabled={deleteProfileBusy}
-			onclick={() => void confirmDeleteProfile()}
-		>
-			{deleteProfileBusy ? 'Deleting…' : 'Delete profile'}
-		</button>
-	{/snippet}
-</Dialog>
+	confirmLabel="Delete profile"
+	busyLabel="Deleting…"
+	confirmVariant="des"
+	onconfirm={confirmDeleteProfile}
+/>
 
-<!-- Unsaved Changes Navigation Guard -->
-<Dialog
-	bind:open={
-		() => !!pendingNavUrl,
-		(v) => {
-			if (!v) pendingNavUrl = null;
-		}
-	}
-	alert
-	title="Discard unsaved changes?"
-	description="You have unsaved edits to this software pack. Leaving this page will discard them."
->
-	{#snippet actions()}
-		<button type="button" class="btn btn-gh" onclick={() => (pendingNavUrl = null)}>
-			Stay on page
-		</button>
-		<button type="button" class="btn btn-des" onclick={confirmLeave}>Discard &amp; leave</button>
-	{/snippet}
-</Dialog>
+<LeaveGuardDialog dirty={isDirty} bypass={bypassGuard} subject="software pack" />
 
 <style>
 	.ws-tabs :global(.tab-panel) {

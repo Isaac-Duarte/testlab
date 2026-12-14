@@ -1034,14 +1034,6 @@ impl LoopbackCluster {
     }
 }
 
-fn encode_utf16le(s: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(s.len() * 2);
-    for u in s.encode_utf16() {
-        out.extend_from_slice(&u.to_le_bytes());
-    }
-    out
-}
-
 // ===========================================================================
 // Scenario 1: Concurrent placement serialization + batch spread + in-memory SeedSpec
 // ===========================================================================

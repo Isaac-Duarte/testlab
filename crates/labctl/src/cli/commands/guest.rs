@@ -17,7 +17,9 @@ use lab_core::{
 use serde_json::json;
 
 use super::Context;
-use crate::cli::args::{CliExecShell, ClipboardCommand};
+use crate::cli::args::{
+    CliExecShell, ClipboardCommand, ExecArgs, MouseArgs, ScreenshotArgs, SendKeysArgs, UiTreeArgs,
+};
 use crate::client::ClientError;
 
 /// Maximum decoded file size accepted by `labd` for guest file push and pull (16 MiB).
@@ -232,14 +234,14 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), ClientError> {
 }
 
 /// Run a command inside a running guest (`labctl exec`).
-pub(crate) async fn exec(
-    ctx: &mut Context<'_>,
-    machine: &str,
-    shell: Option<CliExecShell>,
-    interactive: bool,
-    timeout: Option<u32>,
-    command: Vec<String>,
-) -> Result<i32, ClientError> {
+pub(crate) async fn exec(ctx: &mut Context<'_>, args: ExecArgs) -> Result<i32, ClientError> {
+    let ExecArgs {
+        machine,
+        shell,
+        interactive,
+        timeout,
+        command,
+    } = args;
     let shell_opt = match shell {
         None => ExecShellOption::Bool(false),
         Some(CliExecShell::Default) => ExecShellOption::Bool(true),
@@ -266,7 +268,7 @@ pub(crate) async fn exec(
         ));
     }
 
-    let m = ctx.client.api().resolve(machine).await?;
+    let m = ctx.client.api().resolve(&machine).await?;
     let req = GuestExecRequest {
         command: cmd,
         args,
@@ -358,13 +360,16 @@ pub fn parse_region(raw: &str) -> Result<(u32, u32, u32, u32), ClientError> {
 /// Capture a PNG or WebP screenshot of a running guest (`labctl screenshot`).
 pub(crate) async fn screenshot(
     ctx: &mut Context<'_>,
-    machine: &str,
-    output: Option<PathBuf>,
-    grid: bool,
-    region: Option<String>,
-    max_long_edge: Option<u32>,
-    format: Option<String>,
+    args: ScreenshotArgs,
 ) -> Result<(), ClientError> {
+    let ScreenshotArgs {
+        machine,
+        output,
+        grid,
+        region,
+        max_long_edge,
+        format,
+    } = args;
     let parsed_region = region.as_deref().map(parse_region).transpose()?;
     let parsed_format =
         match format.as_deref() {
@@ -373,7 +378,7 @@ pub(crate) async fn screenshot(
             })?),
             None => None,
         };
-    let m = ctx.client.api().resolve(machine).await?;
+    let m = ctx.client.api().resolve(&machine).await?;
     let img = ctx
         .client
         .api()
@@ -408,14 +413,14 @@ pub(crate) async fn screenshot(
 }
 
 /// Inspect visible windows and interactive UI elements (`labctl ui-tree`).
-pub(crate) async fn ui_tree(
-    ctx: &mut Context<'_>,
-    machine: &str,
-    format: Option<String>,
-    window: Option<String>,
-    max_depth: Option<u32>,
-    max_elements: Option<u32>,
-) -> Result<(), ClientError> {
+pub(crate) async fn ui_tree(ctx: &mut Context<'_>, args: UiTreeArgs) -> Result<(), ClientError> {
+    let UiTreeArgs {
+        machine,
+        format,
+        window,
+        max_depth,
+        max_elements,
+    } = args;
     let parsed_format = match format.as_deref() {
         None => None,
         Some("json") => Some(UiTreeFormat::Json),
@@ -427,7 +432,7 @@ pub(crate) async fn ui_tree(
             ));
         }
     };
-    let m = ctx.client.api().resolve(machine).await?;
+    let m = ctx.client.api().resolve(&machine).await?;
     let req = UiTreeRequest {
         format: parsed_format,
         window,
@@ -574,13 +579,16 @@ pub(crate) async fn unlock(ctx: &mut Context<'_>, machine: &str) -> Result<(), C
 /// Send named keyboard chords and/or text to a running guest (`labctl send-keys`).
 pub(crate) async fn send_keys(
     ctx: &mut Context<'_>,
-    machine: &str,
-    keys: Vec<String>,
-    text: Option<String>,
-    delay_ms: Option<u32>,
-    unicode_mode: Option<String>,
-    release_all: bool,
+    args: SendKeysArgs,
 ) -> Result<(), ClientError> {
+    let SendKeysArgs {
+        machine,
+        text,
+        delay_ms,
+        unicode_mode,
+        release_all,
+        keys,
+    } = args;
     if !release_all && keys.is_empty() && text.as_deref().is_none_or(str::is_empty) {
         return Err(ClientError::local(
             "provide at least one key chord, --text, or --release-all",
@@ -601,7 +609,7 @@ pub(crate) async fn send_keys(
             ));
         }
     };
-    let m = ctx.client.api().resolve(machine).await?;
+    let m = ctx.client.api().resolve(&machine).await?;
     let req = SendKeysRequest {
         keys,
         text,
@@ -616,23 +624,6 @@ pub(crate) async fn send_keys(
         format!("Sent {} key event(s) to {}\n", resp.events_sent, m.name),
     );
     Ok(())
-}
-
-/// Parameters for `labctl mouse`.
-pub(crate) struct MouseArgs {
-    pub machine: String,
-    pub action: String,
-    pub x: Option<u32>,
-    pub y: Option<u32>,
-    pub to_x: Option<u32>,
-    pub to_y: Option<u32>,
-    pub scroll_delta: Option<i32>,
-    pub scroll_dx: Option<i32>,
-    pub modifiers: Vec<String>,
-    pub target_ref: Option<String>,
-    pub epoch: Option<u64>,
-    pub screen_width: Option<u32>,
-    pub screen_height: Option<u32>,
 }
 
 /// Send pointer actions in framebuffer pixel coordinates (or by `--target-ref`) to a running guest (`labctl mouse`).
@@ -901,160 +892,152 @@ mod tests {
 
     #[test]
     fn cp_endpoint_parsing_linux_windows_and_edge_cases() {
-        assert_eq!(
-            parse_cp_endpoint("myvm:/tmp/script.sh").unwrap(),
-            CpEndpoint::Remote {
-                machine: "myvm".into(),
-                path: "/tmp/script.sh".into(),
+        for (input, machine, path) in [
+            ("myvm:/tmp/script.sh", "myvm", "/tmp/script.sh"),
+            (r"myvm:C:\Temp\file.ps1", "myvm", r"C:\Temp\file.ps1"),
+            ("myvm:C:/Temp/file.ps1", "myvm", "C:/Temp/file.ps1"),
+            (
+                "3f2a0000-0000-4000-8000-000000000001:/etc/hosts",
+                "3f2a0000-0000-4000-8000-000000000001",
+                "/etc/hosts",
+            ),
+        ] {
+            assert_eq!(
+                parse_cp_endpoint(input).unwrap(),
+                CpEndpoint::Remote {
+                    machine: machine.into(),
+                    path: path.into(),
+                }
+            );
+        }
+        for local in [
+            "./file.ps1",
+            "-",
+            "./dir:1/file.txt",
+            "/tmp/foo:bar",
+            r"C:\Temp\local.txt",
+            "D:/local/file.txt",
+        ] {
+            assert_eq!(
+                parse_cp_endpoint(local).unwrap(),
+                CpEndpoint::Local(PathBuf::from(local))
+            );
+        }
+        for (bad, needle, need_hint) in [
+            ("myvm:", "missing guest path", true),
+            ("myvm:   ", "missing guest path", false),
+            (":/tmp/foo", "missing machine name", true),
+        ] {
+            let err = parse_cp_endpoint(bad).unwrap_err();
+            assert!(err.message().contains(needle), "{err}");
+            if need_hint {
+                assert!(err.hint().is_some());
             }
-        );
-        assert_eq!(
-            parse_cp_endpoint(r"myvm:C:\Temp\file.ps1").unwrap(),
-            CpEndpoint::Remote {
-                machine: "myvm".into(),
-                path: r"C:\Temp\file.ps1".into(),
-            }
-        );
-        assert_eq!(
-            parse_cp_endpoint("myvm:C:/Temp/file.ps1").unwrap(),
-            CpEndpoint::Remote {
-                machine: "myvm".into(),
-                path: "C:/Temp/file.ps1".into(),
-            }
-        );
-        assert_eq!(
-            parse_cp_endpoint("3f2a0000-0000-4000-8000-000000000001:/etc/hosts").unwrap(),
-            CpEndpoint::Remote {
-                machine: "3f2a0000-0000-4000-8000-000000000001".into(),
-                path: "/etc/hosts".into(),
-            }
-        );
-        assert_eq!(
-            parse_cp_endpoint("./file.ps1").unwrap(),
-            CpEndpoint::Local(PathBuf::from("./file.ps1"))
-        );
-        assert_eq!(
-            parse_cp_endpoint("-").unwrap(),
-            CpEndpoint::Local(PathBuf::from("-"))
-        );
-        // Local paths containing a colon after a path separator or Windows drive letter stay local.
-        assert_eq!(
-            parse_cp_endpoint("./dir:1/file.txt").unwrap(),
-            CpEndpoint::Local(PathBuf::from("./dir:1/file.txt"))
-        );
-        assert_eq!(
-            parse_cp_endpoint("/tmp/foo:bar").unwrap(),
-            CpEndpoint::Local(PathBuf::from("/tmp/foo:bar"))
-        );
-        assert_eq!(
-            parse_cp_endpoint(r"C:\Temp\local.txt").unwrap(),
-            CpEndpoint::Local(PathBuf::from(r"C:\Temp\local.txt"))
-        );
-        assert_eq!(
-            parse_cp_endpoint("D:/local/file.txt").unwrap(),
-            CpEndpoint::Local(PathBuf::from("D:/local/file.txt"))
-        );
-
-        // Empty guest path or empty machine name is rejected with a hint.
-        let err = parse_cp_endpoint("myvm:").unwrap_err();
-        assert!(err.message().contains("missing guest path"), "{err}");
-        assert!(err.hint().is_some());
-
-        let err = parse_cp_endpoint("myvm:   ").unwrap_err();
-        assert!(err.message().contains("missing guest path"), "{err}");
-
-        let err = parse_cp_endpoint(":/tmp/foo").unwrap_err();
-        assert!(err.message().contains("missing machine name"), "{err}");
-        assert!(err.hint().is_some());
+        }
     }
 
     #[test]
     fn cp_plan_directions_and_invalid_combinations() {
-        assert_eq!(
-            plan_cp("./script.sh", "myvm:/tmp/script.sh").unwrap(),
-            CpPlan::Push {
-                local: PathBuf::from("./script.sh"),
-                machine: "myvm".into(),
-                guest_path: "/tmp/script.sh".into(),
-            }
-        );
-        assert_eq!(
-            plan_cp("./file.ps1", r"myvm:C:\Temp\file.ps1").unwrap(),
-            CpPlan::Push {
-                local: PathBuf::from("./file.ps1"),
-                machine: "myvm".into(),
-                guest_path: r"C:\Temp\file.ps1".into(),
-            }
-        );
-        assert_eq!(
-            plan_cp(r"myvm:C:\Temp\out.txt", "./out.txt").unwrap(),
-            CpPlan::Pull {
-                machine: "myvm".into(),
-                guest_path: r"C:\Temp\out.txt".into(),
-                local: PathBuf::from("./out.txt"),
-            }
-        );
-        assert_eq!(
-            plan_cp("-", "myvm:/tmp/in.txt").unwrap(),
-            CpPlan::Push {
-                local: PathBuf::from("-"),
-                machine: "myvm".into(),
-                guest_path: "/tmp/in.txt".into(),
-            }
-        );
-        assert_eq!(
-            plan_cp("myvm:/var/log/syslog", "-").unwrap(),
-            CpPlan::Pull {
-                machine: "myvm".into(),
-                guest_path: "/var/log/syslog".into(),
-                local: PathBuf::from("-"),
-            }
-        );
-
-        let err = plan_cp("./a.txt", "./b.txt").unwrap_err();
-        assert!(
-            err.message()
-                .contains("both source and destination are local")
-        );
-        assert!(err.hint().unwrap().contains("labctl cp"));
-
-        let err = plan_cp("vm1:/tmp/a", "vm2:/tmp/b").unwrap_err();
-        assert!(err.message().contains("between two machines"));
-        assert!(err.hint().unwrap().contains("labctl cp"));
+        for (src, dst, expected) in [
+            (
+                "./script.sh",
+                "myvm:/tmp/script.sh",
+                CpPlan::Push {
+                    local: PathBuf::from("./script.sh"),
+                    machine: "myvm".into(),
+                    guest_path: "/tmp/script.sh".into(),
+                },
+            ),
+            (
+                "./file.ps1",
+                r"myvm:C:\Temp\file.ps1",
+                CpPlan::Push {
+                    local: PathBuf::from("./file.ps1"),
+                    machine: "myvm".into(),
+                    guest_path: r"C:\Temp\file.ps1".into(),
+                },
+            ),
+            (
+                r"myvm:C:\Temp\out.txt",
+                "./out.txt",
+                CpPlan::Pull {
+                    machine: "myvm".into(),
+                    guest_path: r"C:\Temp\out.txt".into(),
+                    local: PathBuf::from("./out.txt"),
+                },
+            ),
+            (
+                "-",
+                "myvm:/tmp/in.txt",
+                CpPlan::Push {
+                    local: PathBuf::from("-"),
+                    machine: "myvm".into(),
+                    guest_path: "/tmp/in.txt".into(),
+                },
+            ),
+            (
+                "myvm:/var/log/syslog",
+                "-",
+                CpPlan::Pull {
+                    machine: "myvm".into(),
+                    guest_path: "/var/log/syslog".into(),
+                    local: PathBuf::from("-"),
+                },
+            ),
+        ] {
+            assert_eq!(plan_cp(src, dst).unwrap(), expected);
+        }
+        for (src, dst, needle) in [
+            (
+                "./a.txt",
+                "./b.txt",
+                "both source and destination are local",
+            ),
+            ("vm1:/tmp/a", "vm2:/tmp/b", "between two machines"),
+        ] {
+            let err = plan_cp(src, dst).unwrap_err();
+            assert!(err.message().contains(needle));
+            assert!(err.hint().unwrap().contains("labctl cp"));
+        }
     }
 
     #[test]
     fn exit_code_mapping_clamps_and_keeps_errors_nonzero() {
-        assert_eq!(map_guest_exit_code(0), 0);
-        assert_eq!(map_guest_exit_code(1), 1);
-        assert_eq!(map_guest_exit_code(42), 42);
-        assert_eq!(map_guest_exit_code(137), 137);
-        assert_eq!(map_guest_exit_code(255), 255);
-        assert_eq!(map_guest_exit_code(256), 255);
-        assert_eq!(map_guest_exit_code(1000), 255);
-        assert_eq!(map_guest_exit_code(i32::MAX), 255);
-        assert_eq!(map_guest_exit_code(-1), 1);
-        assert_eq!(map_guest_exit_code(-1_073_741_510), 1);
-        assert_eq!(map_guest_exit_code(i32::MIN), 1);
+        for (raw, want) in [
+            (0, 0),
+            (1, 1),
+            (42, 42),
+            (137, 137),
+            (255, 255),
+            (256, 255),
+            (1000, 255),
+            (i32::MAX, 255),
+            (-1, 1),
+            (-1_073_741_510, 1),
+            (i32::MIN, 1),
+        ] {
+            assert_eq!(map_guest_exit_code(raw), want);
+        }
     }
 
     #[test]
     fn screenshot_filename_sanitization_and_guest_basename() {
-        assert_eq!(default_screenshot_filename("web-1"), "web-1-screenshot.png");
-        assert_eq!(
-            default_screenshot_filename("win11_test.01"),
-            "win11_test.01-screenshot.png"
-        );
-        assert_eq!(
-            default_screenshot_filename("../weird/name:1"),
-            "_weird_name_1-screenshot.png"
-        );
-        assert_eq!(default_screenshot_filename("..."), "machine-screenshot.png");
-
-        assert_eq!(guest_basename("/var/log/syslog"), Some("syslog"));
-        assert_eq!(guest_basename(r"C:\Temp\out.txt"), Some("out.txt"));
-        assert_eq!(guest_basename("C:/Temp/out.txt"), Some("out.txt"));
-        assert_eq!(guest_basename("C:\\"), None);
+        for (name, want) in [
+            ("web-1", "web-1-screenshot.png"),
+            ("win11_test.01", "win11_test.01-screenshot.png"),
+            ("../weird/name:1", "_weird_name_1-screenshot.png"),
+            ("...", "machine-screenshot.png"),
+        ] {
+            assert_eq!(default_screenshot_filename(name), want);
+        }
+        for (path, want) in [
+            ("/var/log/syslog", Some("syslog")),
+            (r"C:\Temp\out.txt", Some("out.txt")),
+            ("C:/Temp/out.txt", Some("out.txt")),
+            ("C:\\", None),
+        ] {
+            assert_eq!(guest_basename(path), want);
+        }
     }
 
     #[test]
@@ -1071,24 +1054,15 @@ mod tests {
             "-la",
         ])
         .unwrap();
-        match cli.command {
-            Command::Exec {
-                machine,
-                shell,
-                interactive,
-                timeout,
-                command,
-            } => {
-                assert_eq!(machine, "web-1");
-                assert_eq!(shell, Some(CliExecShell::Default));
-                assert!(!interactive);
-                assert_eq!(timeout, Some(120));
-                assert_eq!(command, vec!["ls", "-la"]);
-            }
-            other => panic!("unexpected command: {other:?}"),
-        }
+        let Command::Exec(a) = cli.command else {
+            panic!("unexpected command: {:?}", cli.command);
+        };
+        assert_eq!(a.machine, "web-1");
+        assert_eq!(a.shell, Some(CliExecShell::Default));
+        assert!(!a.interactive);
+        assert_eq!(a.timeout, Some(120));
+        assert_eq!(a.command, vec!["ls", "-la"]);
 
-        // Explicit --shell cmd and --interactive parse cleanly.
         let cli = Cli::try_parse_from([
             "labctl",
             "exec",
@@ -1100,23 +1074,14 @@ mod tests {
             "quser",
         ])
         .unwrap();
-        match cli.command {
-            Command::Exec {
-                machine,
-                shell,
-                interactive,
-                command,
-                ..
-            } => {
-                assert_eq!(machine, "win11-1");
-                assert_eq!(shell, Some(CliExecShell::Cmd));
-                assert!(interactive);
-                assert_eq!(command, vec!["quser"]);
-            }
-            other => panic!("unexpected command: {other:?}"),
-        }
+        let Command::Exec(a) = cli.command else {
+            panic!("unexpected command: {:?}", cli.command);
+        };
+        assert_eq!(a.machine, "win11-1");
+        assert_eq!(a.shell, Some(CliExecShell::Cmd));
+        assert!(a.interactive);
+        assert_eq!(a.command, vec!["quser"]);
 
-        // wait-guest parses timeout and wait-for-reboot flags cleanly.
         let cli = Cli::try_parse_from([
             "labctl",
             "wait-guest",
@@ -1126,47 +1091,21 @@ mod tests {
             "--wait-for-reboot",
         ])
         .unwrap();
-        match cli.command {
-            Command::WaitGuest {
-                machine,
-                timeout,
-                wait_for_reboot,
-            } => {
-                assert_eq!(machine, "win11-1");
-                assert_eq!(timeout, Some(90));
-                assert!(wait_for_reboot);
-            }
-            other => panic!("unexpected command: {other:?}"),
-        }
+        assert!(matches!(
+            cli.command,
+            Command::WaitGuest { machine, timeout: Some(90), wait_for_reboot: true } if machine == "win11-1"
+        ));
 
-        // Trailing command flags (even `--json` or `-s`) belong to the guest command.
         let cli =
             Cli::try_parse_from(["labctl", "exec", "web-1", "ip", "--json", "-s", "addr"]).unwrap();
         assert!(!cli.json);
-        match cli.command {
-            Command::Exec {
-                shell,
-                interactive,
-                command,
-                ..
-            } => {
-                assert_eq!(shell, None);
-                assert!(!interactive);
-                assert_eq!(command, vec!["ip", "--json", "-s", "addr"]);
-            }
-            other => panic!("unexpected command: {other:?}"),
-        }
+        let Command::Exec(a) = cli.command else {
+            panic!("unexpected command: {:?}", cli.command);
+        };
+        assert_eq!(a.shell, None);
+        assert!(!a.interactive);
+        assert_eq!(a.command, vec!["ip", "--json", "-s", "addr"]);
 
-        // Timeout bounds 1..=600 enforced by clap.
-        assert!(
-            Cli::try_parse_from(["labctl", "exec", "web-1", "--timeout", "0", "--", "id"]).is_err()
-        );
-        assert!(
-            Cli::try_parse_from(["labctl", "exec", "web-1", "--timeout", "601", "--", "id"])
-                .is_err()
-        );
-
-        // Screenshot `-o - --grid --region 10,20,300,200` parses cleanly.
         let cli = Cli::try_parse_from([
             "labctl",
             "screenshot",
@@ -1182,29 +1121,19 @@ mod tests {
             "webp",
         ])
         .unwrap();
-        match cli.command {
-            Command::Screenshot {
-                machine,
-                output,
-                grid,
-                region,
-                max_long_edge,
-                format,
-            } => {
-                assert_eq!(machine, "web-1");
-                assert_eq!(output, Some(PathBuf::from("-")));
-                assert!(grid);
-                assert_eq!(region.as_deref(), Some("10,20,300,200"));
-                assert_eq!(max_long_edge, Some(1280));
-                assert_eq!(format.as_deref(), Some("webp"));
-                assert_eq!(parse_region("10,20,300,200").unwrap(), (10, 20, 300, 200));
-            }
-            other => panic!("unexpected command: {other:?}"),
-        }
+        let Command::Screenshot(s) = cli.command else {
+            panic!("unexpected command: {:?}", cli.command);
+        };
+        assert_eq!(s.machine, "web-1");
+        assert_eq!(s.output, Some(PathBuf::from("-")));
+        assert!(s.grid);
+        assert_eq!(s.region.as_deref(), Some("10,20,300,200"));
+        assert_eq!(s.max_long_edge, Some(1280));
+        assert_eq!(s.format.as_deref(), Some("webp"));
+        assert_eq!(parse_region("10,20,300,200").unwrap(), (10, 20, 300, 200));
         assert!(parse_region("10,20,0,200").is_err());
         assert!(parse_region("10,20,300").is_err());
 
-        // `ui-tree` and `clipboard` parse cleanly.
         let cli = Cli::try_parse_from([
             "labctl",
             "ui-tree",
@@ -1219,57 +1148,42 @@ mod tests {
             "200",
         ])
         .unwrap();
-        match cli.command {
-            Command::UiTree {
-                machine,
-                format,
-                window,
-                max_depth,
-                max_elements,
-            } => {
-                assert_eq!(machine, "win11-1");
-                assert_eq!(format.as_deref(), Some("yaml"));
-                assert_eq!(window.as_deref(), Some("Notepad"));
-                assert_eq!(max_depth, Some(4));
-                assert_eq!(max_elements, Some(200));
-            }
-            other => panic!("unexpected command: {other:?}"),
-        }
+        let Command::UiTree(u) = cli.command else {
+            panic!("unexpected command: {:?}", cli.command);
+        };
+        assert_eq!(u.machine, "win11-1");
+        assert_eq!(u.format.as_deref(), Some("yaml"));
+        assert_eq!(u.window.as_deref(), Some("Notepad"));
+        assert_eq!(u.max_depth, Some(4));
+        assert_eq!(u.max_elements, Some(200));
 
-        // `mcp --profile` parses cleanly and rejects invalid profile names.
         let cli =
             Cli::try_parse_from(["labctl", "mcp", "--prefix", "cua-", "--profile", "cua"]).unwrap();
-        match cli.command {
-            Command::Mcp { prefix, profile } => {
-                assert_eq!(prefix.as_deref(), Some("cua-"));
-                assert_eq!(profile, "cua");
-            }
-            other => panic!("unexpected command: {other:?}"),
-        }
-        assert!(Cli::try_parse_from(["labctl", "mcp", "--profile", "bogus"]).is_err());
+        assert!(matches!(
+            cli.command,
+            Command::Mcp { prefix: Some(p), profile } if p == "cua-" && profile == "cua"
+        ));
 
         let cli =
             Cli::try_parse_from(["labctl", "clipboard", "win11-1", "set", "hello", "--paste"])
                 .unwrap();
-        match cli.command {
+        assert!(matches!(
+            cli.command,
             Command::Clipboard {
                 machine,
-                action: ClipboardCommand::Set { text, stdin, paste },
-            } => {
-                assert_eq!(machine, "win11-1");
-                assert_eq!(text.as_deref(), Some("hello"));
-                assert!(!stdin);
-                assert!(paste);
-            }
-            other => panic!("unexpected command: {other:?}"),
-        }
+                action: ClipboardCommand::Set { text: Some(t), stdin: false, paste: true }
+            } if machine == "win11-1" && t == "hello"
+        ));
 
-        // `cp --max-bytes` bounds 1..=16 MiB enforced by clap.
-        assert!(Cli::try_parse_from(["labctl", "cp", "vm:/a", "./a", "--max-bytes", "0"]).is_err());
-        assert!(
-            Cli::try_parse_from(["labctl", "cp", "vm:/a", "./a", "--max-bytes", "16777217"])
-                .is_err()
-        );
+        for invalid in [
+            &["labctl", "exec", "web-1", "--timeout", "0", "--", "id"][..],
+            &["labctl", "exec", "web-1", "--timeout", "601", "--", "id"][..],
+            &["labctl", "mcp", "--profile", "bogus"][..],
+            &["labctl", "cp", "vm:/a", "./a", "--max-bytes", "0"][..],
+            &["labctl", "cp", "vm:/a", "./a", "--max-bytes", "16777217"][..],
+        ] {
+            assert!(Cli::try_parse_from(invalid).is_err(), "{invalid:?}");
+        }
     }
 
     #[test]

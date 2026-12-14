@@ -19,11 +19,11 @@ jobs:
       - uses: actions/checkout@v4
       - name: Syntax check and ShellCheck
         run: |
-          SHELL_SCRIPTS=(ci.sh deploy/backup.sh deploy/install-node.sh deploy/release-node.sh deploy/libexec/testlab-docker-user)
+          SHELL_SCRIPTS=(ci.sh deploy/lib/common.sh deploy/backup.sh deploy/install-node.sh deploy/release-node.sh deploy/libexec/testlab-docker-user)
           for s in "${SHELL_SCRIPTS[@]}"; do
             bash -n "$s"
           done
-          shellcheck "${SHELL_SCRIPTS[@]}"
+          shellcheck -x -P SCRIPTDIR "${SHELL_SCRIPTS[@]}"
 
   rust:
     runs-on: ubuntu-latest
@@ -118,12 +118,12 @@ jobs:
           npm run check
           npm test
           npm run build
-      - name: Verify design tokens and diagram parity
+      - name: Verify design tokens import
         shell: bash
         run: |
           set -euo pipefail
-          diff -u design/tokens.css <(head -n "$(wc -l < design/tokens.css)" web/src/app.css)
-          diff -rq docs/diagrams/ docs-site/public/images/
+          test -f design/tokens.css
+          grep -qE "@import[[:space:]]+['\"]\.\./\.\./design/tokens\.css['\"]" web/src/app.css
       - name: Docs site format, build, and link check
         working-directory: docs-site
         run: |

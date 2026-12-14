@@ -46,8 +46,7 @@ pub async fn set(db: &db::Db, user_id: uuid::Uuid, seen: bool) -> lab_core::LabR
 }
 
 /// Has the signed-in person seen the first-login tour?
-#[utoipa::path(get, path = "/api/me/tour", tag = "me",
-    responses((status = 200, body = TourState)))]
+#[utoipa::path(get, path = "/me/tour", tag = "me", responses((status = 200, body = TourState)))]
 pub async fn get_tour(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -56,8 +55,7 @@ pub async fn get_tour(
 }
 
 /// Mark the tour as seen (finished or skipped), or unseen to show it again.
-#[utoipa::path(put, path = "/api/me/tour", tag = "me", request_body = SetTourRequest,
-    responses((status = 200, body = TourState)))]
+#[utoipa::path(put, path = "/me/tour", tag = "me", request_body = SetTourRequest, responses((status = 200, body = TourState)))]
 pub async fn put_tour(
     State(st): State<AppState>,
     user: CurrentUser,

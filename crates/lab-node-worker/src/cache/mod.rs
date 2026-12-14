@@ -21,8 +21,9 @@ use crate::client::RpcContext;
 
 pub use evict::{EvictionReport, SingleEvictionResult};
 pub use http::{
-    ArtifactClientConfig, ArtifactHttpClients, build_control_client, is_loopback_host,
-    validate_origin_url,
+    ArtifactClientConfig, ArtifactHttpClients, build_client_with_ca, build_control_client,
+    effective_retry_delay, format_controller_error, is_loopback_host, read_bounded_body,
+    read_bounded_error_body, sleep_cancellable, validate_origin_url,
 };
 pub(crate) use http::{parse_retry_after, parse_retry_after_value};
 pub use local::{

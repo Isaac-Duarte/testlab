@@ -57,6 +57,7 @@
 		"@tanstack/svelte-query": "^6.4.10",
 		"bits-ui": "^2.24.0",
 		"guacamole-common-js": "1.6.0",
-		"smol-toml": "^1.9.1"
+		"smol-toml": "^1.9.1",
+		"uqr": "^0.1.3"
 	}
 }

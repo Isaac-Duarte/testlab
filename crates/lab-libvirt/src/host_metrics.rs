@@ -21,12 +21,11 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+pub use lab_node_proto::fsutil::dir_disk_used_bytes;
+use lab_node_proto::fsutil::{is_safe_child_name, parse_non_negative_f32};
+
 /// Fixed sector size reported by Linux `/proc/diskstats` (bytes).
 const DISKSTATS_SECTOR_BYTES: u64 = 512;
-
-/// Fixed block size reported by POSIX `stat.st_blocks` (bytes).
-#[cfg(unix)]
-const STAT_BLOCK_BYTES: u64 = 512;
 
 /// Point-in-time Linux host performance sample for capacity telemetry and node health.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -517,65 +516,6 @@ pub fn domain_disk_used_bytes(data_dir: &Path, backend_ref: &str) -> Option<u64>
         return None;
     }
     dir_disk_used_bytes(&data_dir.join("machines").join(backend_ref))
-}
-
-/// Recursively sum actual host bytes allocated on disk for all regular files inside `dir`.
-///
-/// Returns `None` if `dir` does not exist or is not a real directory (symlinks are refused).
-pub fn dir_disk_used_bytes(dir: &Path) -> Option<u64> {
-    let root_meta = std::fs::symlink_metadata(dir).ok()?;
-    if !root_meta.file_type().is_dir() {
-        return None;
-    }
-    let mut total: u64 = 0;
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(current) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&current) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Ok(meta) = std::fs::symlink_metadata(&path) else {
-                continue;
-            };
-            let ft = meta.file_type();
-            if ft.is_symlink() {
-                continue;
-            }
-            if ft.is_dir() {
-                stack.push(path);
-            } else if ft.is_file() {
-                total = total.saturating_add(file_allocated_bytes(&meta));
-            }
-        }
-    }
-    Some(total)
-}
-
-fn file_allocated_bytes(meta: &std::fs::Metadata) -> u64 {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        meta.blocks().saturating_mul(STAT_BLOCK_BYTES)
-    }
-    #[cfg(not(unix))]
-    {
-        meta.len()
-    }
-}
-
-fn is_safe_child_name(name: &str) -> bool {
-    !name.is_empty()
-        && name != "."
-        && name != ".."
-        && !name.contains('/')
-        && !name.contains('\\')
-        && !name.contains('\0')
-}
-
-fn parse_non_negative_f32(raw: &str) -> Option<f32> {
-    let v = raw.parse::<f32>().ok()?;
-    (v.is_finite() && v >= 0.0).then_some(v)
 }
 
 #[cfg(test)]

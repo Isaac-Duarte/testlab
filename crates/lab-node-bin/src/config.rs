@@ -456,7 +456,7 @@ pub fn server_url_to_ws_url(raw: &str, insecure_http: bool) -> anyhow::Result<St
 
 /// Returns `true` when `host` is a loopback address (`127.0.0.1`, `::1`, `[::1]`, or `localhost`).
 pub fn is_loopback_host(host: &str) -> bool {
-    lab_node_worker::is_loopback_host(host)
+    lab_node_proto::is_loopback_host(host)
 }
 
 /// Validate an explicit storage origin (`https://host[:port]` or `http://host[:port]` with no
@@ -533,32 +533,8 @@ pub fn read_secret_file(path: &Path) -> anyhow::Result<Zeroizing<String>> {
 /// Write `contents` to a sibling temp file, set `mode` via `fchmod`, `sync_all()`, atomically
 /// rename over `path`, and best-effort `fsync` the parent directory on Unix.
 pub fn write_atomic_file(path: &Path, contents: &[u8], mode: u32) -> anyhow::Result<()> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent)
-        .with_context(|| format!("failed to create directory {}", parent.display()))?;
-
-    let mut tmp = tempfile::Builder::new()
-        .prefix(".lab-node-tmp-")
-        .tempfile_in(parent)
-        .with_context(|| format!("failed to create temp file in {}", parent.display()))?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        tmp.as_file()
-            .set_permissions(std::fs::Permissions::from_mode(mode))
-            .with_context(|| format!("failed to set mode {mode:04o} on temp file"))?;
-    }
-
-    std::io::Write::write_all(&mut tmp, contents)?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(path)
-        .map_err(|e| anyhow::anyhow!("failed to persist {}: {}", path.display(), e.error))?;
-    lab_node_proto::fsutil::sync_parent_dir(path);
-    Ok(())
+    lab_node_proto::fsutil::write_atomic_file(path, contents, mode)
+        .with_context(|| format!("failed to write {}", path.display()))
 }
 
 #[cfg(test)]

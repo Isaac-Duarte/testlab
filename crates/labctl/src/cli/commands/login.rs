@@ -383,55 +383,34 @@ mod tests {
     fn write_config_0600_preserves_existing_parent_refuses_symlinks_and_replaces_atomically() {
         use std::os::unix::fs::{PermissionsExt as _, symlink};
 
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         let dir = tempfile::tempdir().unwrap();
-        let existing_parent = dir.path().join("shared-dir");
-        std::fs::create_dir(&existing_parent).unwrap();
-        std::fs::set_permissions(&existing_parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let existing = dir.path().join("shared-dir");
+        std::fs::create_dir(&existing).unwrap();
+        std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        // 1. Pre-existing parent directory keeps its 0755 permissions; file is 0600.
-        let cfg_in_existing = existing_parent.join("config.toml");
-        write_config_0600(&cfg_in_existing, &sample_saved()).unwrap();
-        let parent_mode = std::fs::metadata(&existing_parent)
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(
-            parent_mode, 0o755,
-            "must not chmod pre-existing parent directory"
-        );
-        let file_mode = std::fs::metadata(&cfg_in_existing)
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(file_mode, 0o600);
+        let cfg = existing.join("config.toml");
+        write_config_0600(&cfg, &sample_saved()).unwrap();
+        assert_eq!((mode(&existing), mode(&cfg)), (0o755, 0o600));
 
-        // 2. Newly created parent directory gets 0700 and file gets 0600.
-        let new_parent = dir.path().join("fresh-dir");
-        let cfg_in_new = new_parent.join("config.toml");
-        write_config_0600(&cfg_in_new, &sample_saved()).unwrap();
-        let new_parent_mode = std::fs::metadata(&new_parent).unwrap().permissions().mode() & 0o777;
-        assert_eq!(new_parent_mode, 0o700);
-        let new_file_mode = std::fs::metadata(&cfg_in_new).unwrap().permissions().mode() & 0o777;
-        assert_eq!(new_file_mode, 0o600);
+        let fresh = dir.path().join("fresh-dir");
+        let fresh_cfg = fresh.join("config.toml");
+        write_config_0600(&fresh_cfg, &sample_saved()).unwrap();
+        assert_eq!((mode(&fresh), mode(&fresh_cfg)), (0o700, 0o600));
 
-        // 3. Overwriting an existing 0644 file atomically restores 0600.
-        std::fs::set_permissions(&cfg_in_new, std::fs::Permissions::from_mode(0o644)).unwrap();
-        write_config_0600(&cfg_in_new, &sample_saved()).unwrap();
-        let replaced_mode = std::fs::metadata(&cfg_in_new).unwrap().permissions().mode() & 0o777;
-        assert_eq!(replaced_mode, 0o600);
+        std::fs::set_permissions(&fresh_cfg, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_config_0600(&fresh_cfg, &sample_saved()).unwrap();
+        assert_eq!(mode(&fresh_cfg), 0o600);
 
-        // 4. Symlink target is refused and the underlying file is never touched.
         let victim = dir.path().join("victim.txt");
         std::fs::write(&victim, "original-content").unwrap();
-        let link = existing_parent.join("symlink.toml");
+        let link = existing.join("symlink.toml");
         symlink(&victim, &link).unwrap();
-        let err = write_config_0600(&link, &sample_saved()).unwrap_err();
         assert!(
-            err.message().contains("symlink"),
-            "expected symlink refusal, got: {}",
-            err.message()
+            write_config_0600(&link, &sample_saved())
+                .unwrap_err()
+                .message()
+                .contains("symlink")
         );
         assert_eq!(
             std::fs::read_to_string(&victim).unwrap(),
@@ -449,24 +428,32 @@ mod tests {
             normalize_server_url("  http://127.0.0.1:7610/  ").unwrap(),
             "http://127.0.0.1:7610"
         );
-        assert!(normalize_server_url("https://").is_err());
-        assert!(normalize_server_url("http://").is_err());
-        assert!(normalize_server_url("ftp://example.com").is_err());
-        assert!(normalize_server_url("https://user:pass@example.com").is_err());
-        assert!(normalize_server_url("https://example.com?foo=bar").is_err());
-        assert!(normalize_server_url("https://example.com#frag").is_err());
+        for bad in [
+            "https://",
+            "http://",
+            "ftp://example.com",
+            "https://user:pass@example.com",
+            "https://example.com?foo=bar",
+            "https://example.com#frag",
+        ] {
+            assert!(normalize_server_url(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
     fn read_token_from_reader_bounds_size_and_trims() {
         assert_eq!(
-            read_token_from_reader("  lab_abc123\n".as_bytes()).unwrap(),
+            read_token_from_reader(b"  lab_abc123\n".as_slice()).unwrap(),
             "lab_abc123"
         );
-        assert!(read_token_from_reader("   \n".as_bytes()).is_err());
+        assert!(read_token_from_reader(b"   \n".as_slice()).is_err());
         let huge = "a".repeat((MAX_TOKEN_STDIN_BYTES as usize) + 10);
-        let err = read_token_from_reader(huge.as_bytes()).unwrap_err();
-        assert!(err.message().contains("exceeds maximum length"), "{err:?}");
+        assert!(
+            read_token_from_reader(huge.as_bytes())
+                .unwrap_err()
+                .message()
+                .contains("exceeds maximum length")
+        );
     }
 
     #[tokio::test]
@@ -476,21 +463,20 @@ mod tests {
         use axum::http::{HeaderMap, StatusCode};
         use axum::{Router, routing::get};
 
-        let seen_auth = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
-        let seen_auth_srv = Arc::clone(&seen_auth);
+        use crate::client::tests::{MockServer, TEST_ROOT_CA_PEM};
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let app = Router::new().route(
+        let seen_auth = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let seen_srv = Arc::clone(&seen_auth);
+        let srv = MockServer::start(Router::new().route(
             "/api/me",
             get(move |headers: HeaderMap| {
-                let seen_auth = Arc::clone(&seen_auth_srv);
+                let seen = Arc::clone(&seen_srv);
                 async move {
                     let auth = headers
                         .get(reqwest::header::AUTHORIZATION)
                         .and_then(|v| v.to_str().ok())
                         .map(str::to_owned);
-                    seen_auth.lock().unwrap().push(auth);
+                    seen.lock().unwrap().push(auth);
                     (
                         StatusCode::OK,
                         serde_json::json!({
@@ -498,87 +484,72 @@ mod tests {
                             "login": "alice@example.com",
                             "display_name": "Alice",
                             "role": "admin",
-                            "quota": {
-                                "max_vcpus": 16,
-                                "max_memory_mib": 32768,
-                                "max_disk_gib": 500,
-                                "max_running": 10
-                            },
+                            "quota": { "max_vcpus": 16, "max_memory_mib": 32768, "max_disk_gib": 500, "max_running": 10 },
                             "created_at": "2026-01-01T00:00:00Z"
                         })
                         .to_string(),
                     )
                 }
             }),
-        );
-        let srv = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
+        ))
+        .await;
 
         let dir = tempfile::tempdir().unwrap();
-        let cfg_path = dir.path().join("config.toml");
-        // Write a valid self-signed CA file so Client::with_auth accepts `ca_cert`.
-        let ca_path = dir.path().join("ca.pem");
-        std::fs::write(&ca_path, crate::client::tests::TEST_ROOT_CA_PEM).unwrap();
+        let (cfg_path, ca_path) = (dir.path().join("config.toml"), dir.path().join("ca.pem"));
+        std::fs::write(&ca_path, TEST_ROOT_CA_PEM).unwrap();
 
-        let base_url = format!("http://{addr}");
-
-        // 1. Initial login with CA cert.
         let mut out = Vec::new();
-        let code = run_login(
-            LoginArgs {
-                url: base_url.clone(),
-                token: Some("lab_token_v1".into()),
-                token_stdin: false,
-                ca_cert: Some(ca_path.clone()),
-                config_path: Some(cfg_path.clone()),
-                json: false,
-            },
-            &mut out,
-        )
-        .await
-        .unwrap();
-        assert_eq!(code, 0);
+        assert_eq!(
+            run_login(
+                LoginArgs {
+                    url: srv.url.clone(),
+                    token: Some("lab_token_v1".into()),
+                    token_stdin: false,
+                    ca_cert: Some(ca_path),
+                    config_path: Some(cfg_path.clone()),
+                    json: false,
+                },
+                &mut out,
+            )
+            .await
+            .unwrap(),
+            0
+        );
         let stdout = String::from_utf8(out).unwrap();
         assert!(
-            stdout.contains("(admin)"),
-            "expected human-readable lowercase role, got: {stdout}"
-        );
-        assert!(
-            !stdout.contains("(Admin)"),
-            "must not print Debug role: {stdout}"
+            stdout.contains("(admin)") && !stdout.contains("(Admin)"),
+            "{stdout}"
         );
 
-        // 2. Re-login to the SAME origin rotating only the token (uppercase scheme).
         let mut out2 = Vec::new();
-        let code2 = run_login(
-            LoginArgs {
-                url: format!("HTTP://{addr}/"),
-                token: Some("lab_token_v2".into()),
-                token_stdin: false,
-                ca_cert: None,
-                config_path: Some(cfg_path.clone()),
-                json: false,
-            },
-            &mut out2,
-        )
-        .await
-        .unwrap();
-        assert_eq!(code2, 0);
-
-        let calls = seen_auth.lock().unwrap().clone();
-        assert_eq!(calls.len(), 2);
-        assert_eq!(calls[0].as_deref(), Some("Bearer lab_token_v1"));
-        assert_eq!(calls[1].as_deref(), Some("Bearer lab_token_v2"));
-
-        // Persisted config must preserve ca_cert while updating token.
-        let saved_text = std::fs::read_to_string(&cfg_path).unwrap();
-        assert!(
-            saved_text.contains("token = \"lab_token_v2\""),
-            "{saved_text}"
+        assert_eq!(
+            run_login(
+                LoginArgs {
+                    url: format!("{}/", srv.url.replacen("http://", "HTTP://", 1)),
+                    token: Some("lab_token_v2".into()),
+                    token_stdin: false,
+                    ca_cert: None,
+                    config_path: Some(cfg_path.clone()),
+                    json: false,
+                },
+                &mut out2,
+            )
+            .await
+            .unwrap(),
+            0
         );
-        assert!(saved_text.contains("ca_cert ="), "{saved_text}");
 
-        srv.abort();
+        assert_eq!(
+            seen_auth.lock().unwrap().as_slice(),
+            &[
+                Some("Bearer lab_token_v1".into()),
+                Some("Bearer lab_token_v2".into())
+            ]
+        );
+        let saved = std::fs::read_to_string(&cfg_path).unwrap();
+        assert!(
+            saved.contains("token = \"lab_token_v2\"") && saved.contains("ca_cert ="),
+            "{saved}"
+        );
     }
 }

@@ -10,8 +10,7 @@
 use axum::extract::State;
 use axum::http::StatusCode;
 use lab_core::{
-    ApiError, EvictCacheRequest, EvictCacheResponse, Job, LabError, MoveMachineRequest,
-    NodeDoctorResponse,
+    EvictCacheRequest, EvictCacheResponse, Job, LabError, MoveMachineRequest, NodeDoctorResponse,
 };
 use uuid::Uuid;
 
@@ -25,19 +24,7 @@ use crate::state::AppState;
 
 /// Admin human-only: run remote host diagnostics (`NodeRpcOp::Doctor`) on an enrolled compute
 /// node and return structured pass/warn/fail check results.
-#[utoipa::path(
-    post,
-    path = "/api/nodes/{id}/doctor",
-    tag = "host",
-    params(("id" = String, Path, description = "Compute node id")),
-    responses(
-        (status = 200, body = NodeDoctorResponse),
-        (status = 403, body = ApiError, description = "Admin human session required"),
-        (status = 404, body = ApiError, description = "Compute node not found"),
-        (status = 409, body = ApiError, description = "Compute node is offline"),
-        (status = 501, body = ApiError, description = "Node does not support remote diagnostics"),
-    )
-)]
+#[utoipa::path(post, path = "/nodes/{id}/doctor", tag = "host", params(("id" = String, Path, description = "Compute node id")), responses((status = 200, body = NodeDoctorResponse)))]
 pub async fn node_doctor(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -74,21 +61,7 @@ pub async fn node_doctor(
 
 /// Admin human-only: evict specific SHA-256 digests and/or all unused artifacts from a worker
 /// node's local cache (`NodeRpcOp::EvictCache`), never removing files in active VM backing chains.
-#[utoipa::path(
-    post,
-    path = "/api/nodes/{id}/cache/evict",
-    tag = "host",
-    params(("id" = String, Path, description = "Compute node id")),
-    request_body = EvictCacheRequest,
-    responses(
-        (status = 200, body = EvictCacheResponse),
-        (status = 400, body = ApiError, description = "Invalid SHA-256 digest or empty eviction target"),
-        (status = 403, body = ApiError, description = "Admin human session required"),
-        (status = 404, body = ApiError, description = "Compute node not found"),
-        (status = 409, body = ApiError, description = "Compute node is offline"),
-        (status = 501, body = ApiError, description = "Node does not support remote cache eviction"),
-    )
-)]
+#[utoipa::path(post, path = "/nodes/{id}/cache/evict", tag = "host", params(("id" = String, Path, description = "Compute node id")), request_body = EvictCacheRequest, responses((status = 200, body = EvictCacheResponse)))]
 pub async fn evict_node_cache(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -130,21 +103,7 @@ pub async fn evict_node_cache(
 
 /// Owner or admin: migrate a machine to another compatible online compute node. Returns
 /// `202 Accepted` with a tracked background job.
-#[utoipa::path(
-    post,
-    path = "/api/machines/{id}/move",
-    tag = "machines",
-    params(("id" = Uuid, Path, description = "Machine id")),
-    request_body = MoveMachineRequest,
-    responses(
-        (status = 202, body = Job),
-        (status = 400, body = ApiError, description = "Invalid target node, same node, or incompatible provider/OS"),
-        (status = 403, body = ApiError, description = "Not owner/admin or imported machine"),
-        (status = 404, body = ApiError, description = "Machine or target compute node not found"),
-        (status = 409, body = ApiError, description = "Machine busy/archived/hibernated, target offline/draining, or insufficient capacity"),
-        (status = 501, body = ApiError, description = "Source or target node does not support cross-node moves"),
-    )
-)]
+#[utoipa::path(post, path = "/machines/{id}/move", tag = "machines", params(("id" = Uuid, Path, description = "Machine id")), request_body = MoveMachineRequest, responses((status = 202, body = Job)))]
 pub async fn move_machine(
     State(st): State<AppState>,
     user: CurrentUser,

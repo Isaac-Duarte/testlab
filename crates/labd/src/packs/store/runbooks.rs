@@ -1,11 +1,10 @@
 //! PostgreSQL CRUD, sealed-secret, audience access, and `GitOps` sync/prune helpers for
 //! `runbook_scripts`, `runbook_secrets`, `runbook_access_groups`, and `runbook_access_users`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 use lab_core::{
-    LabError, LabResult, PackSource, ResourceScope, ResourceVisibility, Role, RunbookManifest,
-    RunbookScript,
+    LabError, LabResult, PackSource, ResourceScope, Role, RunbookManifest, RunbookScript,
 };
 use sqlx::FromRow;
 use sqlx::types::Json;
@@ -13,10 +12,23 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::ResourceAccessSpec;
-use crate::db::{Db, DbExt, dec, enc, is_foreign_key_violation, is_unique_violation, now};
+use super::common::{AccessTables, SecretTable, prune_missing_gitops};
+use crate::db::{Db, DbExt, dec, enc, is_unique_violation, now};
 use crate::error::internal;
 use crate::packs::scrub::runbook_secret_aad;
 use crate::secrets::SecretBox;
+
+const RUNBOOK_ACCESS: AccessTables = AccessTables {
+    groups: "runbook_access_groups",
+    users: "runbook_access_users",
+    id_col: "runbook_id",
+};
+
+const RUNBOOK_SECRETS: SecretTable = SecretTable {
+    table: "runbook_secrets",
+    id_col: "script_id",
+    aad: runbook_secret_aad,
+};
 
 #[derive(FromRow)]
 struct RunbookRow {
@@ -44,116 +56,6 @@ const RUNBOOK_SELECT: &str = "SELECT r.id, r.slug, r.name, r.description, r.cate
     FROM runbook_scripts r
     LEFT JOIN users u ON u.id = r.owner_id";
 
-async fn load_runbook_access_ids(db: &Db, runbook_id: Uuid) -> LabResult<(Vec<Uuid>, Vec<Uuid>)> {
-    let groups: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT group_id FROM runbook_access_groups WHERE runbook_id = $1 ORDER BY group_id",
-    )
-    .bind(runbook_id)
-    .fetch_all(db)
-    .await
-    .db()?;
-    let users: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT user_id FROM runbook_access_users WHERE runbook_id = $1 ORDER BY user_id",
-    )
-    .bind(runbook_id)
-    .fetch_all(db)
-    .await
-    .db()?;
-    Ok((groups, users))
-}
-
-async fn load_all_runbook_access_maps(
-    db: &Db,
-) -> LabResult<(HashMap<Uuid, Vec<Uuid>>, HashMap<Uuid, Vec<Uuid>>)> {
-    let group_rows: Vec<(Uuid, Uuid)> = sqlx::query_as(
-        "SELECT runbook_id, group_id FROM runbook_access_groups ORDER BY runbook_id, group_id",
-    )
-    .fetch_all(db)
-    .await
-    .db()?;
-    let user_rows: Vec<(Uuid, Uuid)> = sqlx::query_as(
-        "SELECT runbook_id, user_id FROM runbook_access_users ORDER BY runbook_id, user_id",
-    )
-    .fetch_all(db)
-    .await
-    .db()?;
-    let mut group_map: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
-    for (rid, gid) in group_rows {
-        group_map.entry(rid).or_default().push(gid);
-    }
-    let mut user_map: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
-    for (rid, uid) in user_rows {
-        user_map.entry(rid).or_default().push(uid);
-    }
-    Ok((group_map, user_map))
-}
-
-async fn replace_runbook_access_rows(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    runbook_id: Uuid,
-    access: &ResourceAccessSpec,
-) -> LabResult<()> {
-    sqlx::query("DELETE FROM runbook_access_groups WHERE runbook_id = $1")
-        .bind(runbook_id)
-        .execute(&mut **tx)
-        .await
-        .db()?;
-    sqlx::query("DELETE FROM runbook_access_users WHERE runbook_id = $1")
-        .bind(runbook_id)
-        .execute(&mut **tx)
-        .await
-        .db()?;
-
-    if access.visibility != ResourceVisibility::Scoped {
-        return Ok(());
-    }
-
-    for &gid in &access.allowed_group_ids {
-        let res = sqlx::query(
-            "INSERT INTO runbook_access_groups (runbook_id, group_id) VALUES ($1, $2)
-             ON CONFLICT DO NOTHING",
-        )
-        .bind(runbook_id)
-        .bind(gid)
-        .execute(&mut **tx)
-        .await;
-        match res {
-            Ok(_) => {}
-            Err(e) if is_foreign_key_violation(&e) => {
-                return Err(LabError::invalid(
-                    format!("group '{gid}' does not exist"),
-                    Some("Verify group IDs via GET /api/groups."),
-                )
-                .on_field("allowed_group_ids"));
-            }
-            Err(e) => return Err(internal(e)),
-        }
-    }
-
-    for &uid in &access.shared_user_ids {
-        let res = sqlx::query(
-            "INSERT INTO runbook_access_users (runbook_id, user_id) VALUES ($1, $2)
-             ON CONFLICT DO NOTHING",
-        )
-        .bind(runbook_id)
-        .bind(uid)
-        .execute(&mut **tx)
-        .await;
-        match res {
-            Ok(_) => {}
-            Err(e) if is_foreign_key_violation(&e) => {
-                return Err(LabError::invalid(
-                    format!("user '{uid}' does not exist"),
-                    Some("Verify user IDs via GET /api/users/directory."),
-                )
-                .on_field("shared_user_ids"));
-            }
-            Err(e) => return Err(internal(e)),
-        }
-    }
-    Ok(())
-}
-
 async fn hydrate_runbook_with_access(
     db: &Db,
     row: RunbookRow,
@@ -161,13 +63,7 @@ async fn hydrate_runbook_with_access(
     shared_user_ids: Vec<Uuid>,
 ) -> LabResult<RunbookScript> {
     let id = row.id;
-    let secret_keys_set: Vec<String> = sqlx::query_scalar(
-        "SELECT param_key FROM runbook_secrets WHERE script_id = $1 ORDER BY param_key",
-    )
-    .bind(id)
-    .fetch_all(db)
-    .await
-    .db()?;
+    let secret_keys_set = RUNBOOK_SECRETS.list_keys(db, id).await?;
     Ok(RunbookScript {
         id,
         slug: row.slug,
@@ -191,7 +87,7 @@ async fn hydrate_runbook_with_access(
 }
 
 async fn hydrate_runbook(db: &Db, row: RunbookRow) -> LabResult<RunbookScript> {
-    let (groups, users) = load_runbook_access_ids(db, row.id).await?;
+    let (groups, users) = RUNBOOK_ACCESS.load_ids(db, row.id).await?;
     hydrate_runbook_with_access(db, row, groups, users).await
 }
 
@@ -202,7 +98,7 @@ pub async fn list_runbooks(db: &Db) -> LabResult<Vec<RunbookScript>> {
     .fetch_all(db)
     .await
     .db()?;
-    let (mut group_map, mut user_map) = load_all_runbook_access_maps(db).await?;
+    let (mut group_map, mut user_map) = RUNBOOK_ACCESS.load_all_maps(db).await?;
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
         let groups = group_map.remove(&row.id).unwrap_or_default();
@@ -363,25 +259,10 @@ pub async fn insert_runbook_with_access(
         Err(e) => return Err(internal(e)),
     }
 
-    replace_runbook_access_rows(&mut tx, id, access).await?;
-
-    for (key, plain) in secrets {
-        if plain.is_empty() {
-            continue;
-        }
-        let ct = sb.seal(&runbook_secret_aad(id, key), plain)?;
-        sqlx::query(
-            "INSERT INTO runbook_secrets (script_id, param_key, ciphertext, updated_at)
-             VALUES ($1, $2, $3, $4)",
-        )
-        .bind(id)
-        .bind(key)
-        .bind(ct)
-        .bind(ts)
-        .execute(&mut *tx)
-        .await
-        .db()?;
-    }
+    RUNBOOK_ACCESS.replace_rows(&mut tx, id, access).await?;
+    RUNBOOK_SECRETS
+        .insert_all(&mut tx, sb, id, secrets, ts)
+        .await?;
 
     tx.commit().await.db()?;
     require_runbook(db, id).await
@@ -433,44 +314,10 @@ pub async fn update_runbook_with_access(
         Err(e) => return Err(internal(e)),
     }
 
-    replace_runbook_access_rows(&mut tx, id, access).await?;
-
-    for key in clear_secrets {
-        sqlx::query("DELETE FROM runbook_secrets WHERE script_id = $1 AND param_key = $2")
-            .bind(id)
-            .bind(key)
-            .execute(&mut *tx)
-            .await
-            .db()?;
-    }
-
-    if let Some(map) = secrets {
-        for (key, plain) in map {
-            if plain.is_empty() {
-                sqlx::query("DELETE FROM runbook_secrets WHERE script_id = $1 AND param_key = $2")
-                    .bind(id)
-                    .bind(key)
-                    .execute(&mut *tx)
-                    .await
-                    .db()?;
-            } else {
-                let ct = sb.seal(&runbook_secret_aad(id, key), plain)?;
-                sqlx::query(
-                    "INSERT INTO runbook_secrets (script_id, param_key, ciphertext, updated_at)
-                     VALUES ($1, $2, $3, $4)
-                     ON CONFLICT (script_id, param_key)
-                     DO UPDATE SET ciphertext = EXCLUDED.ciphertext, updated_at = EXCLUDED.updated_at",
-                )
-                .bind(id)
-                .bind(key)
-                .bind(ct)
-                .bind(ts)
-                .execute(&mut *tx)
-                .await
-                .db()?;
-            }
-        }
-    }
+    RUNBOOK_ACCESS.replace_rows(&mut tx, id, access).await?;
+    RUNBOOK_SECRETS
+        .sync(&mut tx, sb, id, secrets, clear_secrets, ts)
+        .await?;
 
     tx.commit().await.db()?;
     require_runbook(db, id).await
@@ -493,25 +340,11 @@ pub async fn open_runbook_secrets(
     sb: &SecretBox,
     script_id: Uuid,
 ) -> LabResult<BTreeMap<String, String>> {
-    let rows: Vec<(String, String)> =
-        sqlx::query_as("SELECT param_key, ciphertext FROM runbook_secrets WHERE script_id = $1")
-            .bind(script_id)
-            .fetch_all(db)
-            .await
-            .db()?;
-    let mut out = BTreeMap::new();
-    for (key, ct) in rows {
-        let plain = sb.open(&runbook_secret_aad(script_id, &key), &ct)?;
-        out.insert(key, plain);
-    }
-    Ok(out)
+    RUNBOOK_SECRETS.open_all(db, sb, script_id).await
 }
 
 pub async fn list_all_runbook_secrets_sealed(db: &Db) -> LabResult<Vec<(Uuid, String, String)>> {
-    sqlx::query_as("SELECT script_id, param_key, ciphertext FROM runbook_secrets")
-        .fetch_all(db)
-        .await
-        .db()
+    RUNBOOK_SECRETS.list_all_sealed(db).await
 }
 
 pub async fn upsert_gitops_runbook(
@@ -558,23 +391,5 @@ pub async fn prune_missing_gitops_runbooks<S: std::hash::BuildHasher>(
     db: &Db,
     keep_slugs_lower: &HashSet<String, S>,
 ) -> LabResult<Vec<String>> {
-    let rows: Vec<(Uuid, String)> = sqlx::query_as(
-        "SELECT id, slug FROM runbook_scripts WHERE scope = 'global' AND source = 'gitops'",
-    )
-    .fetch_all(db)
-    .await
-    .db()?;
-    let mut removed = Vec::new();
-    for (id, slug) in rows {
-        if keep_slugs_lower.contains(&slug.to_ascii_lowercase()) {
-            continue;
-        }
-        sqlx::query("DELETE FROM runbook_scripts WHERE id = $1")
-            .bind(id)
-            .execute(db)
-            .await
-            .db()?;
-        removed.push(slug);
-    }
-    Ok(removed)
+    prune_missing_gitops(db, "runbook_scripts", keep_slugs_lower, None).await
 }

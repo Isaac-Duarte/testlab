@@ -1,80 +1,237 @@
 //! Tool catalog, JSON Schema definitions, profile filtering, and scope mapping exposed by MCP (`tools/list`).
 
-mod discovery;
-mod guest_act;
-mod guest_hitl;
-mod guest_input;
-mod guest_observe;
-mod lifecycle;
-mod packs;
-mod snapshots_and_net;
+mod defs;
 
 use lab_core::{McpProfile, TokenScope};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::profiles::tool_in_profile;
-use crate::protocol::ToolDefinition;
+use crate::protocol::{ToolAnnotations, ToolDefinition};
+
+pub(super) fn tool(
+    name: &'static str,
+    description: &'static str,
+    annotations: ToolAnnotations,
+    input_schema: Value,
+) -> ToolDefinition {
+    ToolDefinition {
+        name,
+        description,
+        input_schema,
+        annotations,
+    }
+}
+
+pub(super) fn obj(req: &[&str], props: &[(&str, Value)]) -> Value {
+    let mut prop_map = Map::with_capacity(props.len());
+    for (k, v) in props {
+        prop_map.insert((*k).to_owned(), v.clone());
+    }
+    let mut map = Map::new();
+    map.insert("type".into(), json!("object"));
+    if !req.is_empty() {
+        map.insert("required".into(), json!(req));
+    }
+    map.insert("properties".into(), Value::Object(prop_map));
+    map.insert("additionalProperties".into(), json!(false));
+    Value::Object(map)
+}
 
 pub(super) fn empty_object() -> Value {
-    json!({
-        "type": "object",
-        "properties": {},
-        "additionalProperties": false
-    })
+    obj(&[], &[])
+}
+
+pub(super) fn machine_only() -> Value {
+    obj(&["machine"], &[("machine", machine_prop())])
+}
+
+pub(super) fn machine_job(default_timeout: u64) -> Value {
+    obj(
+        &["machine"],
+        &[
+            ("machine", machine_prop()),
+            ("wait", wait_prop()),
+            ("timeout_secs", timeout_prop(default_timeout)),
+        ],
+    )
+}
+
+pub(super) fn str_p(desc: &str) -> Value {
+    json!({ "type": "string", "description": desc })
+}
+
+pub(super) fn str_def(default: &str, desc: &str) -> Value {
+    json!({ "type": "string", "default": default, "description": desc })
+}
+
+pub(super) fn str_len(min: Option<u64>, max: Option<u64>, desc: &str) -> Value {
+    let mut m = Map::new();
+    m.insert("type".into(), json!("string"));
+    if let Some(v) = min {
+        m.insert("minLength".into(), json!(v));
+    }
+    if let Some(v) = max {
+        m.insert("maxLength".into(), json!(v));
+    }
+    m.insert("description".into(), json!(desc));
+    Value::Object(m)
+}
+
+pub(super) fn bool_p(desc: &str) -> Value {
+    json!({ "type": "boolean", "description": desc })
+}
+
+pub(super) fn bool_def(default: bool, desc: &str) -> Value {
+    json!({ "type": "boolean", "default": default, "description": desc })
+}
+
+pub(super) fn int_p(min: Option<i64>, max: Option<i64>, desc: &str) -> Value {
+    int_opt(min, max, None, desc)
+}
+
+pub(super) fn int_def(min: Option<i64>, max: Option<i64>, default: i64, desc: &str) -> Value {
+    int_opt(min, max, Some(default), desc)
+}
+
+fn int_opt(min: Option<i64>, max: Option<i64>, default: Option<i64>, desc: &str) -> Value {
+    let mut m = Map::new();
+    m.insert("type".into(), json!("integer"));
+    if let Some(v) = min {
+        m.insert("minimum".into(), json!(v));
+    }
+    if let Some(v) = max {
+        m.insert("maximum".into(), json!(v));
+    }
+    if let Some(v) = default {
+        m.insert("default".into(), json!(v));
+    }
+    m.insert("description".into(), json!(desc));
+    Value::Object(m)
+}
+
+pub(super) fn num_p(min: Option<f64>, max: Option<f64>, desc: &str) -> Value {
+    let mut m = Map::new();
+    m.insert("type".into(), json!("number"));
+    if let Some(v) = min {
+        m.insert("minimum".into(), json!(v));
+    }
+    if let Some(v) = max {
+        m.insert("maximum".into(), json!(v));
+    }
+    m.insert("description".into(), json!(desc));
+    Value::Object(m)
+}
+
+pub(super) fn enum_p(vals: &[&str], desc: &str) -> Value {
+    json!({ "type": "string", "enum": vals, "description": desc })
+}
+
+pub(super) fn enum_def(vals: &[&str], default: &str, desc: &str) -> Value {
+    json!({ "type": "string", "enum": vals, "default": default, "description": desc })
+}
+
+pub(super) fn str_arr(desc: &str) -> Value {
+    json!({ "type": "array", "items": { "type": "string" }, "description": desc })
+}
+
+pub(super) fn str_arr_def(desc: &str) -> Value {
+    json!({ "type": "array", "items": { "type": "string" }, "default": [], "description": desc })
+}
+
+pub(super) fn obj_p(desc: &str) -> Value {
+    json!({ "type": "object", "description": desc })
 }
 
 pub(super) fn machine_prop() -> Value {
-    json!({
-        "type": "string",
-        "description": "Machine name, UUID, or unique UUID prefix."
-    })
+    str_p("Machine name, UUID, or unique UUID prefix.")
+}
+
+pub(super) fn pack_prop() -> Value {
+    str_p("Software pack slug, name, or UUID.")
 }
 
 pub(super) fn intent_prop() -> Value {
-    json!({
-        "type": "string",
-        "maxLength": 500,
-        "description": "Optional short narrative explaining why this step is being taken (recorded in trajectory logs; never include secrets)."
-    })
+    str_len(
+        None,
+        Some(500),
+        "Optional short narrative explaining why this step is being taken (recorded in trajectory logs; never include secrets).",
+    )
 }
 
 pub(super) fn settle_options_schema() -> Value {
-    json!({
-        "type": "object",
-        "description": "Optional worker-side visual-settle gating parameters.",
-        "properties": {
-            "grace_ms": { "type": "integer", "minimum": 0, "maximum": 10_000, "default": 100, "description": "Initial delay before first framebuffer diff poll (ms)." },
-            "poll_ms": { "type": "integer", "minimum": 25, "maximum": 5_000, "default": 75, "description": "Interval between consecutive framebuffer polls (ms)." },
-            "stable_ms": { "type": "integer", "minimum": 50, "maximum": 15_000, "default": 300, "description": "Consecutive quiet duration required to declare settled (ms)." },
-            "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 60_000, "default": 3_000, "description": "Maximum total settle wait cap (ms)." },
-            "threshold": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.002, "description": "Changed-pixel fraction below which consecutive frames count as stable." }
-        },
-        "additionalProperties": false
-    })
+    let mut s = obj(
+        &[],
+        &[
+            (
+                "grace_ms",
+                int_def(
+                    Some(0),
+                    Some(10_000),
+                    100,
+                    "Initial delay before first framebuffer diff poll (ms).",
+                ),
+            ),
+            (
+                "poll_ms",
+                int_def(
+                    Some(25),
+                    Some(5_000),
+                    75,
+                    "Interval between consecutive framebuffer polls (ms).",
+                ),
+            ),
+            (
+                "stable_ms",
+                int_def(
+                    Some(50),
+                    Some(15_000),
+                    300,
+                    "Consecutive quiet duration required to declare settled (ms).",
+                ),
+            ),
+            (
+                "timeout_ms",
+                int_def(
+                    Some(100),
+                    Some(60_000),
+                    3_000,
+                    "Maximum total settle wait cap (ms).",
+                ),
+            ),
+            (
+                "threshold",
+                json!({ "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.002, "description": "Changed-pixel fraction below which consecutive frames count as stable." }),
+            ),
+        ],
+    );
+    if let Some(map) = s.as_object_mut() {
+        map.insert(
+            "description".into(),
+            json!("Optional worker-side visual-settle gating parameters."),
+        );
+    }
+    s
 }
 
 pub(super) fn wait_prop() -> Value {
-    json!({
-        "type": "boolean",
-        "default": true,
-        "description": "Wait for the background job to finish before returning (default: true)."
-    })
+    bool_def(
+        true,
+        "Wait for the background job to finish before returning (default: true).",
+    )
 }
 
 pub(super) fn timeout_prop(default_secs: u64) -> Value {
-    json!({
-        "type": "integer",
-        "minimum": 1,
-        "maximum": 3600,
-        "default": default_secs,
-        "description": format!("Maximum seconds to wait when wait=true (default: {default_secs}, max: 3600).")
-    })
+    int_def(
+        Some(1),
+        Some(3600),
+        default_secs as i64,
+        &format!("Maximum seconds to wait when wait=true (default: {default_secs}, max: 3600)."),
+    )
 }
 
 /// Required [`TokenScope`] for a given MCP tool name, or `None` if unknown.
 pub fn required_scope(tool_name: &str) -> Option<TokenScope> {
     match tool_name {
-        // Discovery & Jobs + Read-only
         "host_capacity"
         | "list_nodes"
         | "get_node_metrics"
@@ -94,7 +251,6 @@ pub fn required_scope(tool_name: &str) -> Option<TokenScope> {
         | "get_network_options"
         | "guest_wait"
         | "get_trajectory" => Some(TokenScope::Read),
-        // VM Lifecycle, Snapshots, Base Images, Network Conditions, Job Cancel
         "create_machine"
         | "create_machines"
         | "start_machine"
@@ -117,10 +273,8 @@ pub fn required_scope(tool_name: &str) -> Option<TokenScope> {
         | "make_base_image"
         | "delete_image"
         | "set_network_condition" => Some(TokenScope::Vm),
-        // Software Packs & Standalone Runbooks
         "install_pack" | "uninstall_pack" | "check_pack_health" | "collect_pack_logs"
         | "run_pack_action" | "run_runbook" => Some(TokenScope::Packs),
-        // Guest Inspection, Computer-Use Input, HITL & Headless Recording
         "guest_exec"
         | "guest_screenshot"
         | "guest_push_file"
@@ -207,16 +361,7 @@ pub fn tool_definitions_for_profile(
 
 /// Return every tool advertised by the Testlab MCP server under [`McpProfile::Full`].
 pub fn tool_definitions() -> Vec<ToolDefinition> {
-    let mut defs = Vec::with_capacity(65);
-    defs.extend(discovery::defs());
-    defs.extend(lifecycle::defs());
-    defs.extend(snapshots_and_net::defs());
-    defs.extend(packs::defs());
-    defs.extend(guest_observe::defs());
-    defs.extend(guest_input::defs());
-    defs.extend(guest_act::defs());
-    defs.extend(guest_hitl::defs());
-    defs
+    defs::all()
 }
 
 #[cfg(test)]
@@ -239,34 +384,15 @@ mod tests {
                 "tool '{}' is missing a TokenScope mapping",
                 d.name
             );
-            // Every tool must declare all 4 MCP annotation hints explicitly.
             assert!(
                 d.annotations.title.is_some_and(|t| !t.is_empty()),
-                "tool '{}' is missing annotations.title",
+                "tool '{}' missing title",
                 d.name
             );
-            assert!(
-                d.annotations.read_only_hint.is_some(),
-                "tool '{}' is missing annotations.readOnlyHint",
-                d.name
-            );
-            assert!(
-                d.annotations.destructive_hint.is_some(),
-                "tool '{}' is missing annotations.destructiveHint",
-                d.name
-            );
-            assert!(
-                d.annotations.idempotent_hint.is_some(),
-                "tool '{}' is missing annotations.idempotentHint",
-                d.name
-            );
-            assert!(
-                d.annotations.open_world_hint.is_some(),
-                "tool '{}' is missing annotations.openWorldHint",
-                d.name
-            );
-
-            // JSON Schema sanity: object schema with declared required properties.
+            assert!(d.annotations.read_only_hint.is_some(), "{}", d.name);
+            assert!(d.annotations.destructive_hint.is_some(), "{}", d.name);
+            assert!(d.annotations.idempotent_hint.is_some(), "{}", d.name);
+            assert!(d.annotations.open_world_hint.is_some(), "{}", d.name);
             assert_eq!(d.input_schema["type"], "object", "{}", d.name);
             let props = d.input_schema["properties"].as_object().unwrap();
             if let Some(req) = d.input_schema.get("required").and_then(Value::as_array) {
@@ -274,15 +400,13 @@ mod tests {
                     let key = field.as_str().unwrap();
                     assert!(
                         props.contains_key(key),
-                        "tool '{}' requires undeclared property '{}'",
-                        d.name,
-                        key
+                        "tool '{}' requires undeclared property '{key}'",
+                        d.name
                     );
                 }
             }
         }
 
-        // Only genuinely destructive ops may advertise destructiveHint: true.
         let destructive: HashSet<&str> = defs
             .iter()
             .filter(|d| d.annotations.destructive_hint == Some(true))
@@ -299,7 +423,6 @@ mod tests {
             ])
         );
 
-        // Non-destructive CUA writes explicitly set destructiveHint: false.
         for name in [
             "guest_mouse",
             "guest_send_keys",
@@ -310,11 +433,7 @@ mod tests {
             "guest_request_human",
         ] {
             let def = defs.iter().find(|d| d.name == name).unwrap();
-            assert_eq!(
-                def.annotations.destructive_hint,
-                Some(false),
-                "tool '{name}' must explicitly set destructiveHint: false"
-            );
+            assert_eq!(def.annotations.destructive_hint, Some(false), "{name}");
         }
 
         let read_only = tool_definitions_for(Some(&[TokenScope::Read]));
@@ -325,7 +444,6 @@ mod tests {
                 .all(|t| required_scope(t.name) == Some(TokenScope::Read))
         );
 
-        // Tools with guest/job side effects or 409 conflicts must not claim readOnlyHint or idempotentHint.
         for name in [
             "check_pack_health",
             "collect_pack_logs",
@@ -333,19 +451,10 @@ mod tests {
             "guest_recording_start",
         ] {
             let def = defs.iter().find(|d| d.name == name).unwrap();
-            assert_eq!(
-                def.annotations.read_only_hint,
-                Some(false),
-                "tool '{name}' must not claim readOnlyHint: true"
-            );
-            assert_eq!(
-                def.annotations.idempotent_hint,
-                Some(false),
-                "tool '{name}' must not claim idempotentHint: true"
-            );
+            assert_eq!(def.annotations.read_only_hint, Some(false), "{name}");
+            assert_eq!(def.annotations.idempotent_hint, Some(false), "{name}");
         }
 
-        // list_packs / list_runbooks OS enums must match lab_core::OsFamily wire names.
         for name in ["list_packs", "list_runbooks"] {
             let def = defs.iter().find(|d| d.name == name).unwrap();
             let os_enum = def.input_schema["properties"]["os"]["enum"]
@@ -356,14 +465,10 @@ mod tests {
                 &[json!("windows"), json!("linux"), json!("mac_os")]
             );
             for v in os_enum {
-                assert!(
-                    serde_json::from_value::<lab_core::OsFamily>(v.clone()).is_ok(),
-                    "tool '{name}' OS enum value {v} failed to deserialize as OsFamily"
-                );
+                assert!(serde_json::from_value::<lab_core::OsFamily>(v.clone()).is_ok());
             }
         }
 
-        // create_machine / create_machines network_condition.shaping must require delay_ms.
         for name in ["create_machine", "create_machines"] {
             let def = defs.iter().find(|d| d.name == name).unwrap();
             let nc_obj = &def.input_schema["properties"]["network_condition"]["oneOf"][1];
@@ -373,16 +478,11 @@ mod tests {
             assert_eq!(shaping["additionalProperties"], false, "{name}");
         }
 
-        // guest_request_human description must name the real JSON key 'id'.
         let hitl_def = defs
             .iter()
             .find(|d| d.name == "guest_request_human")
             .unwrap();
-        assert!(
-            hitl_def.description.contains("'id'"),
-            "guest_request_human description should document JSON key 'id': {}",
-            hitl_def.description
-        );
+        assert!(hitl_def.description.contains("'id'"));
     }
 
     #[test]
@@ -392,17 +492,8 @@ mod tests {
         let infra = tool_definitions_for_profile(None, McpProfile::Infra);
 
         let full_names: HashSet<&str> = full.iter().map(|d| d.name).collect();
-        for &name in CUA_PROFILE_TOOLS {
-            assert!(
-                full_names.contains(name),
-                "CUA profile references unknown tool '{name}'"
-            );
-        }
-        for &name in INFRA_PROFILE_TOOLS {
-            assert!(
-                full_names.contains(name),
-                "Infra profile references unknown tool '{name}'"
-            );
+        for &name in CUA_PROFILE_TOOLS.iter().chain(INFRA_PROFILE_TOOLS.iter()) {
+            assert!(full_names.contains(name), "unknown tool '{name}'");
         }
 
         assert_eq!(full.len(), 65);
@@ -410,30 +501,38 @@ mod tests {
         assert!((16..=20).contains(&cua.len()), "cua len = {}", cua.len());
         assert_eq!(infra.len(), INFRA_PROFILE_TOOLS.len());
 
-        // Cua excludes infra-only pack/node management tools and includes CUA core tools.
-        assert!(cua.iter().any(|d| d.name == "guest_act"));
-        assert!(cua.iter().any(|d| d.name == "guest_screenshot"));
-        assert!(cua.iter().any(|d| d.name == "guest_ui_tree"));
-        assert!(cua.iter().any(|d| d.name == "get_trajectory"));
-        assert!(!cua.iter().any(|d| d.name == "list_nodes"));
-        assert!(!cua.iter().any(|d| d.name == "install_pack"));
+        for name in [
+            "guest_act",
+            "guest_screenshot",
+            "guest_ui_tree",
+            "get_trajectory",
+        ] {
+            assert!(cua.iter().any(|d| d.name == name));
+        }
+        for name in ["list_nodes", "install_pack"] {
+            assert!(!cua.iter().any(|d| d.name == name));
+        }
+        for name in [
+            "create_machine",
+            "move_machine",
+            "attach_media",
+            "eject_media",
+            "list_nodes",
+            "get_node_metrics",
+            "get_machine_metrics",
+            "install_pack",
+        ] {
+            assert!(infra.iter().any(|d| d.name == name));
+        }
+        for name in ["guest_mouse", "guest_act"] {
+            assert!(!infra.iter().any(|d| d.name == name));
+        }
 
-        // Infra includes lifecycle/packs/nodes/images/media and excludes interactive GUI tools.
-        assert!(infra.iter().any(|d| d.name == "create_machine"));
-        assert!(infra.iter().any(|d| d.name == "move_machine"));
-        assert!(infra.iter().any(|d| d.name == "attach_media"));
-        assert!(infra.iter().any(|d| d.name == "eject_media"));
-        assert!(infra.iter().any(|d| d.name == "list_nodes"));
-        assert!(infra.iter().any(|d| d.name == "get_node_metrics"));
-        assert!(infra.iter().any(|d| d.name == "get_machine_metrics"));
-        assert!(infra.iter().any(|d| d.name == "install_pack"));
-        assert!(!infra.iter().any(|d| d.name == "guest_mouse"));
-        assert!(!infra.iter().any(|d| d.name == "guest_act"));
-
-        // Scope filtering composes cleanly with profile filtering.
-        let cua_read_only =
-            tool_definitions_for_profile(Some(&[TokenScope::Read]), McpProfile::Cua);
-        let cua_read_names: HashSet<&str> = cua_read_only.iter().map(|d| d.name).collect();
+        let cua_read_names: HashSet<&str> =
+            tool_definitions_for_profile(Some(&[TokenScope::Read]), McpProfile::Cua)
+                .into_iter()
+                .map(|d| d.name)
+                .collect();
         assert_eq!(
             cua_read_names,
             HashSet::from(["list_machines", "get_machine", "get_trajectory"])
@@ -449,10 +548,7 @@ mod tests {
             "guest_act",
             "guest_wait_for",
         ] {
-            assert!(
-                is_long_running_tool(name),
-                "'{name}' must be classified as long-running for SSE keep-alive"
-            );
+            assert!(is_long_running_tool(name), "{name}");
         }
     }
 }

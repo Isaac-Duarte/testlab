@@ -9,15 +9,19 @@
 pub mod fsutil;
 pub mod hooks;
 pub mod ip;
+pub mod mux;
 pub mod process;
 pub mod protocol;
 pub mod util;
 
 pub use hooks::{
-    ConsoleDialer, DefaultNodeHooks, NodeHooks, NodeMetricsProbe, ProviderConsoleDialer,
-    RpcContext, WelcomeInfo,
+    ConsoleDialer, DefaultNodeHooks, DoctorHook, NodeHooks, NodeMetricsProbe,
+    ProviderConsoleDialer, RpcContext, UpdateHook, WelcomeInfo,
 };
-pub use ip::{is_disallowed_guest_ip, is_forbidden_hostname, is_forbidden_ip, normalize_sha256};
+pub use ip::{
+    is_disallowed_guest_ip, is_forbidden_hostname, is_forbidden_ip, is_loopback_host,
+    normalize_sha256,
+};
 pub use protocol::{
     ApplyUpdateAck, ArtifactRef, DEFAULT_ARTIFACT_CHUNK_BYTES, DEFAULT_MAX_PULL_FILE_BYTES,
     DEFAULT_MAX_SCREENSHOT_BYTES, DEFAULT_STREAM_CREDIT_WINDOW, HANDSHAKE_TIMEOUT,

@@ -3,15 +3,13 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use futures_util::{Sink, Stream};
 use lab_core::{ExecOutput, NodeCapacity, OsFamily, ProviderKind, Resources};
-use lab_node::{NodeSession, NodeSessionConfig, RemoteProvider, WsFrame};
+use lab_node::{NodeSession, NodeSessionConfig, RemoteProvider};
+use lab_node_proto::mux::channel_ws_pair;
 use lab_node_worker::{NodeClient, NodeClientConfig};
 use lab_tart::node::{
     HostMetrics, NetworkMode, NodeConfig, RealTartRunner, SupervisedRun, TartCli, VncMode,
@@ -22,52 +20,9 @@ use lab_tart::{
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{oneshot, watch};
 use tokio::task::AbortHandle;
 use tokio_util::sync::CancellationToken;
-
-/// In-memory duplex [`WsFrame`] transport implementing `Stream + Sink` for tests.
-pub(crate) struct MemWs {
-    tx: mpsc::Sender<WsFrame>,
-    rx: mpsc::Receiver<WsFrame>,
-}
-
-impl Stream for MemWs {
-    type Item = Result<WsFrame, String>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.rx.poll_recv(cx).map(|opt| opt.map(Ok))
-    }
-}
-
-impl Sink<WsFrame> for MemWs {
-    type Error = String;
-
-    fn poll_ready(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        Poll::Ready(Ok(()))
-    }
-
-    fn start_send(self: Pin<&mut Self>, item: WsFrame) -> Result<(), Self::Error> {
-        self.tx
-            .try_send(item)
-            .map_err(|e| format!("mem ws send failed: {e}"))
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        Poll::Ready(Ok(()))
-    }
-
-    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        Poll::Ready(Ok(()))
-    }
-}
-
-/// Create a connected pair of in-memory WebSocket endpoints `(server_end, client_end)`.
-pub(crate) fn ws_pair() -> (MemWs, MemWs) {
-    let (a_tx, b_rx) = mpsc::channel(256);
-    let (b_tx, a_rx) = mpsc::channel(256);
-    (MemWs { tx: a_tx, rx: a_rx }, MemWs { tx: b_tx, rx: b_rx })
-}
 
 pub(crate) struct MockMetrics;
 
@@ -650,7 +605,7 @@ pub(crate) async fn spawn_connected_pair_with_suspendable(
     client_cfg.max_vms = Some(max_vms);
     let client = NodeClient::new(client_cfg, local_provider, metrics, dialer).with_hooks(hooks);
 
-    let (server_ws, client_ws) = ws_pair();
+    let (server_ws, client_ws) = channel_ws_pair();
     let server_shutdown = CancellationToken::new();
     let client_shutdown = CancellationToken::new();
 

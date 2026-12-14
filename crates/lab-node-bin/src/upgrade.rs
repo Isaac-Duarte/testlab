@@ -286,27 +286,17 @@ pub fn save_last_result(updates_root: &Path, result: &UpdateLastResult) -> anyho
 }
 
 /// Drop-unlink guard ensuring temporary staging files are removed on error or cancellation.
-pub struct TempFileGuard {
-    path: Option<PathBuf>,
-}
+pub struct TempFileGuard(lab_node_proto::fsutil::TempPathGuard);
 
 impl TempFileGuard {
     /// Arm a guard that deletes `path` on drop unless [`Self::disarm`] is called.
     pub fn new(path: PathBuf) -> Self {
-        Self { path: Some(path) }
+        Self(lab_node_proto::fsutil::TempPathGuard::single(path))
     }
 
     /// Disarm the guard after the temp file has been atomically promoted.
-    pub fn disarm(&mut self) {
-        self.path = None;
-    }
-}
-
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        if let Some(p) = self.path.take() {
-            let _ = std::fs::remove_file(p);
-        }
+    pub const fn disarm(&mut self) {
+        self.0.disarm();
     }
 }
 
@@ -719,26 +709,6 @@ pub fn atomic_replace_binary(dest_binary: &Path, new_binary: &[u8]) -> anyhow::R
     write_atomic_file(dest_binary, new_binary, 0o755)
 }
 
-/// Load optional custom PEM CA certificates into a `reqwest::ClientBuilder`.
-fn apply_ca_cert(
-    mut builder: reqwest::ClientBuilder,
-    ca_cert: Option<&Path>,
-) -> anyhow::Result<reqwest::ClientBuilder> {
-    if let Some(path) = ca_cert {
-        let pem = std::fs::read(path)
-            .with_context(|| format!("failed to read CA certificate {}", path.display()))?;
-        let certs = reqwest::Certificate::from_pem_bundle(&pem)
-            .with_context(|| format!("failed to parse PEM certificates in {}", path.display()))?;
-        if certs.is_empty() {
-            bail!("no certificates found in {}", path.display());
-        }
-        for cert in certs {
-            builder = builder.add_root_certificate(cert);
-        }
-    }
-    Ok(builder)
-}
-
 /// Build the authenticated controller HTTP client for controller-hosted releases
 /// (`GET {controller}/api/node/releases/v{ver}/{filename}`).
 ///
@@ -752,10 +722,8 @@ pub fn build_controller_release_client(ca_cert: Option<&Path>) -> anyhow::Result
         .read_timeout(RELEASE_READ_TIMEOUT)
         .timeout(RELEASE_TOTAL_TIMEOUT)
         .user_agent(RELEASE_USER_AGENT);
-    let builder = apply_ca_cert(builder, ca_cert)?;
-    builder
-        .build()
-        .context("failed to build controller release HTTP client")
+    lab_node_worker::cache::build_client_with_ca(builder, ca_cert)
+        .map_err(|e| anyhow::anyhow!("failed to build controller release HTTP client: {e}"))
 }
 
 async fn read_capped_body(
@@ -764,28 +732,9 @@ async fn read_capped_body(
     label: &str,
     cancel: &CancellationToken,
 ) -> anyhow::Result<Vec<u8>> {
-    if let Some(cl) = resp.content_length()
-        && cl > max_bytes as u64
-    {
-        bail!("{label} exceeds maximum allowed size ({max_bytes} bytes)");
-    }
-    let mut out = Vec::new();
-    let mut stream = resp.bytes_stream();
-    loop {
-        let next = tokio::select! {
-            () = cancel.cancelled() => bail!("{label} download cancelled"),
-            item = stream.next() => item,
-        };
-        let Some(chunk) = next else {
-            break;
-        };
-        let chunk = chunk.with_context(|| format!("failed streaming {label} response body"))?;
-        if out.len().saturating_add(chunk.len()) > max_bytes {
-            bail!("{label} exceeds maximum allowed size ({max_bytes} bytes)");
-        }
-        out.extend_from_slice(&chunk);
-    }
-    Ok(out)
+    lab_node_worker::cache::read_bounded_body(resp, max_bytes, label, cancel)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))
 }
 
 /// Optional progress/log sink invoked during [`stage_release_update`].

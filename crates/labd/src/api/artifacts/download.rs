@@ -56,19 +56,7 @@ async fn serve_download_action(action: ArtifactDownload, req: Request) -> Respon
 ///
 /// Returns `302 Found` to a 15-minute presigned R2 `GET` URL in R2 mode, or streams `200`/`206`
 /// RFC 9110 `Range`/`If-Range`/`HEAD` responses via `tower-http/fs` `ServeFile` in `LocalFS` mode.
-#[utoipa::path(
-    get,
-    path = "/api/node/artifacts/{sha256}",
-    tag = "host",
-    params(("sha256" = String, Path, description = "Lowercase 64-hex SHA-256 digest of the artifact")),
-    responses(
-        (status = 200, content_type = "application/octet-stream", description = "Artifact stream in LocalFS mode"),
-        (status = 302, description = "Presigned object-store download redirect in R2 mode"),
-        (status = 401, body = lab_core::ApiError),
-        (status = 403, body = lab_core::ApiError),
-        (status = 404, body = lab_core::ApiError),
-    )
-)]
+#[utoipa::path(get, path = "/node/artifacts/{sha256}", tag = "host", params(("sha256" = String, Path, description = "Lowercase 64-hex SHA-256 digest of the artifact")), responses((status = 200, content_type = "application/octet-stream", description = "Artifact stream in LocalFS mode"), (status = 302, description = "Presigned object-store download redirect in R2 mode")))]
 pub async fn node_download_artifact(
     State(st): State<AppState>,
     OptionalPeer(peer): OptionalPeer,
@@ -170,19 +158,7 @@ pub async fn node_download_artifact(
 }
 
 /// Worker node download for content-addressed software pack artifacts (`GET /api/node/artifacts/pack/{sha256}`, §9.3).
-#[utoipa::path(
-    get,
-    path = "/api/node/artifacts/pack/{sha256}",
-    tag = "host",
-    params(("sha256" = String, Path, description = "Lowercase 64-hex SHA-256 digest of the pack artifact")),
-    responses(
-        (status = 200, content_type = "application/octet-stream", description = "Pack artifact stream in LocalFS mode"),
-        (status = 302, description = "Presigned object-store download redirect in R2 mode"),
-        (status = 401, body = lab_core::ApiError),
-        (status = 403, body = lab_core::ApiError),
-        (status = 404, body = lab_core::ApiError),
-    )
-)]
+#[utoipa::path(get, path = "/node/artifacts/pack/{sha256}", tag = "host", params(("sha256" = String, Path, description = "Lowercase 64-hex SHA-256 digest of the pack artifact")), responses((status = 200, content_type = "application/octet-stream", description = "Pack artifact stream in LocalFS mode"), (status = 302, description = "Presigned object-store download redirect in R2 mode")))]
 pub async fn node_download_pack_artifact(
     State(st): State<AppState>,
     OptionalPeer(peer): OptionalPeer,

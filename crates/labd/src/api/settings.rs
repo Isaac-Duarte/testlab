@@ -56,9 +56,7 @@ async fn load(st: &AppState, key: &str) -> LabResult<Setting> {
 }
 
 /// Read a setting. Unset settings have an empty value and no `updated_at`.
-#[utoipa::path(get, path = "/api/settings/{key}", tag = "settings",
-    params(("key" = String, Path, description = "team_contact")),
-    responses((status = 200, body = Setting), (status = 400, body = lab_core::ApiError, description = "Unknown key")))]
+#[utoipa::path(get, path = "/settings/{key}", tag = "settings", params(("key" = String, Path, description = "team_contact")), responses((status = 200, body = Setting)))]
 pub async fn get_setting(
     State(st): State<AppState>,
     _user: CurrentUser,
@@ -69,11 +67,7 @@ pub async fn get_setting(
 }
 
 /// Admins: change a setting. Every change is audit-logged.
-#[utoipa::path(put, path = "/api/settings/{key}", tag = "settings",
-    params(("key" = String, Path, description = "team_contact")),
-    request_body = PutSettingRequest,
-    responses((status = 200, body = Setting), (status = 400, body = lab_core::ApiError),
-        (status = 403, body = lab_core::ApiError)))]
+#[utoipa::path(put, path = "/settings/{key}", tag = "settings", params(("key" = String, Path, description = "team_contact")), request_body = PutSettingRequest, responses((status = 200, body = Setting)))]
 pub async fn put_setting(
     State(st): State<AppState>,
     user: CurrentUser,

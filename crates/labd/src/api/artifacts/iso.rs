@@ -2,12 +2,11 @@
 
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use lab_core::{
-    ApiError, CompleteUploadRequest, CustomIsoInfo, Image, ImageKind, ImageState, LabError,
-    OsFamily, SignPartsRequest, SignPartsResponse, StartUploadRequest, StartUploadResponse,
-    UploadPurpose,
+    CompleteUploadRequest, CustomIsoInfo, Image, ImageKind, ImageState, LabError, OsFamily,
+    SignPartsRequest, SignPartsResponse, StartUploadRequest, StartUploadResponse, UploadPurpose,
 };
 use uuid::Uuid;
 
@@ -21,26 +20,15 @@ use crate::state::AppState;
 
 use super::ChunkOffsetQuery;
 use super::engine::{
-    R2KeyPromotion, StartParams, UploadOwner, finalize_upload_blob, head_upload_response,
-    load_owned_session, patch_chunk_common, sign_parts_common, start_upload_common,
+    R2KeyPromotion, StartParams, UploadOwner, finalize_upload_blob, head_owned_upload_response,
+    load_owned_session, patch_owned_chunk_response, sign_owned_parts, start_upload_common,
 };
 
 /// Maximum ISO upload size (64 GiB safety ceiling).
 const MAX_ISO_UPLOAD_BYTES: u64 = 64 << 30;
 
 /// Admins: start a resumable 64 MiB ISO upload session (R2 presigned multipart or `LocalFS` chunked).
-#[utoipa::path(
-    post,
-    path = "/api/images/uploads",
-    tag = "images",
-    request_body = StartUploadRequest,
-    responses(
-        (status = 201, body = StartUploadResponse),
-        (status = 400, body = ApiError),
-        (status = 403, body = ApiError),
-        (status = 409, body = ApiError),
-    )
-)]
+#[utoipa::path(post, path = "/images/uploads", tag = "images", request_body = StartUploadRequest, responses((status = 201, body = StartUploadResponse)))]
 pub async fn start_iso_upload(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -194,14 +182,7 @@ pub async fn start_iso_upload(
 }
 
 /// Admins: presign 64 MiB R2 `UploadPart` URLs for an ISO upload session.
-#[utoipa::path(
-    post,
-    path = "/api/images/uploads/{id}/parts",
-    tag = "images",
-    params(("id" = Uuid, Path, description = "Upload session ID")),
-    request_body = SignPartsRequest,
-    responses((status = 200, body = SignPartsResponse), (status = 400, body = ApiError), (status = 403, body = ApiError))
-)]
+#[utoipa::path(post, path = "/images/uploads/{id}/parts", tag = "images", params(("id" = Uuid, Path, description = "Upload session ID")), request_body = SignPartsRequest, responses((status = 200, body = SignPartsResponse)))]
 pub async fn sign_iso_upload_parts(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -210,25 +191,14 @@ pub async fn sign_iso_upload_parts(
 ) -> AppResult<ApiJson<SignPartsResponse>> {
     user.require_human_session()?;
     user.require_operator_or_admin()?;
-    let session = load_owned_session(
-        &st,
-        id,
-        &UploadOwner::User(user.0.id),
-        Some(UploadPurpose::Iso),
-    )
-    .await?;
-    Ok(ApiJson(sign_parts_common(&st, &session, &req).await?))
+    let owner = UploadOwner::User(user.0.id);
+    Ok(ApiJson(
+        sign_owned_parts(&st, id, &owner, Some(UploadPurpose::Iso), &req).await?,
+    ))
 }
 
 /// Admins: upload one ≤ 64 MiB chunk of an ISO in `LocalFS` mode (`PATCH ?offset=`).
-#[utoipa::path(
-    patch,
-    path = "/api/images/uploads/{id}",
-    tag = "images",
-    params(("id" = Uuid, Path, description = "Upload session ID"), ChunkOffsetQuery),
-    request_body(content = Vec<u8>, content_type = "application/octet-stream"),
-    responses((status = 204), (status = 400, body = ApiError), (status = 409, body = ApiError))
-)]
+#[utoipa::path(patch, path = "/images/uploads/{id}", tag = "images", params(("id" = Uuid, Path, description = "Upload session ID"), ChunkOffsetQuery), request_body(content = Vec<u8>, content_type = "application/octet-stream"), responses((status = 204)))]
 pub async fn patch_iso_upload_chunk(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -243,37 +213,21 @@ pub async fn patch_iso_upload_chunk(
     {
         return AppError::from(e).into_response();
     }
-    let session = match load_owned_session(
+    let owner = UploadOwner::User(user.0.id);
+    patch_owned_chunk_response(
         &st,
         id,
-        &UploadOwner::User(user.0.id),
+        &owner,
         Some(UploadPurpose::Iso),
+        q.offset,
+        &headers,
+        body,
     )
     .await
-    {
-        Ok(s) => s,
-        Err(e) => return AppError::from(e).into_response(),
-    };
-    match patch_chunk_common(&st, &session, q.offset, &headers, body).await {
-        Ok(new_offset) => {
-            let mut resp = StatusCode::NO_CONTENT.into_response();
-            if let Ok(v) = HeaderValue::from_str(&new_offset.to_string()) {
-                resp.headers_mut().insert("upload-offset", v);
-            }
-            resp
-        }
-        Err(resp) => resp,
-    }
 }
 
 /// Admins: query committed `Upload-Offset` for an in-progress ISO upload.
-#[utoipa::path(
-    head,
-    path = "/api/images/uploads/{id}",
-    tag = "images",
-    params(("id" = Uuid, Path, description = "Upload session ID")),
-    responses((status = 200, description = "Committed byte offset returned in Upload-Offset header"), (status = 403, body = ApiError), (status = 404, body = ApiError))
-)]
+#[utoipa::path(head, path = "/images/uploads/{id}", tag = "images", params(("id" = Uuid, Path, description = "Upload session ID")), responses((status = 200, description = "Committed byte offset returned in Upload-Offset header")))]
 pub async fn head_iso_upload(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -285,29 +239,12 @@ pub async fn head_iso_upload(
     {
         return AppError::from(e).into_response();
     }
-    let session = match load_owned_session(
-        &st,
-        id,
-        &UploadOwner::User(user.0.id),
-        Some(UploadPurpose::Iso),
-    )
-    .await
-    {
-        Ok(s) => s,
-        Err(e) => return AppError::from(e).into_response(),
-    };
-    head_upload_response(&session)
+    let owner = UploadOwner::User(user.0.id);
+    head_owned_upload_response(&st, id, &owner, Some(UploadPurpose::Iso)).await
 }
 
 /// Admins: finalize a resumable ISO upload and promote it into the image library as `ready`.
-#[utoipa::path(
-    post,
-    path = "/api/images/uploads/{id}/complete",
-    tag = "images",
-    params(("id" = Uuid, Path, description = "Upload session ID")),
-    request_body = CompleteUploadRequest,
-    responses((status = 200, body = Image), (status = 400, body = ApiError), (status = 403, body = ApiError))
-)]
+#[utoipa::path(post, path = "/images/uploads/{id}/complete", tag = "images", params(("id" = Uuid, Path, description = "Upload session ID")), request_body = CompleteUploadRequest, responses((status = 200, body = Image)))]
 pub async fn complete_iso_upload(
     State(st): State<AppState>,
     user: CurrentUser,

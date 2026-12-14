@@ -220,8 +220,7 @@ async fn list_jobs_for_api_token(
 }
 
 /// List recent jobs visible to the caller (newest first, optional `machine_id` filter).
-#[utoipa::path(get, path = "/api/jobs", tag = "jobs", params(JobsQuery),
-    responses((status = 200, body = Vec<Job>)))]
+#[utoipa::path(get, path = "/jobs", tag = "jobs", params(JobsQuery), responses((status = 200, body = Vec<Job>)))]
 pub async fn list_jobs(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -277,12 +276,7 @@ pub async fn list_jobs(
 }
 
 /// Paginated jobs for one machine, newest first.
-#[utoipa::path(get, path = "/api/machines/{id}/jobs", tag = "jobs",
-    params(("id" = Uuid, Path, description = "Machine id"), PageQuery),
-    responses(
-        (status = 200, body = JobsPage),
-        (status = 404, body = lab_core::ApiError),
-    ))]
+#[utoipa::path(get, path = "/machines/{id}/jobs", tag = "jobs", params(("id" = Uuid, Path, description = "Machine id"), PageQuery), responses((status = 200, body = JobsPage)))]
 pub async fn list_machine_jobs(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -324,9 +318,7 @@ fn retain_token_visible_child_jobs(jobs: &mut Vec<Job>, queried_id: Uuid, prefix
 }
 
 /// Inspect one job's current state, progress, and step status.
-#[utoipa::path(get, path = "/api/jobs/{id}", tag = "jobs",
-    params(("id" = Uuid, Path, description = "Job id")),
-    responses((status = 200, body = Job), (status = 404, body = lab_core::ApiError)))]
+#[utoipa::path(get, path = "/jobs/{id}", tag = "jobs", params(("id" = Uuid, Path, description = "Job id")), responses((status = 200, body = Job)))]
 pub async fn get_job(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -342,9 +334,7 @@ pub async fn get_job(
 
 /// What a job reported, line by line: the most recent `limit` lines, oldest first. Kept
 /// after the job finishes (up to 500 lines per job).
-#[utoipa::path(get, path = "/api/jobs/{id}/log", tag = "jobs",
-    params(("id" = Uuid, Path, description = "Job id"), JobLogQuery),
-    responses((status = 200, body = Vec<JobLogLine>), (status = 404, body = lab_core::ApiError)))]
+#[utoipa::path(get, path = "/jobs/{id}/log", tag = "jobs", params(("id" = Uuid, Path, description = "Job id"), JobLogQuery), responses((status = 200, body = Vec<JobLogLine>)))]
 pub async fn job_log(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -361,9 +351,7 @@ pub async fn job_log(
 }
 
 /// Ask a queued or running job to stop. Returns 202; watch the job for `cancelled`.
-#[utoipa::path(post, path = "/api/jobs/{id}/cancel", tag = "jobs",
-    params(("id" = Uuid, Path, description = "Job id")),
-    responses((status = 202, body = Job), (status = 409, body = lab_core::ApiError, description = "Already finished")))]
+#[utoipa::path(post, path = "/jobs/{id}/cancel", tag = "jobs", params(("id" = Uuid, Path, description = "Job id")), responses((status = 202, body = Job)))]
 pub async fn cancel_job(
     State(st): State<AppState>,
     user: CurrentUser,

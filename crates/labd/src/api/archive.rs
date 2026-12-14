@@ -15,10 +15,7 @@ use crate::state::AppState;
 
 /// Archive a machine: stop it, copy it into the archive (self-contained, compressed), then
 /// remove its VM and disk. It stays listed as archived until restored or deleted.
-#[utoipa::path(post, path = "/api/machines/{id}/archive", tag = "machines",
-    params(("id" = Uuid, Path, description = "Machine id")),
-    responses((status = 202, body = Job),
-        (status = 409, body = lab_core::ApiError, description = "Busy, already archived, archive drive missing or too full")))]
+#[utoipa::path(post, path = "/machines/{id}/archive", tag = "machines", params(("id" = Uuid, Path, description = "Machine id")), responses((status = 202, body = Job)))]
 pub async fn archive_machine(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -30,11 +27,7 @@ pub async fn archive_machine(
 
 /// Put an archived machine back: copy it to the data disk, define it, and start it if asked.
 /// The archive copy is removed once it's back.
-#[utoipa::path(post, path = "/api/machines/{id}/restore", tag = "machines",
-    params(("id" = Uuid, Path, description = "Machine id")),
-    request_body(content = Option<RestoreMachineRequest>, description = "Optional"),
-    responses((status = 202, body = Job),
-        (status = 409, body = lab_core::ApiError, description = "Not archived, archive drive missing, no room, or over quota")))]
+#[utoipa::path(post, path = "/machines/{id}/restore", tag = "machines", params(("id" = Uuid, Path, description = "Machine id")), request_body(content = Option<RestoreMachineRequest>, description = "Optional"), responses((status = 202, body = Job)))]
 pub async fn restore_machine(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -46,9 +39,7 @@ pub async fn restore_machine(
 }
 
 /// Admins: copy a ready golden image into the archive.
-#[utoipa::path(post, path = "/api/images/{id}/backup", tag = "images",
-    params(("id" = Uuid, Path, description = "Image id")),
-    responses((status = 202, body = Job), (status = 409, body = lab_core::ApiError)))]
+#[utoipa::path(post, path = "/images/{id}/backup", tag = "images", params(("id" = Uuid, Path, description = "Image id")), responses((status = 202, body = Job)))]
 pub async fn backup_image(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -59,8 +50,7 @@ pub async fn backup_image(
 }
 
 /// Admins: golden-image backups in the archive, newest first.
-#[utoipa::path(get, path = "/api/images/backups", tag = "images",
-    responses((status = 200, body = Vec<ImageBackup>), (status = 409, body = lab_core::ApiError)))]
+#[utoipa::path(get, path = "/images/backups", tag = "images", responses((status = 200, body = Vec<ImageBackup>)))]
 pub async fn list_backups(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -69,9 +59,7 @@ pub async fn list_backups(
 }
 
 /// Admins: copy a golden-image backup back into the library (same image id).
-#[utoipa::path(post, path = "/api/images/restore", tag = "images",
-    request_body = RestoreImageRequest,
-    responses((status = 202, body = Job), (status = 409, body = lab_core::ApiError)))]
+#[utoipa::path(post, path = "/images/restore", tag = "images", request_body = RestoreImageRequest, responses((status = 202, body = Job)))]
 pub async fn restore_image(
     State(st): State<AppState>,
     user: CurrentUser,

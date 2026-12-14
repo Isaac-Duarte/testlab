@@ -1,49 +1,21 @@
 <script lang="ts">
 	// Live multi-node fleet topology diagram (`/admin/nodes`):
-	// Pure monochrome architectural blueprint dot-grid canvas showing the central Controller hub
-	// linked via curved SVG cubic bezier paths to every enrolled KVM and Tart worker node.
+	// Monochrome architectural blueprint canvas linking the Controller hub to every worker node.
 	import type { Machine } from '#lib/api/types/Machine.js';
 	import type { NodeInfo } from '#lib/api/types/NodeInfo.js';
 	import type { ProviderKind } from '#lib/api/types/ProviderKind.js';
 	import { isNodeUpdating } from '#lib/domain/nodes.js';
 	import StatusShape from '#lib/ui/StatusShape.svelte';
 
-	let {
-		nodes,
-		machines
-	}: {
-		nodes: NodeInfo[];
-		machines: Machine[];
-	} = $props();
+	let { nodes, machines }: { nodes: NodeInfo[]; machines: Machine[] } = $props();
 
 	type NodeVisualState = 'online' | 'draining' | 'updating' | 'offline';
-
 	interface TopologyNode {
 		node: NodeInfo;
 		state: NodeVisualState;
 		providerLabel: string;
 		vmLabel: string;
 		ramPct: number;
-		delaySec: number;
-	}
-
-	interface DesktopPlacement {
-		item: TopologyNode;
-		side: 'left' | 'right';
-		cardX: number;
-		cardY: number;
-		portX: number;
-		portY: number;
-		hubPortX: number;
-		hubPortY: number;
-		path: string;
-	}
-
-	interface MobilePlacement {
-		item: TopologyNode;
-		cardY: number;
-		portY: number;
-		path: string;
 	}
 
 	const DESKTOP_W = 880;
@@ -65,51 +37,42 @@
 	const MOBILE_GAP = 12;
 	const MOBILE_START_Y = 82;
 
-	function visualState(node: NodeInfo): NodeVisualState {
-		if (isNodeUpdating(node.update_state)) return 'updating';
-		if (node.status === 'offline') return 'offline';
-		if (node.draining) return 'draining';
-		return 'online';
-	}
+	const STATE_LABELS: Record<NodeVisualState, string> = {
+		online: 'Online',
+		draining: 'Draining',
+		updating: 'Updating',
+		offline: 'Offline'
+	};
+	const PROVIDER_LABELS: Record<ProviderKind, string> = {
+		libvirt: 'KVM',
+		tart: 'Tart',
+		container: 'Container'
+	};
 
-	function stateLabel(st: NodeVisualState): string {
-		switch (st) {
-			case 'online':
-				return 'Online';
-			case 'draining':
-				return 'Draining';
-			case 'updating':
-				return 'Updating';
-			case 'offline':
-				return 'Offline';
-		}
-	}
+	const visualState = (n: NodeInfo): NodeVisualState =>
+		isNodeUpdating(n.update_state)
+			? 'updating'
+			: n.status === 'offline'
+				? 'offline'
+				: n.draining
+					? 'draining'
+					: 'online';
 
-	function providerLabel(provider: ProviderKind): string {
-		switch (provider) {
-			case 'libvirt':
-				return 'KVM';
-			case 'tart':
-				return 'Tart';
-			case 'container':
-				return 'Container';
-		}
-	}
-
-	function clipLabel(text: string, maxChars: number): string {
-		return text.length > maxChars ? `${text.slice(0, maxChars - 1)}…` : text;
-	}
+	const clipLabel = (text: string, maxChars: number) =>
+		text.length > maxChars ? `${text.slice(0, maxChars - 1)}…` : text;
 
 	function nodeRamPct(node: NodeInfo): number {
 		const cap = node.capacity;
 		if (node.status !== 'online' || !cap || cap.memory_total_mib <= 0) return 0;
 		const pool = Math.max(1, cap.memory_total_mib - cap.memory_reserved_mib);
-		const used = Math.max(0, cap.memory_total_mib - cap.memory_available_mib);
-		return Math.min(100, Math.round((used / pool) * 100));
+		return Math.min(
+			100,
+			Math.round((Math.max(0, cap.memory_total_mib - cap.memory_available_mib) / pool) * 100)
+		);
 	}
 
 	const topoNodes = $derived<TopologyNode[]>(
-		nodes.map((node, index) => {
+		nodes.map((node) => {
 			const assigned = machines.filter(
 				(m) => m.node_id === node.id && m.state !== 'archived'
 			).length;
@@ -125,20 +88,17 @@
 				node.status === 'online' && node.capacity && node.capacity.max_vms > 0
 					? `${running}/${node.capacity.max_vms} VMs`
 					: `${assigned} ${assigned === 1 ? 'VM' : 'VMs'}`;
-
 			return {
 				node,
 				state: visualState(node),
-				providerLabel: providerLabel(node.provider),
+				providerLabel: PROVIDER_LABELS[node.provider],
 				vmLabel,
-				ramPct: nodeRamPct(node),
-				delaySec: Number(((index * 0.55) % 2.2).toFixed(2))
+				ramPct: nodeRamPct(node)
 			};
 		})
 	);
 
 	const summary = $derived.by(() => {
-		let online = 0;
 		let draining = 0;
 		let updating = 0;
 		let offline = 0;
@@ -149,147 +109,173 @@
 				connected += 1;
 				activeVms += item.node.capacity?.running_vms ?? 0;
 			}
-			if (item.state === 'updating') {
-				updating += 1;
-			} else if (item.state === 'offline') {
-				offline += 1;
-			} else if (item.state === 'draining') {
-				draining += 1;
-			} else {
-				online += 1;
-			}
+			if (item.state === 'updating') updating += 1;
+			else if (item.state === 'offline') offline += 1;
+			else if (item.state === 'draining') draining += 1;
 		}
 		const parts = [
-			`${connected} of ${nodes.length} ${nodes.length === 1 ? 'node' : 'nodes'} connected`
-		];
-		if (updating > 0) parts.push(`${updating} updating`);
-		if (draining > 0) parts.push(`${draining} draining`);
-		if (offline > 0) parts.push(`${offline} offline`);
-		parts.push(`${activeVms} running`);
-
-		return {
-			online,
-			draining,
-			updating,
-			offline,
-			connected,
-			activeVms,
-			summaryText: parts.join(' · ')
-		};
+			`${connected} of ${nodes.length} ${nodes.length === 1 ? 'node' : 'nodes'} connected`,
+			updating > 0 ? `${updating} updating` : '',
+			draining > 0 ? `${draining} draining` : '',
+			offline > 0 ? `${offline} offline` : '',
+			`${activeVms} running`
+		].filter(Boolean);
+		return { updating, connected, activeVms, summaryText: parts.join(' · ') };
 	});
 
 	const desktop = $derived.by(() => {
 		const count = topoNodes.length;
-		const single = topoNodes[0];
-		if (count === 1 && single) {
+		if (count === 1 && topoNodes[0]) {
 			const height = 144;
 			const cy = height / 2;
 			const hubX = 124;
-			const hubY = cy - DESKTOP_HUB_H / 2;
 			const hubPortX = hubX + DESKTOP_HUB_W;
 			const cardX = 508;
-			const cardY = cy - DESKTOP_CARD_H / 2;
-			const portX = cardX;
-			const span = (portX - hubPortX) / 2;
-			const path = `M ${hubPortX} ${cy} C ${hubPortX + span} ${cy}, ${portX - span} ${cy}, ${portX} ${cy}`;
-			const placements: DesktopPlacement[] = [
-				{
-					item: single,
-					side: 'right',
-					cardX,
-					cardY,
-					portX,
-					portY: cy,
-					hubPortX,
-					hubPortY: cy,
-					path
-				}
-			];
-			return { height, hubX, hubY, placements };
+			const span = (cardX - hubPortX) / 2;
+			return {
+				height,
+				hubX,
+				hubY: cy - DESKTOP_HUB_H / 2,
+				placements: [
+					{
+						item: topoNodes[0],
+						cardX,
+						cardY: cy - DESKTOP_CARD_H / 2,
+						portX: cardX,
+						portY: cy,
+						hubPortX,
+						hubPortY: cy,
+						path: `M ${hubPortX} ${cy} C ${hubPortX + span} ${cy}, ${cardX - span} ${cy}, ${cardX} ${cy}`
+					}
+				]
+			};
 		}
 
 		const leftCount = Math.ceil(count / 2);
-		const leftItems = topoNodes.slice(0, leftCount);
-		const rightItems = topoNodes.slice(leftCount);
-		const maxRows = Math.max(leftItems.length, rightItems.length);
-		const padY = 24;
+		const sides = [
+			{ items: topoNodes.slice(0, leftCount), left: true },
+			{ items: topoNodes.slice(leftCount), left: false }
+		];
+		const maxRows = Math.max(sides[0]!.items.length, sides[1]!.items.length);
 		const pitch = DESKTOP_CARD_H + DESKTOP_GAP;
-		const height = Math.max(176, padY * 2 + maxRows * DESKTOP_CARD_H + (maxRows - 1) * DESKTOP_GAP);
+		const height = Math.max(176, 48 + maxRows * DESKTOP_CARD_H + (maxRows - 1) * DESKTOP_GAP);
 		const cy = height / 2;
 		const hubX = (DESKTOP_W - DESKTOP_HUB_W) / 2;
-		const hubY = cy - DESKTOP_HUB_H / 2;
-		const placements: DesktopPlacement[] = [];
+		const placements = [];
 
-		const leftTotalH = leftItems.length * DESKTOP_CARD_H + (leftItems.length - 1) * DESKTOP_GAP;
-		const leftStartY = (height - leftTotalH) / 2;
-		for (const [i, item] of leftItems.entries()) {
-			const cardX = 24;
-			const cardY = leftStartY + i * pitch;
-			const portX = cardX + DESKTOP_CARD_W;
-			const portY = cardY + DESKTOP_CARD_H / 2;
-			const hubPortX = hubX;
-			const spread = leftItems.length > 1 ? (i - (leftItems.length - 1) / 2) * 10 : 0;
-			const hubPortY = cy + spread;
-			const ctrl = (hubPortX - portX) * 0.52;
-			const path = `M ${hubPortX} ${hubPortY} C ${hubPortX - ctrl} ${hubPortY}, ${portX + ctrl} ${portY}, ${portX} ${portY}`;
-			placements.push({
-				item,
-				side: 'left',
-				cardX,
-				cardY,
-				portX,
-				portY,
-				hubPortX,
-				hubPortY,
-				path
-			});
+		for (const { items, left } of sides) {
+			const totalH = items.length * DESKTOP_CARD_H + Math.max(0, items.length - 1) * DESKTOP_GAP;
+			const startY = (height - totalH) / 2;
+			for (const [i, item] of items.entries()) {
+				const cardX = left ? 24 : DESKTOP_W - 24 - DESKTOP_CARD_W;
+				const cardY = startY + i * pitch;
+				const portX = left ? cardX + DESKTOP_CARD_W : cardX;
+				const portY = cardY + DESKTOP_CARD_H / 2;
+				const hubPortX = left ? hubX : hubX + DESKTOP_HUB_W;
+				const hubPortY = cy + (items.length > 1 ? (i - (items.length - 1) / 2) * 10 : 0);
+				const ctrl = Math.abs(portX - hubPortX) * 0.52 * (left ? -1 : 1);
+				placements.push({
+					item,
+					cardX,
+					cardY,
+					portX,
+					portY,
+					hubPortX,
+					hubPortY,
+					path: `M ${hubPortX} ${hubPortY} C ${hubPortX + ctrl} ${hubPortY}, ${portX - ctrl} ${portY}, ${portX} ${portY}`
+				});
+			}
 		}
-
-		const rightTotalH = rightItems.length * DESKTOP_CARD_H + (rightItems.length - 1) * DESKTOP_GAP;
-		const rightStartY = (height - rightTotalH) / 2;
-		for (const [i, item] of rightItems.entries()) {
-			const cardX = DESKTOP_W - 24 - DESKTOP_CARD_W;
-			const cardY = rightStartY + i * pitch;
-			const portX = cardX;
-			const portY = cardY + DESKTOP_CARD_H / 2;
-			const hubPortX = hubX + DESKTOP_HUB_W;
-			const spread = rightItems.length > 1 ? (i - (rightItems.length - 1) / 2) * 10 : 0;
-			const hubPortY = cy + spread;
-			const ctrl = (portX - hubPortX) * 0.52;
-			const path = `M ${hubPortX} ${hubPortY} C ${hubPortX + ctrl} ${hubPortY}, ${portX - ctrl} ${portY}, ${portX} ${portY}`;
-			placements.push({
-				item,
-				side: 'right',
-				cardX,
-				cardY,
-				portX,
-				portY,
-				hubPortX,
-				hubPortY,
-				path
-			});
-		}
-
-		return { height, hubX, hubY, placements };
+		return { height, hubX, hubY: cy - DESKTOP_HUB_H / 2, placements };
 	});
 
 	const mobile = $derived.by(() => {
 		const pitch = MOBILE_CARD_H + MOBILE_GAP;
-		const placements: MobilePlacement[] = topoNodes.map((item, i) => {
+		const placements = topoNodes.map((item, i) => {
 			const cardY = MOBILE_START_Y + i * pitch;
 			const portY = cardY + MOBILE_CARD_H / 2;
-			const stemEnd = portY - 16;
-			const path = `M ${MOBILE_RAIL_X} ${MOBILE_HUB_Y + MOBILE_HUB_H} L ${MOBILE_RAIL_X} ${stemEnd} C ${MOBILE_RAIL_X} ${portY - 2}, ${MOBILE_RAIL_X + 8} ${portY}, ${MOBILE_CARD_X} ${portY}`;
-			return { item, cardY, portY, path };
+			return {
+				item,
+				cardY,
+				portY,
+				path: `M ${MOBILE_RAIL_X} ${MOBILE_HUB_Y + MOBILE_HUB_H} L ${MOBILE_RAIL_X} ${portY - 16} C ${MOBILE_RAIL_X} ${portY - 2}, ${MOBILE_RAIL_X + 8} ${portY}, ${MOBILE_CARD_X} ${portY}`
+			};
 		});
-		const height =
-			MOBILE_START_Y +
-			topoNodes.length * MOBILE_CARD_H +
-			Math.max(0, topoNodes.length - 1) * MOBILE_GAP +
-			16;
-		return { height, placements };
+		return {
+			height:
+				MOBILE_START_Y +
+				topoNodes.length * MOBILE_CARD_H +
+				Math.max(0, topoNodes.length - 1) * MOBILE_GAP +
+				16,
+			placements
+		};
 	});
 </script>
+
+{#snippet hubMark(x: number, y: number)}
+	<g transform="translate({x}, {y}) scale(0.5)">
+		<rect
+			x="3"
+			y="3.5"
+			width="26"
+			height="22"
+			rx="6"
+			fill="none"
+			stroke="var(--foreground)"
+			stroke-width="2.6"
+		/>
+		<path
+			d="M4.25 16.6C8.1 14.6 12 14.6 16 16.6S23.9 18.6 27.75 16.6V19.5A4.75 4.75 0 0 1 23 24.25H9A4.75 4.75 0 0 1 4.25 19.5Z"
+			fill="var(--primary)"
+		/>
+		<path
+			d="M11.5 29.25H20.5"
+			stroke="var(--foreground)"
+			stroke-width="2.6"
+			stroke-linecap="round"
+		/>
+	</g>
+{/snippet}
+
+{#snippet workerCard(item: TopologyNode, x: number, y: number, w: number, h: number)}
+	{@const n = item.node}
+	{@const st = item.state}
+	{@const metaText = `${item.providerLabel} · ${n.arch}`}
+	{@const pillW = Math.min(138, Math.max(54, metaText.length * 6 + 14))}
+	<g class="node-group state-{st}" transform="translate({x}, {y})">
+		<rect class="node-card" x="0" y="0" width={w} height={h} rx="10" />
+		<g transform="translate(18, 22)">
+			{#if st === 'online'}
+				<circle class="st-ok" cx="0" cy="0" r="3.8" />
+			{:else if st === 'updating'}
+				<circle class="st-ring" cx="0" cy="0" r="3.6" />
+			{:else if st === 'draining'}
+				<rect class="st-warn" x="-3.4" y="-3.4" width="2.4" height="6.8" rx="0.8" />
+				<rect class="st-warn" x="1" y="-3.4" width="2.4" height="6.8" rx="0.8" />
+			{:else}
+				<rect class="st-err" x="-3.3" y="-3.3" width="6.6" height="6.6" rx="1.2" />
+			{/if}
+		</g>
+		<text class="node-name" x="30" y="25">{clipLabel(n.name, 20)}</text>
+		<text class="node-state-lbl state-lbl-{st}" x={w - 12} y="25" text-anchor="end">
+			{STATE_LABELS[st]}
+		</text>
+		<rect class="meta-pill" x="12" y={h - 30} width={pillW} height="18" rx="4.5" />
+		<text class="meta-text" x="19" y={h - 17.5}>{clipLabel(metaText, 19)}</text>
+		<text class="vm-count" x={w - 12} y={h - 17.5} text-anchor="end">{item.vmLabel}</text>
+		{#if st !== 'offline' && item.ramPct > 0}
+			<rect class="cap-track" x="12" y={h - 6} width={w - 24} height="2" rx="1" />
+			<rect
+				class="cap-fill {item.ramPct >= 85 || st === 'draining' ? 'warn' : ''}"
+				x="12"
+				y={h - 6}
+				width={Math.max(4, ((w - 24) * item.ramPct) / 100)}
+				height="2"
+				rx="1"
+			/>
+		{/if}
+	</g>
+{/snippet}
 
 <section class="card clip-card topo-card" aria-labelledby="fleet-topo-title">
 	<div class="topo-head between">
@@ -308,185 +294,42 @@
 	</div>
 
 	<div class="topo-canvas" aria-hidden="true">
-		<!-- Desktop / tablet architectural hub-and-spoke view -->
-		<svg
-			class="topo-svg topo-desktop"
-			viewBox="0 0 {DESKTOP_W} {desktop.height}"
-			width="100%"
-			aria-hidden="true"
-		>
-			<!-- Curved WSS bezier links -->
+		<svg class="topo-svg topo-desktop" viewBox="0 0 {DESKTOP_W} {desktop.height}" width="100%">
 			{#each desktop.placements as p (p.item.node.id)}
-				<g class="link-group state-{p.item.state}" style:--delay="-{p.item.delaySec}s">
+				<g class="link-group state-{p.item.state}">
 					<path class="link-track" d={p.path} />
-					{#if p.item.state === 'online' || p.item.state === 'draining' || p.item.state === 'updating'}
-						<path class="link-flow" d={p.path} />
-						<path class="link-pulse" d={p.path} pathLength="100" />
-						<path class="link-pulse-core" d={p.path} pathLength="100" />
-					{/if}
 					<circle class="port-dot" cx={p.hubPortX} cy={p.hubPortY} r="3" />
 					<circle class="port-dot" cx={p.portX} cy={p.portY} r="3.2" />
 				</g>
 			{/each}
-
-			<!-- Central Controller hub -->
 			<g transform="translate({desktop.hubX}, {desktop.hubY})">
 				<rect class="hub-card" x="0" y="0" width={DESKTOP_HUB_W} height={DESKTOP_HUB_H} rx="12" />
 				<rect class="hub-badge" x="14" y="16" width="28" height="28" rx="7" />
-				<!-- Miniature Testlab monitor-beaker mark -->
-				<g transform="translate(20, 22) scale(0.5)">
-					<rect
-						x="3"
-						y="3.5"
-						width="26"
-						height="22"
-						rx="6"
-						fill="none"
-						stroke="var(--foreground)"
-						stroke-width="2.6"
-					/>
-					<path
-						d="M4.25 16.6C8.1 14.6 12 14.6 16 16.6S23.9 18.6 27.75 16.6V19.5A4.75 4.75 0 0 1 23 24.25H9A4.75 4.75 0 0 1 4.25 19.5Z"
-						fill="var(--primary)"
-					/>
-					<path
-						d="M11.5 29.25H20.5"
-						stroke="var(--foreground)"
-						stroke-width="2.6"
-						stroke-linecap="round"
-					/>
-				</g>
+				{@render hubMark(20, 22)}
 				<text class="hub-title" x="50" y="29">Controller</text>
 				<text class="hub-sub" x="50" y="44">WSS hub</text>
 				<line class="hub-rule" x1="14" y1="54" x2={DESKTOP_HUB_W - 14} y2="54" />
-				<g transform="translate(20, 66)">
-					<circle class="status-dot {summary.connected > 0 ? 'ok' : 'off'}" cx="0" cy="0" r="3.2" />
-				</g>
+				<circle class={summary.connected > 0 ? 'st-ok' : 'st-off'} cx="20" cy="66" r="3.2" />
 				<text class="hub-meta" x="30" y="69">
 					{summary.connected}/{nodes.length} online · {summary.activeVms} active
 				</text>
 			</g>
-
-			<!-- Worker node cards -->
 			{#each desktop.placements as p (p.item.node.id)}
-				{@const n = p.item.node}
-				{@const st = p.item.state}
-				{@const metaText = `${p.item.providerLabel} · ${n.arch}`}
-				{@const pillW = Math.min(134, Math.max(54, metaText.length * 6.0 + 14))}
-				<g
-					class="node-group state-{st}"
-					style:--delay="-{p.item.delaySec}s"
-					transform="translate({p.cardX}, {p.cardY})"
-				>
-					<rect
-						class="node-card"
-						x="0"
-						y="0"
-						width={DESKTOP_CARD_W}
-						height={DESKTOP_CARD_H}
-						rx="10"
-					/>
-
-					<!-- Status indicator -->
-					<g transform="translate(18, 22)">
-						{#if st === 'online'}
-							<circle class="status-dot ok" cx="0" cy="0" r="3.8" />
-						{:else if st === 'updating'}
-							<circle class="status-ring-track" cx="0" cy="0" r="3.6" />
-							<circle class="status-ring-arc topo-ring-spin" cx="0" cy="0" r="3.6" />
-						{:else if st === 'draining'}
-							<rect class="status-dot warn" x="-3.5" y="-3.5" width="2.5" height="7" rx="0.8" />
-							<rect class="status-dot warn" x="1" y="-3.5" width="2.5" height="7" rx="0.8" />
-						{:else}
-							<rect class="status-dot err" x="-3.4" y="-3.4" width="6.8" height="6.8" rx="1.2" />
-						{/if}
-					</g>
-
-					<text class="node-name" x="30" y="26">{clipLabel(n.name, 20)}</text>
-					<text
-						class="node-state-lbl state-lbl-{st}"
-						x={DESKTOP_CARD_W - 12}
-						y="25"
-						text-anchor="end"
-					>
-						{stateLabel(st)}
-					</text>
-
-					<!-- Hypervisor + arch pill & VM count -->
-					<rect class="meta-pill" x="12" y="38" width={pillW} height="18" rx="4.5" />
-					<text class="meta-text" x="19" y="50.5">{clipLabel(metaText, 19)}</text>
-					<text class="vm-count" x={DESKTOP_CARD_W - 12} y="50.5" text-anchor="end">
-						{p.item.vmLabel}
-					</text>
-
-					<!-- Micro capacity bar for online/draining nodes -->
-					{#if st !== 'offline' && p.item.ramPct > 0}
-						<rect
-							class="cap-track"
-							x="12"
-							y={DESKTOP_CARD_H - 6}
-							width={DESKTOP_CARD_W - 24}
-							height="2"
-							rx="1"
-						/>
-						<rect
-							class="cap-fill {p.item.ramPct >= 85 || st === 'draining' ? 'warn' : ''}"
-							x="12"
-							y={DESKTOP_CARD_H - 6}
-							width={Math.max(4, ((DESKTOP_CARD_W - 24) * p.item.ramPct) / 100)}
-							height="2"
-							rx="1"
-						/>
-					{/if}
-				</g>
+				{@render workerCard(p.item, p.cardX, p.cardY, DESKTOP_CARD_W, DESKTOP_CARD_H)}
 			{/each}
 		</svg>
 
-		<!-- Mobile vertical trunk-and-branch view (< 640px) -->
-		<svg
-			class="topo-svg topo-mobile"
-			viewBox="0 0 {MOBILE_W} {mobile.height}"
-			width="100%"
-			aria-hidden="true"
-		>
+		<svg class="topo-svg topo-mobile" viewBox="0 0 {MOBILE_W} {mobile.height}" width="100%">
 			{#each mobile.placements as p (p.item.node.id)}
-				<g class="link-group state-{p.item.state}" style:--delay="-{p.item.delaySec}s">
+				<g class="link-group state-{p.item.state}">
 					<path class="link-track" d={p.path} />
-					{#if p.item.state === 'online' || p.item.state === 'draining' || p.item.state === 'updating'}
-						<path class="link-flow" d={p.path} />
-						<path class="link-pulse" d={p.path} pathLength="100" />
-						<path class="link-pulse-core" d={p.path} pathLength="100" />
-					{/if}
 					<circle class="port-dot" cx={MOBILE_CARD_X} cy={p.portY} r="3" />
 				</g>
 			{/each}
-
-			<!-- Mobile top Controller hub -->
 			<g transform="translate({MOBILE_HUB_X}, {MOBILE_HUB_Y})">
 				<rect class="hub-card" x="0" y="0" width={MOBILE_HUB_W} height={MOBILE_HUB_H} rx="10" />
 				<rect class="hub-badge" x="12" y="11" width="28" height="28" rx="7" />
-				<g transform="translate(18, 17) scale(0.5)">
-					<rect
-						x="3"
-						y="3.5"
-						width="26"
-						height="22"
-						rx="6"
-						fill="none"
-						stroke="var(--foreground)"
-						stroke-width="2.6"
-					/>
-					<path
-						d="M4.25 16.6C8.1 14.6 12 14.6 16 16.6S23.9 18.6 27.75 16.6V19.5A4.75 4.75 0 0 1 23 24.25H9A4.75 4.75 0 0 1 4.25 19.5Z"
-						fill="var(--primary)"
-					/>
-					<path
-						d="M11.5 29.25H20.5"
-						stroke="var(--foreground)"
-						stroke-width="2.6"
-						stroke-linecap="round"
-					/>
-				</g>
+				{@render hubMark(18, 17)}
 				<text class="hub-title" x="48" y="24">Controller</text>
 				<text class="hub-sub" x="48" y="38">
 					{summary.connected}/{nodes.length} online · {summary.activeVms} active
@@ -498,69 +341,8 @@
 					r="3.2"
 				/>
 			</g>
-
-			<!-- Mobile worker cards -->
 			{#each mobile.placements as p (p.item.node.id)}
-				{@const n = p.item.node}
-				{@const st = p.item.state}
-				{@const metaText = `${p.item.providerLabel} · ${n.arch}`}
-				{@const pillW = Math.min(144, Math.max(54, metaText.length * 6.0 + 14))}
-				<g
-					class="node-group state-{st}"
-					style:--delay="-{p.item.delaySec}s"
-					transform="translate({MOBILE_CARD_X}, {p.cardY})"
-				>
-					<rect class="node-card" x="0" y="0" width={MOBILE_CARD_W} height={MOBILE_CARD_H} rx="9" />
-
-					<g transform="translate(18, 21)">
-						{#if st === 'online'}
-							<circle class="status-dot ok" cx="0" cy="0" r="3.6" />
-						{:else if st === 'updating'}
-							<circle class="status-ring-track" cx="0" cy="0" r="3.4" />
-							<circle class="status-ring-arc topo-ring-spin" cx="0" cy="0" r="3.4" />
-						{:else if st === 'draining'}
-							<rect class="status-dot warn" x="-3.4" y="-3.4" width="2.4" height="6.8" rx="0.8" />
-							<rect class="status-dot warn" x="1" y="-3.4" width="2.4" height="6.8" rx="0.8" />
-						{:else}
-							<rect class="status-dot err" x="-3.2" y="-3.2" width="6.4" height="6.4" rx="1.2" />
-						{/if}
-					</g>
-
-					<text class="node-name" x="30" y="25">{clipLabel(n.name, 21)}</text>
-					<text
-						class="node-state-lbl state-lbl-{st}"
-						x={MOBILE_CARD_W - 12}
-						y="24"
-						text-anchor="end"
-					>
-						{stateLabel(st)}
-					</text>
-
-					<rect class="meta-pill" x="12" y="36" width={pillW} height="18" rx="4.5" />
-					<text class="meta-text" x="19" y="48.5">{clipLabel(metaText, 20)}</text>
-					<text class="vm-count" x={MOBILE_CARD_W - 12} y="48.5" text-anchor="end">
-						{p.item.vmLabel}
-					</text>
-
-					{#if st !== 'offline' && p.item.ramPct > 0}
-						<rect
-							class="cap-track"
-							x="12"
-							y={MOBILE_CARD_H - 5}
-							width={MOBILE_CARD_W - 24}
-							height="2"
-							rx="1"
-						/>
-						<rect
-							class="cap-fill {p.item.ramPct >= 85 || st === 'draining' ? 'warn' : ''}"
-							x="12"
-							y={MOBILE_CARD_H - 5}
-							width={Math.max(4, ((MOBILE_CARD_W - 24) * p.item.ramPct) / 100)}
-							height="2"
-							rx="1"
-						/>
-					{/if}
-				</g>
+				{@render workerCard(p.item, MOBILE_CARD_X, p.cardY, MOBILE_CARD_W, MOBILE_CARD_H)}
 			{/each}
 		</svg>
 	</div>
@@ -573,228 +355,78 @@
 	}
 	.topo-legend {
 		flex: none;
+		flex-wrap: wrap;
 	}
 	.topo-key {
 		display: inline-flex;
 		align-items: center;
 		gap: 5px;
-		font-weight: 500;
 	}
-	.topo-key.ok :global(svg) {
-		color: var(--status-running);
+	.topo-key.ok {
+		color: var(--status-running-text);
 	}
-	.topo-key.warn :global(svg) {
-		color: var(--status-busy);
+	.topo-key.warn {
+		color: var(--status-busy-text);
 	}
-	.topo-key.err :global(svg) {
-		color: var(--status-error);
+	.topo-key.err {
+		color: var(--status-error-text);
 	}
-
 	.topo-canvas {
-		position: relative;
+		background:
+			radial-gradient(color-mix(in srgb, var(--foreground) 9%, transparent) 1px, transparent 1px) 0
+				0 / 20px 20px,
+			var(--muted);
 		overflow: hidden;
-		background-color: color-mix(in srgb, var(--muted) 45%, var(--card));
-		background-image:
-			radial-gradient(
-				ellipse 82% 78% at 50% 50%,
-				transparent 45%,
-				color-mix(in srgb, var(--card) 72%, transparent) 100%
-			),
-			radial-gradient(color-mix(in srgb, var(--foreground) 14%, transparent) 1px, transparent 1px);
-		background-size:
-			100% 100%,
-			18px 18px;
-		background-position:
-			center,
-			9px 9px;
-		padding: 6px 8px;
-		pointer-events: none;
-		user-select: none;
 	}
-
 	.topo-svg {
 		display: block;
-		width: 100%;
 		height: auto;
 	}
 	.topo-mobile {
 		display: none;
 	}
-	@media (max-width: 639px) {
+	@media (max-width: 640px) {
 		.topo-desktop {
 			display: none;
 		}
 		.topo-mobile {
 			display: block;
 		}
-		.topo-head {
-			padding: 14px 16px;
-		}
-		.topo-canvas {
-			padding: 4px;
-		}
 	}
-
-	/* Links & animated WSS packet flow */
-	.link-track {
-		fill: none;
-		stroke: var(--border);
-		stroke-width: 1.5;
-	}
-	.state-offline .link-track {
-		stroke: var(--status-stopped);
-		stroke-opacity: 0.42;
-		stroke-dasharray: 4 5;
-	}
-
-	.link-flow {
-		fill: none;
-		stroke-width: 1.5;
-		stroke-linecap: round;
-		stroke-dasharray: 4 12;
-	}
-	.state-online .link-flow {
-		stroke: var(--status-running);
-		stroke-opacity: 0.45;
-		animation: topo-dash 1.8s linear infinite;
-		animation-delay: var(--delay, 0s);
-	}
-	.state-draining .link-flow {
-		stroke: var(--status-busy);
-		stroke-opacity: 0.45;
-		animation: topo-dash 3.4s linear infinite;
-		animation-delay: var(--delay, 0s);
-	}
-	.state-updating .link-flow {
-		stroke: var(--status-busy);
-		stroke-opacity: 0.65;
-		animation: topo-dash 1.2s linear infinite;
-		animation-delay: var(--delay, 0s);
-	}
-
-	.link-pulse {
-		fill: none;
-		stroke-width: 3;
-		stroke-linecap: round;
-		stroke-dasharray: 7 93;
-		stroke-dashoffset: 100;
-	}
-	.state-online .link-pulse {
-		stroke: var(--status-running);
-		stroke-opacity: 0.9;
-		animation: topo-packet 2.4s linear infinite;
-		animation-delay: var(--delay, 0s);
-	}
-	.state-draining .link-pulse {
-		stroke: var(--status-busy);
-		stroke-opacity: 0.8;
-		animation: topo-packet 4.4s linear infinite;
-		animation-delay: var(--delay, 0s);
-	}
-	.state-updating .link-pulse {
-		stroke: var(--status-busy);
-		stroke-opacity: 0.92;
-		animation: topo-packet 1.6s linear infinite;
-		animation-delay: var(--delay, 0s);
-	}
-
-	.link-pulse-core {
-		fill: none;
-		stroke: var(--foreground);
-		stroke-width: 1.4;
-		stroke-linecap: round;
-		stroke-dasharray: 2.2 97.8;
-		stroke-dashoffset: 100;
-	}
-	.state-online .link-pulse-core {
-		stroke-opacity: 0.85;
-		animation: topo-packet 2.4s linear infinite;
-		animation-delay: var(--delay, 0s);
-	}
-	.state-draining .link-pulse-core {
-		stroke-opacity: 0.55;
-		animation: topo-packet 4.4s linear infinite;
-		animation-delay: var(--delay, 0s);
-	}
-	.state-updating .link-pulse-core {
-		stroke-opacity: 0.85;
-		animation: topo-packet 1.6s linear infinite;
-		animation-delay: var(--delay, 0s);
-	}
-
-	.port-dot {
+	.hub-card,
+	.node-card {
 		fill: var(--card);
 		stroke: var(--border);
-		stroke-width: 1.5;
-	}
-	.state-online .port-dot,
-	.port-dot.hub-port-ok {
-		stroke: var(--status-running);
-	}
-	.state-draining .port-dot,
-	.state-updating .port-dot {
-		stroke: var(--status-busy);
-	}
-	.state-offline .port-dot {
-		stroke: var(--status-stopped);
-		opacity: 0.6;
-	}
-
-	/* Hub card */
-	.hub-card {
-		fill: var(--card);
-		stroke: color-mix(in srgb, var(--foreground) 24%, var(--border));
 		stroke-width: 1.25;
 	}
-	.hub-badge {
+	.hub-badge,
+	.meta-pill {
 		fill: var(--muted);
 		stroke: var(--border);
 		stroke-width: 1;
-	}
-	.hub-title {
-		font-family: var(--font-sans);
-		font-size: 13px;
-		font-weight: 600;
-		fill: var(--foreground);
-	}
-	.hub-sub {
-		font-family: var(--font-mono);
-		font-size: 10.5px;
-		fill: var(--muted-foreground);
 	}
 	.hub-rule {
 		stroke: var(--border);
 		stroke-width: 1;
 	}
-	.hub-meta {
-		font-family: var(--font-mono);
-		font-size: 10px;
-		fill: var(--muted-foreground);
-	}
-
-	/* Worker node cards */
-	.node-card {
-		fill: var(--card);
-		stroke: var(--border);
-		stroke-width: 1.1;
-	}
-	.node-group.state-draining .node-card,
-	.node-group.state-updating .node-card {
-		stroke: color-mix(in srgb, var(--status-busy) 46%, var(--border));
-	}
-	.node-group.state-offline {
-		opacity: 0.62;
-	}
-	.node-group.state-offline .node-card {
-		fill: color-mix(in srgb, var(--muted) 40%, var(--card));
-		stroke-dasharray: 4 3;
-	}
-
+	.hub-title,
 	.node-name {
-		font-family: var(--font-sans);
-		font-size: 12.5px;
-		font-weight: 600;
 		fill: var(--foreground);
+		font-family: var(--font-sans);
+		font-size: 13px;
+		font-weight: 600;
+	}
+	.hub-sub,
+	.meta-text,
+	.vm-count {
+		fill: var(--muted-foreground);
+		font-family: var(--font-mono);
+		font-size: 10.5px;
+	}
+	.hub-meta {
+		fill: var(--muted-foreground);
+		font-family: var(--font-mono);
+		font-size: 9.5px;
 	}
 	.node-state-lbl {
 		font-family: var(--font-sans);
@@ -811,120 +443,68 @@
 	.state-lbl-offline {
 		fill: var(--status-error-text);
 	}
-
-	.meta-pill {
+	.st-ok {
+		fill: var(--status-running);
+	}
+	.st-warn {
+		fill: var(--status-busy);
+	}
+	.st-err {
+		fill: var(--status-error);
+	}
+	.st-off {
+		fill: var(--muted-foreground);
+	}
+	.st-ring {
+		fill: none;
+		stroke: var(--status-busy);
+		stroke-width: 2;
+	}
+	.link-track {
+		fill: none;
+		stroke: var(--border);
+		stroke-width: 1.6;
+	}
+	.link-group.state-online .link-track {
+		stroke: color-mix(in srgb, var(--status-running) 55%, var(--border));
+	}
+	.link-group.state-draining .link-track,
+	.link-group.state-updating .link-track {
+		stroke: color-mix(in srgb, var(--status-busy) 55%, var(--border));
+		stroke-dasharray: 5 4;
+	}
+	.link-group.state-offline .link-track {
+		stroke: color-mix(in srgb, var(--status-error) 45%, var(--border));
+		stroke-dasharray: 3 4;
+	}
+	.port-dot {
+		fill: var(--card);
+		stroke: var(--border);
+		stroke-width: 1.5;
+	}
+	.link-group.state-online .port-dot,
+	.hub-port-ok {
+		stroke: var(--status-running);
+	}
+	.link-group.state-draining .port-dot,
+	.link-group.state-updating .port-dot {
+		stroke: var(--status-busy);
+	}
+	.link-group.state-offline .port-dot {
+		stroke: var(--status-error);
+	}
+	.node-group.state-offline {
+		opacity: 0.72;
+	}
+	.cap-track {
 		fill: var(--muted);
 	}
-	.meta-text {
-		font-family: var(--font-mono);
-		font-size: 10px;
-		fill: var(--muted-foreground);
-	}
-	.vm-count {
-		font-family: var(--font-mono);
-		font-size: 10.5px;
-		font-weight: 500;
-		fill: var(--foreground);
-	}
-	.state-offline .vm-count {
-		fill: var(--muted-foreground);
-	}
-
-	.cap-track {
-		fill: var(--meter-track);
-	}
 	.cap-fill {
-		fill: var(--meter-used);
+		fill: var(--foreground);
+		opacity: 0.55;
 	}
 	.cap-fill.warn {
 		fill: var(--status-busy);
-	}
-
-	/* Status dots */
-	.status-dot.ok {
-		fill: var(--status-running);
-	}
-	.status-dot.warn {
-		fill: var(--status-busy);
-	}
-	.status-dot.err {
-		fill: var(--status-error);
-	}
-	.status-dot.off {
-		fill: var(--status-stopped);
-	}
-	.status-ring-track {
-		fill: none;
-		stroke: var(--status-busy);
-		stroke-opacity: 0.24;
-		stroke-width: 1.6;
-	}
-	.status-ring-arc {
-		fill: none;
-		stroke: var(--status-busy);
-		stroke-width: 1.6;
-		stroke-dasharray: 14 8;
-		stroke-linecap: round;
-	}
-	.topo-ring-spin {
-		animation: topo-ring-spin 0.9s linear infinite;
-		transform-origin: center;
-		transform-box: fill-box;
-	}
-
-	@keyframes topo-ring-spin {
-		to {
-			transform: rotate(360deg);
-		}
-	}
-
-	@keyframes topo-dash {
-		from {
-			stroke-dashoffset: 16;
-		}
-		to {
-			stroke-dashoffset: 0;
-		}
-	}
-
-	@keyframes topo-packet {
-		from {
-			stroke-dashoffset: 100;
-		}
-		to {
-			stroke-dashoffset: 0;
-		}
-	}
-
-	@media (prefers-reduced-motion: reduce) {
-		.state-online .link-flow,
-		.state-draining .link-flow,
-		.state-updating .link-flow,
-		.state-online .link-pulse,
-		.state-draining .link-pulse,
-		.state-updating .link-pulse,
-		.state-online .link-pulse-core,
-		.state-draining .link-pulse-core,
-		.state-updating .link-pulse-core,
-		.topo-ring-spin {
-			animation: none;
-		}
-		.state-online .link-pulse,
-		.state-draining .link-pulse,
-		.state-updating .link-pulse,
-		.state-online .link-pulse-core,
-		.state-draining .link-pulse-core,
-		.state-updating .link-pulse-core {
-			opacity: 0;
-		}
-		.state-online .link-flow {
-			stroke-dasharray: none;
-			stroke-opacity: 0.5;
-		}
-		.state-draining .link-flow,
-		.state-updating .link-flow {
-			stroke-dasharray: 5 4;
-			stroke-opacity: 0.55;
-		}
+		opacity: 0.85;
 	}
 </style>

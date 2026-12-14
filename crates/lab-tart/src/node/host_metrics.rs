@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use lab_node_proto::fsutil::{dir_disk_used_bytes, is_safe_child_name, parse_non_negative_f32};
+
 /// Timeout for short-lived macOS host metric commands (`sysctl`, `top`, `memory_pressure`, `ps`).
 const PERF_CMD_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -17,10 +19,6 @@ const PERF_CMD_MAX_BYTES: usize = 64 * 1024;
 
 /// Maximum stdout capture size for `ps -axo pid,pcpu,rss,args` (256 `KiB`).
 const PS_CMD_MAX_BYTES: usize = 256 * 1024;
-
-/// Fixed block size reported by POSIX `stat.st_blocks` (bytes).
-#[cfg(unix)]
-const STAT_BLOCK_BYTES: u64 = 512;
 
 /// Flags accepted by `tart run` that consume the immediately following argument token when passed
 /// without `=`.
@@ -391,48 +389,6 @@ pub fn tart_cache_used_bytes(tart_home: &Path) -> u64 {
     total
 }
 
-fn dir_disk_used_bytes(dir: &Path) -> Option<u64> {
-    let root_meta = std::fs::symlink_metadata(dir).ok()?;
-    if !root_meta.file_type().is_dir() {
-        return None;
-    }
-    let mut total: u64 = 0;
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(current) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&current) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Ok(meta) = std::fs::symlink_metadata(&path) else {
-                continue;
-            };
-            let ft = meta.file_type();
-            if ft.is_symlink() {
-                continue;
-            }
-            if ft.is_dir() {
-                stack.push(path);
-            } else if ft.is_file() {
-                total = total.saturating_add(file_allocated_bytes(&meta));
-            }
-        }
-    }
-    Some(total)
-}
-
-fn file_allocated_bytes(meta: &std::fs::Metadata) -> u64 {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        meta.blocks().saturating_mul(STAT_BLOCK_BYTES)
-    }
-    #[cfg(not(unix))]
-    {
-        meta.len()
-    }
-}
-
 fn parse_ps_line(line: &str) -> Option<(f32, u64, &str)> {
     let (pid_tok, rest) = split_next_token(line)?;
     let _pid = pid_tok.parse::<u32>().ok()?;
@@ -519,15 +475,6 @@ fn is_valid_vm_token(tok: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-fn is_safe_child_name(name: &str) -> bool {
-    !name.is_empty()
-        && name != "."
-        && name != ".."
-        && !name.contains('/')
-        && !name.contains('\\')
-        && !name.contains('\0')
-}
-
 fn parse_size_mib(raw: &str) -> Option<u64> {
     let trimmed = raw.trim().trim_end_matches(',');
     if trimmed.is_empty() {
@@ -550,11 +497,6 @@ fn parse_size_mib(raw: &str) -> Option<u64> {
         return None;
     }
     Some((val * multiplier_mib).round() as u64)
-}
-
-fn parse_non_negative_f32(raw: &str) -> Option<f32> {
-    let v = raw.parse::<f32>().ok()?;
-    (v.is_finite() && v >= 0.0).then_some(v)
 }
 
 #[cfg(test)]

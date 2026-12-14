@@ -111,15 +111,7 @@ pub fn validate_token_request(
 }
 
 /// List the signed-in user's API tokens (human session only).
-#[utoipa::path(
-    get,
-    path = "/api/tokens",
-    tag = "tokens",
-    responses(
-        (status = 200, body = [ApiToken]),
-        (status = 403, body = lab_core::ApiError, description = "API tokens cannot manage tokens")
-    )
-)]
+#[utoipa::path(get, path = "/tokens", tag = "tokens", responses((status = 200, body = [ApiToken])))]
 pub async fn list_tokens(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -130,17 +122,7 @@ pub async fn list_tokens(
 }
 
 /// Create a new scoped API token (human session only; plaintext secret returned once).
-#[utoipa::path(
-    post,
-    path = "/api/tokens",
-    tag = "tokens",
-    request_body = CreateTokenRequest,
-    responses(
-        (status = 201, body = CreateTokenResponse),
-        (status = 400, body = lab_core::ApiError),
-        (status = 403, body = lab_core::ApiError, description = "API tokens cannot mint tokens")
-    )
-)]
+#[utoipa::path(post, path = "/tokens", tag = "tokens", request_body = CreateTokenRequest, responses((status = 201, body = CreateTokenResponse)))]
 pub async fn create_token(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -192,17 +174,7 @@ pub async fn create_token(
 }
 
 /// Revoke an API token immediately (human session only; owner or admin).
-#[utoipa::path(
-    delete,
-    path = "/api/tokens/{id}",
-    tag = "tokens",
-    params(("id" = Uuid, Path, description = "Token id")),
-    responses(
-        (status = 204),
-        (status = 403, body = lab_core::ApiError),
-        (status = 404, body = lab_core::ApiError)
-    )
-)]
+#[utoipa::path(delete, path = "/tokens/{id}", tag = "tokens", params(("id" = Uuid, Path, description = "Token id")), responses((status = 204)))]
 pub async fn revoke_token(
     State(st): State<AppState>,
     user: CurrentUser,

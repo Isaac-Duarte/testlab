@@ -723,6 +723,57 @@ async fn hash_and_peek_file(path: &Path) -> LabResult<(u64, String, Vec<u8>)> {
     .map_err(|e| LabError::backend(format!("SHA-256 verification task panicked: {e}"), None))?
 }
 
+/// Shared owned-session `POST .../parts` dispatcher after caller auth has succeeded.
+pub(super) async fn sign_owned_parts(
+    st: &AppState,
+    id: Uuid,
+    owner: &UploadOwner,
+    purpose: Option<UploadPurpose>,
+    req: &SignPartsRequest,
+) -> LabResult<SignPartsResponse> {
+    let session = load_owned_session(st, id, owner, purpose).await?;
+    sign_parts_common(st, &session, req).await
+}
+
+/// Shared owned-session `PATCH .../{id}` chunk upload response after caller auth has succeeded.
+pub(super) async fn patch_owned_chunk_response(
+    st: &AppState,
+    id: Uuid,
+    owner: &UploadOwner,
+    purpose: Option<UploadPurpose>,
+    offset: u64,
+    headers: &HeaderMap,
+    body: Body,
+) -> Response {
+    let session = match load_owned_session(st, id, owner, purpose).await {
+        Ok(s) => s,
+        Err(e) => return AppError::from(e).into_response(),
+    };
+    match patch_chunk_common(st, &session, offset, headers, body).await {
+        Ok(new_offset) => {
+            let mut resp = StatusCode::NO_CONTENT.into_response();
+            if let Ok(v) = HeaderValue::from_str(&new_offset.to_string()) {
+                resp.headers_mut().insert("upload-offset", v);
+            }
+            resp
+        }
+        Err(resp) => resp,
+    }
+}
+
+/// Shared owned-session `HEAD .../{id}` status probe response after caller auth has succeeded.
+pub(super) async fn head_owned_upload_response(
+    st: &AppState,
+    id: Uuid,
+    owner: &UploadOwner,
+    purpose: Option<UploadPurpose>,
+) -> Response {
+    match load_owned_session(st, id, owner, purpose).await {
+        Ok(session) => head_upload_response(&session),
+        Err(e) => AppError::from(e).into_response(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;

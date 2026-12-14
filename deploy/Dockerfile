@@ -19,6 +19,7 @@ WORKDIR /src/web
 COPY web/package.json web/package-lock.json ./
 RUN --mount=type=cache,target=/root/.npm npm ci --no-audit --no-fund
 
+COPY design/tokens.css /src/design/tokens.css
 COPY web/ ./
 RUN npm run build
 
@@ -31,6 +32,7 @@ WORKDIR /src/docs-site
 COPY docs-site/package.json docs-site/package-lock.json ./
 RUN --mount=type=cache,target=/root/.npm npm ci --no-audit --no-fund
 
+COPY docs/diagrams /src/docs/diagrams
 COPY docs-site/ ./
 ENV ASTRO_TELEMETRY_DISABLED=1
 RUN npm run build

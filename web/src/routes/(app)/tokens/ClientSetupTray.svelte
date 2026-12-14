@@ -1,6 +1,5 @@
 <script lang="ts">
 	// Interactive MCP & labctl client setup recipes on /tokens.
-	// Never embeds raw API token secrets; uses $TESTLAB_TOKEN / headersHelper placeholders.
 	import type { TokenScope } from '#lib/api/types/TokenScope.js';
 	import {
 		buildClientSetupGuide,
@@ -9,6 +8,7 @@
 		mcpEndpointUrl,
 		type ClientSetupId
 	} from '#lib/domain/token-client-setup.js';
+	import CmdBox from '#lib/ui/CmdBox.svelte';
 	import CopyButton from '#lib/ui/CopyButton.svelte';
 	import Segmented from '#lib/ui/Segmented.svelte';
 
@@ -29,13 +29,7 @@
 	} = $props();
 
 	let clientId = $state<ClientSetupId>('claude-code');
-
-	const context = $derived({
-		baseUrl,
-		scopes,
-		machinePrefix,
-		tokenName
-	});
+	const context = $derived({ baseUrl, scopes, machinePrefix, tokenName });
 	const guide = $derived(buildClientSetupGuide(clientId, context));
 	const markdownGuide = $derived(buildClientSetupMarkdown(clientId, context));
 	const endpoint = $derived(mcpEndpointUrl(baseUrl));
@@ -77,19 +71,7 @@
 
 	<div class="stack g-12 min-0">
 		{#each guide.snippets as s (s.id)}
-			<div class="cmdbox">
-				<div class="cmdbox-head">
-					<span class="medium wrap-any min-0">{s.title}</span>
-					<CopyButton
-						text={s.code}
-						toastLabel={s.title}
-						class="btn btn-sm cmdbox-copy"
-						ariaLabel="Copy {s.title}"
-					/>
-				</div>
-				<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-				<pre class="cmd" tabindex="0" role="region" aria-label={s.title}>{s.code}</pre>
-			</div>
+			<CmdBox title={s.title} code={s.code} />
 		{/each}
 	</div>
 

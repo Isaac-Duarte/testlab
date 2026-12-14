@@ -24,7 +24,7 @@ use chacha20poly1305::Key;
 use chacha20poly1305::aead::Generate as _;
 use futures_util::{Sink, Stream};
 use lab_core::{
-    ApiError, CreateJoinTokenRequest, CreateJoinTokenResponse, DeleteNodeQuery, DrainNodeVmsAction,
+    CreateJoinTokenRequest, CreateJoinTokenResponse, DeleteNodeQuery, DrainNodeVmsAction,
     DrainNodeVmsRequest, DrainNodeVmsResponse, ImageKind, ImageState, LabError, LabResult,
     MAX_MACOS_CONCURRENT_VMS, MachineState, NodeInfo, NodeJoinRequest, NodeJoinResponse,
     NodeJoinTokenInfo, ProviderKind, StopRequest, UpdateNodeRequest, WarmCacheRequest,
@@ -139,27 +139,13 @@ async fn hydrate_remote_node(
 
 /// List all enrolled compute nodes with live online/offline status, capabilities, version skew,
 /// draining state, and reported hardware capacity (`lab:read` allowed).
-#[utoipa::path(
-    get,
-    path = "/api/nodes",
-    tag = "host",
-    responses((status = 200, body = Vec<NodeInfo>))
-)]
+#[utoipa::path(get, path = "/nodes", tag = "host", responses((status = 200, body = Vec<NodeInfo>)))]
 pub async fn list_nodes(State(st): State<AppState>, _user: CurrentUser) -> ApiJson<Vec<NodeInfo>> {
     ApiJson(current_nodes(&st))
 }
 
 /// Inspect one compute node by id (`lab:read` allowed).
-#[utoipa::path(
-    get,
-    path = "/api/nodes/{id}",
-    tag = "host",
-    params(("id" = String, Path, description = "Compute node id")),
-    responses(
-        (status = 200, body = NodeInfo),
-        (status = 404, body = ApiError, description = "Node not found"),
-    )
-)]
+#[utoipa::path(get, path = "/nodes/{id}", tag = "host", params(("id" = String, Path, description = "Compute node id")), responses((status = 200, body = NodeInfo)))]
 pub async fn get_node(
     State(st): State<AppState>,
     _user: CurrentUser,
@@ -174,19 +160,7 @@ pub async fn get_node(
 
 /// Admin human-only: update a compute node's display name, draining/schedulable flags, RAM
 /// reserve, concurrent VM limit, or placement labels.
-#[utoipa::path(
-    patch,
-    path = "/api/nodes/{id}",
-    tag = "host",
-    params(("id" = String, Path, description = "Compute node id")),
-    request_body = UpdateNodeRequest,
-    responses(
-        (status = 200, body = NodeInfo),
-        (status = 400, body = ApiError),
-        (status = 403, body = ApiError),
-        (status = 404, body = ApiError),
-    )
-)]
+#[utoipa::path(patch, path = "/nodes/{id}", tag = "host", params(("id" = String, Path, description = "Compute node id")), request_body = UpdateNodeRequest, responses((status = 200, body = NodeInfo)))]
 pub async fn update_node(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -327,21 +301,7 @@ pub async fn update_node(
 
 /// Admin human-only: remove a compute node from the cluster (refuses while VMs are still assigned
 /// to it unless `?force=true` is passed).
-#[utoipa::path(
-    delete,
-    path = "/api/nodes/{id}",
-    tag = "host",
-    params(
-        ("id" = String, Path, description = "Compute node id"),
-        DeleteNodeQuery,
-    ),
-    responses(
-        (status = 204, description = "Node removed"),
-        (status = 403, body = ApiError),
-        (status = 404, body = ApiError),
-        (status = 409, body = ApiError, description = "Node still has machines assigned"),
-    )
-)]
+#[utoipa::path(delete, path = "/nodes/{id}", tag = "host", params(("id" = String, Path, description = "Compute node id"), DeleteNodeQuery), responses((status = 204, description = "Node removed")))]
 pub async fn delete_node(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -393,17 +353,7 @@ pub async fn delete_node(
 
 /// Admin human-only: immediately disconnect a node's active WebSocket session and invalidate its
 /// persistent `labnode_...` credential (zero restart).
-#[utoipa::path(
-    post,
-    path = "/api/nodes/{id}/revoke",
-    tag = "host",
-    params(("id" = String, Path, description = "Compute node id")),
-    responses(
-        (status = 200, body = NodeInfo),
-        (status = 403, body = ApiError),
-        (status = 404, body = ApiError),
-    )
-)]
+#[utoipa::path(post, path = "/nodes/{id}/revoke", tag = "host", params(("id" = String, Path, description = "Compute node id")), responses((status = 200, body = NodeInfo)))]
 pub async fn revoke_node(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -444,19 +394,7 @@ pub async fn revoke_node(
 
 /// Admin human-only convenience action (§5.2): stop or hibernate all running VMs on a node
 /// (typically after setting `draining = true` before host maintenance).
-#[utoipa::path(
-    post,
-    path = "/api/nodes/{id}/drain-vms",
-    tag = "host",
-    params(("id" = String, Path, description = "Compute node id")),
-    request_body = DrainNodeVmsRequest,
-    responses(
-        (status = 202, body = DrainNodeVmsResponse),
-        (status = 403, body = ApiError),
-        (status = 404, body = ApiError),
-        (status = 503, body = ApiError, description = "Node is offline"),
-    )
-)]
+#[utoipa::path(post, path = "/nodes/{id}/drain-vms", tag = "host", params(("id" = String, Path, description = "Compute node id")), request_body = DrainNodeVmsRequest, responses((status = 202, body = DrainNodeVmsResponse)))]
 pub async fn drain_node_vms(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -536,20 +474,7 @@ pub async fn drain_node_vms(
 
 /// Admin human-only: pre-warm a ready golden image into a worker node's local cache via
 /// `NodeRpcOp::EnsureImage` (§6.2).
-#[utoipa::path(
-    post,
-    path = "/api/nodes/{id}/cache/warm",
-    tag = "host",
-    params(("id" = String, Path, description = "Compute node id")),
-    request_body = WarmCacheRequest,
-    responses(
-        (status = 200, body = WarmCacheResponse),
-        (status = 400, body = ApiError),
-        (status = 403, body = ApiError),
-        (status = 404, body = ApiError),
-        (status = 503, body = ApiError),
-    )
-)]
+#[utoipa::path(post, path = "/nodes/{id}/cache/warm", tag = "host", params(("id" = String, Path, description = "Compute node id")), request_body = WarmCacheRequest, responses((status = 200, body = WarmCacheResponse)))]
 pub async fn warm_node_cache(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -641,17 +566,7 @@ pub async fn warm_node_cache(
 
 /// Admin human-only: mint a short-lived one-time enrollment token (`labjoin_...`) for onboarding
 /// a new worker node with zero `labd` restart (§7.3).
-#[utoipa::path(
-    post,
-    path = "/api/nodes/join-tokens",
-    tag = "host",
-    request_body = CreateJoinTokenRequest,
-    responses(
-        (status = 201, body = CreateJoinTokenResponse),
-        (status = 400, body = ApiError),
-        (status = 403, body = ApiError),
-    )
-)]
+#[utoipa::path(post, path = "/nodes/join-tokens", tag = "host", request_body = CreateJoinTokenRequest, responses((status = 201, body = CreateJoinTokenResponse)))]
 pub async fn create_join_token(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -718,15 +633,7 @@ pub async fn create_join_token(
 }
 
 /// Admin human-only: list minted one-time node join tokens (metadata and prefixes only).
-#[utoipa::path(
-    get,
-    path = "/api/nodes/join-tokens",
-    tag = "host",
-    responses(
-        (status = 200, body = Vec<NodeJoinTokenInfo>),
-        (status = 403, body = ApiError),
-    )
-)]
+#[utoipa::path(get, path = "/nodes/join-tokens", tag = "host", responses((status = 200, body = Vec<NodeJoinTokenInfo>)))]
 pub async fn list_join_tokens(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -742,17 +649,7 @@ pub async fn list_join_tokens(
 }
 
 /// Admin human-only: revoke/delete an unused node join token by id.
-#[utoipa::path(
-    delete,
-    path = "/api/nodes/join-tokens/{id}",
-    tag = "host",
-    params(("id" = Uuid, Path, description = "Join token UUID")),
-    responses(
-        (status = 204, description = "Join token deleted"),
-        (status = 403, body = ApiError),
-        (status = 404, body = ApiError),
-    )
-)]
+#[utoipa::path(delete, path = "/nodes/join-tokens/{id}", tag = "host", params(("id" = Uuid, Path, description = "Join token UUID")), responses((status = 204, description = "Join token deleted")))]
 pub async fn delete_join_token(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -860,14 +757,7 @@ fn derive_ws_url(st: &AppState, peer: Option<SocketAddr>, headers: &HeaderMap) -
 ///
 /// Mounted unauthenticated under `/api/node/*` so operators on fresh worker hosts
 /// can download and run the installer without cloning the Testlab repository.
-#[utoipa::path(
-    get,
-    path = "/api/node/install-node.sh",
-    tag = "host",
-    responses(
-        (status = 200, description = "Self-contained bash installer script for the signed lab-node worker binary", content_type = "text/plain"),
-    )
-)]
+#[utoipa::path(get, path = "/node/install-node.sh", tag = "host", responses((status = 200, description = "Self-contained bash installer script for the signed lab-node worker binary", content_type = "text/plain")))]
 pub async fn node_install_script() -> Response {
     (
         StatusCode::OK,
@@ -891,19 +781,7 @@ pub async fn node_install_script() -> Response {
 /// - Atomically claims `Authorization: Bearer labjoin_...` inside a single PostgreSQL transaction
 ///   using RFC 3339 `$now` and FK-safe insert order, minting a persistent `labnode_...` secret
 ///   and hydrating the node immediately in `NodeRegistry` with zero restart.
-#[utoipa::path(
-    post,
-    path = "/api/node/join",
-    tag = "host",
-    request_body = NodeJoinRequest,
-    responses(
-        (status = 201, body = NodeJoinResponse),
-        (status = 400, body = ApiError),
-        (status = 401, body = ApiError),
-        (status = 403, body = ApiError),
-        (status = 429, body = ApiError),
-    )
-)]
+#[utoipa::path(post, path = "/node/join", tag = "host", request_body = NodeJoinRequest, responses((status = 201, body = NodeJoinResponse)))]
 pub async fn node_join(
     State(st): State<AppState>,
     OptionalPeer(peer): OptionalPeer,
@@ -1305,17 +1183,7 @@ pub(crate) async fn require_node_request_auth(
 /// against PostgreSQL `nodes`, rejects any `Origin` header (`403`), enforces dedicated
 /// `node_auth_failures` IP rate limiting (`429`), and uses a dedicated `node_ws_concurrency`
 /// semaphore outside `hardening.rs`'s 256-permit cap.
-#[utoipa::path(
-    get,
-    path = "/api/node/ws",
-    tag = "host",
-    responses(
-        (status = 101, description = "Upgraded to Protocol v2 worker control WebSocket"),
-        (status = 401, body = ApiError),
-        (status = 403, body = ApiError),
-        (status = 429, body = ApiError),
-    )
-)]
+#[utoipa::path(get, path = "/node/ws", tag = "host", responses((status = 101, description = "Upgraded to Protocol v2 worker control WebSocket")))]
 pub async fn node_ws(
     State(st): State<AppState>,
     OptionalPeer(peer): OptionalPeer,

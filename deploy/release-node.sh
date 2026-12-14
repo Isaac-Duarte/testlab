@@ -2,13 +2,9 @@
 # Build, codesign (macOS), Minisign-sign, and verify a local `lab-node` release artifact
 # for self-hosted controller delivery.
 #
-# Typical workflow:
-#   1. One-time key generation (stored outside the git repository, mode 0600):
-#        deploy/release-node.sh --init-key
-#      Then paste the printed public key into `crates/lab-node-bin/src/upgrade.rs`
-#      and `deploy/install-node.sh`.
-#   2. Build & sign for the current host (Linux x86_64/aarch64 or Apple Silicon macOS):
-#        deploy/release-node.sh
+# Workflow:
+#   1. deploy/release-node.sh --init-key   # one-time keypair outside git (~/.config/testlab/release.key)
+#   2. deploy/release-node.sh              # build, sign, and verify for current host
 #   3. Upload via Admin → Nodes → Updates or `labd node release import`.
 set -Eeuo pipefail
 
@@ -17,153 +13,65 @@ readonly README_EXAMPLE_KEY="RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd -P)"
 
+# shellcheck source=lib/common.sh
+source "${SCRIPT_DIR}/lib/common.sh"
+
 usage() {
   cat <<'EOF'
 Usage: deploy/release-node.sh [options]
 
 Build (or ingest a prebuilt) `lab-node` worker binary, codesign on macOS, sign with
-Minisign pre-hashed Ed25519, immediately verify the signature, and emit release
-artifacts (`lab-node-v<ver>-<triple>`, `.minisig`, `SHA256SUMS`).
+Minisign pre-hashed Ed25519, immediately verify, and emit `lab-node-v<ver>-<triple>`,
+`.minisig`, and `SHA256SUMS`.
 
 Modes:
-  --init-key                  Generate a new Minisign release signing keypair outside
-                              the git repository (default: ~/.config/testlab/release.key)
-                              and print the public key snippets for upgrade.rs and
-                              deploy/install-node.sh.
+  --init-key            Generate a Minisign release keypair outside the git repo
+                        (default: ~/.config/testlab/release.key) and print pubkey snippets.
 
 Build & Input Options:
-  --version VERSION           Release semver (e.g. 0.2.0 or v0.2.0). Defaults to
-                              [workspace.package].version from Cargo.toml.
-  --target TRIPLE             Target triple:
-                                x86_64-unknown-linux-gnu
-                                aarch64-unknown-linux-gnu
-                                aarch64-apple-darwin
-                              Defaults to the current host triple.
-  --binary PATH               Use an existing prebuilt/cross-built `lab-node` binary
-                              instead of running `cargo build --release`.
+  --version VERSION     Release semver (e.g. 0.2.0 or v0.2.0). Default: Cargo.toml workspace version.
+  --target TRIPLE       x86_64-unknown-linux-gnu | aarch64-unknown-linux-gnu | aarch64-apple-darwin
+                        (default: current host triple).
+  --binary PATH         Use an existing prebuilt/cross-built `lab-node` binary.
 
 Signing & Key Options:
-  --key PATH                  Minisign secret key path (or set TESTLAB_RELEASE_KEY).
-                              Default: ${XDG_CONFIG_HOME:-~/.config}/testlab/release.key
-  --pub-file PATH             Minisign public key file (default: <key>.pub).
-  --pub-key BASE64            Explicit Minisign public key base64 line (overrides --pub-file).
-  --no-password               With --init-key: create an unencrypted keypair (`minisign -W`).
-                              When signing: pass </dev/null (non-interactive unencrypted key).
-  --sign-identity ID          macOS codesign identity (or set APPLE_SIGNING_IDENTITY).
-                              Default: "-" (ad-hoc signing).
-  --force                     With --init-key: allow overwriting an existing keypair.
+  --key PATH            Minisign secret key (or $TESTLAB_RELEASE_KEY; default: ~/.config/testlab/release.key).
+  --pub-file PATH       Minisign public key file (default: <key>.pub).
+  --pub-key BASE64      Explicit Minisign public key base64 line (overrides --pub-file).
+  --no-password         With --init-key: unencrypted key (`minisign -W`). When signing: </dev/null.
+  --sign-identity ID    macOS codesign identity (or $APPLE_SIGNING_IDENTITY; default: "-").
+  --force               With --init-key: overwrite existing keypair.
 
 Output & Delivery Options:
-  --out-dir DIR               Output directory (default: ./dist/releases/v<ver>).
-  --dry-run                   Print resolved inputs, paths, and actions without modifying
-                              anything.
-  -h, --help                  Show this help.
+  --out-dir DIR         Output directory (default: ./dist/releases/v<ver>).
+  --dry-run             Print resolved inputs/paths without modifying anything.
+  -h, --help            Show this help.
 
 Environment:
-  TESTLAB_RELEASE_KEY         Default Minisign secret key path when --key is omitted.
-  MINISIGN_PASSWORD           Optional passphrase piped to `minisign -S` when signing.
-  APPLE_SIGNING_IDENTITY      Default macOS codesign identity when --sign-identity is omitted.
+  TESTLAB_RELEASE_KEY, MINISIGN_PASSWORD, APPLE_SIGNING_IDENTITY
 EOF
 }
 
-if [[ -t 1 ]]; then
-  B=$'\e[1m' G=$'\e[32m' Y=$'\e[33m' R=$'\e[31m' D=$'\e[2m' N=$'\e[0m'
-else
-  B="" G="" Y="" R="" D="" N=""
-fi
-
-info() { printf '  %s\n' "$*"; }
-ok() { printf '  %s✔%s %s\n' "$G" "$N" "$*"; }
-warn() { printf '  %s▲ %s%s\n' "$Y" "$*" "$N" >&2; }
-die() {
-  printf '\n%s✘ %s%s\n' "$R" "$1" "$N" >&2
-  if [[ -n "${2:-}" ]]; then
-    printf '  Fix: %s\n' "$2" >&2
-  fi
-  exit 1
-}
-have() { command -v "$1" >/dev/null 2>&1; }
-
-declare -a CLEANUP_PATHS=()
-cleanup() {
-  local p
-  if ((${#CLEANUP_PATHS[@]} > 0)); then
-    for p in "${CLEANUP_PATHS[@]}"; do
-      if [[ -n "$p" && -e "$p" ]]; then
-        rm -rf -- "$p"
-      fi
-    done
-  fi
-}
-trap cleanup EXIT
-
-INIT_KEY=0
-VERSION=""
-TARGET_TRIPLE=""
-BINARY_PATH=""
-KEY_FILE="${TESTLAB_RELEASE_KEY:-}"
-PUB_FILE=""
-PUB_KEY=""
-NO_PASSWORD=0
-SIGN_IDENTITY="${APPLE_SIGNING_IDENTITY:--}"
-FORCE=0
-OUT_DIR=""
-DRY_RUN=0
+INIT_KEY=0 VERSION="" TARGET_TRIPLE="" BINARY_PATH=""
+KEY_FILE="${TESTLAB_RELEASE_KEY:-}" PUB_FILE="" PUB_KEY=""
+NO_PASSWORD=0 SIGN_IDENTITY="${APPLE_SIGNING_IDENTITY:--}" FORCE=0 OUT_DIR="" DRY_RUN=0
 
 while (($#)); do
   case "$1" in
-    --init-key)
-      INIT_KEY=1
-      ;;
-    --version)
-      VERSION="${2:?--version requires a semver value}"
-      shift
-      ;;
-    --target)
-      TARGET_TRIPLE="${2:?--target requires a target triple}"
-      shift
-      ;;
-    --binary)
-      BINARY_PATH="${2:?--binary requires a file path}"
-      shift
-      ;;
-    --key)
-      KEY_FILE="${2:?--key requires a file path}"
-      shift
-      ;;
-    --pub-file)
-      PUB_FILE="${2:?--pub-file requires a file path}"
-      shift
-      ;;
-    --pub-key)
-      PUB_KEY="${2:?--pub-key requires a base64 public key}"
-      shift
-      ;;
-    --no-password)
-      NO_PASSWORD=1
-      ;;
-    --sign-identity)
-      SIGN_IDENTITY="${2:?--sign-identity requires a signing identity}"
-      shift
-      ;;
-    --force)
-      FORCE=1
-      ;;
-    --out-dir)
-      OUT_DIR="${2:?--out-dir requires a directory path}"
-      shift
-      ;;
-    --dry-run)
-      DRY_RUN=1
-      ;;
-    -h | --help)
-      usage
-      exit 0
-      ;;
-    *)
-      printf 'Unknown option: %s (see --help)\n' "$1" >&2
-      exit 64
-      ;;
+    --init-key) INIT_KEY=1 ;;
+    --version) VERSION="${2:?--version requires a semver value}"; shift ;;
+    --target) TARGET_TRIPLE="${2:?--target requires a target triple}"; shift ;;
+    --binary) BINARY_PATH="${2:?--binary requires a file path}"; shift ;;
+    --key) KEY_FILE="${2:?--key requires a file path}"; shift ;;
+    --pub-file) PUB_FILE="${2:?--pub-file requires a file path}"; shift ;;
+    --pub-key) PUB_KEY="${2:?--pub-key requires a base64 public key}"; shift ;;
+    --no-password) NO_PASSWORD=1 ;;
+    --sign-identity) SIGN_IDENTITY="${2:?--sign-identity requires a signing identity}"; shift ;;
+    --force) FORCE=1 ;;
+    --out-dir) OUT_DIR="${2:?--out-dir requires a directory path}"; shift ;;
+    --dry-run) DRY_RUN=1 ;;
+    -h | --help) usage; exit 0 ;;
+    *) printf 'Unknown option: %s (see --help)\n' "$1" >&2; exit 64 ;;
   esac
   shift
 done
@@ -173,15 +81,9 @@ detect_host_triple() {
   os="$(uname -s)"
   arch="$(uname -m)"
   case "$os:$arch" in
-    Linux:x86_64 | Linux:amd64)
-      printf '%s' "x86_64-unknown-linux-gnu"
-      ;;
-    Linux:aarch64 | Linux:arm64)
-      printf '%s' "aarch64-unknown-linux-gnu"
-      ;;
-    Darwin:arm64 | Darwin:aarch64)
-      printf '%s' "aarch64-apple-darwin"
-      ;;
+    Linux:x86_64 | Linux:amd64) printf '%s' "x86_64-unknown-linux-gnu" ;;
+    Linux:aarch64 | Linux:arm64) printf '%s' "aarch64-unknown-linux-gnu" ;;
+    Darwin:arm64 | Darwin:aarch64) printf '%s' "aarch64-apple-darwin" ;;
     Darwin:x86_64)
       die "Intel macOS (x86_64) is not supported: Tart requires Apple Silicon (arm64)." \
         "Run on Apple Silicon macOS or pass --target <triple> with --binary <path>."
@@ -195,9 +97,7 @@ detect_host_triple() {
 
 validate_target_triple() {
   case "$1" in
-    x86_64-unknown-linux-gnu | aarch64-unknown-linux-gnu | aarch64-apple-darwin)
-      return 0
-      ;;
+    x86_64-unknown-linux-gnu | aarch64-unknown-linux-gnu | aarch64-apple-darwin) return 0 ;;
     *)
       die "Unsupported target triple '${1}'." \
         "Use x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu, or aarch64-apple-darwin."
@@ -208,65 +108,44 @@ validate_target_triple() {
 validate_version() {
   local ver="${1#v}"
   if [[ ! "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-    die "Invalid release version '${1}' (expected semver like 0.2.0 or 0.2.0-rc.1)." \
-      "Pass --version <semver>."
+    die "Invalid release version '${1}' (expected semver like 0.2.0 or 0.2.0-rc.1)." "Pass --version <semver>."
   fi
   printf '%s' "$ver"
 }
 
 read_workspace_version() {
-  local cargo_toml="${REPO_ROOT}/Cargo.toml"
-  local ver
+  local cargo_toml="${REPO_ROOT}/Cargo.toml" ver
   [[ -f "$cargo_toml" ]] || die "Cargo.toml not found at ${cargo_toml}." "Pass --version <semver> explicitly."
   ver="$(awk '
     /^\[workspace\.package\]/ { in_sec = 1; next }
     /^\[/ { in_sec = 0 }
     in_sec && /^[[:space:]]*version[[:space:]]*=/ {
-      gsub(/^[[:space:]]*version[[:space:]]*=[[:space:]]*"/, "")
-      gsub(/".*$/, "")
-      print
-      exit
+      gsub(/^[[:space:]]*version[[:space:]]*=[[:space:]]*"/, ""); gsub(/".*$/, ""); print; exit
     }
   ' "$cargo_toml")"
-  if [[ -z "$ver" ]]; then
-    die "Could not parse [workspace.package].version from ${cargo_toml}." \
-      "Pass --version <semver> explicitly."
-  fi
+  [[ -n "$ver" ]] || die "Could not parse [workspace.package].version from ${cargo_toml}." "Pass --version <semver> explicitly."
   validate_version "$ver"
 }
 
 default_key_file() {
   local config_base
-  if [[ -n "${XDG_CONFIG_HOME:-}" ]]; then
-    config_base="${XDG_CONFIG_HOME%/}"
-  elif [[ -n "${HOME:-}" ]]; then
-    config_base="${HOME%/}/.config"
-  else
-    die "Neither XDG_CONFIG_HOME nor HOME is set; cannot determine default key path." \
-      "Pass --key <path> outside the git repository."
-  fi
+  if [[ -n "${XDG_CONFIG_HOME:-}" ]]; then config_base="${XDG_CONFIG_HOME%/}"
+  elif [[ -n "${HOME:-}" ]]; then config_base="${HOME%/}/.config"
+  else die "Neither XDG_CONFIG_HOME nor HOME is set; cannot determine default key path." "Pass --key <path> outside the git repository."; fi
   printf '%s/testlab/release.key' "$config_base"
 }
 
 require_minisign() {
-  if have minisign; then
-    return 0
-  fi
-  die "minisign is not installed." \
+  have minisign || die "minisign is not installed." \
     "Install minisign (macOS: brew install minisign; Debian/Ubuntu: sudo apt install minisign; Arch: sudo pacman -S minisign; Fedora: sudo dnf install minisign)."
 }
 
 resolve_abs_path() {
-  local p="$1"
-  local dir base existing_dir
-  if [[ "$p" != /* ]]; then
-    p="${PWD}/${p}"
-  fi
+  local p="$1" dir base existing_dir tail=""
+  if [[ "$p" != /* ]]; then p="${PWD}/${p}"; fi
   dir="$(dirname -- "$p")"
   base="$(basename -- "$p")"
-  # Walk up until we find an existing ancestor so symlinks are resolved portably.
   existing_dir="$dir"
-  local tail=""
   while [[ ! -d "$existing_dir" && "$existing_dir" != "/" ]]; do
     tail="/$(basename -- "$existing_dir")${tail}"
     existing_dir="$(dirname -- "$existing_dir")"
@@ -276,10 +155,8 @@ resolve_abs_path() {
 }
 
 assert_outside_git_repo() {
-  local candidate="$1"
-  local abs_candidate abs_repo
-  abs_candidate="$(resolve_abs_path "$candidate")"
-  abs_repo="$REPO_ROOT"
+  local abs_candidate abs_repo="$REPO_ROOT"
+  abs_candidate="$(resolve_abs_path "$1")"
   if have git && git -C "$REPO_ROOT" rev-parse --show-toplevel >/dev/null 2>&1; then
     abs_repo="$(git -C "$REPO_ROOT" rev-parse --show-toplevel)"
     abs_repo="$(cd -- "$abs_repo" && pwd -P)"
@@ -291,49 +168,27 @@ assert_outside_git_repo() {
 }
 
 extract_pubkey_from_file() {
-  local pub_file="$1"
-  local line
-  [[ -f "$pub_file" ]] || die "Minisign public key file not found: ${pub_file}." \
-    "Pass --pub-file <path> or --pub-key <base64>."
+  local pub_file="$1" line
+  [[ -f "$pub_file" ]] || die "Minisign public key file not found: ${pub_file}." "Pass --pub-file <path> or --pub-key <base64>."
   line="$(sed -n '2p' "$pub_file" | tr -d '\r\n ')"
-  if [[ -z "$line" ]]; then
-    die "Could not read base64 public key from line 2 of ${pub_file}." \
-      "Ensure ${pub_file} is a valid minisign .pub file."
-  fi
+  [[ -n "$line" ]] || die "Could not read base64 public key from line 2 of ${pub_file}." "Ensure ${pub_file} is a valid minisign .pub file."
   printf '%s' "$line"
 }
 
-compute_sha256_file() {
-  local file="$1"
-  if have sha256sum; then
-    sha256sum -- "$file" | awk '{print tolower($1)}'
-  elif have shasum; then
-    shasum -a 256 -- "$file" | awk '{print tolower($1)}'
-  else
-    die "Neither sha256sum nor shasum is installed." "Install coreutils (Linux) or use macOS shasum."
-  fi
-}
-
 write_sha256sums() {
-  local dir="$1" ver="$2"
+  local dir="$1" ver="$2" f digest tmp_sums
   local -a bins=()
-  local f digest tmp_sums
   while IFS= read -r f; do
-    [[ -n "$f" ]] || continue
-    bins+=("$f")
-  done < <(
-    cd -- "$dir" || exit 1
-    find . -maxdepth 1 -type f -name "lab-node-v${ver}-*" ! -name '*.minisig' | sed 's|^\./||' | LC_ALL=C sort
-  )
-  if ((${#bins[@]} == 0)); then
-    die "No release binaries found in ${dir} to hash into SHA256SUMS."
-  fi
+    if [[ -n "$f" ]]; then bins+=("$f"); fi
+  done < <(cd -- "$dir" && find . -maxdepth 1 -type f -name "lab-node-v${ver}-*" ! -name '*.minisig' | sed 's|^\./||' | LC_ALL=C sort)
+
+  ((${#bins[@]} > 0)) || die "No release binaries found in ${dir} to hash into SHA256SUMS."
   tmp_sums="$(mktemp "${dir%/}/.SHA256SUMS.XXXXXX")"
-  CLEANUP_PATHS+=("$tmp_sums")
-  : > "$tmp_sums"
+  register_tmp "$tmp_sums"
+  : >"$tmp_sums"
   for f in "${bins[@]}"; do
-    digest="$(compute_sha256_file "${dir%/}/${f}")"
-    printf '%s  %s\n' "$digest" "$f" >> "$tmp_sums"
+    digest="$(sha256_file "${dir%/}/${f}")"
+    printf '%s  %s\n' "$digest" "$f" >>"$tmp_sums"
   done
   chmod 0644 "$tmp_sums"
   mv -f -- "$tmp_sums" "${dir%/}/SHA256SUMS"
@@ -345,42 +200,28 @@ verify_trusted_comment() {
   local -a tokens=()
 
   tc_line="$(sed -n '3p' "$sig_file" | tr -d '\r')"
-  if [[ "$tc_line" != "trusted comment:"* ]]; then
-    die "Generated .minisig is missing a signed trusted comment line: ${sig_file}."
-  fi
-  tc_line="${tc_line#trusted comment:}"
-  IFS=$' \t' read -r -a tokens <<<"$tc_line"
-  if ((${#tokens[@]} > 0)); then
-    for tok in "${tokens[@]}"; do
-      if [[ "$tok" == *:* ]]; then
-        key="${tok%%:*}"
-        val="${tok#*:}"
-        case "$key" in
-          timestamp) got_ts="$val" ;;
-          version) got_ver="${val#v}" ;;
-          target) got_target="$val" ;;
-          file) got_file="$val" ;;
-        esac
-      fi
-    done
-  fi
+  [[ "$tc_line" == "trusted comment:"* ]] || die "Generated .minisig is missing a signed trusted comment line: ${sig_file}."
+  IFS=$' \t' read -r -a tokens <<<"${tc_line#trusted comment:}"
+  for tok in "${tokens[@]+"${tokens[@]}"}"; do
+    if [[ "$tok" == *:* ]]; then
+      key="${tok%%:*}" val="${tok#*:}"
+      case "$key" in
+        timestamp) got_ts="$val" ;;
+        version) got_ver="${val#v}" ;;
+        target) got_target="$val" ;;
+        file) got_file="$val" ;;
+      esac
+    fi
+  done
 
-  if [[ ! "$got_ts" =~ ^[0-9]+$ ]]; then
-    die "Signed trusted comment timestamp is invalid: '${got_ts}'."
-  fi
-  if [[ "$got_ver" != "$expected_ver" ]]; then
-    die "Signed trusted comment version mismatch: expected '${expected_ver}', got '${got_ver}'."
-  fi
-  if [[ "$got_target" != "$expected_triple" ]]; then
-    die "Signed trusted comment target mismatch: expected '${expected_triple}', got '${got_target}'."
-  fi
-  if [[ "$got_file" != "$expected_file" ]]; then
-    die "Signed trusted comment filename mismatch: expected '${expected_file}', got '${got_file}'."
-  fi
+  [[ "$got_ts" =~ ^[0-9]+$ ]] || die "Signed trusted comment timestamp is invalid: '${got_ts}'."
+  [[ "$got_ver" == "$expected_ver" ]] || die "Signed trusted comment version mismatch: expected '${expected_ver}', got '${got_ver}'."
+  [[ "$got_target" == "$expected_triple" ]] || die "Signed trusted comment target mismatch: expected '${expected_triple}', got '${got_target}'."
+  [[ "$got_file" == "$expected_file" ]] || die "Signed trusted comment filename mismatch: expected '${expected_file}', got '${got_file}'."
 }
 
 check_embedded_key_parity() {
-  local signing_pk="$1" strict="$2"
+  local signing_pk="$1" strict="$2" missing=0
   local upgrade_rs="${REPO_ROOT}/crates/lab-node-bin/src/upgrade.rs"
   local install_sh="${REPO_ROOT}/deploy/install-node.sh"
 
@@ -388,40 +229,29 @@ check_embedded_key_parity() {
     die "Refusing to sign with the jedisct1/minisign README example key (${README_EXAMPLE_KEY})." \
       "Run '$0 --init-key' to generate a real Testlab release signing keypair."
   fi
+  [[ -f "$upgrade_rs" && -f "$install_sh" ]] || return 0
 
-  if [[ ! -f "$upgrade_rs" || ! -f "$install_sh" ]]; then
-    return 0
-  fi
+  parity_issue() {
+    if ((strict)); then die "$1" "$2"; else warn "$3"; missing=1; fi
+  }
 
-  local missing=0
   if grep -qF -- "$README_EXAMPLE_KEY" "$upgrade_rs" || grep -qF -- "$README_EXAMPLE_KEY" "$install_sh"; then
-    if ((strict)); then
-      die "upgrade.rs or deploy/install-node.sh still contains the README example key (${README_EXAMPLE_KEY})." \
-        "Replace it with '${signing_pk}' in both files before publishing."
-    else
-      warn "crates/lab-node-bin/src/upgrade.rs or deploy/install-node.sh still contains the README example key."
-      missing=1
-    fi
+    parity_issue \
+      "upgrade.rs or deploy/install-node.sh still contains the README example key (${README_EXAMPLE_KEY})." \
+      "Replace it with '${signing_pk}' in both files before publishing." \
+      "crates/lab-node-bin/src/upgrade.rs or deploy/install-node.sh still contains the README example key."
   fi
-
   if ! grep -qF -- "$signing_pk" "$upgrade_rs"; then
-    if ((strict)); then
-      die "Signing public key '${signing_pk}' is not embedded in crates/lab-node-bin/src/upgrade.rs." \
-        "Add '${signing_pk}' to EMBEDDED_RELEASE_PUBLIC_KEYS and rebuild before publishing."
-    else
-      warn "Signing public key is not yet embedded in crates/lab-node-bin/src/upgrade.rs."
-      missing=1
-    fi
+    parity_issue \
+      "Signing public key '${signing_pk}' is not embedded in crates/lab-node-bin/src/upgrade.rs." \
+      "Add '${signing_pk}' to EMBEDDED_RELEASE_PUBLIC_KEYS and rebuild before publishing." \
+      "Signing public key is not yet embedded in crates/lab-node-bin/src/upgrade.rs."
   fi
-
   if ! grep -qF -- "$signing_pk" "$install_sh"; then
-    if ((strict)); then
-      die "Signing public key '${signing_pk}' is not embedded in deploy/install-node.sh." \
-        "Add '${signing_pk}' to RELEASE_PUBLIC_KEYS before publishing."
-    else
-      warn "Signing public key is not yet embedded in deploy/install-node.sh."
-      missing=1
-    fi
+    parity_issue \
+      "Signing public key '${signing_pk}' is not embedded in deploy/install-node.sh." \
+      "Add '${signing_pk}' to RELEASE_PUBLIC_KEYS before publishing." \
+      "Signing public key is not yet embedded in deploy/install-node.sh."
   fi
 
   if ((missing)); then
@@ -433,77 +263,61 @@ check_embedded_key_parity() {
 }
 
 run_init_key() {
-  if [[ -z "$KEY_FILE" ]]; then
-    KEY_FILE="$(default_key_file)"
-  fi
-  if [[ -z "$PUB_FILE" ]]; then
-    PUB_FILE="${KEY_FILE}.pub"
-  fi
-
+  if [[ -z "$KEY_FILE" ]]; then KEY_FILE="$(default_key_file)"; fi
+  if [[ -z "$PUB_FILE" ]]; then PUB_FILE="${KEY_FILE}.pub"; fi
   assert_outside_git_repo "$KEY_FILE"
   assert_outside_git_repo "$PUB_FILE"
 
   printf '%sTestlab Minisign release key initialization%s\n' "$B" "$N"
   info "Secret key: ${KEY_FILE} (mode 0600)"
   info "Public key: ${PUB_FILE} (mode 0644)"
-
   if ((DRY_RUN)); then
     printf '\n%sDry run complete (no key generated).%s\n' "$D" "$N"
     exit 0
   fi
 
   require_minisign
-
   if [[ -e "$KEY_FILE" || -e "$PUB_FILE" ]] && ((!FORCE)); then
     die "Key file already exists (${KEY_FILE} or ${PUB_FILE})." \
       "Keep your existing key, pass a different --key <path>, or pass --force to overwrite."
   fi
 
-  local key_dir pub_dir
+  local key_dir pub_dir pk
   key_dir="$(dirname -- "$KEY_FILE")"
   pub_dir="$(dirname -- "$PUB_FILE")"
   mkdir -p -- "$key_dir" "$pub_dir"
   chmod 0700 "$key_dir"
 
   local -a gen_args=(-G)
-  if (minisign -h 2>&1 || true) | grep -q -- '-E '; then
-    # minisign 2.x defaults to SLH-DSA; -E selects Ed25519 compatible with minisign-verify 0.3.
-    gen_args+=(-E)
-  fi
+  # minisign 2.x defaults to SLH-DSA; -E selects Ed25519 compatible with minisign-verify 0.3.
+  if (minisign -h 2>&1 || true) | grep -q -- '-E '; then gen_args+=(-E); fi
   gen_args+=(-p "$PUB_FILE" -s "$KEY_FILE")
-  if ((FORCE)); then
-    gen_args+=(-f)
-  fi
-  if ((NO_PASSWORD)); then
-    gen_args+=(-W)
-  fi
+  if ((FORCE)); then gen_args+=(-f); fi
+  if ((NO_PASSWORD)); then gen_args+=(-W); fi
 
-  (
-    umask 077
-    minisign "${gen_args[@]}"
-  )
+  (umask 077; minisign "${gen_args[@]}")
   chmod 0600 "$KEY_FILE"
   chmod 0644 "$PUB_FILE"
 
-  local pk
   pk="$(extract_pubkey_from_file "$PUB_FILE")"
-
   ok "Generated Minisign release signing keypair"
-  printf '\n%sPublic key (embed in both files below):%s\n' "$B" "$N"
-  printf '  %s\n' "$pk"
-  printf '\n%s1. crates/lab-node-bin/src/upgrade.rs:%s\n' "$B" "$N"
   cat <<EOF
+
+${B}Public key (embed in both files below):${N}
+  ${pk}
+
+${B}1. crates/lab-node-bin/src/upgrade.rs:${N}
   pub const EMBEDDED_RELEASE_PUBLIC_KEYS: &[&str] = &[
       "${pk}",
   ];
-EOF
-  printf '\n%s2. deploy/install-node.sh:%s\n' "$B" "$N"
-  cat <<EOF
+
+${B}2. deploy/install-node.sh:${N}
   readonly -a RELEASE_PUBLIC_KEYS=(
     "${pk}"
   )
+
+${B}Security reminder:${N}
 EOF
-  printf '\n%sSecurity reminder:%s\n' "$B" "$N"
   info "Back up ${KEY_FILE} securely offline and never commit it to git."
 }
 
@@ -515,7 +329,6 @@ fi
 
 HOST_OS="$(uname -s)"
 HOST_TRIPLE=""
-
 if [[ -z "$TARGET_TRIPLE" ]]; then
   HOST_TRIPLE="$(detect_host_triple)"
   TARGET_TRIPLE="$HOST_TRIPLE"
@@ -524,21 +337,10 @@ else
   HOST_TRIPLE="$(detect_host_triple 2>/dev/null || true)"
 fi
 
-if [[ -z "$VERSION" ]]; then
-  VERSION="$(read_workspace_version)"
-else
-  VERSION="$(validate_version "$VERSION")"
-fi
-
-if [[ -z "$KEY_FILE" ]]; then
-  KEY_FILE="$(default_key_file)"
-fi
-if [[ -z "$PUB_FILE" ]]; then
-  PUB_FILE="${KEY_FILE}.pub"
-fi
-if [[ -z "$OUT_DIR" ]]; then
-  OUT_DIR="${REPO_ROOT}/dist/releases/v${VERSION}"
-fi
+if [[ -z "$VERSION" ]]; then VERSION="$(read_workspace_version)"; else VERSION="$(validate_version "$VERSION")"; fi
+if [[ -z "$KEY_FILE" ]]; then KEY_FILE="$(default_key_file)"; fi
+if [[ -z "$PUB_FILE" ]]; then PUB_FILE="${KEY_FILE}.pub"; fi
+if [[ -z "$OUT_DIR" ]]; then OUT_DIR="${REPO_ROOT}/dist/releases/v${VERSION}"; fi
 
 ASSET_NAME="lab-node-v${VERSION}-${TARGET_TRIPLE}"
 OUT_BIN="${OUT_DIR%/}/${ASSET_NAME}"
@@ -570,11 +372,7 @@ fi
 require_minisign
 [[ -f "$KEY_FILE" ]] || die "Minisign secret key not found: ${KEY_FILE}." \
   "Generate one outside the repo with '$0 --init-key' or pass --key <path>."
-
-if [[ -z "$PUB_KEY" ]]; then
-  PUB_KEY="$(extract_pubkey_from_file "$PUB_FILE")"
-fi
-
+if [[ -z "$PUB_KEY" ]]; then PUB_KEY="$(extract_pubkey_from_file "$PUB_FILE")"; fi
 check_embedded_key_parity "$PUB_KEY" 0
 
 # Step 1: Build or ingest the binary.
@@ -601,17 +399,15 @@ fi
 # Step 2: Stage binary into OUT_DIR atomically.
 mkdir -p -- "$OUT_DIR"
 STAGE_BIN="$(mktemp "${OUT_DIR%/}/.${ASSET_NAME}.XXXXXX")"
-CLEANUP_PATHS+=("$STAGE_BIN")
+register_tmp "$STAGE_BIN"
 cp -- "$BUILT_BIN" "$STAGE_BIN"
 chmod 0755 "$STAGE_BIN"
 
-# Smoke-check --version on native host builds.
 if [[ -z "$BINARY_PATH" && "$TARGET_TRIPLE" == "$HOST_TRIPLE" ]]; then
   VER_OUT="$("$STAGE_BIN" --version 2>/dev/null || true)"
-  if [[ "$VER_OUT" != *"$VERSION"* ]]; then
+  [[ "$VER_OUT" == *"$VERSION"* ]] ||
     die "Built binary reported '${VER_OUT}', which does not contain expected version '${VERSION}'." \
       "Update Cargo.toml [workspace.package].version or pass matching --version."
-  fi
   ok "Binary version check passed: ${VER_OUT}"
 fi
 
@@ -635,19 +431,14 @@ mv -f -- "$STAGE_BIN" "$OUT_BIN"
 ok "Staged ${OUT_BIN}"
 
 # Step 4: Sign with Minisign pre-hashed Ed25519 and exact trusted comment.
-# minisign 2.x defaults to pre-hashed Ed25519 and removed -H from -S; older 0.9-0.12 accepts -S -H.
 SIGN_TS="$(date -u +%s)"
 TRUSTED_COMMENT="$(printf 'timestamp:%s\tversion:%s\ttarget:%s\tfile:%s' "$SIGN_TS" "$VERSION" "$TARGET_TRIPLE" "$ASSET_NAME")"
-UNTRUSTED_COMMENT="signature from Testlab release signing key"
-
 STAGE_SIG="$(mktemp "${OUT_DIR%/}/.${ASSET_NAME}.minisig.XXXXXX")"
-CLEANUP_PATHS+=("$STAGE_SIG")
+register_tmp "$STAGE_SIG"
 
 declare -a SIGN_ARGS=(-S)
-if ! (minisign -h 2>&1 || true) | grep -q -- '-E '; then
-  SIGN_ARGS+=(-H)
-fi
-SIGN_ARGS+=(-s "$KEY_FILE" -m "$OUT_BIN" -x "$STAGE_SIG" -t "$TRUSTED_COMMENT" -c "$UNTRUSTED_COMMENT")
+if ! (minisign -h 2>&1 || true) | grep -q -- '-E '; then SIGN_ARGS+=(-H); fi
+SIGN_ARGS+=(-s "$KEY_FILE" -m "$OUT_BIN" -x "$STAGE_SIG" -t "$TRUSTED_COMMENT" -c "signature from Testlab release signing key")
 
 info "Signing ${ASSET_NAME} with Minisign pre-hashed Ed25519..."
 if [[ -n "${MINISIGN_PASSWORD:-}" ]]; then
@@ -657,7 +448,6 @@ elif ((NO_PASSWORD)); then
 else
   minisign "${SIGN_ARGS[@]}"
 fi
-
 chmod 0644 "$STAGE_SIG"
 mv -f -- "$STAGE_SIG" "$OUT_SIG"
 
@@ -672,17 +462,12 @@ verify_trusted_comment "$OUT_SIG" "$VERSION" "$TARGET_TRIPLE" "$ASSET_NAME"
 
 if have python3; then
   python3 - "$OUT_SIG" <<'PY'
-import base64
-import sys
+import base64, sys
 from pathlib import Path
-
-sig_path = Path(sys.argv[1])
-lines = [line.rstrip("\r\n") for line in sig_path.read_text(encoding="utf-8").splitlines()]
-if len(lines) < 4:
-    sys.exit(f"Invalid .minisig format in {sig_path}")
+lines = [l.rstrip("\r\n") for l in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()]
+if len(lines) < 4: sys.exit(f"Invalid .minisig format in {sys.argv[1]}")
 sig_raw = base64.b64decode(lines[1], validate=True)
-if sig_raw[:2] != b"ED":
-    sys.exit(f"Expected pre-hashed Ed25519 signature ('ED'), got {sig_raw[:2]!r}")
+if sig_raw[:2] != b"ED": sys.exit(f"Expected pre-hashed Ed25519 signature ('ED'), got {sig_raw[:2]!r}")
 PY
 fi
 ok "Verified Minisign pre-hashed Ed25519 signature and trusted comment (${ASSET_NAME}.minisig)"

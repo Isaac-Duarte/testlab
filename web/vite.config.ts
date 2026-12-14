@@ -18,6 +18,7 @@ export default defineConfig({
 		})
 	],
 	server: {
+		fs: { allow: ['..'] },
 		proxy: { '/api': { target: labd, changeOrigin: false, ws: true } }
 	},
 	preview: {

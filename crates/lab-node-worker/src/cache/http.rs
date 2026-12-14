@@ -2,18 +2,21 @@
 //! authenticated controller requests (`control_client`) from zero-auth object storage
 //! requests (`object_client` with [`SafeDnsResolver`]).
 
-use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use backon::{BackoffBuilder as _, ExponentialBuilder};
-use lab_core::{LabError, LabResult};
+use futures_util::StreamExt as _;
+use lab_core::{ApiError, LabError, LabResult};
+use reqwest::StatusCode;
 use reqwest::header::{AUTHORIZATION, HeaderValue};
+use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 use lab_node_proto::WelcomeInfo;
+pub use lab_node_proto::is_loopback_host;
 use lab_node_proto::protocol::DEFAULT_ARTIFACT_CHUNK_BYTES;
 use lab_node_proto::util::{read_unpoison, write_unpoison};
 use lab_ssrf::{SafeDnsResolver, validate_storage_origin, validate_url_syntax};
@@ -262,25 +265,11 @@ pub fn build_control_client(
     build_client(ca_cert, false, request_timeout)
 }
 
-fn build_client(
+/// Attach optional custom PEM root CA certificates from `ca_cert` and finalize a `reqwest::Client`.
+pub fn build_client_with_ca(
+    mut builder: reqwest::ClientBuilder,
     ca_cert: Option<&Path>,
-    use_safe_dns: bool,
-    request_timeout: Option<Duration>,
 ) -> LabResult<reqwest::Client> {
-    let mut builder = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(HTTP_CONNECT_TIMEOUT)
-        .read_timeout(HTTP_READ_TIMEOUT)
-        .user_agent(HTTP_USER_AGENT);
-
-    if let Some(timeout) = request_timeout {
-        builder = builder.timeout(timeout);
-    }
-
-    if use_safe_dns {
-        builder = builder.dns_resolver(Arc::new(SafeDnsResolver)).no_proxy();
-    }
-
     if let Some(path) = ca_cert {
         let pem = std::fs::read(path).map_err(|e| {
             LabError::invalid(
@@ -304,10 +293,144 @@ fn build_client(
             builder = builder.add_root_certificate(cert);
         }
     }
-
     builder
         .build()
         .map_err(|e| LabError::backend(format!("Couldn't initialize HTTP client: {e}"), None))
+}
+
+/// Return the effective retry delay respecting an optional `Retry-After` lower bound.
+pub fn effective_retry_delay(backoff_delay: Duration, retry_after: Option<Duration>) -> Duration {
+    retry_after.map_or(backoff_delay, |ra| backoff_delay.max(ra))
+}
+
+/// Sleep for `delay` unless `cancel` triggers first.
+pub async fn sleep_cancellable(
+    delay: Duration,
+    cancel: &CancellationToken,
+    cancel_msg: &str,
+) -> LabResult<()> {
+    tokio::select! {
+        () = tokio::time::sleep(delay) => Ok(()),
+        () = cancel.cancelled() => Err(LabError::backend(cancel_msg, None)),
+    }
+}
+
+/// Stream an HTTP response body up to `max_bytes`, failing if the cap is exceeded or cancelled.
+pub async fn read_bounded_body(
+    resp: reqwest::Response,
+    max_bytes: usize,
+    label: &str,
+    cancel: &CancellationToken,
+) -> LabResult<Vec<u8>> {
+    if let Some(cl) = resp.content_length()
+        && cl > max_bytes as u64
+    {
+        return Err(LabError::invalid(
+            format!("{label} exceeds maximum allowed size ({max_bytes} bytes)"),
+            None,
+        ));
+    }
+    let mut out = Vec::new();
+    let mut stream = resp.bytes_stream();
+    loop {
+        let next = tokio::select! {
+            () = cancel.cancelled() => return Err(LabError::backend(format!("{label} download cancelled"), None)),
+            item = stream.next() => item,
+        };
+        let Some(chunk) = next else {
+            break;
+        };
+        let chunk = chunk.map_err(|e| {
+            LabError::backend(format!("failed streaming {label} response body: {e}"), None)
+        })?;
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(LabError::invalid(
+                format!("{label} exceeds maximum allowed size ({max_bytes} bytes)"),
+                None,
+            ));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+/// Best-effort read up to `max_bytes` of an HTTP error response body as lossy UTF-8.
+pub async fn read_bounded_error_body(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    cancel: &CancellationToken,
+) -> String {
+    let mut out = Vec::new();
+    loop {
+        let next = tokio::select! {
+            chunk = resp.chunk() => chunk,
+            () = cancel.cancelled() => break,
+        };
+        match next {
+            Ok(Some(bytes)) => {
+                let room = max_bytes.saturating_sub(out.len());
+                if room == 0 {
+                    break;
+                }
+                out.extend_from_slice(&bytes[..bytes.len().min(room)]);
+                if out.len() >= max_bytes {
+                    break;
+                }
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Format a non-2xx controller response into a clean [`LabError`], parsing structured
+/// [`ApiError`] JSON when present so raw JSON never leaks into user-facing UI errors.
+pub fn format_controller_error(action: &str, status: StatusCode, body: &str) -> LabError {
+    const MAX_SNIPPET: usize = 256;
+    let trimmed = body.trim();
+    if let Ok(api) = serde_json::from_str::<ApiError>(trimmed) {
+        let message = api.message.trim();
+        if !message.is_empty() {
+            let hint = api.hint.as_deref().map(str::trim).filter(|h| !h.is_empty());
+            return LabError::backend(format!("{action} ({status}): {message}"), hint);
+        }
+    }
+    if trimmed.is_empty() {
+        return LabError::backend(format!("{action} ({status})"), None);
+    }
+    let collapsed: String = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+    let snippet = if collapsed.len() <= MAX_SNIPPET {
+        collapsed
+    } else {
+        let mut end = MAX_SNIPPET;
+        while end > 0 && !collapsed.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}...", &collapsed[..end])
+    };
+    LabError::backend(format!("{action} ({status}): {snippet}"), None)
+}
+
+fn build_client(
+    ca_cert: Option<&Path>,
+    use_safe_dns: bool,
+    request_timeout: Option<Duration>,
+) -> LabResult<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
+        .read_timeout(HTTP_READ_TIMEOUT)
+        .user_agent(HTTP_USER_AGENT);
+
+    if let Some(timeout) = request_timeout {
+        builder = builder.timeout(timeout);
+    }
+
+    if use_safe_dns {
+        builder = builder.dns_resolver(Arc::new(SafeDnsResolver)).no_proxy();
+    }
+
+    build_client_with_ca(builder, ca_cert)
 }
 
 fn validate_control_base_url(raw: &str, insecure_http: bool) -> LabResult<String> {
@@ -384,15 +507,6 @@ pub fn validate_origin_url(origin: &str) -> LabResult<String> {
         ));
     }
     Ok(parsed.as_str().trim_end_matches('/').to_owned())
-}
-
-/// Returns `true` when `host` is a loopback address (`127.0.0.1`, `::1`, `[::1]`, or `localhost`).
-pub fn is_loopback_host(host: &str) -> bool {
-    let bare = host.trim_start_matches('[').trim_end_matches(']');
-    if bare.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    bare.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 #[cfg(test)]

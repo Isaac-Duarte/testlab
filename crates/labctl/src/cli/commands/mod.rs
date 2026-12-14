@@ -141,138 +141,16 @@ pub(crate) async fn dispatch_api(
             tag,
         } => machines::list(ctx, all, node, group, tag).await?,
         Command::Machine { machine } => machines::show(ctx, &machine).await?,
-        Command::Create {
-            name,
-            os,
-            os_family,
-            size,
-            cpus,
-            memory_gib,
-            disk_gib,
-            image,
-            iso,
-            disk_bus,
-            secure_boot,
-            tpm,
-            attach_virtio_win,
-            no_virtio_win,
-            packs,
-            no_clean_snapshot,
-            expires,
-            net,
-            node,
-            node_labels,
-            tags,
-            group,
-            visibility,
-            count,
-            wait,
-        } => {
-            machines::create(
-                ctx,
-                machines::CreateArgs {
-                    name,
-                    os,
-                    os_family,
-                    size,
-                    cpus,
-                    memory_gib,
-                    disk_gib,
-                    image,
-                    iso,
-                    disk_bus,
-                    secure_boot,
-                    tpm,
-                    attach_virtio_win,
-                    no_virtio_win,
-                    packs,
-                    no_clean_snapshot,
-                    expires,
-                    net,
-                    node,
-                    node_labels,
-                    tags,
-                    group,
-                    visibility,
-                    count,
-                    wait,
-                },
-            )
-            .await?;
-        }
+        Command::Create(args) => machines::create(ctx, args).await?,
         Command::Start { machine } => machines::start(ctx, &machine).await?,
         Command::Stop { machine, force } => machines::stop(ctx, &machine, force).await?,
         Command::Hibernate { machine } => machines::hibernate(ctx, &machine).await?,
         Command::Reboot { machine } => machines::reboot(ctx, &machine).await?,
-        Command::Resize {
-            machine,
-            size,
-            cpus,
-            memory_gib,
-            disk_gib,
-            restart,
-            wait,
-        } => {
-            machines::resize(
-                ctx,
-                machines::ResizeArgs {
-                    machine,
-                    size,
-                    cpus,
-                    memory_gib,
-                    disk_gib,
-                    restart,
-                    wait,
-                },
-            )
-            .await?;
-        }
+        Command::Resize(args) => machines::resize(ctx, args).await?,
         Command::Recordings { machine } => machines::recordings(ctx, &machine).await?,
         Command::Metrics { machine, limit } => machines::metrics(ctx, &machine, limit).await?,
-        Command::Move {
-            machine,
-            node,
-            keep_running,
-            force_break_isolated,
-            no_wait,
-        } => {
-            machines::move_machine(
-                ctx,
-                &machine,
-                &node,
-                keep_running,
-                force_break_isolated,
-                no_wait,
-            )
-            .await?;
-        }
-        Command::Clone {
-            source,
-            name,
-            snapshot,
-            from_snapshot,
-            warm_checkpoint,
-            start,
-            notes,
-            expires,
-            wait,
-        } => {
-            machines::clone(
-                ctx,
-                machines::CloneArgs {
-                    source,
-                    name,
-                    snapshot,
-                    from_snapshot,
-                    warm_checkpoint,
-                    start,
-                    notes,
-                    expires,
-                    wait,
-                },
-            )
-            .await?;
-        }
+        Command::Move(args) => machines::move_machine(ctx, args).await?,
+        Command::Clone(args) => machines::clone(ctx, args).await?,
         Command::Snapshot {
             machine,
             name,
@@ -302,119 +180,24 @@ pub(crate) async fn dispatch_api(
         Command::Rename { machine, name } => {
             machines::rename(ctx, &machine, &name).await?;
         }
-        Command::Exec {
-            machine,
-            shell,
-            interactive,
-            timeout,
-            command,
-        } => return guest::exec(ctx, &machine, shell, interactive, timeout, command).await,
+        Command::Exec(args) => return guest::exec(ctx, args).await,
         Command::WaitGuest {
             machine,
             timeout,
             wait_for_reboot,
         } => return guest::wait_guest(ctx, &machine, timeout, wait_for_reboot).await,
-        Command::Screenshot {
-            machine,
-            output,
-            grid,
-            region,
-            max_long_edge,
-            format,
-        } => {
-            guest::screenshot(ctx, &machine, output, grid, region, max_long_edge, format).await?;
-        }
+        Command::Screenshot(args) => guest::screenshot(ctx, args).await?,
         Command::Cp {
             src,
             dst,
             max_bytes,
         } => guest::cp(ctx, &src, &dst, max_bytes).await?,
         Command::Unlock { machine } => guest::unlock(ctx, &machine).await?,
-        Command::SendKeys {
-            machine,
-            text,
-            delay_ms,
-            unicode_mode,
-            release_all,
-            keys,
-        } => {
-            guest::send_keys(
-                ctx,
-                &machine,
-                keys,
-                text,
-                delay_ms,
-                unicode_mode,
-                release_all,
-            )
-            .await?;
-        }
-        Command::Mouse {
-            machine,
-            action,
-            x,
-            y,
-            to_x,
-            to_y,
-            scroll_delta,
-            scroll_dx,
-            modifiers,
-            target_ref,
-            epoch,
-            screen_width,
-            screen_height,
-        } => {
-            guest::mouse(
-                ctx,
-                guest::MouseArgs {
-                    machine,
-                    action,
-                    x,
-                    y,
-                    to_x,
-                    to_y,
-                    scroll_delta,
-                    scroll_dx,
-                    modifiers,
-                    target_ref,
-                    epoch,
-                    screen_width,
-                    screen_height,
-                },
-            )
-            .await?;
-        }
-        Command::UiTree {
-            machine,
-            format,
-            window,
-            max_depth,
-            max_elements,
-        } => guest::ui_tree(ctx, &machine, format, window, max_depth, max_elements).await?,
+        Command::SendKeys(args) => guest::send_keys(ctx, args).await?,
+        Command::Mouse(args) => guest::mouse(ctx, args).await?,
+        Command::UiTree(args) => guest::ui_tree(ctx, args).await?,
         Command::Clipboard { machine, action } => guest::clipboard(ctx, &machine, action).await?,
-        Command::Net {
-            machine,
-            condition,
-            group,
-            delay,
-            jitter,
-            loss,
-            rate,
-        } => {
-            network::net(
-                ctx,
-                network::NetArgs {
-                    machine,
-                    condition,
-                    group,
-                    delay,
-                    jitter,
-                    loss,
-                    rate,
-                },
-            )
-            .await?;
-        }
+        Command::Net(args) => network::net(ctx, args).await?,
         Command::NetConditions => network::net_conditions(ctx).await?,
         Command::Images => host::images(ctx).await?,
         Command::Pack { command } => packs::run_pack(ctx, command).await?,

@@ -16,66 +16,9 @@ use uuid::Uuid;
 use super::network::parse_condition;
 use super::packs::resolve_create_pack_spec;
 use super::{BUILD_WAIT_TIMEOUT, Context, PendingJob};
-use crate::cli::args::MediaCommand;
+use crate::cli::args::{CloneArgs, CreateArgs, MediaCommand, MoveArgs, ResizeArgs};
 use crate::client::{ClientError, resolve_image_by_kind};
 use crate::render;
-
-/// Parsed arguments for `labctl create`.
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "CLI flag struct mirrors clap's parsed `labctl create` options"
-)]
-pub(crate) struct CreateArgs {
-    pub name: String,
-    pub os: Option<String>,
-    pub os_family: Option<String>,
-    pub size: Option<String>,
-    pub cpus: Option<u32>,
-    pub memory_gib: Option<u64>,
-    pub disk_gib: Option<u64>,
-    pub image: Option<String>,
-    pub iso: Option<String>,
-    pub disk_bus: Option<String>,
-    pub secure_boot: Option<bool>,
-    pub tpm: Option<bool>,
-    pub attach_virtio_win: bool,
-    pub no_virtio_win: bool,
-    pub packs: Vec<String>,
-    pub no_clean_snapshot: bool,
-    pub expires: Option<String>,
-    pub net: String,
-    pub node: Option<String>,
-    pub node_labels: Vec<String>,
-    pub tags: Vec<String>,
-    pub group: Option<Uuid>,
-    pub visibility: Option<String>,
-    pub count: Option<u32>,
-    pub wait: bool,
-}
-
-/// Parsed arguments for `labctl resize`.
-pub(crate) struct ResizeArgs {
-    pub machine: String,
-    pub size: Option<String>,
-    pub cpus: Option<u32>,
-    pub memory_gib: Option<u64>,
-    pub disk_gib: Option<u64>,
-    pub restart: bool,
-    pub wait: bool,
-}
-
-/// Parsed arguments for `labctl clone`.
-pub(crate) struct CloneArgs {
-    pub source: String,
-    pub name: String,
-    pub snapshot: Option<String>,
-    pub from_snapshot: Option<String>,
-    pub warm_checkpoint: bool,
-    pub start: bool,
-    pub notes: Option<String>,
-    pub expires: Option<String>,
-    pub wait: bool,
-}
 
 pub use lab_mcp::helpers::{
     ResizeSpec, default_size_for, parse_size_preset, resolve_resize_request,
@@ -189,33 +132,26 @@ pub(crate) async fn metrics(
     Ok(())
 }
 
-pub(crate) async fn move_machine(
-    ctx: &mut Context<'_>,
-    machine: &str,
-    target_node_id: &str,
-    keep_running: bool,
-    force_break_isolated: bool,
-    no_wait: bool,
-) -> Result<(), ClientError> {
-    let target = target_node_id.trim();
+pub(crate) async fn move_machine(ctx: &mut Context<'_>, args: MoveArgs) -> Result<(), ClientError> {
+    let target = args.node.trim();
     if target.is_empty() {
         return Err(ClientError::local(
             "Target node id cannot be empty",
             Some("Pass --node <target-node-id> (see `labctl node list`)."),
         ));
     }
-    let m = ctx.client.api().resolve(machine).await?;
+    let m = ctx.client.api().resolve(&args.machine).await?;
     let req = MoveMachineRequest {
         target_node_id: target.to_owned(),
-        keep_running: keep_running.then_some(true),
-        force_break_isolated: force_break_isolated.then_some(true),
+        keep_running: args.keep_running.then_some(true),
+        force_break_isolated: args.force_break_isolated.then_some(true),
     };
     let job = ctx.client.move_machine(m.id, &req).await?;
     let what = format!("Move {} to node {target}", m.name);
     ctx.finish_job(PendingJob {
         job,
         what: &what,
-        wait: !no_wait,
+        wait: !args.no_wait,
         timeout: BUILD_WAIT_TIMEOUT,
     })
     .await
@@ -969,12 +905,26 @@ pub(crate) async fn rename(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use axum::extract::{Path, Query};
+    use axum::http::StatusCode;
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
     use lab_core::{
-        CatalogOs, CatalogPreset, CatalogResponse, Estimate, ImageSetup, OsFamily,
+        AttachMediaRequest, AttachedMedia, CatalogOs, CatalogPreset, CatalogResponse,
+        CreateMachineRequest, CreateMachineResponse, DiskBus, EjectMediaRequest, Estimate, Group,
+        ImageSetup, JobKind, MachineMetricsHistory, MachineMetricsPoint, MakeImageMode,
+        MakeImageRequest, MoveMachineRequest, NodeMetricsHistory, NodeMetricsPoint, OsFamily,
         ResizeMachineRequest, Resources,
     };
+    use serde_json::json;
+    use time::OffsetDateTime;
 
     use super::*;
+    use crate::client::tests::{
+        MockServer, job as sample_job, machine as sample_machine, run_cli, run_ok,
+    };
 
     fn sample_catalog() -> CatalogResponse {
         let mut presets = Vec::new();
@@ -1021,76 +971,76 @@ mod tests {
         }
     }
 
+    fn img_json(id: Uuid, name: &str, state: &str, job_id: Option<Uuid>) -> Value {
+        json!({
+            "id": id,
+            "name": name,
+            "catalog_id": "win11-24h2",
+            "kind": "golden",
+            "state": state,
+            "path": "/var/lib/testlab/images/base.qcow2",
+            "size_bytes": 1024,
+            "sha256": null,
+            "managed": true,
+            "used_by": 0,
+            "job_id": job_id,
+            "error": null,
+            "created_at": "2026-01-01T00:00:00Z"
+        })
+    }
+
     #[test]
     fn default_size_picks_smallest_fitting_preset() {
         let cat = sample_catalog();
-
-        let ubuntu_server = os_entry(
-            "ubuntu-24.04-server",
-            OsFamily::Linux,
-            Some(Resources {
-                vcpus: 1,
-                memory_mib: 1024,
-                disk_gib: 8,
-            }),
-        );
-        assert_eq!(default_size_for(&cat, &ubuntu_server), SizePreset::Small);
-
+        let res = |vcpus, memory_mib, disk_gib| Resources {
+            vcpus,
+            memory_mib,
+            disk_gib,
+        };
         let ubuntu_desktop = os_entry(
             "ubuntu-24.04-desktop",
             OsFamily::Linux,
-            Some(Resources {
-                vcpus: 2,
-                memory_mib: 4096,
-                disk_gib: 25,
-            }),
+            Some(res(2, 4096, 25)),
         );
-        assert_eq!(default_size_for(&cat, &ubuntu_desktop), SizePreset::Medium);
-
-        let win11 = os_entry(
-            "win11-24h2",
-            OsFamily::Windows,
-            Some(Resources {
-                vcpus: 2,
-                memory_mib: 4096,
-                disk_gib: 64,
-            }),
-        );
-        assert_eq!(default_size_for(&cat, &win11), SizePreset::Small);
-
-        let macos = os_entry(
-            "macos-26",
-            OsFamily::MacOs,
-            Some(Resources {
-                vcpus: 4,
-                memory_mib: 8192,
-                disk_gib: 64,
-            }),
-        );
-        assert_eq!(default_size_for(&cat, &macos), SizePreset::Large);
-
-        let no_min = os_entry("custom-linux", OsFamily::Linux, None);
-        assert_eq!(default_size_for(&cat, &no_min), SizePreset::Small);
-
-        // Falls back to `Resources::preset` when catalog presets list is empty.
-        let empty_cat = CatalogResponse {
+        for (entry, want) in [
+            (
+                os_entry(
+                    "ubuntu-24.04-server",
+                    OsFamily::Linux,
+                    Some(res(1, 1024, 8)),
+                ),
+                SizePreset::Small,
+            ),
+            (ubuntu_desktop.clone(), SizePreset::Medium),
+            (
+                os_entry("win11-24h2", OsFamily::Windows, Some(res(2, 4096, 64))),
+                SizePreset::Small,
+            ),
+            (
+                os_entry("macos-26", OsFamily::MacOs, Some(res(4, 8192, 64))),
+                SizePreset::Large,
+            ),
+            (
+                os_entry("custom-linux", OsFamily::Linux, None),
+                SizePreset::Small,
+            ),
+        ] {
+            assert_eq!(default_size_for(&cat, &entry), want);
+        }
+        let empty = CatalogResponse {
             os: vec![],
             presets: vec![],
             media: vec![],
         };
         assert_eq!(
-            default_size_for(&empty_cat, &ubuntu_desktop),
+            default_size_for(&empty, &ubuntu_desktop),
             SizePreset::Medium
         );
     }
 
     #[test]
     fn resolve_resize_presets_overrides_and_grown_disk() {
-        use crate::client::tests::machine as sample_machine;
-
         let cat = sample_catalog();
-
-        // 1. Linux preset upgrade (small -> medium) grows disk normally.
         let linux = sample_machine("web-1", "3f2a0000-0000-4000-8000-000000000001");
         let (req, target) = resolve_resize_request(
             &linux,
@@ -1101,20 +1051,19 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(req.vcpus, Some(4));
-        assert_eq!(req.memory_mib, Some(4096));
-        assert_eq!(req.disk_gib, Some(40));
-        assert!(!req.restart);
+        assert_eq!(
+            (req.vcpus, req.memory_mib, req.disk_gib, req.restart),
+            (Some(4), Some(4096), Some(40), false)
+        );
         assert_eq!(
             target,
             Resources {
                 vcpus: 4,
                 memory_mib: 4096,
-                disk_gib: 40,
+                disk_gib: 40
             }
         );
 
-        // 2. Grown disk is preserved when selecting a preset with a smaller disk.
         let mut grown = sample_machine("web-grown", "3f2a0000-0000-4000-8000-000000000002");
         grown.resources = Resources {
             vcpus: 4,
@@ -1131,13 +1080,17 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(req.vcpus, Some(2));
-        assert_eq!(req.memory_mib, Some(2048));
-        assert_eq!(req.disk_gib, Some(60));
-        assert!(req.restart);
-        assert_eq!(target.disk_gib, 60);
+        assert_eq!(
+            (
+                req.vcpus,
+                req.memory_mib,
+                req.disk_gib,
+                req.restart,
+                target.disk_gib
+            ),
+            (Some(2), Some(2048), Some(60), true, 60)
+        );
 
-        // 3. Explicit field overrides win over the preset (including Windows presets).
         let mut win = sample_machine("win11-1", "3f2a0000-0000-4000-8000-000000000003");
         win.os = OsFamily::Windows;
         win.resources = Resources {
@@ -1147,7 +1100,7 @@ mod tests {
         };
         let (req, target) = resolve_resize_request(
             &win,
-            None, // falls back to Resources::preset
+            None,
             ResizeSpec {
                 size: Some(SizePreset::Large),
                 vcpus: Some(6),
@@ -1156,14 +1109,19 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(req.vcpus, Some(6));
-        assert_eq!(req.memory_mib, Some(16384));
-        assert_eq!(req.disk_gib, Some(200));
-        assert_eq!(target.vcpus, 6);
-        assert_eq!(target.memory_mib, 16384);
-        assert_eq!(target.disk_gib, 200);
+        assert_eq!(
+            (req.vcpus, req.memory_mib, req.disk_gib),
+            (Some(6), Some(16384), Some(200))
+        );
+        assert_eq!(
+            target,
+            Resources {
+                vcpus: 6,
+                memory_mib: 16384,
+                disk_gib: 200
+            }
+        );
 
-        // 4. Single-field override leaves other fields None in the request.
         let (req, target) = resolve_resize_request(
             &linux,
             None,
@@ -1173,998 +1131,578 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(req.vcpus, Some(4));
-        assert_eq!(req.memory_mib, None);
-        assert_eq!(req.disk_gib, None);
-        assert_eq!(target.vcpus, 4);
-        assert_eq!(target.memory_mib, 2048);
-        assert_eq!(target.disk_gib, 24);
+        assert_eq!(
+            (req.vcpus, req.memory_mib, req.disk_gib),
+            (Some(4), None, None)
+        );
+        assert_eq!(
+            target,
+            Resources {
+                vcpus: 4,
+                memory_mib: 2048,
+                disk_gib: 24
+            }
+        );
 
-        // 5. Empty spec and SizePreset::Custom are rejected locally.
-        let err = resolve_resize_request(&linux, None, ResizeSpec::default()).unwrap_err();
-        assert!(err.message().contains("size"), "{err}");
-        let err = resolve_resize_request(
-            &linux,
-            None,
-            ResizeSpec {
-                size: Some(SizePreset::Custom),
-                ..Default::default()
-            },
-        )
-        .unwrap_err();
-        assert!(err.message().contains("small, medium, or large"), "{err}");
+        assert!(
+            resolve_resize_request(&linux, None, ResizeSpec::default())
+                .unwrap_err()
+                .message()
+                .contains("size")
+        );
+        assert!(
+            resolve_resize_request(
+                &linux,
+                None,
+                ResizeSpec {
+                    size: Some(SizePreset::Custom),
+                    ..Default::default()
+                }
+            )
+            .unwrap_err()
+            .message()
+            .contains("small, medium, or large")
+        );
     }
 
     #[tokio::test]
     async fn resize_cli_validates_locally_and_runs_against_mock_server() {
-        use std::sync::{Arc, Mutex};
-
-        use axum::extract::{Path, State};
-        use axum::http::StatusCode;
-        use axum::routing::{get, post};
-        use axum::{Json, Router};
-        use clap::Parser;
-        use lab_core::{Job, JobKind};
-        use uuid::Uuid;
-
-        use crate::cli::{Cli, run};
-        use crate::client::tests::machine as sample_machine;
-
-        // Local validation fails without hitting the network (closed port 9).
-        let cli = Cli::try_parse_from(["labctl", "--url", "http://127.0.0.1:9", "resize", "web-1"])
-            .unwrap();
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = run(cli, &mut out, &mut err).await;
+        let (code, stdout, stderr) = run_cli("http://127.0.0.1:9", &["resize", "web-1"]).await;
         assert_eq!(code, 1);
-        let stderr = String::from_utf8(err).unwrap();
         assert!(stderr.contains("--size"), "{stderr}");
-        assert!(out.is_empty());
+        assert!(stdout.is_empty());
 
-        // Mock server handling machines list, catalog, POST /resize, and GET /jobs/{id}.
         let mut m = sample_machine("web-1", "3f2a0000-0000-4000-8000-000000000001");
         m.resources.disk_gib = 60;
-        let machine_id = m.id;
-        let job_id = Uuid::new_v4();
+        let (machine_id, job_id) = (m.id, Uuid::new_v4());
         let captured: Arc<Mutex<Option<ResizeMachineRequest>>> = Arc::new(Mutex::new(None));
-        let cap_clone = Arc::clone(&captured);
-        let m_for_list = m.clone();
+        let cap = Arc::clone(&captured);
 
-        let router = Router::new()
-            .route(
-                "/api/machines",
-                get(move || {
-                    let list = vec![m_for_list.clone()];
-                    async move { Json(list) }
-                }),
-            )
-            .route("/api/catalog", get(|| async { Json(sample_catalog()) }))
-            .route(
-                "/api/machines/{id}/resize",
-                post(
-                    move |Path(id): Path<Uuid>,
-                          State(cap): State<Arc<Mutex<Option<ResizeMachineRequest>>>>,
-                          Json(req): Json<ResizeMachineRequest>| async move {
-                        assert_eq!(id, machine_id);
-                        *cap.lock().unwrap() = Some(req);
-                        let job = Job {
-                            id: job_id,
-                            kind: JobKind::ResizeMachine,
-                            state: JobState::Queued,
-                            machine_id: Some(id),
-                            machine_name: None,
-                            machine_imported: None,
-                            user_id: Some(Uuid::nil()),
-                            message: "Resizing".into(),
-                            progress: None,
-                            eta_seconds: None,
-                            step_index: None,
-                            step_count: None,
-                            step_label: None,
-                            steps: vec![],
-                            error: None,
-                            created_at: time::OffsetDateTime::UNIX_EPOCH,
-                            updated_at: time::OffsetDateTime::UNIX_EPOCH,
-                        };
-                        (StatusCode::ACCEPTED, Json(job))
-                    },
+        let srv = MockServer::start(
+            Router::new()
+                .route(
+                    "/api/machines",
+                    get(move || {
+                        let list = vec![m.clone()];
+                        async move { Json(list) }
+                    }),
+                )
+                .route("/api/catalog", get(|| async { Json(sample_catalog()) }))
+                .route(
+                    "/api/machines/{id}/resize",
+                    post(
+                        move |Path(id): Path<Uuid>, Json(req): Json<ResizeMachineRequest>| {
+                            let cap = Arc::clone(&cap);
+                            async move {
+                                assert_eq!(id, machine_id);
+                                *cap.lock().unwrap() = Some(req);
+                                (
+                                    StatusCode::ACCEPTED,
+                                    Json(sample_job(
+                                        job_id,
+                                        JobKind::ResizeMachine,
+                                        JobState::Queued,
+                                        Some(id),
+                                        "Resizing",
+                                    )),
+                                )
+                            }
+                        },
+                    ),
+                )
+                .route(
+                    "/api/jobs/{id}",
+                    get(move |Path(id): Path<Uuid>| async move {
+                        assert_eq!(id, job_id);
+                        Json(sample_job(
+                            id,
+                            JobKind::ResizeMachine,
+                            JobState::Succeeded,
+                            Some(machine_id),
+                            "Resized",
+                        ))
+                    }),
                 ),
-            )
-            .route(
-                "/api/jobs/{id}",
-                get(move |Path(id): Path<Uuid>| async move {
-                    assert_eq!(id, job_id);
-                    Json(Job {
-                        id,
-                        kind: JobKind::ResizeMachine,
-                        state: JobState::Succeeded,
-                        machine_id: Some(machine_id),
-                        machine_name: None,
-                        machine_imported: None,
-                        user_id: Some(Uuid::nil()),
-                        message: "Resized".into(),
-                        progress: Some(1.0),
-                        eta_seconds: None,
-                        step_index: None,
-                        step_count: None,
-                        step_label: None,
-                        steps: vec![],
-                        error: None,
-                        created_at: time::OffsetDateTime::UNIX_EPOCH,
-                        updated_at: time::OffsetDateTime::UNIX_EPOCH,
-                    })
-                }),
-            )
-            .with_state(cap_clone);
+        )
+        .await;
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            axum::serve(listener, router).await.unwrap();
-        });
-        let url = format!("http://{addr}");
-
-        // Queued without --wait, preset 'small' preserves grown 60 GiB disk, --cpus overrides preset.
-        let cli = Cli::try_parse_from([
-            "labctl",
-            "--url",
-            &url,
-            "resize",
-            "web-1",
-            "--size",
-            "small",
-            "--cpus",
-            "3",
-            "--restart",
-        ])
-        .unwrap();
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = run(cli, &mut out, &mut err).await;
-        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
-        let stdout = String::from_utf8(out).unwrap();
+        let out = run_ok(
+            &srv.url,
+            &[
+                "resize",
+                "web-1",
+                "--size",
+                "small",
+                "--cpus",
+                "3",
+                "--restart",
+            ],
+        )
+        .await;
         assert!(
-            stdout.contains("Resize web-1 (3 vCPUs, 2 GiB RAM, 60 GiB disk): queued as job"),
-            "{stdout}"
+            out.contains("Resize web-1 (3 vCPUs, 2 GiB RAM, 60 GiB disk): queued as job"),
+            "{out}"
         );
         let req = captured.lock().unwrap().take().unwrap();
-        assert_eq!(req.vcpus, Some(3));
-        assert_eq!(req.memory_mib, Some(2048));
-        assert_eq!(req.disk_gib, Some(60));
-        assert!(req.restart);
+        assert_eq!(
+            (req.vcpus, req.memory_mib, req.disk_gib, req.restart),
+            (Some(3), Some(2048), Some(60), true)
+        );
 
-        // With --wait and --json: waits for Succeeded job and prints JSON.
-        let cli = Cli::try_parse_from([
-            "labctl",
-            "--url",
-            &url,
-            "--json",
-            "resize",
-            "web-1",
-            "--memory-gib",
-            "8",
-            "--wait",
-        ])
-        .unwrap();
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = run(cli, &mut out, &mut err).await;
-        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
-        let v: Value = serde_json::from_slice(&out).unwrap();
-        assert_eq!(v["kind"], "resize_machine");
-        assert_eq!(v["state"], "succeeded");
+        let out = run_ok(
+            &srv.url,
+            &["--json", "resize", "web-1", "--memory-gib", "8", "--wait"],
+        )
+        .await;
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            (&v["kind"], &v["state"]),
+            (&json!("resize_machine"), &json!("succeeded"))
+        );
         let req = captured.lock().unwrap().take().unwrap();
-        assert_eq!(req.vcpus, None);
-        assert_eq!(req.memory_mib, Some(8192));
-        assert_eq!(req.disk_gib, None);
-        assert!(!req.restart);
+        assert_eq!(
+            (req.vcpus, req.memory_mib, req.disk_gib, req.restart),
+            (None, Some(8192), None, false)
+        );
     }
 
     #[tokio::test]
     async fn make_image_json_emits_image_and_job_with_and_without_wait() {
-        use axum::Router;
-        use axum::routing::{get, post};
-        use clap::Parser as _;
-        use uuid::Uuid;
+        let (mid, img_id, jid) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let mut vm = sample_machine("win-1", &mid.to_string());
+        vm.os = OsFamily::Windows;
+        vm.os_variant = "win11-24h2".into();
 
-        use crate::cli::{Cli, run};
+        let srv = MockServer::start(
+            Router::new()
+                .route("/api/machines", get(move || { let list = vec![vm.clone()]; async move { Json(list) } }))
+                .route(
+                    "/api/machines/{id}/make-image",
+                    post(move || async move {
+                        Json(json!({
+                            "image": img_json(img_id, "Base Win11", "pending", Some(jid)),
+                            "job": sample_job(jid, JobKind::MakeImage, JobState::Queued, Some(mid), "Queued"),
+                        }))
+                    }),
+                )
+                .route(
+                    "/api/jobs/{id}",
+                    get(move || async move {
+                        Json(sample_job(jid, JobKind::MakeImage, JobState::Succeeded, Some(mid), "Done"))
+                    }),
+                )
+                .route(
+                    "/api/images",
+                    get(move || async move { Json(json!([img_json(img_id, "Base Win11", "ready", Some(jid))])) }),
+                ),
+        )
+        .await;
 
-        let mid = Uuid::new_v4();
-        let img_id = Uuid::new_v4();
-        let jid = Uuid::new_v4();
-
-        let make_img_json = move |state: &str| {
-            serde_json::json!({
-                "id": img_id,
-                "name": "Base Win11",
-                "catalog_id": "win11-24h2",
-                "kind": "golden",
-                "state": state,
-                "path": "/var/lib/testlab/images/base.qcow2",
-                "size_bytes": 1024,
-                "sha256": null,
-                "managed": true,
-                "used_by": 0,
-                "job_id": jid,
-                "error": null,
-                "created_at": "2026-01-01T00:00:00Z"
-            })
-        };
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let app = Router::new()
-            .route(
-                "/api/machines",
-                get(move || async move {
-                    serde_json::json!([{
-                        "id": mid,
-                        "name": "win-1",
-                        "owner_id": Uuid::nil(),
-                        "owner_login": "alice@example.com",
-                        "os": "windows",
-                        "os_variant": "win11-24h2",
-                        "provider": "libvirt",
-                        "node_id": "local",
-                        "node_name": "local",
-                        "backend_ref": "tl-win-1",
-                        "state": "stopped",
-                        "resources": { "vcpus": 4, "memory_mib": 4096, "disk_gib": 60 },
-                        "ip_address": null,
-                        "notes": "",
-                        "shared": false,
-                        "imported": false,
-                        "created_at": "2026-01-01T00:00:00Z",
-                        "state_changed_at": "2026-01-01T00:00:00Z",
-                        "expires_at": null
-                    }])
-                    .to_string()
-                }),
-            )
-            .route(
-                "/api/machines/{id}/make-image",
-                post(move || async move {
-                    serde_json::json!({
-                        "image": make_img_json("pending"),
-                        "job": {
-                            "id": jid,
-                            "kind": "make_image",
-                            "state": "queued",
-                            "machine_id": mid,
-                            "user_id": Uuid::nil(),
-                            "message": "Queued",
-                            "created_at": "2026-01-01T00:00:00Z",
-                            "updated_at": "2026-01-01T00:00:00Z"
-                        }
-                    })
-                    .to_string()
-                }),
-            )
-            .route(
-                "/api/jobs/{id}",
-                get(move || async move {
-                    serde_json::json!({
-                        "id": jid,
-                        "kind": "make_image",
-                        "state": "succeeded",
-                        "machine_id": mid,
-                        "user_id": Uuid::nil(),
-                        "message": "Done",
-                        "created_at": "2026-01-01T00:00:00Z",
-                        "updated_at": "2026-01-01T00:00:00Z"
-                    })
-                    .to_string()
-                }),
-            )
-            .route(
-                "/api/images",
-                get(move || async move { serde_json::json!([make_img_json("ready")]).to_string() }),
-            );
-        let srv = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-        let url = format!("http://{addr}");
-
-        // 1. Without --wait: JSON preserves both image and job.
-        let cli = Cli::try_parse_from([
-            "labctl",
-            "--url",
-            &url,
-            "--json",
-            "make-image",
-            "win-1",
-            "Base Win11",
-        ])
+        let v: Value = serde_json::from_str(
+            &run_ok(&srv.url, &["--json", "make-image", "win-1", "Base Win11"]).await,
+        )
         .unwrap();
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        assert_eq!(run(cli, &mut out, &mut err).await, 0);
-        let v: Value = serde_json::from_slice(&out).unwrap();
-        assert_eq!(v["image"]["id"], img_id.to_string());
-        assert_eq!(v["job"]["id"], jid.to_string());
+        assert_eq!(
+            (&v["image"]["id"], &v["job"]["id"]),
+            (&json!(img_id.to_string()), &json!(jid.to_string()))
+        );
 
-        // 2. With --wait: JSON includes refreshed ready image and succeeded job.
-        let cli = Cli::try_parse_from([
-            "labctl",
-            "--url",
-            &url,
-            "--json",
-            "make-image",
-            "win-1",
-            "Base Win11",
-            "--wait",
-        ])
+        let v: Value = serde_json::from_str(
+            &run_ok(
+                &srv.url,
+                &["--json", "make-image", "win-1", "Base Win11", "--wait"],
+            )
+            .await,
+        )
         .unwrap();
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        assert_eq!(run(cli, &mut out, &mut err).await, 0);
-        let v: Value = serde_json::from_slice(&out).unwrap();
-        assert_eq!(v["image"]["id"], img_id.to_string());
-        assert_eq!(v["image"]["state"], "ready");
-        assert_eq!(v["job"]["state"], "succeeded");
-
-        srv.abort();
+        assert_eq!(
+            (&v["image"]["id"], &v["image"]["state"], &v["job"]["state"]),
+            (
+                &json!(img_id.to_string()),
+                &json!("ready"),
+                &json!("succeeded")
+            )
+        );
     }
 
     #[tokio::test]
     async fn create_iso_make_image_mode_and_media_cli_commands() {
-        use std::sync::{Arc, Mutex};
-
-        use axum::extract::Path;
-        use axum::http::StatusCode;
-        use axum::routing::{get, post};
-        use axum::{Json, Router};
-        use clap::Parser as _;
-        use lab_core::{
-            AttachMediaRequest, AttachedMedia, CreateMachineRequest, DiskBus, EjectMediaRequest,
-            Job, JobKind, MakeImageMode, MakeImageRequest,
-        };
-
-        use crate::cli::{Cli, run};
-        use crate::client::tests::machine as sample_machine;
-
-        let mid = Uuid::new_v4();
-        let iso_id = Uuid::new_v4();
-        let raw_base_id = Uuid::new_v4();
-        let create_job_id = Uuid::new_v4();
-        let media_job_id = Uuid::new_v4();
-        let img_job_id = Uuid::new_v4();
-        let new_img_id = Uuid::new_v4();
-
-        let captured_create: Arc<Mutex<Vec<CreateMachineRequest>>> = Arc::new(Mutex::new(vec![]));
-        let captured_make_img: Arc<Mutex<Option<MakeImageRequest>>> = Arc::new(Mutex::new(None));
-        let captured_attach: Arc<Mutex<Option<AttachMediaRequest>>> = Arc::new(Mutex::new(None));
-        let captured_eject: Arc<Mutex<Option<EjectMediaRequest>>> = Arc::new(Mutex::new(None));
-
-        let create_cap = Arc::clone(&captured_create);
-        let make_img_cap = Arc::clone(&captured_make_img);
-        let attach_cap = Arc::clone(&captured_attach);
-        let eject_cap = Arc::clone(&captured_eject);
+        let (mid, iso_id, raw_base_id) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let (create_jid, media_jid, img_jid, new_img_id) = (
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        );
+        let cap_create: Arc<Mutex<Vec<CreateMachineRequest>>> = Arc::new(Mutex::new(vec![]));
+        let cap_mk: Arc<Mutex<Option<MakeImageRequest>>> = Arc::new(Mutex::new(None));
+        let cap_att: Arc<Mutex<Option<AttachMediaRequest>>> = Arc::new(Mutex::new(None));
+        let cap_ej: Arc<Mutex<Option<EjectMediaRequest>>> = Arc::new(Mutex::new(None));
+        let (c_cr, c_mk, c_at, c_ej) = (
+            Arc::clone(&cap_create),
+            Arc::clone(&cap_mk),
+            Arc::clone(&cap_att),
+            Arc::clone(&cap_ej),
+        );
 
         let vm = sample_machine("iso-box", &mid.to_string());
-        let vm_list = vm.clone();
-        let vm_create = vm.clone();
-        let vm_eject = vm.clone();
-
-        let images_json = serde_json::json!([
+        let (vm_list, vm_create, vm_eject) = (vm.clone(), vm.clone(), vm);
+        let images_json = json!([
             {
-                "id": iso_id,
-                "catalog_id": "custom",
-                "kind": "iso",
-                "name": "Debian 13",
-                "path": "/srv/images/debian-13.iso",
-                "state": "ready",
-                "size_bytes": 650_000_000,
-                "sha256": "abc",
-                "managed": true,
-                "used_by": 0,
-                "used_by_names": [],
-                "job_id": null,
-                "error": null,
-                "created_at": "2026-01-01T00:00:00Z",
-                "custom_iso": {
-                    "description": "Debian installer",
-                    "os": "linux",
-                    "created_by": Uuid::nil(),
-                    "created_by_login": "alice@example.com"
-                },
-                "baked_packs": []
+                "id": iso_id, "catalog_id": "custom", "kind": "iso", "name": "Debian 13",
+                "path": "/srv/images/debian-13.iso", "state": "ready", "size_bytes": 650_000_000,
+                "sha256": "abc", "managed": true, "used_by": 0, "used_by_names": [], "job_id": null,
+                "error": null, "created_at": "2026-01-01T00:00:00Z", "baked_packs": [],
+                "custom_iso": { "description": "Debian installer", "os": "linux", "created_by": Uuid::nil(), "created_by_login": "alice@example.com" }
             },
             {
-                "id": raw_base_id,
-                "catalog_id": "custom",
-                "kind": "golden",
-                "name": "Debian 13",
-                "path": "/srv/images/debian-13.qcow2",
-                "state": "ready",
-                "size_bytes": 4_000_000_000_u64,
-                "sha256": "def",
-                "managed": true,
-                "used_by": 0,
-                "used_by_names": [],
-                "job_id": null,
-                "error": null,
-                "created_at": "2026-01-01T00:00:00Z",
-                "custom": {
-                    "description": "",
-                    "os": "linux",
-                    "created_by": Uuid::nil(),
-                    "created_by_login": "alice@example.com",
-                    "source_machine_id": mid,
-                    "source_machine_name": "iso-box",
-                    "disk_gib": 40,
-                    "boot_mode": "raw"
-                },
-                "baked_packs": []
+                "id": raw_base_id, "catalog_id": "custom", "kind": "golden", "name": "Debian 13",
+                "path": "/srv/images/debian-13.qcow2", "state": "ready", "size_bytes": 4_000_000_000_u64,
+                "sha256": "def", "managed": true, "used_by": 0, "used_by_names": [], "job_id": null,
+                "error": null, "created_at": "2026-01-01T00:00:00Z", "baked_packs": [],
+                "custom": { "description": "", "os": "linux", "created_by": Uuid::nil(), "created_by_login": "alice@example.com", "source_machine_id": mid, "source_machine_name": "iso-box", "disk_gib": 40, "boot_mode": "raw" }
             }
         ]);
 
-        let app = Router::new()
-            .route("/api/catalog", get(|| async { Json(sample_catalog()) }))
-            .route(
-                "/api/images",
-                get(move || {
-                    let v = images_json.clone();
-                    async move { Json(v) }
-                }),
-            )
-            .route(
-                "/api/machines",
-                get(move || {
-                    let list = vec![vm_list.clone()];
-                    async move { Json(list) }
-                })
-                .post(move |Json(req): Json<CreateMachineRequest>| {
-                    let cap = Arc::clone(&create_cap);
-                    let m = vm_create.clone();
-                    async move {
-                        cap.lock().unwrap().push(req);
-                        (
-                            StatusCode::ACCEPTED,
-                            Json(serde_json::json!({
-                                "machine": m,
-                                "job": Job {
-                                    id: create_job_id,
-                                    kind: JobKind::CreateMachine,
-                                    state: JobState::Queued,
-                                    machine_id: Some(mid),
-                                    machine_name: None,
-                                    machine_imported: None,
-                                    user_id: Some(Uuid::nil()),
-                                    message: "Queued".into(),
-                                    progress: None,
-                                    eta_seconds: None,
-                                    step_index: None,
-                                    step_count: None,
-                                    step_label: None,
-                                    steps: vec![],
-                                    error: None,
-                                    created_at: time::OffsetDateTime::UNIX_EPOCH,
-                                    updated_at: time::OffsetDateTime::UNIX_EPOCH,
-                                }
-                            })),
-                        )
-                    }
-                }),
-            )
-            .route(
-                "/api/machines/{id}/make-image",
-                post(
-                    move |Path(id): Path<Uuid>, Json(req): Json<MakeImageRequest>| {
-                        let cap = Arc::clone(&make_img_cap);
+        let srv = MockServer::start(
+            Router::new()
+                .route("/api/catalog", get(|| async { Json(sample_catalog()) }))
+                .route("/api/images", get(move || { let v = images_json.clone(); async move { Json(v) } }))
+                .route(
+                    "/api/machines",
+                    get(move || { let l = vec![vm_list.clone()]; async move { Json(l) } })
+                        .post(move |Json(req): Json<CreateMachineRequest>| {
+                            let (cap, m) = (Arc::clone(&c_cr), vm_create.clone());
+                            async move {
+                                cap.lock().unwrap().push(req);
+                                (StatusCode::ACCEPTED, Json(CreateMachineResponse {
+                                    machine: m,
+                                    job: sample_job(create_jid, JobKind::CreateMachine, JobState::Queued, Some(mid), "Queued"),
+                                }))
+                            }
+                        }),
+                )
+                .route(
+                    "/api/machines/{id}/make-image",
+                    post(move |Path(id): Path<Uuid>, Json(req): Json<MakeImageRequest>| {
+                        let cap = Arc::clone(&c_mk);
                         async move {
                             assert_eq!(id, mid);
                             *cap.lock().unwrap() = Some(req);
-                            (
-                                StatusCode::ACCEPTED,
-                                Json(serde_json::json!({
-                                    "image": {
-                                        "id": new_img_id,
-                                        "name": "Debian Snapshot",
-                                        "catalog_id": "custom",
-                                        "kind": "golden",
-                                        "state": "pending",
-                                        "path": "/srv/images/new.qcow2",
-                                        "size_bytes": null,
-                                        "sha256": null,
-                                        "managed": true,
-                                        "used_by": 0,
-                                        "job_id": img_job_id,
-                                        "error": null,
-                                        "created_at": "2026-01-01T00:00:00Z"
-                                    },
-                                    "job": {
-                                        "id": img_job_id,
-                                        "kind": "make_image",
-                                        "state": "queued",
-                                        "machine_id": mid,
-                                        "user_id": Uuid::nil(),
-                                        "message": "Queued",
-                                        "created_at": "2026-01-01T00:00:00Z",
-                                        "updated_at": "2026-01-01T00:00:00Z"
-                                    }
-                                })),
-                            )
+                            (StatusCode::ACCEPTED, Json(json!({
+                                "image": img_json(new_img_id, "Debian Snapshot", "pending", Some(img_jid)),
+                                "job": sample_job(img_jid, JobKind::MakeImage, JobState::Queued, Some(mid), "Queued"),
+                            })))
                         }
-                    },
-                ),
-            )
-            .route(
-                "/api/machines/{id}/media",
-                get(move |Path(id): Path<Uuid>| async move {
-                    assert_eq!(id, mid);
-                    Json(vec![AttachedMedia {
-                        target_dev: "sda".into(),
-                        image_id: Some(iso_id),
-                        image_name: Some("Debian 13".into()),
-                        boot_order: Some(1),
-                    }])
-                })
-                .post(
-                    move |Path(id): Path<Uuid>, Json(req): Json<AttachMediaRequest>| {
-                        let cap = Arc::clone(&attach_cap);
+                    }),
+                )
+                .route(
+                    "/api/machines/{id}/media",
+                    get(move |Path(id): Path<Uuid>| async move {
+                        assert_eq!(id, mid);
+                        Json(vec![AttachedMedia {
+                            target_dev: "sda".into(),
+                            image_id: Some(iso_id),
+                            image_name: Some("Debian 13".into()),
+                            boot_order: Some(1),
+                        }])
+                    })
+                    .post(move |Path(id): Path<Uuid>, Json(req): Json<AttachMediaRequest>| {
+                        let cap = Arc::clone(&c_at);
                         async move {
                             assert_eq!(id, mid);
                             *cap.lock().unwrap() = Some(req);
-                            (
-                                StatusCode::ACCEPTED,
-                                Json(Job {
-                                    id: media_job_id,
-                                    kind: JobKind::UpdateMedia,
-                                    state: JobState::Queued,
-                                    machine_id: Some(id),
-                                    machine_name: None,
-                                    machine_imported: None,
-                                    user_id: Some(Uuid::nil()),
-                                    message: "Attaching".into(),
-                                    progress: None,
-                                    eta_seconds: None,
-                                    step_index: None,
-                                    step_count: None,
-                                    step_label: None,
-                                    steps: vec![],
-                                    error: None,
-                                    created_at: time::OffsetDateTime::UNIX_EPOCH,
-                                    updated_at: time::OffsetDateTime::UNIX_EPOCH,
-                                }),
-                            )
+                            (StatusCode::ACCEPTED, Json(sample_job(media_jid, JobKind::UpdateMedia, JobState::Queued, Some(id), "Attaching")))
                         }
-                    },
-                ),
-            )
-            .route(
-                "/api/machines/{id}/media/eject",
-                post(
-                    move |Path(id): Path<Uuid>, Json(req): Json<EjectMediaRequest>| {
-                        let cap = Arc::clone(&eject_cap);
-                        let m = vm_eject.clone();
+                    }),
+                )
+                .route(
+                    "/api/machines/{id}/media/eject",
+                    post(move |Path(id): Path<Uuid>, Json(req): Json<EjectMediaRequest>| {
+                        let (cap, m) = (Arc::clone(&c_ej), vm_eject.clone());
                         async move {
                             assert_eq!(id, mid);
                             *cap.lock().unwrap() = Some(req);
                             Json(m)
                         }
-                    },
+                    }),
+                )
+                .route(
+                    "/api/jobs/{id}",
+                    get(move |Path(id): Path<Uuid>| async move {
+                        assert_eq!(id, media_jid);
+                        Json(sample_job(id, JobKind::UpdateMedia, JobState::Succeeded, Some(mid), "Attached"))
+                    }),
                 ),
-            )
-            .route(
-                "/api/jobs/{id}",
-                get(move |Path(id): Path<Uuid>| async move {
-                    assert_eq!(id, media_job_id);
-                    Json(Job {
-                        id,
-                        kind: JobKind::UpdateMedia,
-                        state: JobState::Succeeded,
-                        machine_id: Some(mid),
-                        machine_name: None,
-                        machine_imported: None,
-                        user_id: Some(Uuid::nil()),
-                        message: "Attached".into(),
-                        progress: Some(1.0),
-                        eta_seconds: None,
-                        step_index: None,
-                        step_count: None,
-                        step_label: None,
-                        steps: vec![],
-                        error: None,
-                        created_at: time::OffsetDateTime::UNIX_EPOCH,
-                        updated_at: time::OffsetDateTime::UNIX_EPOCH,
-                    })
-                }),
-            );
+        )
+        .await;
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let srv = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-        let url = format!("http://{addr}");
-
-        // 1. labctl create --iso with hardware flags (no --os required; picks ISO despite same-name base image).
-        let cli = Cli::try_parse_from([
-            "labctl",
-            "--url",
-            &url,
-            "create",
-            "iso-box",
-            "--iso",
-            "Debian 13",
-            "--disk-bus",
-            "sata",
-            "--secure-boot",
-            "true",
-            "--tpm",
-            "true",
-            "--no-virtio-win",
-        ])
-        .unwrap();
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        assert_eq!(
-            run(cli, &mut out, &mut err).await,
-            0,
-            "{}",
-            String::from_utf8_lossy(&err)
-        );
-
-        // 2. labctl create --base-image for custom raw base image (catalog_id == "custom", no --os).
-        let cli = Cli::try_parse_from([
-            "labctl",
-            "--url",
-            &url,
-            "create",
-            "iso-clone",
-            "--base-image",
-            "Debian 13",
-        ])
-        .unwrap();
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        assert_eq!(
-            run(cli, &mut out, &mut err).await,
-            0,
-            "{}",
-            String::from_utf8_lossy(&err)
-        );
-
+        run_ok(
+            &srv.url,
+            &[
+                "create",
+                "iso-box",
+                "--iso",
+                "Debian 13",
+                "--disk-bus",
+                "sata",
+                "--secure-boot",
+                "true",
+                "--tpm",
+                "true",
+                "--no-virtio-win",
+            ],
+        )
+        .await;
+        run_ok(
+            &srv.url,
+            &["create", "iso-clone", "--base-image", "Debian 13"],
+        )
+        .await;
         {
-            let creates = captured_create.lock().unwrap();
+            let creates = cap_create.lock().unwrap();
             assert_eq!(creates.len(), 2);
-            assert_eq!(creates[0].iso_image_id, Some(iso_id));
-            assert_eq!(creates[0].os, OsFamily::Linux);
-            assert_eq!(creates[0].os_variant, "custom-iso");
-            assert_eq!(creates[0].disk_bus, Some(DiskBus::Sata));
-            assert_eq!(creates[0].secure_boot, Some(true));
-            assert_eq!(creates[0].tpm, Some(true));
-            assert_eq!(creates[0].attach_virtio_win, Some(false));
-            assert_eq!(creates[1].base_image_id, Some(raw_base_id));
-            assert_eq!(creates[1].os, OsFamily::Linux);
-            assert_eq!(creates[1].os_variant, "custom");
-            assert_eq!(creates[1].size, SizePreset::Medium);
+            assert_eq!(
+                (
+                    creates[0].iso_image_id,
+                    creates[0].os,
+                    creates[0].os_variant.as_str()
+                ),
+                (Some(iso_id), OsFamily::Linux, "custom-iso")
+            );
+            assert_eq!(
+                (
+                    creates[0].disk_bus,
+                    creates[0].secure_boot,
+                    creates[0].tpm,
+                    creates[0].attach_virtio_win
+                ),
+                (Some(DiskBus::Sata), Some(true), Some(true), Some(false))
+            );
+            assert_eq!(
+                (
+                    creates[1].base_image_id,
+                    creates[1].os,
+                    creates[1].os_variant.as_str(),
+                    creates[1].size
+                ),
+                (
+                    Some(raw_base_id),
+                    OsFamily::Linux,
+                    "custom",
+                    SizePreset::Medium
+                )
+            );
         }
 
-        // 3. labctl make-image --mode raw.
-        let cli = Cli::try_parse_from([
-            "labctl",
-            "--url",
-            &url,
-            "make-image",
-            "iso-box",
-            "Debian Snapshot",
-            "--mode",
-            "raw",
-        ])
-        .unwrap();
-        let (mut out, mut err) = (Vec::new(), Vec::new());
+        run_ok(
+            &srv.url,
+            &["make-image", "iso-box", "Debian Snapshot", "--mode", "raw"],
+        )
+        .await;
         assert_eq!(
-            run(cli, &mut out, &mut err).await,
-            0,
-            "{}",
-            String::from_utf8_lossy(&err)
+            cap_mk.lock().unwrap().take().unwrap().mode,
+            MakeImageMode::Raw
         );
-        let mk = captured_make_img.lock().unwrap().take().unwrap();
-        assert_eq!(mk.mode, MakeImageMode::Raw);
 
-        // 4. labctl media list.
-        let cli =
-            Cli::try_parse_from(["labctl", "--url", &url, "media", "list", "iso-box"]).unwrap();
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        assert_eq!(
-            run(cli, &mut out, &mut err).await,
-            0,
-            "{}",
-            String::from_utf8_lossy(&err)
-        );
-        let stdout = String::from_utf8(out).unwrap();
-        assert!(stdout.contains("DEVICE  MEDIA      IMAGE ID"), "{stdout}");
-        assert!(stdout.contains("sda     Debian 13"), "{stdout}");
-        assert!(stdout.contains("#1"), "{stdout}");
+        let out = run_ok(&srv.url, &["media", "list", "iso-box"]).await;
+        for needle in ["DEVICE  MEDIA      IMAGE ID", "sda     Debian 13", "#1"] {
+            assert!(out.contains(needle), "{out}");
+        }
 
-        // 5. labctl media attach --dev sda --wait.
-        let cli = Cli::try_parse_from([
-            "labctl",
-            "--url",
-            &url,
-            "media",
-            "attach",
-            "iso-box",
-            "Debian 13",
-            "--dev",
-            "sda",
-            "--wait",
-        ])
-        .unwrap();
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        assert_eq!(
-            run(cli, &mut out, &mut err).await,
-            0,
-            "{}",
-            String::from_utf8_lossy(&err)
-        );
-        let stdout = String::from_utf8(out).unwrap();
+        let out = run_ok(
+            &srv.url,
+            &[
+                "media",
+                "attach",
+                "iso-box",
+                "Debian 13",
+                "--dev",
+                "sda",
+                "--wait",
+            ],
+        )
+        .await;
         assert!(
-            stdout.contains("Attach \"Debian 13\" to iso-box: done."),
-            "{stdout}"
+            out.contains("Attach \"Debian 13\" to iso-box: done."),
+            "{out}"
         );
-        let att = captured_attach.lock().unwrap().take().unwrap();
-        assert_eq!(att.image_id, iso_id);
-        assert_eq!(att.target_dev.as_deref(), Some("sda"));
-
-        // 6. labctl media eject --dev sda.
-        let cli = Cli::try_parse_from([
-            "labctl", "--url", &url, "media", "eject", "iso-box", "--dev", "sda",
-        ])
-        .unwrap();
-        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let att = cap_att.lock().unwrap().take().unwrap();
         assert_eq!(
-            run(cli, &mut out, &mut err).await,
-            0,
-            "{}",
-            String::from_utf8_lossy(&err)
+            (att.image_id, att.target_dev.as_deref()),
+            (iso_id, Some("sda"))
         );
-        let stdout = String::from_utf8(out).unwrap();
-        assert_eq!(stdout, "Ejected media from iso-box.\n");
-        let ej = captured_eject.lock().unwrap().take().unwrap();
-        assert_eq!(ej.target_dev.as_deref(), Some("sda"));
 
-        srv.abort();
+        assert_eq!(
+            run_ok(&srv.url, &["media", "eject", "iso-box", "--dev", "sda"]).await,
+            "Ejected media from iso-box.\n"
+        );
+        assert_eq!(
+            cap_ej.lock().unwrap().take().unwrap().target_dev.as_deref(),
+            Some("sda")
+        );
     }
 
     #[tokio::test]
     async fn node_metrics_machine_metrics_and_move_cli_flows() {
-        use std::sync::{Arc, Mutex};
-
-        use axum::extract::Query;
-        use axum::http::StatusCode;
-        use axum::{Json, Router, routing::get, routing::post};
-        use clap::Parser as _;
-        use lab_core::{
-            Job, JobKind, JobState, MachineMetricsHistory, MachineMetricsPoint, MoveMachineRequest,
-            NodeMetricsHistory, NodeMetricsPoint,
-        };
-        use time::OffsetDateTime;
-
-        use crate::cli::{Cli, run};
-
         #[derive(serde::Deserialize)]
         struct LimitQ {
             limit: Option<u32>,
         }
-        type CapturedLimits = Arc<Mutex<Vec<(String, Option<u32>)>>>;
 
         let mid: Uuid = "22222222-2222-2222-2222-222222222222".parse().unwrap();
         let jid: Uuid = "33333333-3333-3333-3333-333333333333".parse().unwrap();
-        let m = crate::client::tests::machine("box-1", &mid.to_string());
-        let captured_move: Arc<Mutex<Vec<MoveMachineRequest>>> = Arc::new(Mutex::new(Vec::new()));
-        let captured_limits: CapturedLimits = Arc::new(Mutex::new(Vec::new()));
-
-        let moved_job = Job {
-            id: jid,
-            kind: JobKind::RestoreMachine,
-            state: JobState::Succeeded,
-            machine_id: Some(mid),
-            machine_name: Some("box-1".into()),
-            machine_imported: None,
-            user_id: Some(Uuid::nil()),
-            message: "Moved".into(),
-            progress: Some(1.0),
-            eta_seconds: None,
-            step_index: None,
-            step_count: None,
-            step_label: None,
-            steps: vec![],
-            error: None,
-            created_at: OffsetDateTime::UNIX_EPOCH,
-            updated_at: OffsetDateTime::UNIX_EPOCH,
-        };
-
-        let lim_node = Arc::clone(&captured_limits);
-        let lim_vm = Arc::clone(&captured_limits);
-        let move_sink = Arc::clone(&captured_move);
-        let m_list = vec![m];
-        let job_post = moved_job.clone();
-        let job_get = moved_job;
-
-        let app = Router::new()
-            .route(
-                "/api/machines",
-                get(move || {
-                    let ms = m_list.clone();
-                    async move { Json(ms) }
-                }),
-            )
-            .route(
-                "/api/nodes/kvm-01/metrics",
-                get(move |Query(q): Query<LimitQ>| {
-                    let lim = Arc::clone(&lim_node);
-                    async move {
-                        lim.lock().unwrap().push(("node".into(), q.limit));
-                        Json(NodeMetricsHistory {
-                            node_id: "kvm-01".into(),
-                            points: vec![NodeMetricsPoint {
-                                ts: OffsetDateTime::UNIX_EPOCH,
-                                cpu_usage_pct: Some(23.5),
-                                load_avg_1m: Some(1.42),
-                                memory_used_mib: 8192,
-                                memory_total_mib: 32768,
-                                disk_used_gib: 120,
-                                disk_total_gib: 500,
-                                disk_read_bytes_per_sec: Some(2 * 1024 * 1024),
-                                disk_write_bytes_per_sec: Some(512 * 1024),
-                                net_rx_bytes_per_sec: Some(1024 * 1024),
-                                net_tx_bytes_per_sec: Some(256 * 1024),
-                                running_vms: 3,
-                                ws_rtt_ms: Some(4),
-                            }],
-                        })
-                    }
-                }),
-            )
-            .route(
-                &format!("/api/machines/{mid}/metrics"),
-                get(move |Query(q): Query<LimitQ>| {
-                    let lim = Arc::clone(&lim_vm);
-                    async move {
-                        lim.lock().unwrap().push(("machine".into(), q.limit));
-                        Json(MachineMetricsHistory {
-                            machine_id: mid,
-                            points: vec![MachineMetricsPoint {
-                                ts: OffsetDateTime::UNIX_EPOCH,
-                                cpu_pct: 12.5,
-                                memory_used_mib: Some(1024),
-                                memory_total_mib: 2048,
-                                disk_used_bytes: Some(4 * 1024 * 1024 * 1024),
-                            }],
-                        })
-                    }
-                }),
-            )
-            .route(
-                &format!("/api/machines/{mid}/move"),
-                post(move |Json(req): Json<MoveMachineRequest>| {
-                    let sink = Arc::clone(&move_sink);
-                    let job = job_post.clone();
-                    async move {
-                        sink.lock().unwrap().push(req);
-                        (StatusCode::ACCEPTED, Json(job))
-                    }
-                }),
-            )
-            .route(
-                &format!("/api/jobs/{jid}"),
-                get(move || {
-                    let job = job_get.clone();
-                    async move { Json(job) }
-                }),
-            );
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let srv = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-        let url = format!("http://{addr}");
-
-        // 1. labctl node metrics kvm-01 --limit 5
-        let cli = Cli::try_parse_from([
-            "labctl", "--url", &url, "node", "metrics", "kvm-01", "--limit", "5",
-        ])
-        .unwrap();
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        assert_eq!(
-            run(cli, &mut out, &mut err).await,
-            0,
-            "{}",
-            String::from_utf8_lossy(&err)
+        let m = sample_machine("box-1", &mid.to_string());
+        let cap_move: Arc<Mutex<Vec<MoveMachineRequest>>> = Arc::new(Mutex::new(Vec::new()));
+        let cap_lim = Arc::new(Mutex::new(Vec::<(String, Option<u32>)>::new()));
+        let (lim_node, lim_vm, move_sink) = (
+            Arc::clone(&cap_lim),
+            Arc::clone(&cap_lim),
+            Arc::clone(&cap_move),
         );
-        let stdout = String::from_utf8(out).unwrap();
-        assert!(stdout.contains("TIME"), "{stdout}");
-        assert!(stdout.contains("23.5%"), "{stdout}");
-        assert!(stdout.contains("1.42"), "{stdout}");
-        assert!(stdout.contains("4 ms"), "{stdout}");
-
-        // 2. labctl metrics box-1 --limit 10 --json
-        let cli = Cli::try_parse_from([
-            "labctl", "--url", &url, "--json", "metrics", "box-1", "--limit", "10",
-        ])
-        .unwrap();
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        assert_eq!(
-            run(cli, &mut out, &mut err).await,
-            0,
-            "{}",
-            String::from_utf8_lossy(&err)
+        let mut moved = sample_job(
+            jid,
+            JobKind::RestoreMachine,
+            JobState::Succeeded,
+            Some(mid),
+            "Moved",
         );
-        let parsed: serde_json::Value = serde_json::from_slice(&out).unwrap();
-        assert_eq!(parsed["machine_id"], mid.to_string());
-        assert_eq!(parsed["points"][0]["cpu_pct"], 12.5);
+        moved.machine_name = Some("box-1".into());
+        let (job_post, job_get) = (moved.clone(), moved);
 
-        // 3. labctl move box-1 --node kvm-02 --keep-running --no-wait
-        let cli = Cli::try_parse_from([
-            "labctl",
-            "--url",
-            &url,
-            "move",
-            "box-1",
-            "--node",
-            "kvm-02",
-            "--keep-running",
-            "--no-wait",
-        ])
-        .unwrap();
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        assert_eq!(
-            run(cli, &mut out, &mut err).await,
-            0,
-            "{}",
-            String::from_utf8_lossy(&err)
-        );
-        let stdout = String::from_utf8(out).unwrap();
-        assert!(
-            stdout.contains("Move box-1 to node kvm-02: queued as job"),
-            "{stdout}"
-        );
+        let srv = MockServer::start(
+            Router::new()
+                .route(
+                    "/api/machines",
+                    get(move || {
+                        let ms = vec![m.clone()];
+                        async move { Json(ms) }
+                    }),
+                )
+                .route(
+                    "/api/nodes/kvm-01/metrics",
+                    get(move |Query(q): Query<LimitQ>| {
+                        let lim = Arc::clone(&lim_node);
+                        async move {
+                            lim.lock().unwrap().push(("node".into(), q.limit));
+                            Json(NodeMetricsHistory {
+                                node_id: "kvm-01".into(),
+                                points: vec![NodeMetricsPoint {
+                                    ts: OffsetDateTime::UNIX_EPOCH,
+                                    cpu_usage_pct: Some(23.5),
+                                    load_avg_1m: Some(1.42),
+                                    memory_used_mib: 8192,
+                                    memory_total_mib: 32768,
+                                    disk_used_gib: 120,
+                                    disk_total_gib: 500,
+                                    disk_read_bytes_per_sec: Some(2 * 1024 * 1024),
+                                    disk_write_bytes_per_sec: Some(512 * 1024),
+                                    net_rx_bytes_per_sec: Some(1024 * 1024),
+                                    net_tx_bytes_per_sec: Some(256 * 1024),
+                                    running_vms: 3,
+                                    ws_rtt_ms: Some(4),
+                                }],
+                            })
+                        }
+                    }),
+                )
+                .route(
+                    &format!("/api/machines/{mid}/metrics"),
+                    get(move |Query(q): Query<LimitQ>| {
+                        let lim = Arc::clone(&lim_vm);
+                        async move {
+                            lim.lock().unwrap().push(("machine".into(), q.limit));
+                            Json(MachineMetricsHistory {
+                                machine_id: mid,
+                                points: vec![MachineMetricsPoint {
+                                    ts: OffsetDateTime::UNIX_EPOCH,
+                                    cpu_pct: 12.5,
+                                    memory_used_mib: Some(1024),
+                                    memory_total_mib: 2048,
+                                    disk_used_bytes: Some(4 * 1024 * 1024 * 1024),
+                                }],
+                            })
+                        }
+                    }),
+                )
+                .route(
+                    &format!("/api/machines/{mid}/move"),
+                    post(move |Json(req): Json<MoveMachineRequest>| {
+                        let (sink, j) = (Arc::clone(&move_sink), job_post.clone());
+                        async move {
+                            sink.lock().unwrap().push(req);
+                            (StatusCode::ACCEPTED, Json(j))
+                        }
+                    }),
+                )
+                .route(
+                    &format!("/api/jobs/{jid}"),
+                    get(move || {
+                        let j = job_get.clone();
+                        async move { Json(j) }
+                    }),
+                ),
+        )
+        .await;
 
-        // 4. labctl move box-1 --node kvm-02 (waits by default)
-        let cli =
-            Cli::try_parse_from(["labctl", "--url", &url, "move", "box-1", "--node", "kvm-02"])
-                .unwrap();
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        assert_eq!(
-            run(cli, &mut out, &mut err).await,
-            0,
-            "{}",
-            String::from_utf8_lossy(&err)
-        );
-        let stdout = String::from_utf8(out).unwrap();
-        assert_eq!(stdout, "Move box-1 to node kvm-02: done.\n");
-
-        {
-            let lims = captured_limits.lock().unwrap();
-            assert_eq!(
-                lims.as_slice(),
-                &[("node".into(), Some(5)), ("machine".into(), Some(10))]
-            );
-            let moves = captured_move.lock().unwrap();
-            assert_eq!(moves.len(), 2);
-            assert_eq!(moves[0].target_node_id, "kvm-02");
-            assert_eq!(moves[0].keep_running, Some(true));
-            assert_eq!(moves[1].target_node_id, "kvm-02");
-            assert_eq!(moves[1].keep_running, None);
-            assert_eq!(moves[1].force_break_isolated, None);
+        let out = run_ok(&srv.url, &["node", "metrics", "kvm-01", "--limit", "5"]).await;
+        for needle in ["TIME", "23.5%", "1.42", "4 ms"] {
+            assert!(out.contains(needle), "{out}");
         }
 
-        srv.abort();
+        let parsed: Value = serde_json::from_str(
+            &run_ok(&srv.url, &["--json", "metrics", "box-1", "--limit", "10"]).await,
+        )
+        .unwrap();
+        assert_eq!(
+            (&parsed["machine_id"], &parsed["points"][0]["cpu_pct"]),
+            (&json!(mid.to_string()), &json!(12.5))
+        );
+
+        let out = run_ok(
+            &srv.url,
+            &[
+                "move",
+                "box-1",
+                "--node",
+                "kvm-02",
+                "--keep-running",
+                "--no-wait",
+            ],
+        )
+        .await;
+        assert!(
+            out.contains("Move box-1 to node kvm-02: queued as job"),
+            "{out}"
+        );
+
+        assert_eq!(
+            run_ok(&srv.url, &["move", "box-1", "--node", "kvm-02"]).await,
+            "Move box-1 to node kvm-02: done.\n"
+        );
+
+        assert_eq!(
+            cap_lim.lock().unwrap().as_slice(),
+            &[("node".into(), Some(5)), ("machine".into(), Some(10))]
+        );
+        let moves = cap_move.lock().unwrap();
+        assert_eq!(moves.len(), 2);
+        assert_eq!(
+            (moves[0].target_node_id.as_str(), moves[0].keep_running),
+            ("kvm-02", Some(true))
+        );
+        assert_eq!(
+            (
+                moves[1].target_node_id.as_str(),
+                moves[1].keep_running,
+                moves[1].force_break_isolated
+            ),
+            ("kvm-02", None, None)
+        );
     }
 
     #[tokio::test]
     async fn create_list_move_and_groups_cli_support_rbac_labels_tags_and_groups() {
-        use std::sync::{Arc, Mutex};
-
-        use axum::extract::Query;
-        use axum::http::StatusCode;
-        use axum::{Json, Router, routing::get, routing::post};
-        use clap::Parser as _;
-        use lab_core::{
-            CreateMachineRequest, CreateMachineResponse, Group, Job, JobKind, JobState,
-            MachineVisibility, MoveMachineRequest,
-        };
-        use time::OffsetDateTime;
-
-        use crate::cli::{Cli, run};
-
         #[derive(serde::Deserialize)]
         struct MachineQ {
             node_id: Option<String>,
@@ -2176,226 +1714,169 @@ mod tests {
         let gid: Uuid = "44444444-4444-4444-4444-444444444444".parse().unwrap();
         let mid: Uuid = "55555555-5555-5555-5555-555555555555".parse().unwrap();
         let jid: Uuid = "66666666-6666-6666-6666-666666666666".parse().unwrap();
-        let mut m = crate::client::tests::machine("qa-vm", &mid.to_string());
+        let mut m = sample_machine("qa-vm", &mid.to_string());
         m.group_id = Some(gid);
         m.group_name = Some("QA".into());
         m.visibility = MachineVisibility::Group;
         m.tags = vec!["qa".into(), "gpu-test".into()];
 
-        let captured_create: Arc<Mutex<Option<CreateMachineRequest>>> = Arc::new(Mutex::new(None));
-        let captured_move: Arc<Mutex<Option<MoveMachineRequest>>> = Arc::new(Mutex::new(None));
-        let captured_query: CapturedQuery = Arc::new(Mutex::new(None));
-
-        let job = Job {
-            id: jid,
-            kind: JobKind::CreateMachine,
-            state: JobState::Queued,
-            machine_id: Some(mid),
-            machine_name: Some("qa-vm".into()),
-            machine_imported: None,
-            user_id: Some(Uuid::nil()),
-            message: "Queued".into(),
-            progress: None,
-            eta_seconds: None,
-            step_index: None,
-            step_count: None,
-            step_label: None,
-            steps: vec![],
-            error: None,
-            created_at: OffsetDateTime::UNIX_EPOCH,
-            updated_at: OffsetDateTime::UNIX_EPOCH,
-        };
-
-        let c_create = Arc::clone(&captured_create);
-        let c_move = Arc::clone(&captured_move);
-        let c_query = Arc::clone(&captured_query);
-        let m_create = m.clone();
-        let m_list = vec![m];
-        let job_create = job.clone();
-        let job_move = job;
-
-        let app = Router::new()
-            .route(
-                "/api/catalog",
-                get(|| async {
-                    Json(serde_json::json!({
-                        "os": [{
-                            "id": "ubuntu-24.04-server",
-                            "os": "linux",
-                            "name": "Ubuntu 24.04 Server",
-                            "description": "",
-                            "available": true,
-                            "minutes": 2,
-                            "min": { "vcpus": 1, "memory_mib": 1024, "disk_gib": 16 }
-                        }],
-                        "presets": [{
-                            "id": "small",
-                            "os": "linux",
-                            "vcpus": 2,
-                            "memory_mib": 2048,
-                            "disk_gib": 20
-                        }],
-                        "media": []
-                    }))
-                }),
-            )
-            .route(
-                "/api/machines",
-                get(move |Query(q): Query<MachineQ>| {
-                    let sink = Arc::clone(&c_query);
-                    let ms = m_list.clone();
-                    async move {
-                        *sink.lock().unwrap() = (q.node_id, q.group_id, q.tag).into();
-                        Json(ms)
-                    }
-                })
-                .post(move |Json(req): Json<CreateMachineRequest>| {
-                    let sink = Arc::clone(&c_create);
-                    let machine = m_create.clone();
-                    let job = job_create.clone();
-                    async move {
-                        *sink.lock().unwrap() = Some(req);
-                        (
-                            StatusCode::ACCEPTED,
-                            Json(CreateMachineResponse { machine, job }),
-                        )
-                    }
-                }),
-            )
-            .route(
-                &format!("/api/machines/{mid}/move"),
-                post(move |Json(req): Json<MoveMachineRequest>| {
-                    let sink = Arc::clone(&c_move);
-                    let job = job_move.clone();
-                    async move {
-                        *sink.lock().unwrap() = Some(req);
-                        (StatusCode::ACCEPTED, Json(job))
-                    }
-                }),
-            )
-            .route(
-                "/api/groups",
-                get(move || async move {
-                    Json(vec![Group {
-                        id: gid,
-                        slug: "qa".into(),
-                        name: "QA".into(),
-                        description: "QA engineers".into(),
-                        member_count: 3,
-                        machine_count: 1,
-                        quota: None,
-                        created_at: OffsetDateTime::UNIX_EPOCH,
-                        updated_at: OffsetDateTime::UNIX_EPOCH,
-                    }])
-                }),
-            );
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let srv = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-        let url = format!("http://{addr}");
-
-        // 1. labctl create with --node-label, --tag, --group, --visibility
-        let cli = Cli::try_parse_from([
-            "labctl",
-            "--url",
-            &url,
-            "create",
-            "qa-vm",
-            "--os",
-            "ubuntu-24.04-server",
-            "--node-label",
-            "gpu",
-            "--node-label",
-            "region=us-east",
-            "--tag",
-            "QA",
-            "--tag",
-            "gpu-test",
-            "--group",
-            &gid.to_string(),
-            "--visibility",
-            "group",
-        ])
-        .unwrap();
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        assert_eq!(
-            run(cli, &mut out, &mut err).await,
-            0,
-            "{}",
-            String::from_utf8_lossy(&err)
+        let cap_create: Arc<Mutex<Option<CreateMachineRequest>>> = Arc::new(Mutex::new(None));
+        let cap_move: Arc<Mutex<Option<MoveMachineRequest>>> = Arc::new(Mutex::new(None));
+        let cap_query: CapturedQuery = Arc::new(Mutex::new(None));
+        let (c_cr, c_mv, c_q) = (
+            Arc::clone(&cap_create),
+            Arc::clone(&cap_move),
+            Arc::clone(&cap_query),
         );
-        let req = captured_create.lock().unwrap().take().unwrap();
+        let (m_create, m_list) = (m.clone(), vec![m]);
+        let mut job = sample_job(
+            jid,
+            JobKind::CreateMachine,
+            JobState::Queued,
+            Some(mid),
+            "Queued",
+        );
+        job.machine_name = Some("qa-vm".into());
+        let (job_cr, job_mv) = (job.clone(), job);
+
+        let srv = MockServer::start(
+            Router::new()
+                .route(
+                    "/api/catalog",
+                    get(|| async {
+                        let mut cat = sample_catalog();
+                        cat.os.push(os_entry(
+                            "ubuntu-24.04-server",
+                            OsFamily::Linux,
+                            Some(Resources {
+                                vcpus: 1,
+                                memory_mib: 1024,
+                                disk_gib: 16,
+                            }),
+                        ));
+                        Json(cat)
+                    }),
+                )
+                .route(
+                    "/api/machines",
+                    get(move |Query(q): Query<MachineQ>| {
+                        let (sink, ms) = (Arc::clone(&c_q), m_list.clone());
+                        async move {
+                            *sink.lock().unwrap() = Some((q.node_id, q.group_id, q.tag));
+                            Json(ms)
+                        }
+                    })
+                    .post(move |Json(req): Json<CreateMachineRequest>| {
+                        let (sink, machine, job) =
+                            (Arc::clone(&c_cr), m_create.clone(), job_cr.clone());
+                        async move {
+                            *sink.lock().unwrap() = Some(req);
+                            (
+                                StatusCode::ACCEPTED,
+                                Json(CreateMachineResponse { machine, job }),
+                            )
+                        }
+                    }),
+                )
+                .route(
+                    &format!("/api/machines/{mid}/move"),
+                    post(move |Json(req): Json<MoveMachineRequest>| {
+                        let (sink, job) = (Arc::clone(&c_mv), job_mv.clone());
+                        async move {
+                            *sink.lock().unwrap() = Some(req);
+                            (StatusCode::ACCEPTED, Json(job))
+                        }
+                    }),
+                )
+                .route(
+                    "/api/groups",
+                    get(move || async move {
+                        Json(vec![Group {
+                            id: gid,
+                            slug: "qa".into(),
+                            name: "QA".into(),
+                            description: "QA engineers".into(),
+                            member_count: 3,
+                            machine_count: 1,
+                            quota: None,
+                            created_at: OffsetDateTime::UNIX_EPOCH,
+                            updated_at: OffsetDateTime::UNIX_EPOCH,
+                        }])
+                    }),
+                ),
+        )
+        .await;
+
+        let gid_s = gid.to_string();
+        run_ok(
+            &srv.url,
+            &[
+                "create",
+                "qa-vm",
+                "--os",
+                "ubuntu-24.04-server",
+                "--node-label",
+                "gpu",
+                "--node-label",
+                "region=us-east",
+                "--tag",
+                "QA",
+                "--tag",
+                "gpu-test",
+                "--group",
+                &gid_s,
+                "--visibility",
+                "group",
+            ],
+        )
+        .await;
+        let req = cap_create.lock().unwrap().take().unwrap();
         assert_eq!(req.node_labels, vec!["gpu", "region=us-east"]);
         assert_eq!(req.tags, vec!["qa", "gpu-test"]);
-        assert_eq!(req.group_id, Some(gid));
-        assert_eq!(req.visibility, Some(MachineVisibility::Group));
-
-        // 2. labctl machines --node --group --tag
-        let cli = Cli::try_parse_from([
-            "labctl",
-            "--url",
-            &url,
-            "machines",
-            "--node",
-            "kvm-01",
-            "--group",
-            &gid.to_string(),
-            "--tag",
-            "qa",
-        ])
-        .unwrap();
-        let (mut out, mut err) = (Vec::new(), Vec::new());
         assert_eq!(
-            run(cli, &mut out, &mut err).await,
-            0,
-            "{}",
-            String::from_utf8_lossy(&err)
+            (req.group_id, req.visibility),
+            (Some(gid), Some(MachineVisibility::Group))
         );
-        let stdout = String::from_utf8(out).unwrap();
-        assert!(stdout.contains("group (QA)"), "{stdout}");
-        assert!(stdout.contains("qa,gpu-test"), "{stdout}");
-        let q = captured_query.lock().unwrap().take().unwrap();
-        assert_eq!(q, (Some("kvm-01".into()), Some(gid), Some("qa".into())));
 
-        // 3. labctl move --force-break-isolated --no-wait
-        let cli = Cli::try_parse_from([
-            "labctl",
-            "--url",
-            &url,
-            "move",
-            "qa-vm",
-            "--node",
-            "kvm-02",
-            "--force-break-isolated",
-            "--no-wait",
-        ])
-        .unwrap();
-        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let out = run_ok(
+            &srv.url,
+            &[
+                "machines", "--node", "kvm-01", "--group", &gid_s, "--tag", "qa",
+            ],
+        )
+        .await;
+        assert!(
+            out.contains("group (QA)") && out.contains("qa,gpu-test"),
+            "{out}"
+        );
         assert_eq!(
-            run(cli, &mut out, &mut err).await,
-            0,
-            "{}",
-            String::from_utf8_lossy(&err)
+            cap_query.lock().unwrap().take().unwrap(),
+            (Some("kvm-01".into()), Some(gid), Some("qa".into()))
         );
-        let mreq = captured_move.lock().unwrap().take().unwrap();
-        assert_eq!(mreq.force_break_isolated, Some(true));
 
-        // 4. labctl groups
-        let cli = Cli::try_parse_from(["labctl", "--url", &url, "groups"]).unwrap();
-        let (mut out, mut err) = (Vec::new(), Vec::new());
+        run_ok(
+            &srv.url,
+            &[
+                "move",
+                "qa-vm",
+                "--node",
+                "kvm-02",
+                "--force-break-isolated",
+                "--no-wait",
+            ],
+        )
+        .await;
         assert_eq!(
-            run(cli, &mut out, &mut err).await,
-            0,
-            "{}",
-            String::from_utf8_lossy(&err)
+            cap_move
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap()
+                .force_break_isolated,
+            Some(true)
         );
-        let stdout = String::from_utf8(out).unwrap();
-        assert!(stdout.contains("QA"), "{stdout}");
-        assert!(stdout.contains(&gid.to_string()), "{stdout}");
 
-        srv.abort();
+        let out = run_ok(&srv.url, &["groups"]).await;
+        assert!(out.contains("QA") && out.contains(&gid_s), "{out}");
     }
 }

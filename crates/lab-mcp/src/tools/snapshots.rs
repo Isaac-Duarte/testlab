@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 
 use super::polling::{finish_machine_job, poll_job};
 use super::{
-    DEFAULT_WAIT_SECS, MachineOnlyArgs, default_true, parse_args, resolve_target_machine,
-    wait_timeout,
+    DEFAULT_WAIT_SECS, MachineOnlyArgs, ToolErr, ToolResult, default_true, parse_args,
+    resolve_target_machine, trim_opt, wait_timeout,
 };
 use crate::McpConfig;
 use crate::helpers::resolve_image_by_kind;
@@ -22,23 +22,15 @@ pub(super) async fn list_snapshots<T: ApiTransport + ?Sized>(
     client: &ApiClient<'_, T>,
     config: &McpConfig,
     args: Value,
-) -> CallToolResult {
-    let args: MachineOnlyArgs = match parse_args(args) {
-        Ok(a) => a,
-        Err(r) => return r,
-    };
-    let m = match resolve_target_machine(client, config, &args.machine).await {
-        Ok(m) => m,
-        Err(r) => return r,
-    };
-    match client.snapshots(m.id).await {
-        Ok(snaps) => CallToolResult::json(&json!({
-            "machine": m.name,
-            "machine_id": m.id,
-            "snapshots": snaps,
-        })),
-        Err(e) => CallToolResult::from_client_error(&e),
-    }
+) -> ToolResult {
+    let args: MachineOnlyArgs = parse_args(args)?;
+    let m = resolve_target_machine(client, config, &args.machine).await?;
+    let snaps = client.snapshots(m.id).await?;
+    Ok(CallToolResult::json(&json!({
+        "machine": m.name,
+        "machine_id": m.id,
+        "snapshots": snaps,
+    })))
 }
 
 #[derive(Deserialize)]
@@ -58,24 +50,12 @@ pub(super) async fn create_snapshot<T: ApiTransport + ?Sized>(
     config: &McpConfig,
     args: Value,
     progress: Option<&ProgressSink>,
-) -> CallToolResult {
-    let args: CreateSnapshotArgs = match parse_args(args) {
-        Ok(a) => a,
-        Err(r) => return r,
-    };
-    let timeout = match wait_timeout(config, args.timeout_secs, DEFAULT_WAIT_SECS) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
-    let m = match resolve_target_machine(client, config, &args.machine).await {
-        Ok(m) => m,
-        Err(r) => return r,
-    };
-    let job = match client.snapshot(m.id, &args.name, &args.description).await {
-        Ok(v) => v,
-        Err(e) => return CallToolResult::from_client_error(&e),
-    };
-    finish_machine_job(client, m.id, job, args.wait, timeout, false, progress).await
+) -> ToolResult {
+    let args: CreateSnapshotArgs = parse_args(args)?;
+    let timeout = wait_timeout(config, args.timeout_secs, DEFAULT_WAIT_SECS)?;
+    let m = resolve_target_machine(client, config, &args.machine).await?;
+    let job = client.snapshot(m.id, &args.name, &args.description).await?;
+    Ok(finish_machine_job(client, m.id, job, args.wait, timeout, false, progress).await)
 }
 
 #[derive(Deserialize)]
@@ -94,99 +74,54 @@ pub(super) async fn revert_snapshot<T: ApiTransport + ?Sized>(
     config: &McpConfig,
     args: Value,
     progress: Option<&ProgressSink>,
-) -> CallToolResult {
-    let args: RevertSnapshotArgs = match parse_args(args) {
-        Ok(a) => a,
-        Err(r) => return r,
-    };
-    let timeout = match wait_timeout(config, args.timeout_secs, DEFAULT_WAIT_SECS) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
-    let m = match resolve_target_machine(client, config, &args.machine).await {
-        Ok(m) => m,
-        Err(r) => return r,
-    };
+) -> ToolResult {
+    let args: RevertSnapshotArgs = parse_args(args)?;
+    let timeout = wait_timeout(config, args.timeout_secs, DEFAULT_WAIT_SECS)?;
+    let m = resolve_target_machine(client, config, &args.machine).await?;
     let deadline = tokio::time::Instant::now() + timeout;
 
     let mut saved_snapshot: Option<Value> = None;
-    if let Some(keep_name) = args
-        .keep_current_as
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let snap_job = match client
+    if let Some(keep_name) = trim_opt(args.keep_current_as.as_deref()) {
+        let snap_job = client
             .snapshot(
                 m.id,
-                keep_name,
+                &keep_name,
                 &format!("Saved before reverting to '{}'", args.snapshot),
             )
-            .await
-        {
-            Ok(v) => v,
-            Err(e) => return CallToolResult::from_client_error(&e),
-        };
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        match poll_job(
-            client,
-            snap_job.id,
-            remaining.max(Duration::from_secs(1)),
-            progress,
-        )
-        .await
-        {
-            Ok((job, logs)) if job.state == JobState::Succeeded => {
-                saved_snapshot = Some(json!({ "name": keep_name, "job": job, "logs": logs }));
-            }
-            Ok((job, logs)) => {
-                return CallToolResult::json_with_error(
-                    &json!({
-                        "error": format!("Failed to save current state as '{keep_name}'; revert aborted."),
-                        "job": job,
-                        "logs": logs,
-                    }),
-                    true,
-                );
-            }
-            Err(e) => return CallToolResult::from_client_error(&e),
-        }
-    }
-
-    let job = match client.revert(m.id, &args.snapshot).await {
-        Ok(v) => v,
-        Err(e) => return CallToolResult::from_client_error(&e),
-    };
-    if !args.wait {
-        return CallToolResult::json(&json!({
-            "saved_snapshot": saved_snapshot,
-            "job": job,
-        }));
-    }
-    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-    match poll_job(
-        client,
-        job.id,
-        remaining.max(Duration::from_secs(1)),
-        progress,
-    )
-    .await
-    {
-        Ok((job, logs)) => {
-            let failed = job.state != JobState::Succeeded;
-            let machine = client.machine(m.id).await.ok();
-            CallToolResult::json_with_error(
+            .await?;
+        let remaining = deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .max(Duration::from_secs(1));
+        let (job, logs) = poll_job(client, snap_job.id, remaining, progress).await?;
+        if job.state != JobState::Succeeded {
+            return Ok(CallToolResult::json_with_error(
                 &json!({
-                    "saved_snapshot": saved_snapshot,
-                    "machine": machine,
+                    "error": format!("Failed to save current state as '{keep_name}'; revert aborted."),
                     "job": job,
                     "logs": logs,
                 }),
-                failed,
-            )
+                true,
+            ));
         }
-        Err(e) => CallToolResult::from_client_error(&e),
+        saved_snapshot = Some(json!({ "name": keep_name, "job": job, "logs": logs }));
     }
+
+    let job = client.revert(m.id, &args.snapshot).await?;
+    if !args.wait {
+        return Ok(CallToolResult::json(
+            &json!({ "saved_snapshot": saved_snapshot, "job": job }),
+        ));
+    }
+    let remaining = deadline
+        .saturating_duration_since(tokio::time::Instant::now())
+        .max(Duration::from_secs(1));
+    let (job, logs) = poll_job(client, job.id, remaining, progress).await?;
+    let failed = job.state != JobState::Succeeded;
+    let machine = client.machine(m.id).await.ok();
+    Ok(CallToolResult::json_with_error(
+        &json!({ "saved_snapshot": saved_snapshot, "machine": machine, "job": job, "logs": logs }),
+        failed,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -204,24 +139,12 @@ pub(super) async fn delete_snapshot<T: ApiTransport + ?Sized>(
     config: &McpConfig,
     args: Value,
     progress: Option<&ProgressSink>,
-) -> CallToolResult {
-    let args: DeleteSnapshotArgs = match parse_args(args) {
-        Ok(a) => a,
-        Err(r) => return r,
-    };
-    let timeout = match wait_timeout(config, args.timeout_secs, DEFAULT_WAIT_SECS) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
-    let m = match resolve_target_machine(client, config, &args.machine).await {
-        Ok(m) => m,
-        Err(r) => return r,
-    };
-    let job = match client.delete_snapshot(m.id, &args.snapshot).await {
-        Ok(v) => v,
-        Err(e) => return CallToolResult::from_client_error(&e),
-    };
-    finish_machine_job(client, m.id, job, args.wait, timeout, false, progress).await
+) -> ToolResult {
+    let args: DeleteSnapshotArgs = parse_args(args)?;
+    let timeout = wait_timeout(config, args.timeout_secs, DEFAULT_WAIT_SECS)?;
+    let m = resolve_target_machine(client, config, &args.machine).await?;
+    let job = client.delete_snapshot(m.id, &args.snapshot).await?;
+    Ok(finish_machine_job(client, m.id, job, args.wait, timeout, false, progress).await)
 }
 
 #[derive(Deserialize)]
@@ -243,48 +166,32 @@ pub(super) async fn make_base_image<T: ApiTransport + ?Sized>(
     config: &McpConfig,
     args: Value,
     progress: Option<&ProgressSink>,
-) -> CallToolResult {
-    let args: MakeBaseImageArgs = match parse_args(args) {
-        Ok(a) => a,
-        Err(r) => return r,
-    };
-    let timeout = match wait_timeout(config, args.timeout_secs, DEFAULT_MAKE_IMAGE_WAIT_SECS) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
-    let m = match resolve_target_machine(client, config, &args.machine).await {
-        Ok(m) => m,
-        Err(r) => return r,
-    };
+) -> ToolResult {
+    let args: MakeBaseImageArgs = parse_args(args)?;
+    let timeout = wait_timeout(config, args.timeout_secs, DEFAULT_MAKE_IMAGE_WAIT_SECS)?;
+    let m = resolve_target_machine(client, config, &args.machine).await?;
     let req = MakeImageRequest {
         name: args.name,
         description: args.description,
         mode: args.mode,
         required_node_labels: Vec::new(),
     };
-    let resp = match client.make_image(m.id, &req).await {
-        Ok(v) => v,
-        Err(e) => return CallToolResult::from_client_error(&e),
-    };
+    let resp = client.make_image(m.id, &req).await?;
     if !args.wait {
-        return CallToolResult::json(&resp);
+        return Ok(CallToolResult::json(&resp));
     }
-    match poll_job(client, resp.job.id, timeout, progress).await {
-        Ok((job, logs)) => {
-            let failed = job.state != JobState::Succeeded;
-            let image = client
-                .images()
-                .await
-                .ok()
-                .and_then(|imgs| imgs.into_iter().find(|i| i.id == resp.image.id))
-                .unwrap_or(resp.image);
-            CallToolResult::json_with_error(
-                &json!({ "image": image, "job": job, "logs": logs }),
-                failed,
-            )
-        }
-        Err(e) => CallToolResult::from_client_error(&e),
-    }
+    let (job, logs) = poll_job(client, resp.job.id, timeout, progress).await?;
+    let failed = job.state != JobState::Succeeded;
+    let image = client
+        .images()
+        .await
+        .ok()
+        .and_then(|imgs| imgs.into_iter().find(|i| i.id == resp.image.id))
+        .unwrap_or(resp.image);
+    Ok(CallToolResult::json_with_error(
+        &json!({ "image": image, "job": job, "logs": logs }),
+        failed,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -297,43 +204,32 @@ pub(super) async fn delete_image<T: ApiTransport + ?Sized>(
     client: &ApiClient<'_, T>,
     config: &McpConfig,
     args: Value,
-) -> CallToolResult {
-    let args: DeleteImageArgs = match parse_args(args) {
-        Ok(a) => a,
-        Err(r) => return r,
-    };
+) -> ToolResult {
+    let args: DeleteImageArgs = parse_args(args)?;
     let query = args.image.trim();
     if query.is_empty() {
-        return CallToolResult::error("image must not be empty.");
+        return Err(ToolErr::msg("image must not be empty."));
     }
-    let images = match client.images().await {
-        Ok(v) => v,
-        Err(e) => return CallToolResult::from_client_error(&e),
-    };
-    let img = match resolve_image_by_kind(&images, query, ImageKind::Golden) {
-        Ok(i) => i,
-        Err(e) => return CallToolResult::from_client_error(&e),
-    };
+    let images = client.images().await?;
+    let img = resolve_image_by_kind(&images, query, ImageKind::Golden)?;
     if img.custom.is_none() {
-        return CallToolResult::error(format!(
+        return Err(ToolErr::msg(format!(
             "Refused: '{}' is a catalog image; only custom base images can be deleted through MCP.",
             img.name
-        ));
+        )));
     }
     if let Some(prefix) = config.prefix()
         && !img.name.starts_with(prefix)
     {
-        return CallToolResult::error(format!(
+        return Err(ToolErr::msg(format!(
             "Refused: custom image '{}' does not start with the required --prefix '{prefix}'.",
             img.name
-        ));
+        )));
     }
-    match client.delete_image(img.id).await {
-        Ok(()) => CallToolResult::json(&json!({
-            "deleted": true,
-            "id": img.id,
-            "name": img.name,
-        })),
-        Err(e) => CallToolResult::from_client_error(&e),
-    }
+    client.delete_image(img.id).await?;
+    Ok(CallToolResult::json(&json!({
+        "deleted": true,
+        "id": img.id,
+        "name": img.name,
+    })))
 }

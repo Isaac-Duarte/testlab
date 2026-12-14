@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
-use bytes::Bytes;
 use lab_core::{ConsoleProtocol, Provider};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::{Semaphore, mpsc};
@@ -14,53 +13,15 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::ConsoleDialer;
+use lab_node_proto::fsutil::TempPathGuard;
+use lab_node_proto::mux::{
+    OutboundLanes, StreamEvent, account_and_replenish_rx, send_credited_chunk, send_stream_close,
+};
 use lab_node_proto::protocol::{
     DEFAULT_MAX_SCREENSHOT_BYTES, MAX_STREAM_CHUNK_BYTES, NodeMessage, RpcError, StreamTarget,
-    WsFrame, encode_stream_frame,
+    WsFrame,
 };
-use lab_node_proto::util::{saturating_sub_atomic, send_json};
-
-#[derive(Clone)]
-pub(super) struct NodeOutbound {
-    pub(super) control: mpsc::Sender<WsFrame>,
-    pub(super) data: mpsc::Sender<WsFrame>,
-}
-
-pub(super) enum NodeStreamInbound {
-    Data(Bytes),
-    Fin,
-    Close,
-}
-
-pub(super) struct NodeStreamSlot {
-    pub(super) in_tx: mpsc::UnboundedSender<NodeStreamInbound>,
-    pub(super) send_credits: Arc<Semaphore>,
-    pub(super) inbound_queued: Arc<AtomicU64>,
-    pub(super) fin_seen: bool,
-}
-
-struct TempFileCleanup {
-    path: PathBuf,
-    armed: bool,
-}
-
-impl TempFileCleanup {
-    const fn new(path: PathBuf) -> Self {
-        Self { path, armed: true }
-    }
-
-    const fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for TempFileCleanup {
-    fn drop(&mut self) {
-        if self.armed {
-            let _ = std::fs::remove_file(&self.path);
-        }
-    }
-}
+use lab_node_proto::util::send_json;
 
 #[expect(
     clippy::too_many_arguments,
@@ -69,8 +30,8 @@ impl Drop for TempFileCleanup {
 pub(super) async fn handle_stream(
     stream_id: u32,
     target: StreamTarget,
-    in_rx: mpsc::UnboundedReceiver<NodeStreamInbound>,
-    outbound: NodeOutbound,
+    in_rx: mpsc::UnboundedReceiver<StreamEvent>,
+    outbound: OutboundLanes,
     send_credits: Arc<Semaphore>,
     inbound_queued: Arc<AtomicU64>,
     credit_window: u32,
@@ -154,61 +115,6 @@ pub(super) async fn handle_stream(
     }
 }
 
-async fn send_credited_chunk(
-    stream_id: u32,
-    payload: &[u8],
-    send_credits: &Semaphore,
-    credit_window: u32,
-    data_tx: &mpsc::Sender<WsFrame>,
-    cancel: &CancellationToken,
-) -> Result<(), ()> {
-    let max_piece = MAX_STREAM_CHUNK_BYTES.min(credit_window as usize).max(1);
-    for piece in payload.chunks(max_piece) {
-        let need = u32::try_from(piece.len()).unwrap_or(u32::MAX);
-        let credit_permit = tokio::select! {
-            () = cancel.cancelled() => return Err(()),
-            res = send_credits.acquire_many(need) => res.map_err(|_| ())?,
-        };
-        let tx_permit = tokio::select! {
-            () = cancel.cancelled() => return Err(()),
-            res = data_tx.reserve() => res.map_err(|_| ())?,
-        };
-
-        let frame = encode_stream_frame(stream_id, piece);
-        credit_permit.forget();
-        tx_permit.send(WsFrame::Binary(frame));
-    }
-    Ok(())
-}
-
-async fn replenish_rx_credits(
-    stream_id: u32,
-    unacked: &mut u64,
-    credit_window: u32,
-    control_tx: &mpsc::Sender<WsFrame>,
-    cancel: &CancellationToken,
-) -> Result<(), ()> {
-    let threshold = (u64::from(credit_window) / 4).max(1);
-    if *unacked < threshold {
-        return Ok(());
-    }
-    while *unacked > 0 {
-        let permit = tokio::select! {
-            () = cancel.cancelled() => return Err(()),
-            res = control_tx.reserve() => res.map_err(|_| ())?,
-        };
-        let grant = u32::try_from(*unacked).unwrap_or(u32::MAX);
-        let msg = NodeMessage::StreamCredit {
-            stream_id,
-            bytes: grant,
-        };
-        let text = serde_json::to_string(&msg).map_err(|_| ())?;
-        *unacked -= u64::from(grant);
-        permit.send(WsFrame::Text(text));
-    }
-    Ok(())
-}
-
 #[expect(
     clippy::too_many_arguments,
     reason = "console stream handler keeps bidirectional channels, credit budgets, dialer, and cancellation explicit"
@@ -217,8 +123,8 @@ async fn handle_console_stream(
     stream_id: u32,
     backend_ref: &str,
     protocol: ConsoleProtocol,
-    mut in_rx: mpsc::UnboundedReceiver<NodeStreamInbound>,
-    outbound: &NodeOutbound,
+    mut in_rx: mpsc::UnboundedReceiver<StreamEvent>,
+    outbound: &OutboundLanes,
     send_credits: &Semaphore,
     inbound_queued: &AtomicU64,
     credit_window: u32,
@@ -269,7 +175,7 @@ async fn handle_console_stream(
                         send_credits,
                         credit_window,
                         &outbound.data,
-                        &stream_cancel,
+                        Some(&stream_cancel),
                     )
                     .await
                     .is_err()
@@ -304,9 +210,8 @@ async fn handle_console_stream(
                 ev = in_rx.recv() => ev,
             };
             match inbound {
-                Some(NodeStreamInbound::Data(bytes)) => {
+                Some(StreamEvent::Data(bytes)) => {
                     let len = bytes.len() as u64;
-                    saturating_sub_atomic(inbound_queued, len);
                     let write_res = tokio::select! {
                         () = stream_cancel.cancelled() => break,
                         res = tcp_write.write_all(&bytes) => res,
@@ -316,9 +221,10 @@ async fn handle_console_stream(
                         stream_cancel.cancel();
                         break;
                     }
-                    unacked_rx = unacked_rx.saturating_add(len);
-                    if replenish_rx_credits(
+                    if account_and_replenish_rx(
                         stream_id,
+                        len,
+                        inbound_queued,
                         &mut unacked_rx,
                         credit_window,
                         &outbound.control,
@@ -331,11 +237,11 @@ async fn handle_console_stream(
                         break;
                     }
                 }
-                Some(NodeStreamInbound::Fin) => {
+                Some(StreamEvent::Fin) => {
                     let _ = tcp_write.shutdown().await;
                     break;
                 }
-                Some(NodeStreamInbound::Close) | None => {
+                Some(StreamEvent::Close { .. }) | None => {
                     let _ = tcp_write.shutdown().await;
                     stream_cancel.cancel();
                     break;
@@ -359,7 +265,7 @@ async fn handle_push_file_stream(
     backend_ref: &str,
     guest_path: &str,
     declared_size: u64,
-    mut in_rx: mpsc::UnboundedReceiver<NodeStreamInbound>,
+    mut in_rx: mpsc::UnboundedReceiver<StreamEvent>,
     control_tx: &mpsc::Sender<WsFrame>,
     inbound_queued: &AtomicU64,
     credit_window: u32,
@@ -380,7 +286,7 @@ async fn handle_push_file_stream(
             return;
         }
     };
-    let mut tmp_cleanup = TempFileCleanup::new(tmp_path.clone());
+    let mut tmp_cleanup = TempPathGuard::single(tmp_path.clone());
 
     if send_json(control_tx, &NodeMessage::StreamReady { stream_id })
         .await
@@ -396,9 +302,8 @@ async fn handle_push_file_stream(
         tokio::select! {
             () = cancel.cancelled() => break false,
             ev = in_rx.recv() => match ev {
-                Some(NodeStreamInbound::Data(bytes)) => {
+                Some(StreamEvent::Data(bytes)) => {
                     let len = bytes.len() as u64;
-                    saturating_sub_atomic(inbound_queued, len);
                     received = received.saturating_add(len);
                     if received > declared_size {
                         let _ = tokio::fs::remove_file(&tmp_path).await;
@@ -427,9 +332,10 @@ async fn handle_push_file_stream(
                         .await;
                         return;
                     }
-                    unacked_rx = unacked_rx.saturating_add(len);
-                    if replenish_rx_credits(
+                    if account_and_replenish_rx(
                         stream_id,
+                        len,
+                        inbound_queued,
                         &mut unacked_rx,
                         credit_window,
                         control_tx,
@@ -441,8 +347,8 @@ async fn handle_push_file_stream(
                         break false;
                     }
                 }
-                Some(NodeStreamInbound::Fin) => break true,
-                Some(NodeStreamInbound::Close) | None => break false,
+                Some(StreamEvent::Fin) => break true,
+                Some(StreamEvent::Close { .. }) | None => break false,
             }
         }
     };
@@ -497,8 +403,8 @@ async fn handle_pull_file_stream(
     backend_ref: &str,
     guest_path: &str,
     max_bytes: u64,
-    mut in_rx: mpsc::UnboundedReceiver<NodeStreamInbound>,
-    outbound: &NodeOutbound,
+    mut in_rx: mpsc::UnboundedReceiver<StreamEvent>,
+    outbound: &OutboundLanes,
     send_credits: &Semaphore,
     credit_window: u32,
     provider: &dyn Provider,
@@ -518,7 +424,7 @@ async fn handle_pull_file_stream(
         }
     };
     drop(staged_handle);
-    let mut tmp_cleanup = TempFileCleanup::new(tmp_path.clone());
+    let mut tmp_cleanup = TempPathGuard::single(tmp_path.clone());
 
     let total = match match provider.require_guest() {
         Ok(guest) => guest
@@ -585,7 +491,7 @@ async fn handle_pull_file_stream(
         tokio::select! {
             () = cancel.cancelled() => break,
             ctrl = in_rx.recv() => {
-                if matches!(ctrl, Some(NodeStreamInbound::Close) | None) {
+                if matches!(ctrl, Some(StreamEvent::Close { .. }) | None) {
                     break;
                 }
             }
@@ -619,7 +525,7 @@ async fn handle_pull_file_stream(
                             send_credits,
                             credit_window,
                             &outbound.data,
-                            &cancel,
+                            Some(&cancel),
                         )
                         .await
                         .is_err()
@@ -655,8 +561,8 @@ async fn handle_pull_file_stream(
 async fn handle_screenshot_stream(
     stream_id: u32,
     backend_ref: &str,
-    mut in_rx: mpsc::UnboundedReceiver<NodeStreamInbound>,
-    outbound: &NodeOutbound,
+    mut in_rx: mpsc::UnboundedReceiver<StreamEvent>,
+    outbound: &OutboundLanes,
     send_credits: &Semaphore,
     credit_window: u32,
     provider: &dyn Provider,
@@ -705,14 +611,14 @@ async fn handle_screenshot_stream(
             send_credits,
             credit_window,
             &outbound.data,
-            &cancel,
+            Some(&cancel),
         );
         tokio::pin!(send_fut);
         loop {
             tokio::select! {
                 () = cancel.cancelled() => return,
                 ctrl = in_rx.recv() => {
-                    if matches!(ctrl, Some(NodeStreamInbound::Close) | None) {
+                    if matches!(ctrl, Some(StreamEvent::Close { .. }) | None) {
                         return;
                     }
                     // Ignore spurious non-Close events (e.g. Fin/Data) without dropping `send_fut`.
@@ -741,21 +647,4 @@ async fn create_private_file(path: &Path) -> Result<tokio::fs::File, RpcError> {
     lab_node_proto::fsutil::create_private_file(path)
         .await
         .map_err(|e| RpcError::from(&e))
-}
-
-async fn send_stream_close(
-    tx: &mpsc::Sender<WsFrame>,
-    stream_id: u32,
-    bytes_transferred: Option<u64>,
-    error: Option<RpcError>,
-) -> Result<(), lab_node_proto::SendJsonError> {
-    send_json(
-        tx,
-        &NodeMessage::StreamClose {
-            stream_id,
-            bytes_transferred,
-            error,
-        },
-    )
-    .await
 }

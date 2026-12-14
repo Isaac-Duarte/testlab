@@ -36,9 +36,7 @@ pub use local_provider::{
     LocalTartProvider, MacNodeMetricsProbe, TartConsoleDialer, TartWelcomeHooks,
 };
 
-pub(crate) fn lock_unpoison<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-}
+pub(crate) use lab_node_proto::lock_unpoison;
 
 #[cfg(test)]
 mod tests {

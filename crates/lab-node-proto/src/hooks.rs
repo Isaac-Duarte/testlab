@@ -398,6 +398,60 @@ pub struct DefaultNodeHooks;
 #[async_trait]
 impl NodeHooks for DefaultNodeHooks {}
 
+/// Optional standalone handler for `NodeRpcOp::Doctor`, attachable directly to `NodeClient`
+/// without wrapping [`NodeHooks`] in a forwarding layer.
+#[async_trait]
+pub trait DoctorHook: Send + Sync {
+    /// Run host diagnostic checks on this worker node.
+    async fn doctor(&self, ctx: &RpcContext) -> Result<NodeDoctorResponse, RpcError>;
+}
+
+/// Optional standalone handler for Protocol v2 remote worker self-updates, attachable directly to
+/// `NodeClient` without forwarding unrelated [`NodeHooks`] methods.
+#[async_trait]
+pub trait UpdateHook: Send + Sync {
+    /// Called on every successful `Welcome` handshake (normal or `update_only`).
+    async fn on_welcome(&self) {}
+
+    /// Optional boot update report included in `Hello.update_report`.
+    async fn boot_update_report(&self) -> Option<WorkerUpdateBootReport> {
+        None
+    }
+
+    /// Best-effort notification when a WebSocket connect or handshake attempt fails.
+    async fn on_connect_error(&self, _transient: bool, _error: &str) {}
+
+    /// Stage and cryptographically verify a target `lab-node` binary (`NodeRpcOp::StageUpdate`).
+    async fn stage_update(
+        &self,
+        update_id: Uuid,
+        target_version: &str,
+        retry_failed: bool,
+        ctx: &RpcContext,
+    ) -> Result<StagedUpdateInfo, RpcError>;
+
+    /// Atomically swap the verified staged binary and schedule restart (`NodeRpcOp::ApplyUpdate`).
+    async fn apply_update(
+        &self,
+        update_id: Uuid,
+        target_version: &str,
+        expected_sha256: &str,
+        restart_delay_ms: u64,
+        ctx: &RpcContext,
+    ) -> Result<ApplyUpdateAck, RpcError>;
+
+    /// Confirm Level 2 controller health verification succeeded (`NodeRpcOp::ConfirmUpdate`).
+    async fn confirm_update(&self, update_id: Uuid, ctx: &RpcContext) -> Result<(), RpcError>;
+
+    /// Trigger immediate rollback to `.lab-node.prev` (`NodeRpcOp::RollbackUpdate`).
+    async fn rollback_update(
+        &self,
+        update_id: Uuid,
+        reason: &str,
+        ctx: &RpcContext,
+    ) -> Result<(), RpcError>;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

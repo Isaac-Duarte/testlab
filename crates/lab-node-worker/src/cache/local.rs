@@ -2,12 +2,12 @@
 //! streaming SHA-256 hashing, and cache filesystem helpers.
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, Read as _, Seek as _, Write as _};
 use std::path::Path;
 
 use lab_core::{LabError, LabResult};
 use lab_node_proto::fsutil::{
-    open_regular_nofollow, part_path_for, set_unix_mode, sync_and_rename,
+    TempPathGuard, open_regular_nofollow, part_path_for, set_unix_mode, sync_and_rename,
 };
 pub use lab_node_proto::normalize_sha256;
 use sha2::{Digest as _, Sha256};
@@ -20,17 +20,15 @@ pub enum LocalCloneMethod {
     Reflink,
     /// Same-UID, same-mount read-only hardlink (`std::fs::hard_link`).
     Hardlink,
-    /// Hole-preserving sparse copy (`SEEK_DATA` / `SEEK_HOLE`).
+    /// Hole-preserving sparse copy.
     SparseCopy,
 }
 
-/// Compute SHA-256 directly from an already-opened file descriptor starting at offset 0.
 fn sha256_fd(
     file: &mut File,
     label: &Path,
     cancel: &CancellationToken,
 ) -> LabResult<(String, u64)> {
-    use std::io::Seek as _;
     file.seek(io::SeekFrom::Start(0)).map_err(|e| {
         LabError::backend(
             format!("Couldn't rewind {} for hashing: {e}", label.display()),
@@ -57,6 +55,25 @@ fn sha256_fd(
         total = total.saturating_add(n as u64);
     }
     Ok((hex::encode(hasher.finalize()), total))
+}
+
+fn verify_fd_sha256(
+    file: &mut File,
+    src_label: &Path,
+    expected: &str,
+    cancel: &CancellationToken,
+) -> LabResult<()> {
+    let (actual, _) = sha256_fd(file, src_label, cancel)?;
+    if actual != expected {
+        return Err(LabError::invalid(
+            format!(
+                "Local artifact {} SHA-256 mismatch (expected {expected}, got {actual})",
+                src_label.display()
+            ),
+            None,
+        ));
+    }
+    Ok(())
 }
 
 /// Verify SHA-256 of `src` and clone it into `dest` via `rustix::fs::ioctl_ficlone` ->
@@ -87,114 +104,56 @@ pub fn clone_local_artifact(
 
     let part_path = part_path_for(dest);
     let _ = std::fs::remove_file(&part_path);
+    let mut guard = TempPathGuard::single(part_path.clone());
 
-    // 1. Preferred on Linux btrfs/XFS: safe rustix::fs::ioctl_ficlone on the opened O_NOFOLLOW fd,
-    //    then verify SHA-256 on the isolated CoW copy before promoting.
+    // 1. Preferred on Linux btrfs/XFS: safe rustix::fs::ioctl_ficlone on the opened O_NOFOLLOW fd.
     #[cfg(target_os = "linux")]
-    {
-        if try_ficlone_fd(&src_file, &part_path)? {
-            let verify_res = (|| -> LabResult<()> {
-                let (mut cloned, _) = open_regular_nofollow(&part_path)?;
-                let (actual_sha, _) = sha256_fd(&mut cloned, &part_path, cancel)?;
-                if actual_sha != expected {
-                    return Err(LabError::invalid(
-                        format!(
-                            "Local artifact {} SHA-256 mismatch (expected {expected}, got {actual_sha})",
-                            src.display()
-                        ),
-                        None,
-                    ));
-                }
-                Ok(())
-            })();
-            if let Err(e) = verify_res {
-                let _ = std::fs::remove_file(&part_path);
-                return Err(e);
-            }
-            set_unix_mode(&part_path, 0o444)?;
-            sync_and_rename(&part_path, dest)?;
-            return Ok(LocalCloneMethod::Reflink);
-        }
+    if try_ficlone_fd(&src_file, &part_path)? {
+        let (mut cloned, _) = open_regular_nofollow(&part_path)?;
+        verify_fd_sha256(&mut cloned, src, &expected, cancel)?;
+        set_unix_mode(&part_path, 0o444)?;
+        sync_and_rename(&part_path, dest)?;
+        guard.disarm();
+        return Ok(LocalCloneMethod::Reflink);
     }
 
     // 2. Same-UID + same-mount read-only hardlink (safe under Linux fs.protected_hardlinks=1).
-    //    Verify (dev, ino), read-only ownership, and SHA-256 on the linked fd before promoting.
     #[cfg(unix)]
-    {
-        if can_safe_hardlink(&src_meta, parent) && std::fs::hard_link(src, &part_path).is_ok() {
-            use std::os::unix::fs::MetadataExt as _;
-            let verify_res = (|| -> LabResult<bool> {
-                let (mut linked, linked_meta) = open_regular_nofollow(&part_path)?;
-                if linked_meta.dev() != src_meta.dev()
-                    || linked_meta.ino() != src_meta.ino()
-                    || !can_safe_hardlink(&linked_meta, parent)
-                {
-                    return Ok(false);
-                }
-                let (actual_sha, _) = sha256_fd(&mut linked, &part_path, cancel)?;
-                if actual_sha != expected {
-                    return Err(LabError::invalid(
-                        format!(
-                            "Local artifact {} SHA-256 mismatch (expected {expected}, got {actual_sha})",
-                            src.display()
-                        ),
-                        None,
-                    ));
-                }
-                Ok(true)
-            })();
-            match verify_res {
-                Ok(true) => {
-                    if std::fs::rename(&part_path, dest).is_ok() {
-                        return Ok(LocalCloneMethod::Hardlink);
-                    }
-                    let _ = std::fs::remove_file(&part_path);
-                }
-                Ok(false) => {
-                    let _ = std::fs::remove_file(&part_path);
-                }
-                Err(e) => {
-                    let _ = std::fs::remove_file(&part_path);
-                    return Err(e);
-                }
+    if can_safe_hardlink(&src_meta, parent) && std::fs::hard_link(src, &part_path).is_ok() {
+        use std::os::unix::fs::MetadataExt as _;
+        let (mut linked, linked_meta) = open_regular_nofollow(&part_path)?;
+        if linked_meta.dev() == src_meta.dev()
+            && linked_meta.ino() == src_meta.ino()
+            && can_safe_hardlink(&linked_meta, parent)
+        {
+            verify_fd_sha256(&mut linked, src, &expected, cancel)?;
+            if std::fs::rename(&part_path, dest).is_ok() {
+                guard.disarm();
+                return Ok(LocalCloneMethod::Hardlink);
             }
         }
+        let _ = std::fs::remove_file(&part_path);
     }
 
-    // 3. Fallback: sparse SEEK_DATA/SEEK_HOLE copy from the already-opened O_NOFOLLOW fd,
-    //    then verify SHA-256 on the isolated staged copy before promoting.
-    let copy_and_verify = (|| -> LabResult<()> {
-        let mut dest_file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(true)
-            .open(&part_path)
-            .map_err(|e| {
-                LabError::backend(
-                    format!("Couldn't create {}: {e}", part_path.display()),
-                    None,
-                )
-            })?;
-        copy_sparse_fd(&mut src_file, &mut dest_file, src_meta.len(), cancel)?;
-        let (actual_sha, _) = sha256_fd(&mut dest_file, &part_path, cancel)?;
-        if actual_sha != expected {
-            return Err(LabError::invalid(
-                format!(
-                    "Local artifact {} SHA-256 mismatch (expected {expected}, got {actual_sha})",
-                    src.display()
-                ),
+    // 3. Fallback: hole-preserving sparse copy from the already-opened O_NOFOLLOW fd.
+    let mut dest_file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(true)
+        .open(&part_path)
+        .map_err(|e| {
+            LabError::backend(
+                format!("Couldn't create {}: {e}", part_path.display()),
                 None,
-            ));
-        }
-        Ok(())
-    })();
-    if let Err(e) = copy_and_verify {
-        let _ = std::fs::remove_file(&part_path);
-        return Err(e);
-    }
+            )
+        })?;
+    copy_sparse_fd(&mut src_file, &mut dest_file, src_meta.len(), cancel)?;
+    verify_fd_sha256(&mut dest_file, src, &expected, cancel)?;
+    drop(dest_file);
     set_unix_mode(&part_path, 0o444)?;
     sync_and_rename(&part_path, dest)?;
+    guard.disarm();
     Ok(LocalCloneMethod::SparseCopy)
 }
 
@@ -209,17 +168,6 @@ fn try_ficlone_fd(src_file: &File, dest: &Path) -> LabResult<bool> {
 
     match rustix::fs::ioctl_ficlone(&dest_file, src_file) {
         Ok(()) => Ok(true),
-        Err(
-            rustix::io::Errno::OPNOTSUPP
-            | rustix::io::Errno::XDEV
-            | rustix::io::Errno::INVAL
-            | rustix::io::Errno::PERM
-            | rustix::io::Errno::TXTBSY,
-        ) => {
-            drop(dest_file);
-            let _ = std::fs::remove_file(dest);
-            Ok(false)
-        }
         Err(e) => {
             drop(dest_file);
             let _ = std::fs::remove_file(dest);
@@ -240,22 +188,18 @@ fn can_safe_hardlink(src_meta: &std::fs::Metadata, dest_parent: &Path) -> bool {
     src_meta.uid() == my_uid && src_meta.dev() == parent_meta.dev() && is_readonly
 }
 
-/// Copy `src` to `dest` while preserving sparse holes using `SEEK_DATA` / `SEEK_HOLE`
-/// (`rustix::fs::seek`), avoiding non-sparse full-zero writes on ext4 / cross-mount copies.
+/// Copy `src` to `dest` while preserving sparse holes by skipping zero-filled blocks.
 ///
 /// Strictly rejects symlink sources (`O_NOFOLLOW`) and errors on mid-copy source truncation.
 pub fn copy_sparse(src: &Path, dest: &Path, cancel: &CancellationToken) -> LabResult<u64> {
     let (mut src_file, meta) = open_regular_nofollow(src)?;
-    let total_len = meta.len();
-
     let mut dest_file = OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(true)
         .open(dest)
         .map_err(|e| LabError::backend(format!("Couldn't create {}: {e}", dest.display()), None))?;
-
-    copy_sparse_fd(&mut src_file, &mut dest_file, total_len, cancel)
+    copy_sparse_fd(&mut src_file, &mut dest_file, meta.len(), cancel)
 }
 
 fn copy_sparse_fd(
@@ -267,114 +211,22 @@ fn copy_sparse_fd(
     if total_len == 0 {
         return Ok(0);
     }
-
-    #[cfg(unix)]
-    {
-        use std::io::Seek as _;
-
-        let mut offset = 0u64;
-        let mut buf = vec![0u8; 256 * 1024];
-
-        while offset < total_len {
-            if cancel.is_cancelled() {
-                return Err(LabError::backend("Sparse copy cancelled", None));
-            }
-            let data_start = match rustix::fs::seek(&*src_file, rustix::fs::SeekFrom::Data(offset))
-            {
-                Ok(pos) => pos,
-                Err(rustix::io::Errno::NXIO) => {
-                    // Verify source was not truncated out from under us before treating the tail as a hole.
-                    let current_len = src_file.metadata().map_or(0, |m| m.len());
-                    if current_len < total_len {
-                        return Err(LabError::invalid(
-                            "Source file was truncated during sparse copy",
-                            None,
-                        ));
-                    }
-                    // Remainder of the file is a trailing sparse hole.
-                    break;
-                }
-                Err(_) => {
-                    // Filesystem doesn't support SEEK_DATA: fall back to chunked zero-skipping copy.
-                    return copy_zero_skipping(src_file, dest_file, offset, total_len, cancel);
-                }
-            };
-            if data_start >= total_len {
-                break;
-            }
-            let hole_start =
-                match rustix::fs::seek(&*src_file, rustix::fs::SeekFrom::Hole(data_start)) {
-                    Ok(pos) => pos.min(total_len),
-                    Err(_) => total_len,
-                };
-
-            src_file
-                .seek(io::SeekFrom::Start(data_start))
-                .map_err(|e| LabError::backend(format!("seek src failed: {e}"), None))?;
-            dest_file
-                .seek(io::SeekFrom::Start(data_start))
-                .map_err(|e| LabError::backend(format!("seek dest failed: {e}"), None))?;
-
-            let mut remaining = hole_start.saturating_sub(data_start);
-            while remaining > 0 {
-                if cancel.is_cancelled() {
-                    return Err(LabError::backend("Sparse copy cancelled", None));
-                }
-                let to_read = (remaining as usize).min(buf.len());
-                let n = src_file
-                    .read(&mut buf[..to_read])
-                    .map_err(|e| LabError::backend(format!("read src failed: {e}"), None))?;
-                if n == 0 {
-                    return Err(LabError::invalid(
-                        "Source file was truncated during sparse copy",
-                        None,
-                    ));
-                }
-                dest_file
-                    .write_all(&buf[..n])
-                    .map_err(|e| LabError::backend(format!("write dest failed: {e}"), None))?;
-                remaining = remaining.saturating_sub(n as u64);
-            }
-            offset = hole_start;
-        }
-
-        // Preserve exact logical size (including any trailing sparse hole).
-        dest_file
-            .set_len(total_len)
-            .map_err(|e| LabError::backend(format!("set_len dest failed: {e}"), None))?;
-        Ok(total_len)
-    }
-
-    #[cfg(not(unix))]
-    {
-        copy_zero_skipping(src_file, dest_file, 0, total_len, cancel)
-    }
-}
-
-fn copy_zero_skipping(
-    src_file: &mut File,
-    dest_file: &mut File,
-    start: u64,
-    total_len: u64,
-    cancel: &CancellationToken,
-) -> LabResult<u64> {
-    use std::io::Seek as _;
-
     src_file
-        .seek(io::SeekFrom::Start(start))
+        .seek(io::SeekFrom::Start(0))
         .map_err(|e| LabError::backend(format!("seek src failed: {e}"), None))?;
     dest_file
-        .seek(io::SeekFrom::Start(start))
+        .seek(io::SeekFrom::Start(0))
         .map_err(|e| LabError::backend(format!("seek dest failed: {e}"), None))?;
 
     let mut buf = vec![0u8; 64 * 1024];
-    let mut pos = start;
+    let mut pos = 0u64;
     while pos < total_len {
         if cancel.is_cancelled() {
             return Err(LabError::backend("Sparse copy cancelled", None));
         }
+        let to_read = ((total_len - pos) as usize).min(buf.len());
         let n = src_file
-            .read(&mut buf)
+            .read(&mut buf[..to_read])
             .map_err(|e| LabError::backend(format!("read src failed: {e}"), None))?;
         if n == 0 {
             return Err(LabError::invalid(
@@ -382,8 +234,8 @@ fn copy_zero_skipping(
                 None,
             ));
         }
+        pos = pos.saturating_add(n as u64);
         if buf[..n].iter().all(|&b| b == 0) {
-            pos = pos.saturating_add(n as u64);
             dest_file
                 .seek(io::SeekFrom::Start(pos))
                 .map_err(|e| LabError::backend(format!("seek dest failed: {e}"), None))?;
@@ -391,7 +243,6 @@ fn copy_zero_skipping(
             dest_file
                 .write_all(&buf[..n])
                 .map_err(|e| LabError::backend(format!("write dest failed: {e}"), None))?;
-            pos = pos.saturating_add(n as u64);
         }
     }
     dest_file
@@ -417,26 +268,7 @@ pub fn sha256_file_blocking(path: &Path, cancel: &CancellationToken) -> LabResul
             None,
         )
     })?;
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 256 * 1024];
-    let mut total = 0u64;
-    loop {
-        if cancel.is_cancelled() {
-            return Err(LabError::backend("SHA-256 computation cancelled", None));
-        }
-        let n = file.read(&mut buf).map_err(|e| {
-            LabError::backend(
-                format!("Error reading {} for hashing: {e}", path.display()),
-                None,
-            )
-        })?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-        total = total.saturating_add(n as u64);
-    }
-    Ok((hex::encode(hasher.finalize()), total))
+    sha256_fd(&mut file, path, cancel)
 }
 
 pub(super) fn is_valid_cached_file(path: &Path) -> bool {

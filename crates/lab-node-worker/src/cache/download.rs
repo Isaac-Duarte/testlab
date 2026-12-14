@@ -11,7 +11,9 @@ use reqwest::header::{CONTENT_RANGE, LOCATION, RANGE};
 use tokio::io::AsyncWriteExt as _;
 use tokio_util::sync::CancellationToken;
 
-use super::http::{ArtifactHttpClients, parse_retry_after};
+use super::http::{
+    ArtifactHttpClients, effective_retry_delay, parse_retry_after, sleep_cancellable,
+};
 use super::local::{normalize_sha256, sha256_file_blocking};
 use super::{NodeArtifactCache, TransferObserver};
 use lab_node_proto::fsutil::part_path_for;
@@ -80,7 +82,7 @@ impl NodeArtifactCache {
                             Some("Check connectivity to the controller and artifact storage."),
                         ));
                     };
-                    let wait = retry_after.map_or(delay, |ra| delay.max(ra));
+                    let wait = effective_retry_delay(delay, retry_after);
                     tracing::warn!(
                         endpoint = endpoint_path,
                         delay_ms = wait.as_millis(),
@@ -88,12 +90,7 @@ impl NodeArtifactCache {
                         "transient artifact download failure; retrying with resume"
                     );
                     observer.log(format!("Download interrupted ({reason}); retrying..."));
-                    tokio::select! {
-                        () = tokio::time::sleep(wait) => {}
-                        () = cancel.cancelled() => {
-                            return Err(LabError::backend("Artifact download cancelled", None));
-                        }
-                    }
+                    sleep_cancellable(wait, cancel, "Artifact download cancelled").await?;
                 }
             }
         }

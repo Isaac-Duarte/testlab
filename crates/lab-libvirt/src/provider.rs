@@ -32,13 +32,11 @@ use crate::connection::{
 use crate::error::from_virt;
 use crate::firmware::FirmwareSet;
 use crate::guard::{self, Access, DomainClass};
-use crate::input::{self, InputState, LibvirtQmpSink};
 use crate::inspect;
 use crate::lifecycle;
 use crate::media;
 use crate::netcond;
 use crate::qga::DomainAgent;
-use crate::screenshot;
 use crate::settle;
 use crate::snapshots;
 use crate::state::domain_state;
@@ -168,7 +166,9 @@ impl LibvirtProvider {
                     cfg,
                     firmware,
                     conn: Mutex::new(Some(conn)),
-                    input_state: Arc::new(InputState::new()),
+                    rfb_pool: Arc::new(lab_rfb::RfbSessionPool::with_timeout(
+                        settle::RFB_CONNECT_TIMEOUT,
+                    )),
                 }),
             })
         })
@@ -356,7 +356,7 @@ impl Provider for LibvirtProvider {
     }
 
     async fn start(&self, backend_ref: &str) -> LabResult<()> {
-        self.inner.input_state.invalidate_vm(backend_ref);
+        self.inner.rfb_pool.invalidate_sync(backend_ref);
         let name = backend_ref.to_owned();
         self.blocking(move |inner, conn| {
             let dom = lookup_for(inner, conn, &name, Access::Use)?;
@@ -380,7 +380,7 @@ impl Provider for LibvirtProvider {
     }
 
     async fn stop(&self, backend_ref: &str, force: bool) -> LabResult<()> {
-        self.inner.input_state.invalidate_vm(backend_ref);
+        self.inner.rfb_pool.invalidate_sync(backend_ref);
         let name = backend_ref.to_owned();
         let requested = self
             .blocking({
@@ -442,7 +442,7 @@ impl Provider for LibvirtProvider {
     }
 
     async fn reboot(&self, backend_ref: &str) -> LabResult<()> {
-        self.inner.input_state.invalidate_vm(backend_ref);
+        self.inner.rfb_pool.invalidate_sync(backend_ref);
         let name = backend_ref.to_owned();
         self.on_running(backend_ref, Access::Use, move |_, dom| {
             dom.reboot(0)
@@ -452,7 +452,7 @@ impl Provider for LibvirtProvider {
     }
 
     async fn delete(&self, backend_ref: &str) -> LabResult<()> {
-        self.inner.input_state.invalidate_vm(backend_ref);
+        self.inner.rfb_pool.invalidate_sync(backend_ref);
         let name = backend_ref.to_owned();
         self.blocking(move |inner, conn| lifecycle::delete_blocking(inner, conn, &name, false))
             .await
@@ -567,7 +567,7 @@ impl SnapshotProvider for LibvirtProvider {
     }
 
     async fn revert(&self, backend_ref: &str, name: &str) -> LabResult<()> {
-        self.inner.input_state.invalidate_vm(backend_ref);
+        self.inner.rfb_pool.invalidate_sync(backend_ref);
         let (dname, snap) = (backend_ref.to_owned(), name.to_owned());
         self.blocking(move |inner, conn| snapshots::revert_blocking(inner, conn, &dname, &snap))
             .await
@@ -583,7 +583,7 @@ impl SnapshotProvider for LibvirtProvider {
 #[async_trait]
 impl MachineOpsProvider for LibvirtProvider {
     async fn hibernate(&self, backend_ref: &str) -> LabResult<()> {
-        self.inner.input_state.invalidate_vm(backend_ref);
+        self.inner.rfb_pool.invalidate_sync(backend_ref);
         let name = backend_ref.to_owned();
         self.blocking(move |inner, conn| {
             let dom = lookup_for(inner, conn, &name, Access::Use)?;
@@ -617,7 +617,7 @@ impl MachineOpsProvider for LibvirtProvider {
     }
 
     async fn resize(&self, backend_ref: &str, resources: &Resources) -> LabResult<()> {
-        self.inner.input_state.invalidate_vm(backend_ref);
+        self.inner.rfb_pool.invalidate_sync(backend_ref);
         let name = backend_ref.to_owned();
         let resources = resources.clone();
         self.blocking(move |inner, conn| lifecycle::resize_blocking(inner, conn, &name, &resources))
@@ -764,17 +764,11 @@ impl GuestProvider for LibvirtProvider {
 #[async_trait]
 impl CuaProvider for LibvirtProvider {
     async fn screenshot(&self, backend_ref: &str) -> LabResult<Vec<u8>> {
-        let name = backend_ref.to_owned();
-        let png = self
-            .blocking(move |inner, conn| screenshot::capture_blocking(inner, conn, &name))
-            .await?;
-        if let Some((w, h)) = lab_core::mouse::png_dimensions(&png) {
-            self.inner
-                .input_state
-                .geometry
-                .insert_physical(backend_ref, w, h);
-        }
-        Ok(png)
+        let target = self.resolve_vnc(backend_ref, Access::Use).await?;
+        self.inner
+            .rfb_pool
+            .capture_png(backend_ref, target.addr, target.password.as_deref())
+            .await
     }
 
     async fn send_key(&self, backend_ref: &str, keycodes: &[u32]) -> LabResult<()> {
@@ -787,69 +781,50 @@ impl CuaProvider for LibvirtProvider {
         steps: &[KeyChordStep],
         default_delay_ms: u32,
     ) -> LabResult<()> {
-        let sink = LibvirtQmpSink::shared(Arc::clone(&self.inner));
-        input::execute_key_sequence(
-            &self.inner.input_state.tracker,
-            &sink,
-            backend_ref,
-            steps,
-            input::DEFAULT_KEY_HOLD,
-            Duration::from_millis(u64::from(default_delay_ms)),
-        )
-        .await
+        let target = self.resolve_vnc(backend_ref, Access::Destroy).await?;
+        self.inner
+            .rfb_pool
+            .send_key_sequence(
+                backend_ref,
+                target.addr,
+                target.password.as_deref(),
+                steps,
+                settle::DEFAULT_KEY_HOLD,
+                Duration::from_millis(u64::from(default_delay_ms)),
+            )
+            .await
     }
 
     async fn send_mouse_sequence(&self, backend_ref: &str, steps: &[MouseStep]) -> LabResult<()> {
-        let sink = LibvirtQmpSink::shared(Arc::clone(&self.inner));
-        input::execute_mouse_sequence(&self.inner.input_state.tracker, &sink, backend_ref, steps)
+        let target = self.resolve_vnc(backend_ref, Access::Destroy).await?;
+        self.inner
+            .rfb_pool
+            .send_mouse_sequence(backend_ref, target.addr, target.password.as_deref(), steps)
             .await
     }
 
     async fn display_geometry(&self, backend_ref: &str) -> LabResult<DisplayGeometry> {
-        let name = backend_ref.to_owned();
-        let probe = self
-            .blocking(move |inner, conn| {
-                let (dom, class, f) = lookup_for_with_facts(
-                    inner,
-                    conn,
-                    &name,
-                    Access::Use,
-                    sys::VIR_DOMAIN_XML_SECURE,
-                )?;
-                if class != DomainClass::Ours {
-                    return Err(LabError::forbidden(
-                        format!(
-                            "'{name}' wasn't created by this Testlab, so its display can't be accessed"
-                        ),
-                        None,
-                    ));
-                }
-                if !is_active(&dom, &name)? {
-                    return Err(not_running(&name));
-                }
-                if let Some(geom) = inner.input_state.geometry.get(&name) {
-                    return Ok(Ok(geom));
-                }
-                Ok(Err(settle::extract_loopback_vnc_target(&name, &f).ok()))
-            })
-            .await?;
-        match probe {
-            Ok(cached) => Ok(cached),
-            Err(vnc_target) => {
-                settle::display_geometry_with_rfb(
-                    self,
-                    backend_ref,
-                    vnc_target,
-                    &self.inner.input_state.geometry,
-                )
-                .await
-            }
-        }
+        let target = self.resolve_vnc(backend_ref, Access::Use).await?;
+        settle::display_geometry_with_rfb(self, backend_ref, Some(target), &self.inner.rfb_pool)
+            .await
     }
 
     async fn release_all_inputs(&self, backend_ref: &str) -> LabResult<()> {
-        let sink = LibvirtQmpSink::shared(Arc::clone(&self.inner));
-        input::release_all_inputs(&self.inner.input_state.tracker, &sink, backend_ref).await
+        let name = backend_ref.to_owned();
+        self.blocking(move |inner, conn| {
+            let (_, class, _) = lookup_for_with_facts(inner, conn, &name, Access::Destroy, 0)?;
+            if class != DomainClass::Ours {
+                return Err(LabError::forbidden(
+                    format!(
+                        "'{name}' wasn't created by this Testlab, so input can't be sent to it"
+                    ),
+                    None,
+                ));
+            }
+            Ok(())
+        })
+        .await?;
+        self.inner.rfb_pool.release_all_inputs(backend_ref).await
     }
 
     async fn execute_guest_act(
@@ -857,19 +832,28 @@ impl CuaProvider for LibvirtProvider {
         backend_ref: &str,
         req: &GuestActRequest,
     ) -> LabResult<GuestActResponse> {
-        let name = backend_ref.to_owned();
-        let vnc_target = self
-            .blocking(move |inner, conn| {
-                settle::resolve_loopback_vnc_blocking(inner, conn, &name, Access::Destroy)
-            })
-            .await?;
+        let target = self.resolve_vnc(backend_ref, Access::Destroy).await?;
         settle::execute_guest_act_with_rfb(
             self,
             backend_ref,
             req,
-            vnc_target,
-            Some(&self.inner.input_state.geometry),
+            Some(target),
+            &self.inner.rfb_pool,
         )
+        .await
+    }
+}
+
+impl LibvirtProvider {
+    async fn resolve_vnc(
+        &self,
+        backend_ref: &str,
+        access: Access,
+    ) -> LabResult<settle::LoopbackVncTarget> {
+        let name = backend_ref.to_owned();
+        self.blocking(move |inner, conn| {
+            settle::resolve_loopback_vnc_required_blocking(inner, conn, &name, access)
+        })
         .await
     }
 }
@@ -988,7 +972,7 @@ impl ArchiveProvider for LibvirtProvider {
     }
 
     async fn remove_exported(&self, backend_ref: &str) -> LabResult<()> {
-        self.inner.input_state.invalidate_vm(backend_ref);
+        self.inner.rfb_pool.invalidate_sync(backend_ref);
         let name = backend_ref.to_owned();
         self.blocking(move |inner, conn| lifecycle::delete_blocking(inner, conn, &name, true))
             .await

@@ -112,6 +112,15 @@ pub fn is_forbidden_hostname(host: &str) -> bool {
         })
 }
 
+/// Returns `true` when `host` is a loopback address (`127.0.0.1`, `::1`, `[::1]`, or `localhost`).
+pub fn is_loopback_host(host: &str) -> bool {
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    if bare.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    bare.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
 /// Validate and normalize a 64-character lowercase hex SHA-256 digest.
 pub fn normalize_sha256(raw: &str) -> LabResult<String> {
     let trimmed = raw.trim();

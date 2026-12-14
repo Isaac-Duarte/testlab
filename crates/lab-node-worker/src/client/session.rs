@@ -4,32 +4,41 @@
 
 use std::collections::HashMap;
 use std::fmt::Display;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures_util::{Sink, SinkExt as _, Stream, StreamExt as _};
 use lab_core::Provider;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::rpc::dispatch_rpc;
-use super::streams::{NodeOutbound, NodeStreamInbound, NodeStreamSlot, handle_stream};
-use super::{ConsoleDialer, NodeClientConfig, NodeHooks, NodeMetricsProbe, WelcomeInfo};
-use lab_node_proto::protocol::{
-    HANDSHAKE_TIMEOUT, MAX_STREAM_CHUNK_BYTES, MIN_UPDATE_PROTOCOL_VERSION, NodeMessage,
-    NodeRpcResult, PROTOCOL_VERSION, RpcError, WsFrame, decode_stream_frame,
+use super::streams::handle_stream;
+use super::{
+    ConsoleDialer, DoctorHook, NodeClientConfig, NodeHooks, NodeMetricsProbe, UpdateHook,
+    WelcomeInfo,
 };
-use lab_node_proto::util::{add_bounded_credits, lock_unpoison, send_json, try_send_json};
+use lab_node_proto::mux::{
+    HandshakeReadError, MuxStreamTable, OutboundLanes, WriterExit, read_handshake_text,
+    run_priority_writer,
+};
+use lab_node_proto::protocol::{
+    HANDSHAKE_TIMEOUT, MIN_UPDATE_PROTOCOL_VERSION, NodeMessage, NodeRpcResult, PROTOCOL_VERSION,
+    RpcError, WsFrame,
+};
+use lab_node_proto::util::{lock_unpoison, send_json, try_send_json};
 
 const CONTROL_CAP: usize = 256;
 const DATA_CAP: usize = 256;
 const CLOSE_SEND_TIMEOUT: Duration = Duration::from_secs(2);
 
-type NodeStreamMap = Arc<Mutex<HashMap<u32, NodeStreamSlot>>>;
 type ActiveRpcMap = Arc<Mutex<HashMap<u64, CancellationToken>>>;
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "session loop keeps transport, config, provider, metrics, dialer, optional hooks, and shutdown token explicit"
+)]
 pub(super) async fn run_session<S, E>(
     ws: S,
     config: &NodeClientConfig,
@@ -37,6 +46,8 @@ pub(super) async fn run_session<S, E>(
     metrics: &Arc<dyn NodeMetricsProbe>,
     console_dialer: &Arc<dyn ConsoleDialer>,
     hooks: &Arc<dyn NodeHooks>,
+    doctor_hook: Option<&Arc<dyn DoctorHook>>,
+    update_hook: Option<&Arc<dyn UpdateHook>>,
     shutdown: CancellationToken,
 ) -> Result<(), String>
 where
@@ -48,10 +59,12 @@ where
     // 1. Sample initial capacity + capabilities and send Protocol v2 Hello.
     let initial_cap = metrics.sample_capacity(config.max_vms).await;
     let initial_caps = metrics.probe_capabilities().await;
-    let update_report = match hooks.boot_update_report().await {
-        Some(report) => Some(report),
-        None => config.update_report.clone(),
-    };
+    let update_report = if let Some(upd) = update_hook {
+        upd.boot_update_report().await
+    } else {
+        hooks.boot_update_report().await
+    }
+    .or_else(|| config.update_report.clone());
     let hello = NodeMessage::Hello {
         protocol_version: PROTOCOL_VERSION,
         node_id: config.node_id.clone(),
@@ -75,34 +88,20 @@ where
         .map_err(|e| format!("send Hello: {e}"))?;
 
     // 2. Wait for Welcome (15s bound).
-    let welcome = match tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
-        while let Some(item) = ws_stream.next().await {
-            match item {
-                Ok(WsFrame::Text(t)) => return Ok(t),
-                Ok(WsFrame::Ping(p)) => {
-                    let _ = ws_sink.send(WsFrame::Pong(p)).await;
-                }
-                Ok(WsFrame::Pong(_)) => {}
-                Ok(WsFrame::Close(r)) => {
-                    return Err(format!(
-                        "server closed before Welcome: {}",
-                        r.unwrap_or_else(|| "normal".into())
-                    ));
-                }
-                Ok(WsFrame::Binary(_)) => {
-                    return Err("unexpected binary frame before Welcome".into());
-                }
-                Err(e) => return Err(format!("read error before Welcome: {e}")),
-            }
+    let welcome =
+        match read_handshake_text(&mut ws_sink, &mut ws_stream, HANDSHAKE_TIMEOUT, "Welcome").await
+        {
+            Ok(text) => serde_json::from_str::<NodeMessage>(&text)
+                .map_err(|e| format!("invalid Welcome JSON: {e}"))?,
+            Err(HandshakeReadError::Protocol(e)) => return Err(e),
+            Err(HandshakeReadError::Timeout) => return Err("timed out waiting for Welcome".into()),
+        };
+
+    let notify_handshake_err = async |err: &str| {
+        if let Some(upd) = update_hook {
+            upd.on_connect_error(false, err).await;
         }
-        Err("stream ended before Welcome".into())
-    })
-    .await
-    {
-        Ok(Ok(text)) => serde_json::from_str::<NodeMessage>(&text)
-            .map_err(|e| format!("invalid Welcome JSON: {e}"))?,
-        Ok(Err(e)) => return Err(e),
-        Err(_) => return Err("timed out waiting for Welcome".into()),
+        hooks.on_connect_error(false, err).await;
     };
 
     let NodeMessage::Welcome {
@@ -117,7 +116,7 @@ where
     } = welcome
     else {
         let err = "first server message was not Welcome".to_owned();
-        hooks.on_connect_error(false, &err).await;
+        notify_handshake_err(&err).await;
         return Err(err);
     };
     let min_supported = config.min_protocol_version.max(MIN_UPDATE_PROTOCOL_VERSION);
@@ -126,7 +125,7 @@ where
         let err = format!(
             "protocol version mismatch: server={protocol_version}, supported={min_supported}..={max_supported}"
         );
-        hooks.on_connect_error(false, &err).await;
+        notify_handshake_err(&err).await;
         return Err(err);
     }
 
@@ -138,6 +137,10 @@ where
         artifact_storage_origin,
     };
 
+    if let Some(upd) = update_hook {
+        upd.on_welcome().await;
+    }
+
     if update_only {
         // Version-skew recovery mode: keep hypervisor provider ADR-0003 gated by skipping
         // `on_welcome` and notifying `on_welcome_update_only` instead.
@@ -146,14 +149,14 @@ where
             .await
         {
             let err = format!("on_welcome_update_only failed: {}", e.message);
-            hooks.on_connect_error(false, &err).await;
+            notify_handshake_err(&err).await;
             return Err(err);
         }
     } else {
         // ADR-0003 startup invariant: bind ownership/storage context before admitting any RPCs.
         if let Err(e) = hooks.on_welcome(&welcome_info).await {
             let err = format!("on_welcome initialization failed: {}", e.message);
-            hooks.on_connect_error(false, &err).await;
+            notify_handshake_err(&err).await;
             return Err(err);
         }
     }
@@ -171,11 +174,11 @@ where
     let session_cancel = CancellationToken::new();
     let (control_tx, mut control_rx) = mpsc::channel::<WsFrame>(CONTROL_CAP);
     let (data_tx, mut data_rx) = mpsc::channel::<WsFrame>(DATA_CAP);
-    let outbound = NodeOutbound {
+    let outbound = OutboundLanes {
         control: control_tx.clone(),
         data: data_tx,
     };
-    let streams: NodeStreamMap = Arc::new(Mutex::new(HashMap::new()));
+    let streams = MuxStreamTable::new();
     let active_rpcs: ActiveRpcMap = Arc::new(Mutex::new(HashMap::new()));
     let credit_window = config.stream_credit_window.max(1);
     let heartbeat_interval = config.heartbeat_interval;
@@ -256,26 +259,9 @@ where
 
     // 4. Priority control lane writer + non-blocking inbound reader + 75s liveness watchdog.
     let writer_fut = async {
-        loop {
-            let frame = tokio::select! {
-                biased;
-                ctrl = control_rx.recv() => match ctrl {
-                    Some(f) => f,
-                    None => return Err("outbound control channel closed".into()),
-                },
-                data = data_rx.recv() => match data {
-                    Some(f) => f,
-                    None => return Err("outbound data channel closed".into()),
-                },
-            };
-            let is_close = matches!(&frame, WsFrame::Close(_));
-            if let Err(e) = ws_sink.send(frame).await {
-                return Err(format!("outbound send error: {e}"));
-            }
-            if is_close {
-                let _ = ws_sink.flush().await;
-                return Ok(true);
-            }
+        match run_priority_writer(&mut ws_sink, &mut control_rx, &mut data_rx, true).await {
+            WriterExit::CleanClose => Ok(true),
+            WriterExit::Error(e) => Err(e),
         }
     };
 
@@ -311,6 +297,8 @@ where
                                         provider,
                                         console_dialer,
                                         hooks,
+                                        doctor_hook,
+                                        update_hook,
                                         &config.staging_dir,
                                         credit_window,
                                         &streams,
@@ -319,7 +307,17 @@ where
                                     );
                                 }
                                 WsFrame::Binary(bytes) => {
-                                    handle_server_binary(&bytes, credit_window, &streams, &control_tx);
+                                    if let Some(stream_id) = streams.route_binary(
+                                        &bytes,
+                                        credit_window,
+                                        &control_tx,
+                                        "Controller exceeded per-stream credit window",
+                                    ) {
+                                        tracing::warn!(
+                                            stream_id,
+                                            "closing server stream that exceeded per-stream credit window"
+                                        );
+                                    }
                                 }
                                 WsFrame::Ping(p) => {
                                     // Never await send() inline inside reader_fut (§3.1).
@@ -373,66 +371,8 @@ where
     for (_, tok) in lock_unpoison(&active_rpcs).drain() {
         tok.cancel();
     }
-    for (_, slot) in lock_unpoison(&streams).drain() {
-        slot.send_credits.close();
-        let _ = slot.in_tx.send(NodeStreamInbound::Close);
-    }
+    streams.fail_all(None);
     result.map(|_| ())
-}
-
-/// Synchronous, non-blocking zero-copy binary frame router on the worker side.
-fn handle_server_binary(
-    bytes: &Bytes,
-    credit_window: u32,
-    streams: &NodeStreamMap,
-    control_tx: &mpsc::Sender<WsFrame>,
-) {
-    let Some((stream_id, payload)) = decode_stream_frame(bytes) else {
-        tracing::warn!(len = bytes.len(), "ignoring short binary frame from server");
-        return;
-    };
-    if payload.is_empty() {
-        return;
-    }
-    let payload_len = payload.len() as u64;
-    let max_buffered = u64::from(credit_window).saturating_add(MAX_STREAM_CHUNK_BYTES as u64);
-
-    let target = lock_unpoison(streams)
-        .get(&stream_id)
-        .map(|s| (s.in_tx.clone(), s.inbound_queued.clone()));
-    let Some((tx, queued)) = target else {
-        return;
-    };
-
-    let new_queued = queued.fetch_add(payload_len, Ordering::AcqRel) + payload_len;
-    if new_queued > max_buffered {
-        tracing::warn!(
-            stream_id,
-            queued = new_queued,
-            max_buffered,
-            "closing server stream that exceeded per-stream credit window"
-        );
-        if let Some(slot) = lock_unpoison(streams).remove(&stream_id) {
-            slot.send_credits.close();
-            let _ = slot.in_tx.send(NodeStreamInbound::Close);
-        }
-        try_send_json(
-            control_tx,
-            &NodeMessage::StreamClose {
-                stream_id,
-                bytes_transferred: None,
-                error: Some(RpcError::invalid(
-                    "Controller exceeded per-stream credit window",
-                    None,
-                )),
-            },
-        );
-        return;
-    }
-
-    if tx.send(NodeStreamInbound::Data(payload)).is_err() {
-        lock_unpoison(streams).remove(&stream_id);
-    }
 }
 
 /// Synchronous, non-blocking server text frame handler called from `reader_fut`.
@@ -443,13 +383,15 @@ fn handle_server_binary(
 fn handle_server_text(
     text: &str,
     update_only: bool,
-    outbound: &NodeOutbound,
+    outbound: &OutboundLanes,
     provider: &Arc<dyn Provider>,
     console_dialer: &Arc<dyn ConsoleDialer>,
     hooks: &Arc<dyn NodeHooks>,
+    doctor_hook: Option<&Arc<dyn DoctorHook>>,
+    update_hook: Option<&Arc<dyn UpdateHook>>,
     staging_dir: &std::path::Path,
     credit_window: u32,
-    streams: &NodeStreamMap,
+    streams: &MuxStreamTable,
     active_rpcs: &ActiveRpcMap,
     session_cancel: &CancellationToken,
 ) {
@@ -484,6 +426,8 @@ fn handle_server_text(
             let tx = outbound.control.clone();
             let provider = provider.clone();
             let hooks = hooks.clone();
+            let doctor_hook = doctor_hook.cloned();
+            let update_hook = update_hook.cloned();
             let active_rpcs = active_rpcs.clone();
             let sess_cancel = session_cancel.clone();
             tokio::spawn(async move {
@@ -491,7 +435,14 @@ fn handle_server_text(
                 let started = Instant::now();
                 let ctx = super::RpcContext::new(id, tx.clone(), rpc_cancel.clone());
                 let fut = async {
-                    let inner = dispatch_rpc(provider.as_ref(), hooks.as_ref(), op, &ctx);
+                    let inner = dispatch_rpc(
+                        provider.as_ref(),
+                        hooks.as_ref(),
+                        doctor_hook.as_deref(),
+                        update_hook.as_deref(),
+                        op,
+                        &ctx,
+                    );
                     if timeout_ms > 0 {
                         match tokio::time::timeout(Duration::from_millis(timeout_ms), inner).await {
                             Ok(r) => r,
@@ -564,18 +515,7 @@ fn handle_server_text(
                 );
                 return;
             }
-            let (in_tx, in_rx) = mpsc::unbounded_channel();
-            let send_credits = Arc::new(Semaphore::new(credit_window as usize));
-            let inbound_queued = Arc::new(AtomicU64::new(0));
-            lock_unpoison(streams).insert(
-                stream_id,
-                NodeStreamSlot {
-                    in_tx,
-                    send_credits: send_credits.clone(),
-                    inbound_queued: inbound_queued.clone(),
-                    fin_seen: false,
-                },
-            );
+            let reg = streams.register(stream_id, credit_window, false);
             let out = outbound.clone();
             let provider = provider.clone();
             let dialer = console_dialer.clone();
@@ -586,10 +526,10 @@ fn handle_server_text(
                 handle_stream(
                     stream_id,
                     target,
-                    in_rx,
+                    reg.events_rx,
                     out,
-                    send_credits,
-                    inbound_queued,
+                    reg.send_credits,
+                    reg.inbound_queued,
                     credit_window,
                     provider,
                     dialer,
@@ -597,43 +537,18 @@ fn handle_server_text(
                     cancel,
                 )
                 .await;
-                if let Some(slot) = lock_unpoison(&streams_map).remove(&stream_id) {
-                    slot.send_credits.close();
-                }
+                let _ = streams_map.remove_and_close(stream_id);
             });
         }
         NodeMessage::StreamCredit { stream_id, bytes } => {
-            let credits = lock_unpoison(streams)
-                .get(&stream_id)
-                .map(|s| s.send_credits.clone());
-            if let Some(credits) = credits {
-                add_bounded_credits(&credits, bytes, credit_window);
-            }
+            streams.on_credit(stream_id, bytes, credit_window);
         }
-        NodeMessage::StreamFin { stream_id } => {
-            let tx = {
-                let mut guard = lock_unpoison(streams);
-                guard.get_mut(&stream_id).and_then(|s| {
-                    if s.fin_seen {
-                        None
-                    } else {
-                        s.fin_seen = true;
-                        Some(s.in_tx.clone())
-                    }
-                })
-            };
-            if let Some(tx) = tx
-                && tx.send(NodeStreamInbound::Fin).is_err()
-            {
-                lock_unpoison(streams).remove(&stream_id);
-            }
-        }
-        NodeMessage::StreamClose { stream_id, .. } => {
-            if let Some(slot) = lock_unpoison(streams).remove(&stream_id) {
-                slot.send_credits.close();
-                let _ = slot.in_tx.send(NodeStreamInbound::Close);
-            }
-        }
+        NodeMessage::StreamFin { stream_id } => streams.on_fin(stream_id),
+        NodeMessage::StreamClose {
+            stream_id,
+            bytes_transferred,
+            error,
+        } => streams.on_close(stream_id, bytes_transferred, error),
         other => {
             tracing::debug!(?other, "ignoring unexpected server control message");
         }

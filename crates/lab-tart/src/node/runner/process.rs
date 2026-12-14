@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use lab_core::ExecOutput;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
-use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::io::{AsyncBufReadExt as _, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{oneshot, watch};
 
@@ -320,33 +320,21 @@ pub(super) async fn write_json_atomic<T: Serialize>(
     if let Some(parent) = path.parent() {
         ensure_private_dir(parent).await?;
     }
-    let json = serde_json::to_string_pretty(value)
+    let json = serde_json::to_vec_pretty(value)
         .map_err(|e| RpcError::backend(format!("Couldn't encode {label}: {e}"), None))?;
-    let tmp = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4().simple()));
-    let write_res: Result<(), std::io::Error> = async {
-        let mut f = create_private_file(&tmp)
-            .await
-            .map_err(|e| std::io::Error::other(e.message))?;
-        f.write_all(json.as_bytes()).await?;
-        f.sync_all().await?;
-        Ok(())
-    }
-    .await;
-    if let Err(e) = write_res {
-        let _ = tokio::fs::remove_file(&tmp).await;
-        return Err(RpcError::backend(
-            format!("Couldn't write {label}: {e}"),
+    let dest = path.to_path_buf();
+    let label_owned = label.to_owned();
+    tokio::task::spawn_blocking(move || {
+        lab_node_proto::fsutil::write_atomic_file(&dest, &json, 0o600)
+    })
+    .await
+    .map_err(|e| {
+        RpcError::backend(
+            format!("Atomic write task for {label_owned} panicked: {e}"),
             None,
-        ));
-    }
-    if let Err(e) = tokio::fs::rename(&tmp, path).await {
-        let _ = tokio::fs::remove_file(&tmp).await;
-        return Err(RpcError::backend(
-            format!("Couldn't commit {label}: {e}"),
-            None,
-        ));
-    }
-    Ok(())
+        )
+    })?
+    .map_err(|e| RpcError::backend(format!("Couldn't write {label}: {e}"), None))
 }
 
 /// Open an existing regular file without following symlinks (`O_NOFOLLOW` on Unix) and verify

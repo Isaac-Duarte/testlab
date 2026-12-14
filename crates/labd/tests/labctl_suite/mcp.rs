@@ -3,101 +3,14 @@
 
 #![expect(clippy::unwrap_used, reason = "integration test helpers")]
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-
-use axum::extract::Request;
-use axum::http::HeaderValue;
-use axum::middleware::{self, Next};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
-use clap::Parser;
-use lab_core::{Image, ImageKind, ImageState, MachineState, Resources};
-use labctl::cli::{Cli, run};
-use labctl::client::Client;
+use lab_core::{MachineState, Resources};
 use labctl::mcp::{McpConfig, serve};
-use labd::catalog::Catalog;
-use labd::images::store::{self, ImageRecord};
-use labd::images::{FakeImages, ImageLibrary, seed};
-use labd::test_support::{TEST_USER_HEADER, TestApp, test_app, test_app_custom};
-use serde_json::{Value, json};
+use labd::images::{FakeImages, seed};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, DuplexStream};
-use uuid::Uuid;
 
-const ALICE: &str = "alice@example.com";
-
-async fn serve_labd(router: axum::Router) -> String {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
-    });
-    format!("http://{addr}")
-}
-
-async fn wrap_as_alice(app: TestApp) -> (TestApp, String) {
-    let router = app.router.clone().layer(middleware::from_fn(
-        |mut req: Request, next: Next| async move {
-            req.headers_mut()
-                .insert(TEST_USER_HEADER, HeaderValue::from_static(ALICE));
-            next.run(req).await
-        },
-    ));
-    let url = serve_labd(router).await;
-    (app, url)
-}
-
-async fn labd_as_alice() -> (TestApp, String) {
-    wrap_as_alice(test_app().await).await
-}
-
-async fn labd_with_library_as_alice() -> (TestApp, String, tempfile::TempDir) {
-    let dir = tempfile::tempdir().unwrap();
-    let data = dir.path().to_owned();
-    let mut lib = ImageLibrary::new(Catalog::embedded().clone(), data.clone());
-    lib.timeouts.poll = std::time::Duration::from_millis(20);
-    lib.timeouts.heartbeat = std::time::Duration::from_millis(60);
-    let app = test_app_custom(Arc::new(lib), move |c| {
-        c.data_dir = data;
-        c.ready_timeout_secs = 1;
-    })
-    .await;
-    let golden_dir = dir.path().join("images/golden");
-    std::fs::create_dir_all(&golden_dir).unwrap();
-    let golden_path = golden_dir.join("win11-24h2.qcow2");
-    std::fs::write(&golden_path, b"golden").unwrap();
-    store::insert_image(
-        &app.state.db,
-        &ImageRecord {
-            image: Image {
-                id: Uuid::new_v4(),
-                catalog_id: "win11-24h2".into(),
-                kind: ImageKind::Golden,
-                name: "win11-24h2".into(),
-                path: golden_path.to_string_lossy().into(),
-                state: ImageState::Ready,
-                size_bytes: Some(6),
-                sha256: None,
-                managed: true,
-                used_by: 0,
-                used_by_names: vec![],
-                job_id: None,
-                error: None,
-                created_at: labd::db::now(),
-                custom: None,
-                custom_iso: None,
-                baked_packs: Vec::new(),
-                required_node_labels: Vec::new(),
-            },
-            source_url: None,
-            built_from: None,
-        },
-    )
-    .await
-    .unwrap();
-    let (app, url) = wrap_as_alice(app).await;
-    (app, url, dir)
-}
+use super::*;
 
 /// In-process MCP test harness driving `labctl::mcp::serve` over `tokio::io::duplex`.
 struct McpHarness {
@@ -195,85 +108,6 @@ impl McpHarness {
         drop(self.from_server);
         self.server_task.await.unwrap().unwrap();
     }
-}
-
-/// Configure `FakeProvider` to simulate a Windows software pack + runbook while leaving every
-/// other guest command (sysprep, Linux generalize, `guest_exec`) to `FakeProvider`'s defaults.
-fn install_fake_windows_pack_guest(app: &TestApp) {
-    let installed = Arc::new(AtomicBool::new(false));
-    let provider = app.provider.clone();
-    *app.provider.exec_handler.lock().unwrap() = Some(Arc::new(move |_program, args| {
-        let ok = |s: String| {
-            Some(lab_core::ExecOutput {
-                exit_code: 0,
-                stdout: s,
-                stderr: String::new(),
-            })
-        };
-        let script = labd::fake::decode_powershell(args)?;
-        if script.contains("Get-ChildItem") && script.contains("ConvertTo-Json") {
-            provider.guest_files.lock().unwrap().insert(
-                r"C:\Windows\Temp\testlab-logs\pack-sample.log".to_owned(),
-                b"2026-12-11 INFO sample pack connected to tenant\n".to_vec(),
-            );
-            return ok(
-                r#"[{"staged":"C:\\Windows\\Temp\\testlab-logs\\pack-sample.log","source":"C:\\ProgramData\\SamplePack\\pack.log","size":48,"copied":48,"truncated":false,"error":null}]"#
-                    .into(),
-            );
-        }
-        // Only intercept GuestScriptRunner wrapper scripts (leave sysprep/uptime/guest_exec to FakeProvider).
-        if !script.contains("testlab-run-") {
-            return None;
-        }
-        if script.contains("icacls") || script.contains("Remove-Item") && !script.contains("try {")
-        {
-            return ok(String::new());
-        }
-        let pushed_script = {
-            let latest = provider
-                .pushes
-                .lock()
-                .unwrap()
-                .iter()
-                .rev()
-                .find(|(_, p, _)| p.ends_with("script.ps1"))
-                .map(|(_, p, _)| p.clone());
-            latest
-                .and_then(|p| provider.guest_files.lock().unwrap().get(&p).cloned())
-                .map(|v| String::from_utf8_lossy(&v).into_owned())
-                .unwrap_or_default()
-        };
-        if pushed_script.contains("HOOK=INSTALL") {
-            installed.store(true, Ordering::SeqCst);
-            return ok("installed ok\n".into());
-        }
-        if pushed_script.contains("HOOK=UNINSTALL") {
-            installed.store(false, Ordering::SeqCst);
-            return ok("uninstalled ok\n".into());
-        }
-        if pushed_script.contains("HOOK=CHECK") {
-            if installed.load(Ordering::SeqCst) {
-                return ok(
-                    r#"{"state":"installed","healthy":true,"version":"2.18.1.411","summary":"Sample Pack running","checks":[{"name":"service","status":"ok","detail":"Running"}]}"#
-                        .into(),
-                );
-            }
-            return Some(lab_core::ExecOutput {
-                exit_code: 3,
-                stdout: r#"{"state":"not_installed","healthy":false,"summary":"Not installed"}"#
-                    .into(),
-                stderr: String::new(),
-            });
-        }
-        if pushed_script.contains("HOOK=ACTION") {
-            return ok("action ok\n".into());
-        }
-        if pushed_script.contains("HOOK=RUNBOOK") {
-            return ok("runbook ok\n".into());
-        }
-        // Let FakeProvider handle sysprep, uptime, hostname, and arbitrary guest_exec.
-        None
-    }));
 }
 
 #[tokio::test]
@@ -375,113 +209,26 @@ async fn full_e2e_vm_guest_agent_snapshot_network_and_base_image_flow() {
         let (app, url) = labd_as_alice().await;
         (None, app, url)
     };
-    install_fake_windows_pack_guest(&app);
+    install_fake_windows_pack_guest(&app, "runbook ok\n");
 
     // Seed a software pack, profile, artifact, and runbook via labd's API.
-    let client = Client::new(&url).unwrap();
-    let pack = client
-        .request(
-            reqwest::Method::POST,
-            "/api/packs",
-            Some(json!({
-                "manifest": {
-                    "schema_version": 1,
-                    "slug": "e2e-pack",
-                    "name": "E2E Pack",
-                    "params": [
-                        { "key": "tenant", "label": "Tenant", "kind": "string", "required": true, "member_visible": true },
-                        { "key": "code", "label": "Code", "kind": "secret", "required": true }
-                    ],
-                    "actions": [
-                        {
-                            "slug": "ping-svc",
-                            "label": "Ping Service",
-                            "os": { "windows": { "shell": "powershell", "script": "# HOOK=ACTION\nWrite-Host ok" } }
-                        }
-                    ],
-                    "os": {
-                        "windows": {
-                            "mode": "automatic",
-                            "shell": "powershell",
-                            "artifact": { "default_source": "upload", "fallback_filename": "pack.msi", "magic_check": "msi" },
-                            "install": { "script": "# HOOK=INSTALL\nexit 0" },
-                            "health_check": { "script": "# HOOK=CHECK\nexit 0" },
-                            "uninstall": { "script": "# HOOK=UNINSTALL\nexit 0" },
-                            "logs": { "paths": [{ "root": "C:\\ProgramData\\SamplePack", "extensions": [".log"] }] }
-                        }
-                    }
-                }
-            })),
-        )
-        .await
-        .unwrap();
-    let pack_id = pack["id"].as_str().unwrap().to_owned();
-    let msi_bytes = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1MSI".to_vec();
-    let msi_sha = {
-        use sha2::{Digest as _, Sha256};
-        hex::encode(Sha256::digest(&msi_bytes))
-    };
-    let start = client
-        .request(
-            reqwest::Method::POST,
-            "/api/packs/uploads",
-            Some(json!({
-                "purpose": "pack_artifact",
-                "pack_id": pack_id,
-                "os": "windows",
-                "file_name": "pack.msi",
-                "size_bytes": msi_bytes.len(),
-                "sha256": msi_sha
-            })),
-        )
-        .await
-        .unwrap();
-    let upload_id = start["upload_id"].as_str().unwrap();
-    reqwest::Client::new()
-        .patch(format!("{url}/api/packs/uploads/{upload_id}?offset=0"))
-        .body(msi_bytes)
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap();
-    client
-        .request(
-            reqwest::Method::POST,
-            &format!("/api/packs/uploads/{upload_id}/complete"),
-            Some(json!({ "sha256": msi_sha })),
-        )
-        .await
-        .unwrap();
-    let profile = client
-        .request(
-            reqwest::Method::POST,
-            "/api/pack-profiles",
-            Some(json!({
-                "pack_id": pack_id,
-                "name": "E2E-Profile",
-                "params": { "tenant": "e2e.example" },
-                "secrets": { "code": "secret-code-123" }
-            })),
-        )
-        .await
-        .unwrap();
-    let profile_id = profile["id"].as_str().unwrap().to_owned();
-    client
-        .request(
-            reqwest::Method::POST,
-            "/api/runbooks",
-            Some(json!({
-                "manifest": {
-                    "schema_version": 1,
-                    "slug": "e2e-runbook",
-                    "name": "E2E Runbook",
-                    "os": { "windows": { "shell": "powershell", "script": "# HOOK=RUNBOOK\nWrite-Host ok" } }
-                }
-            })),
-        )
-        .await
-        .unwrap();
+    let (_pack_id, profile_id) = seed_windows_pack_fixture(
+        &url,
+        &PackFixtureSpec {
+            slug: "e2e-pack",
+            name: "E2E Pack",
+            action_slug: "ping-svc",
+            action_label: "Ping Service",
+            artifact_name: "pack.msi",
+            profile_name: "E2E-Profile",
+            tenant: "e2e.example",
+            secret_key: "code",
+            secret_val: "secret-code-123",
+            runbook_slug: "e2e-runbook",
+            runbook_name: "E2E Runbook",
+        },
+    )
+    .await;
 
     let mut mcp = McpHarness::spawn(&url, None);
 

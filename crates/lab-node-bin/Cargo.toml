@@ -33,7 +33,6 @@ semver = "1"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-tempfile.workspace = true
 time.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "fs", "io-util", "net", "process", "signal", "sync", "time"] }
 tokio-tungstenite.workspace = true
@@ -54,6 +53,7 @@ lab-tart.workspace = true
 [dev-dependencies]
 aws-lc-rs.workspace = true
 axum.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

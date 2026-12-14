@@ -5,12 +5,12 @@
 //! * `GET  /api/recordings/{id}/trajectory` — list trajectory events synchronized to a recording
 //! * `GET  /api/machines/{id}/trajectory` — list recent trajectory events for a machine
 
-use axum::Router;
 use axum::extract::State;
-use axum::routing::{get, post};
 use lab_core::TrajectoryEvent;
 use serde::Deserialize;
 use utoipa::IntoParams;
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
 use uuid::Uuid;
 
 use crate::auth::CurrentUser;
@@ -22,18 +22,12 @@ use crate::services::trajectory::{
 use crate::state::AppState;
 
 /// Sub-router mounting headless recording and trajectory endpoints.
-pub(crate) fn router() -> Router<AppState> {
-    Router::new()
-        .route(
-            "/machines/{id}/recordings/headless/start",
-            post(start_headless_recording),
-        )
-        .route(
-            "/machines/{id}/recordings/headless/stop",
-            post(stop_headless_recording),
-        )
-        .route("/recordings/{id}/trajectory", get(recording_trajectory))
-        .route("/machines/{id}/trajectory", get(machine_trajectory))
+pub(crate) fn router() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
+        .routes(routes!(start_headless_recording))
+        .routes(routes!(stop_headless_recording))
+        .routes(routes!(recording_trajectory))
+        .routes(routes!(machine_trajectory))
 }
 
 /// Optional pagination limit for trajectory queries.
@@ -46,21 +40,7 @@ pub struct TrajectoryQuery {
 }
 
 /// Start a headless background read-only `.guac` recording on a running machine.
-#[utoipa::path(
-    post,
-    path = "/api/machines/{id}/recordings/headless/start",
-    tag = "machines",
-    params(("id" = Uuid, Path, description = "Machine id")),
-    request_body(content = Option<StartHeadlessRecordingRequest>),
-    responses(
-        (status = 200, body = StartHeadlessRecordingResponse),
-        (status = 400, body = lab_core::ApiError),
-        (status = 403, body = lab_core::ApiError),
-        (status = 404, body = lab_core::ApiError),
-        (status = 409, body = lab_core::ApiError, description = "Machine not running or already recording"),
-        (status = 502, body = lab_core::ApiError, description = "guacd unreachable or handshake failed"),
-    )
-)]
+#[utoipa::path(post, path = "/machines/{id}/recordings/headless/start", tag = "machines", params(("id" = Uuid, Path, description = "Machine id")), request_body(content = Option<StartHeadlessRecordingRequest>), responses((status = 200, body = StartHeadlessRecordingResponse)))]
 pub async fn start_headless_recording(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -73,17 +53,7 @@ pub async fn start_headless_recording(
 }
 
 /// Stop an active headless background `.guac` recording on a machine (idempotent).
-#[utoipa::path(
-    post,
-    path = "/api/machines/{id}/recordings/headless/stop",
-    tag = "machines",
-    params(("id" = Uuid, Path, description = "Machine id")),
-    responses(
-        (status = 200, body = StopHeadlessRecordingResponse),
-        (status = 403, body = lab_core::ApiError),
-        (status = 404, body = lab_core::ApiError),
-    )
-)]
+#[utoipa::path(post, path = "/machines/{id}/recordings/headless/stop", tag = "machines", params(("id" = Uuid, Path, description = "Machine id")), responses((status = 200, body = StopHeadlessRecordingResponse)))]
 pub async fn stop_headless_recording(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -95,20 +65,7 @@ pub async fn stop_headless_recording(
 }
 
 /// Return the intent-annotated `JSONL` trajectory events paired with a `.guac` recording.
-#[utoipa::path(
-    get,
-    path = "/api/recordings/{id}/trajectory",
-    tag = "machines",
-    params(
-        ("id" = Uuid, Path, description = "Recording id"),
-        TrajectoryQuery,
-    ),
-    responses(
-        (status = 200, body = Vec<TrajectoryEvent>),
-        (status = 403, body = lab_core::ApiError),
-        (status = 404, body = lab_core::ApiError),
-    )
-)]
+#[utoipa::path(get, path = "/recordings/{id}/trajectory", tag = "machines", params(("id" = Uuid, Path, description = "Recording id"), TrajectoryQuery), responses((status = 200, body = Vec<TrajectoryEvent>)))]
 pub async fn recording_trajectory(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -121,20 +78,7 @@ pub async fn recording_trajectory(
 }
 
 /// Return recent intent-annotated trajectory events for a machine in chronological order.
-#[utoipa::path(
-    get,
-    path = "/api/machines/{id}/trajectory",
-    tag = "machines",
-    params(
-        ("id" = Uuid, Path, description = "Machine id"),
-        TrajectoryQuery,
-    ),
-    responses(
-        (status = 200, body = Vec<TrajectoryEvent>),
-        (status = 403, body = lab_core::ApiError),
-        (status = 404, body = lab_core::ApiError),
-    )
-)]
+#[utoipa::path(get, path = "/machines/{id}/trajectory", tag = "machines", params(("id" = Uuid, Path, description = "Machine id"), TrajectoryQuery), responses((status = 200, body = Vec<TrajectoryEvent>)))]
 pub async fn machine_trajectory(
     State(st): State<AppState>,
     user: CurrentUser,

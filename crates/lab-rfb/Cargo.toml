@@ -12,7 +12,7 @@ path = "src/lib.rs"
 
 [dependencies]
 lab-core = { workspace = true, features = ["png"] }
-tokio = { workspace = true, features = ["io-util", "net", "time"] }
+tokio = { workspace = true, features = ["io-util", "net", "sync", "time"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }

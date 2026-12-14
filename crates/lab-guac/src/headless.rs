@@ -7,15 +7,17 @@
 //! caller's stop signal fires.
 
 use std::future::Future;
-use std::pin::Pin;
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 
 use crate::error::{GuacError, GuacResult};
 use crate::handshake::{ClientInfo, ConnectionConfig, GuacdSession, connect};
 use crate::protocol::{Instruction, LengthUnit, Parser};
 use crate::recording::{GuacRecorder, RecordingControl, RecordingOutcome, RecordingTarget};
+use crate::{
+    GuacdReadError, GuacdWriteError, ingest_guacd_read, teardown_guacd, write_guacd_bounded,
+};
 
 /// Default timeout for TCP connect + Guacamole handshake with `guacd`.
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -252,7 +254,7 @@ where
                     .await
             {
                 guacd_write_dirty = true;
-                break 'record reason;
+                break 'record reason.into();
             }
             syncs_acked += pending_syncs;
             reply_buf.clear();
@@ -279,7 +281,7 @@ where
                     .await
                     {
                         guacd_write_dirty = true;
-                        break 'record reason;
+                        break 'record reason.into();
                     }
                     if let (Some(interval), Some(sleep)) = (
                         keepalive_interval,
@@ -289,22 +291,15 @@ where
                     }
                 }
                 read = guacd.read(&mut buf) => {
-                    let n = match read {
-                        Ok(0) => {
-                            if from_guacd.buffered() > 0 {
-                                break 'record HeadlessEndReason::GuacdProtocol(
-                                    "guacd closed mid-instruction".into(),
-                                );
-                            }
-                            break 'record HeadlessEndReason::GuacdClosed;
-                        }
-                        Ok(n) => n,
-                        Err(e) => break 'record HeadlessEndReason::GuacdIo(e.to_string()),
-                    };
-                    guacd_deadline
-                        .as_mut()
-                        .reset(tokio::time::Instant::now() + cfg.guacd_idle);
-                    from_guacd.push(&buf[..n]);
+                    if let Err(err) = ingest_guacd_read(
+                        read,
+                        &buf,
+                        &mut from_guacd,
+                        guacd_deadline.as_mut(),
+                        cfg.guacd_idle,
+                    ) {
+                        break 'record err.into();
+                    }
 
                     let mut batch_syncs = 0u64;
                     match drain_headless(
@@ -326,7 +321,7 @@ where
                         .await
                         {
                             guacd_write_dirty = true;
-                            break 'record reason;
+                            break 'record reason.into();
                         }
                         syncs_acked += batch_syncs;
                         reply_buf.clear();
@@ -342,16 +337,15 @@ where
         }
     };
 
-    if !guacd_write_dirty
-        && !matches!(
+    teardown_guacd(
+        &mut guacd,
+        guacd_write_dirty,
+        matches!(
             end,
             HeadlessEndReason::GuacdClosed | HeadlessEndReason::GuacdIo(_)
-        )
-    {
-        crate::disconnect_guacd(&mut guacd).await;
-    } else {
-        let _ = tokio::time::timeout(crate::TEARDOWN_TIMEOUT, guacd.shutdown()).await;
-    }
+        ),
+    )
+    .await;
 
     let recording = recorder.finish();
     if !matches!(end, HeadlessEndReason::RecordingIo(_))
@@ -419,24 +413,23 @@ fn drain_headless(
     }
 }
 
-async fn write_guacd_bounded<S, Stop>(
-    guacd: &mut S,
-    bytes: &[u8],
-    timeout: Duration,
-    stop: &mut Pin<&mut Stop>,
-) -> Result<(), HeadlessEndReason>
-where
-    S: AsyncWrite + Unpin,
-    Stop: Future<Output = ()>,
-{
-    tokio::select! {
-        biased;
-        () = &mut *stop => Err(HeadlessEndReason::Stopped),
-        res = tokio::time::timeout(timeout, crate::write_and_flush(guacd, bytes)) => match res {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(e)) => Err(HeadlessEndReason::GuacdIo(e.to_string())),
-            Err(_) => Err(HeadlessEndReason::GuacdIdle),
-        },
+impl From<GuacdWriteError> for HeadlessEndReason {
+    fn from(err: GuacdWriteError) -> Self {
+        match err {
+            GuacdWriteError::Stopped => Self::Stopped,
+            GuacdWriteError::Idle => Self::GuacdIdle,
+            GuacdWriteError::Io(e) => Self::GuacdIo(e),
+        }
+    }
+}
+
+impl From<GuacdReadError> for HeadlessEndReason {
+    fn from(err: GuacdReadError) -> Self {
+        match err {
+            GuacdReadError::Closed => Self::GuacdClosed,
+            GuacdReadError::Protocol(e) => Self::GuacdProtocol(e),
+            GuacdReadError::Io(e) => Self::GuacdIo(e),
+        }
     }
 }
 
@@ -446,6 +439,7 @@ mod tests {
     use crate::handshake::read_instruction;
     use crate::protocol::parse_all;
     use futures_channel::oneshot;
+    use tokio::io::AsyncWriteExt as _;
     use tokio::net::TcpListener;
 
     const VNC_ARGS: &str = "4.args,13.VERSION_1_5_0,8.hostname,4.port,9.read-only,8.password;";

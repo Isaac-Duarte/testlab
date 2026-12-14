@@ -15,14 +15,13 @@ use crate::services::machines::load_visible;
 use crate::state::AppState;
 
 /// The signed-in user (created on first visit; the very first user is an admin).
-#[utoipa::path(get, path = "/api/me", tag = "me",
-    responses((status = 200, body = User), (status = 401, body = lab_core::ApiError, description = "Unauthenticated")))]
+#[utoipa::path(get, path = "/me", tag = "me", responses((status = 200, body = User)))]
 pub async fn me(user: CurrentUser) -> ApiJson<User> {
     ApiJson(user.0)
 }
 
 /// Everyone who has used Testlab.
-#[utoipa::path(get, path = "/api/users", tag = "admin", responses((status = 200, body = Vec<User>)))]
+#[utoipa::path(get, path = "/users", tag = "admin", responses((status = 200, body = Vec<User>)))]
 pub async fn list_users(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -45,8 +44,7 @@ pub async fn list_users(
 }
 
 /// Compact non-sensitive directory of active users for machine sharing and pickers.
-#[utoipa::path(get, path = "/api/users/directory", tag = "users",
-    responses((status = 200, body = Vec<UserSummary>)))]
+#[utoipa::path(get, path = "/users/directory", tag = "users", responses((status = 200, body = Vec<UserSummary>)))]
 pub async fn user_directory(
     State(st): State<AppState>,
     _user: CurrentUser,
@@ -64,10 +62,7 @@ fn role_rank(role: Role) -> u8 {
 }
 
 /// Admins: change someone's role or quota.
-#[utoipa::path(patch, path = "/api/users/{id}", tag = "admin",
-    params(("id" = Uuid, Path, description = "User id")),
-    request_body = UpdateUserRequest,
-    responses((status = 200, body = User), (status = 403, body = lab_core::ApiError)))]
+#[utoipa::path(patch, path = "/users/{id}", tag = "admin", params(("id" = Uuid, Path, description = "User id")), request_body = UpdateUserRequest, responses((status = 200, body = User)))]
 pub async fn update_user(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -109,8 +104,7 @@ pub async fn update_user(
 }
 
 /// Admins: who did what.
-#[utoipa::path(get, path = "/api/audit", tag = "admin", params(AuditQuery),
-    responses((status = 200, body = Vec<AuditEntry>), (status = 403, body = lab_core::ApiError)))]
+#[utoipa::path(get, path = "/audit", tag = "admin", params(AuditQuery), responses((status = 200, body = Vec<AuditEntry>)))]
 pub async fn list_audit(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -126,13 +120,7 @@ pub async fn list_audit(
 }
 
 /// Admins: paginated audit entries for one machine, newest first.
-#[utoipa::path(get, path = "/api/machines/{id}/audit", tag = "admin",
-    params(("id" = Uuid, Path, description = "Machine id"), PageQuery),
-    responses(
-        (status = 200, body = AuditPage),
-        (status = 403, body = lab_core::ApiError),
-        (status = 404, body = lab_core::ApiError),
-    ))]
+#[utoipa::path(get, path = "/machines/{id}/audit", tag = "admin", params(("id" = Uuid, Path, description = "Machine id"), PageQuery), responses((status = 200, body = AuditPage)))]
 pub async fn list_machine_audit(
     State(st): State<AppState>,
     user: CurrentUser,

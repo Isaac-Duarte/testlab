@@ -10,8 +10,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use lab_core::node::UploadPurpose;
 use lab_core::{
-    ApplyUpdateAck, CdromSlot, CreateSpec, EvictCacheResponse, LabError, LabResult, MachineExport,
-    NodeDoctorResponse, Provider, StagedUpdateInfo, WorkerUpdateBootReport,
+    CdromSlot, CreateSpec, EvictCacheResponse, LabError, LabResult, MachineExport, Provider,
 };
 use lab_node_proto::fsutil::part_path_for;
 use lab_node_proto::protocol::{
@@ -121,33 +120,7 @@ impl ArtifactNodeHooks {
     }
 }
 
-struct StagingCleanup {
-    paths: Vec<PathBuf>,
-}
-
-impl StagingCleanup {
-    fn new() -> Self {
-        Self { paths: Vec::new() }
-    }
-
-    fn track(&mut self, path: PathBuf) {
-        self.paths.push(path);
-    }
-}
-
-impl Drop for StagingCleanup {
-    fn drop(&mut self) {
-        for p in self.paths.iter().rev() {
-            if let Ok(meta) = std::fs::symlink_metadata(p) {
-                if meta.file_type().is_dir() {
-                    let _ = std::fs::remove_dir_all(p);
-                } else {
-                    let _ = std::fs::remove_file(p);
-                }
-            }
-        }
-    }
-}
+use lab_node_proto::fsutil::TempPathGuard as StagingCleanup;
 
 fn validate_backend_dir_name(name: &str) -> Result<(), RpcError> {
     if name.is_empty()
@@ -202,14 +175,6 @@ impl NodeHooks for ArtifactNodeHooks {
             .await
     }
 
-    async fn boot_update_report(&self) -> Option<WorkerUpdateBootReport> {
-        self.inner.boot_update_report().await
-    }
-
-    async fn on_connect_error(&self, transient: bool, error: &str) {
-        self.inner.on_connect_error(transient, error).await;
-    }
-
     async fn ensure_image(&self, image: &ImageRef, ctx: &RpcContext) -> Result<(), RpcError> {
         match image {
             ImageRef::Artifact {
@@ -260,10 +225,6 @@ impl NodeHooks for ArtifactNodeHooks {
             );
         }
         Ok(res.absent_after())
-    }
-
-    async fn doctor(&self, ctx: &RpcContext) -> Result<NodeDoctorResponse, RpcError> {
-        self.inner.doctor(ctx).await
     }
 
     async fn evict_cache(
@@ -830,50 +791,6 @@ impl NodeHooks for ArtifactNodeHooks {
         observer.progress(1.0);
         Ok(backend_ref)
     }
-
-    async fn stage_update(
-        &self,
-        update_id: Uuid,
-        target_version: &str,
-        retry_failed: bool,
-        ctx: &RpcContext,
-    ) -> Result<StagedUpdateInfo, RpcError> {
-        self.inner
-            .stage_update(update_id, target_version, retry_failed, ctx)
-            .await
-    }
-
-    async fn apply_update(
-        &self,
-        update_id: Uuid,
-        target_version: &str,
-        expected_sha256: &str,
-        restart_delay_ms: u64,
-        ctx: &RpcContext,
-    ) -> Result<ApplyUpdateAck, RpcError> {
-        self.inner
-            .apply_update(
-                update_id,
-                target_version,
-                expected_sha256,
-                restart_delay_ms,
-                ctx,
-            )
-            .await
-    }
-
-    async fn confirm_update(&self, update_id: Uuid, ctx: &RpcContext) -> Result<(), RpcError> {
-        self.inner.confirm_update(update_id, ctx).await
-    }
-
-    async fn rollback_update(
-        &self,
-        update_id: Uuid,
-        reason: &str,
-        ctx: &RpcContext,
-    ) -> Result<(), RpcError> {
-        self.inner.rollback_update(update_id, reason, ctx).await
-    }
 }
 
 /// Remove leftover staging files under `staging_dir` on worker startup (best-effort).
@@ -895,6 +812,7 @@ pub fn sweep_orphaned_staging(staging_dir: &Path) {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::sync::Mutex;
     use std::time::Duration;
 
@@ -902,13 +820,13 @@ mod tests {
     use crate::client::{
         DefaultNodeHooks, NodeClient, NodeClientConfig, NodeMetricsProbe, ProviderConsoleDialer,
     };
-    use axum::Json;
-    use axum::Router;
     use axum::body::Bytes;
     use axum::extract::{Path as AxumPath, Query, State};
     use axum::http::StatusCode;
     use axum::response::IntoResponse;
     use axum::routing::{get, head, post};
+    use axum::{Json, Router};
+    use futures_util::{SinkExt as _, StreamExt as _};
     use lab_core::node::{
         CompleteUploadRequest, StartUploadRequest, StartUploadResponse, UploadMode,
     };
@@ -916,26 +834,54 @@ mod tests {
         ArchiveProvider, ConsoleEndpoint, DiscoveredMachine, DiskBus, MachineHardwareConfig,
         MachineState, MediaProvider, OsFamily, ProgressFn, ProviderKind, Resources,
     };
-    use lab_node_proto::protocol::{NodeMessage, NodeRpcOp, NodeRpcResult, SeedSpec, WsFrame};
+    use lab_node_proto::mux::{ChannelWs, channel_ws_pair};
+    use lab_node_proto::protocol::{
+        NodeMessage, NodeRpcOp, NodeRpcResult, RpcErrorCode, SeedSpec, WsFrame,
+    };
     use serde::Deserialize;
     use sha2::{Digest as _, Sha256};
     use time::OffsetDateTime;
     use tokio::net::TcpListener;
-    use tokio::sync::mpsc;
+    use tokio::sync::{Notify, mpsc};
     use tokio_util::sync::CancellationToken;
 
     use super::*;
 
-    struct FakeIsoBuilder;
+    #[derive(Default)]
+    struct RecordingIsoBuilder {
+        staged_files: Mutex<Vec<String>>,
+    }
+
+    fn collect_rel_files(root: &Path, dir: &Path, out: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                collect_rel_files(root, &path, out);
+            } else {
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                out.push(rel);
+            }
+        }
+    }
 
     #[async_trait]
-    impl IsoBuilder for FakeIsoBuilder {
+    impl IsoBuilder for RecordingIsoBuilder {
         async fn build_iso(
             &self,
-            _stage_dir: &Path,
+            stage_dir: &Path,
             volume_label: &str,
             out_iso: &Path,
         ) -> LabResult<()> {
+            let mut files = Vec::new();
+            collect_rel_files(stage_dir, stage_dir, &mut files);
+            files.sort();
+            *self.staged_files.lock().unwrap() = files;
             std::fs::write(out_iso, format!("ISO:{volume_label}")).unwrap();
             Ok(())
         }
@@ -951,7 +897,10 @@ mod tests {
     struct FakeProvider {
         created: Mutex<Vec<CreateSpec>>,
         imported: Mutex<Vec<RecordedImport>>,
-        media: Mutex<std::collections::HashMap<String, Vec<CdromSlot>>>,
+        media: Mutex<HashMap<String, Vec<CdromSlot>>>,
+        deleted: Mutex<Vec<String>>,
+        deleted_notify: Arc<Notify>,
+        create_gate: Option<(Arc<Notify>, Arc<Notify>)>,
     }
 
     #[async_trait]
@@ -962,23 +911,29 @@ mod tests {
         async fn list(&self) -> LabResult<Vec<DiscoveredMachine>> {
             Ok(vec![])
         }
-        async fn state(&self, _backend_ref: &str) -> LabResult<MachineState> {
+        async fn state(&self, _: &str) -> LabResult<MachineState> {
             Ok(MachineState::Stopped)
         }
         async fn create(&self, spec: &CreateSpec) -> LabResult<String> {
+            if let Some((entered, release)) = &self.create_gate {
+                entered.notify_one();
+                release.notified().await;
+            }
             self.created.lock().unwrap().push(spec.clone());
             Ok(spec.backend_name.clone())
         }
-        async fn start(&self, _backend_ref: &str) -> LabResult<()> {
+        async fn start(&self, _: &str) -> LabResult<()> {
             Ok(())
         }
-        async fn stop(&self, _backend_ref: &str, _force: bool) -> LabResult<()> {
+        async fn stop(&self, _: &str, _: bool) -> LabResult<()> {
             Ok(())
         }
-        async fn reboot(&self, _backend_ref: &str) -> LabResult<()> {
+        async fn reboot(&self, _: &str) -> LabResult<()> {
             Ok(())
         }
-        async fn delete(&self, _backend_ref: &str) -> LabResult<()> {
+        async fn delete(&self, r: &str) -> LabResult<()> {
+            self.deleted.lock().unwrap().push(r.to_owned());
+            self.deleted_notify.notify_one();
             Ok(())
         }
         async fn consoles(&self, _: &str) -> LabResult<Vec<ConsoleEndpoint>> {
@@ -1055,18 +1010,18 @@ mod tests {
 
     #[async_trait]
     impl ArchiveProvider for FakeProvider {
-        async fn export_size(&self, _backend_ref: &str) -> LabResult<u64> {
+        async fn export_size(&self, _: &str) -> LabResult<u64> {
             Ok(20)
         }
-        async fn remove_exported(&self, _backend_ref: &str) -> LabResult<()> {
+        async fn remove_exported(&self, _: &str) -> LabResult<()> {
             Ok(())
         }
-        async fn discard_export(&self, _export: &MachineExport) -> LabResult<()> {
+        async fn discard_export(&self, _: &MachineExport) -> LabResult<()> {
             Ok(())
         }
         async fn flatten_disk(
             &self,
-            _backend_ref: &str,
+            _: &str,
             dest: &Path,
             progress: ProgressFn<'_>,
         ) -> LabResult<u64> {
@@ -1125,18 +1080,15 @@ mod tests {
                 disk_total_gib: 500,
                 disk_free_gib: 200,
                 cpu_threads: 8,
-                max_vms: 0,
-                running_vms: 0,
-                cached_images: vec![],
                 ..lab_core::NodeCapacity::default()
             }
         }
     }
 
-    #[derive(Clone)]
+    #[derive(Clone, Default)]
     struct MockControllerState {
-        artifacts: Arc<Mutex<std::collections::HashMap<String, Vec<u8>>>>,
-        uploads: Arc<Mutex<std::collections::HashMap<Uuid, Vec<u8>>>>,
+        artifacts: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+        uploads: Arc<Mutex<HashMap<Uuid, Vec<u8>>>>,
     }
 
     #[derive(Deserialize)]
@@ -1144,173 +1096,177 @@ mod tests {
         offset: u64,
     }
 
-    async fn mock_get_artifact(
-        State(st): State<MockControllerState>,
-        AxumPath(sha): AxumPath<String>,
-    ) -> axum::response::Response {
-        match st.artifacts.lock().unwrap().get(&sha) {
-            Some(bytes) => (StatusCode::OK, bytes.clone()).into_response(),
-            None => StatusCode::NOT_FOUND.into_response(),
+    struct MockCtrlServer {
+        base: String,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for MockCtrlServer {
+        fn drop(&mut self) {
+            self.handle.abort();
         }
     }
 
-    async fn mock_start_upload(
-        State(st): State<MockControllerState>,
-        Json(_req): Json<StartUploadRequest>,
-    ) -> Json<StartUploadResponse> {
-        let id = Uuid::new_v4();
-        st.uploads.lock().unwrap().insert(id, Vec::new());
-        Json(StartUploadResponse {
-            upload_id: id,
-            mode: UploadMode::Chunked,
-            part_size_bytes: 64 * 1024,
-            expires_at: OffsetDateTime::now_utc(),
-        })
-    }
-
-    async fn mock_head_upload(
-        State(st): State<MockControllerState>,
-        AxumPath(id): AxumPath<Uuid>,
-    ) -> axum::response::Response {
-        let len = st.uploads.lock().unwrap().get(&id).map_or(0, Vec::len);
-        (StatusCode::OK, [("Upload-Offset", len.to_string())]).into_response()
-    }
-
-    async fn mock_patch_upload(
-        State(st): State<MockControllerState>,
-        AxumPath(id): AxumPath<Uuid>,
-        Query(q): Query<OffsetQ>,
-        body: Bytes,
-    ) -> StatusCode {
-        let mut map = st.uploads.lock().unwrap();
-        let buf = map.entry(id).or_default();
-        assert_eq!(q.offset as usize, buf.len());
-        buf.extend_from_slice(&body);
-        StatusCode::NO_CONTENT
-    }
-
-    async fn mock_complete_upload(
-        State(st): State<MockControllerState>,
-        AxumPath(id): AxumPath<Uuid>,
-        Json(req): Json<CompleteUploadRequest>,
-    ) -> StatusCode {
-        let data = st.uploads.lock().unwrap().remove(&id).unwrap();
-        assert_eq!(hex::encode(Sha256::digest(&data)), req.sha256);
-        st.artifacts.lock().unwrap().insert(req.sha256, data);
-        StatusCode::OK
-    }
-
-    async fn call_rpc(
-        tx: &mpsc::Sender<Result<WsFrame, String>>,
-        rx: &mut mpsc::Receiver<WsFrame>,
-        id: u64,
-        op: NodeRpcOp,
-    ) -> Result<NodeRpcResult, RpcError> {
-        tx.send(Ok(WsFrame::Text(
-            serde_json::to_string(&NodeMessage::RpcRequest {
-                id,
-                timeout_ms: 15_000,
-                op,
-            })
-            .unwrap(),
-        )))
-        .await
-        .unwrap();
-        loop {
-            if let WsFrame::Text(t) = rx.recv().await.unwrap() {
-                let msg: NodeMessage = serde_json::from_str(&t).unwrap();
-                if let NodeMessage::RpcResponse { id: rid, result } = msg
-                    && rid == id
-                {
-                    return result;
-                }
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn end_to_end_rpc_artifact_hooks_over_protocol_v2() {
-        let golden_bytes = b"golden-qcow2-image-bytes".to_vec();
-        let golden_sha = hex::encode(Sha256::digest(&golden_bytes));
-
-        let ctrl_state = MockControllerState {
-            artifacts: Arc::new(Mutex::new(std::collections::HashMap::from([(
-                golden_sha.clone(),
-                golden_bytes.clone(),
-            )]))),
-            uploads: Arc::new(Mutex::new(std::collections::HashMap::new())),
+    async fn spawn_mock_controller(artifacts: Vec<(String, Vec<u8>)>) -> MockCtrlServer {
+        let state = MockControllerState {
+            artifacts: Arc::new(Mutex::new(artifacts.into_iter().collect())),
+            uploads: Arc::new(Mutex::new(HashMap::new())),
         };
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
         let app = Router::new()
-            .route("/api/node/artifacts/{sha}", get(mock_get_artifact))
-            .route("/api/node/artifacts/uploads", post(mock_start_upload))
+            .route(
+                "/api/node/artifacts/{sha}",
+                get(
+                    |State(st): State<MockControllerState>, AxumPath(sha): AxumPath<String>| async move {
+                        match st.artifacts.lock().unwrap().get(&sha) {
+                            Some(bytes) => (StatusCode::OK, bytes.clone()).into_response(),
+                            None => StatusCode::NOT_FOUND.into_response(),
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/api/node/artifacts/uploads",
+                post(
+                    |State(st): State<MockControllerState>, Json(_): Json<StartUploadRequest>| async move {
+                        let id = Uuid::new_v4();
+                        st.uploads.lock().unwrap().insert(id, Vec::new());
+                        Json(StartUploadResponse {
+                            upload_id: id,
+                            mode: UploadMode::Chunked,
+                            part_size_bytes: 64 * 1024,
+                            expires_at: OffsetDateTime::now_utc(),
+                        })
+                    },
+                ),
+            )
             .route(
                 "/api/node/artifacts/uploads/{id}",
-                head(mock_head_upload).patch(mock_patch_upload),
+                head(
+                    |State(st): State<MockControllerState>, AxumPath(id): AxumPath<Uuid>| async move {
+                        let len = st.uploads.lock().unwrap().get(&id).map_or(0, Vec::len);
+                        (StatusCode::OK, [("Upload-Offset", len.to_string())]).into_response()
+                    },
+                )
+                .patch(
+                    |State(st): State<MockControllerState>,
+                     AxumPath(id): AxumPath<Uuid>,
+                     Query(q): Query<OffsetQ>,
+                     body: Bytes| async move {
+                        let mut map = st.uploads.lock().unwrap();
+                        let buf = map.entry(id).or_default();
+                        assert_eq!(q.offset as usize, buf.len());
+                        buf.extend_from_slice(&body);
+                        StatusCode::NO_CONTENT
+                    },
+                ),
             )
             .route(
                 "/api/node/artifacts/uploads/{id}/complete",
-                post(mock_complete_upload),
+                post(
+                    |State(st): State<MockControllerState>,
+                     AxumPath(id): AxumPath<Uuid>,
+                     Json(req): Json<CompleteUploadRequest>| async move {
+                        let data = st.uploads.lock().unwrap().remove(&id).unwrap();
+                        assert_eq!(hex::encode(Sha256::digest(&data)), req.sha256);
+                        st.artifacts.lock().unwrap().insert(req.sha256, data);
+                        StatusCode::OK
+                    },
+                ),
             )
-            .with_state(ctrl_state.clone());
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
+            .with_state(state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
         });
+        MockCtrlServer { base, handle }
+    }
 
-        let tmp = tempfile::tempdir().unwrap();
-        let provider = Arc::new(FakeProvider::default());
+    fn make_hooks(
+        root: &Path,
+        base: &str,
+        provider: Arc<FakeProvider>,
+        iso_builder: Arc<RecordingIsoBuilder>,
+    ) -> (Arc<NodeArtifactCache>, Arc<ArtifactNodeHooks>) {
         let clients = Arc::new(
-            ArtifactHttpClients::new(ArtifactClientConfig::new(&base, "labnode_e2e_tok")).unwrap(),
+            ArtifactHttpClients::new(ArtifactClientConfig::new(base, "labnode_e2e_tok")).unwrap(),
         );
-        let cache = Arc::new(NodeArtifactCache::new(ArtifactCacheConfig::new(tmp.path())));
+        let cache = Arc::new(NodeArtifactCache::new(ArtifactCacheConfig::new(root)));
         let hooks = Arc::new(
             ArtifactNodeHooks::new(
                 Arc::new(DefaultNodeHooks),
-                provider.clone(),
+                provider,
                 clients,
                 cache.clone(),
-                tmp.path().join("machines"),
-                tmp.path().join("staging"),
+                root.join("machines"),
+                root.join("staging"),
                 None,
                 Arc::new(|| Ok((HashSet::new(), HashSet::new()))),
             )
-            .with_iso_builder(Arc::new(FakeIsoBuilder)),
+            .with_iso_builder(iso_builder),
         );
+        (cache, hooks)
+    }
 
-        let client_cfg = NodeClientConfig::new(
-            format!("{base}/api/node/ws"),
-            "kvm-test",
-            "KVM Test",
-            "labnode_e2e_tok",
-            vec![OsFamily::Linux],
-        );
+    fn make_art(sha: &str, size: usize, fmt: &str) -> ImageRef {
+        ImageRef::Artifact {
+            image_id: Uuid::new_v4(),
+            sha256: sha.to_owned(),
+            size_bytes: size as u64,
+            format: fmt.to_owned(),
+        }
+    }
+
+    fn make_create_spec(name: &str, os: OsFamily, os_variant: &str) -> RemoteCreateSpec {
+        RemoteCreateSpec {
+            backend_name: name.into(),
+            os,
+            os_variant: os_variant.into(),
+            resources: Resources {
+                vcpus: 2,
+                memory_mib: 2048,
+                disk_gib: 20,
+            },
+            base_image: None,
+            install_media: vec![],
+            seed: None,
+            network: "default".into(),
+            hardware: MachineHardwareConfig::default(),
+        }
+    }
+
+    async fn spawn_handshaken_client(
+        base: &str,
+        node_id: &str,
+        os: OsFamily,
+        provider: Arc<FakeProvider>,
+        hooks: Arc<ArtifactNodeHooks>,
+    ) -> (ChannelWs, CancellationToken, tokio::task::JoinHandle<()>) {
         let client = NodeClient::new(
-            client_cfg,
+            NodeClientConfig::new(
+                format!("{base}/api/node/ws"),
+                node_id,
+                node_id,
+                "labnode_e2e_tok",
+                vec![os],
+            ),
             provider.clone(),
             Arc::new(DummyMetrics),
-            Arc::new(ProviderConsoleDialer::new(provider.clone())),
+            Arc::new(ProviderConsoleDialer::new(provider)),
         )
         .with_hooks(hooks);
 
-        // Wire an in-memory duplex WsFrame channel between a simulated controller and NodeClient.
-        let (srv_to_node_tx, srv_to_node_rx) = mpsc::channel::<Result<WsFrame, String>>(64);
-        let (node_to_srv_tx, mut node_to_srv_rx) = mpsc::channel::<WsFrame>(64);
-
-        let ws = ChannelWs {
-            rx: srv_to_node_rx,
-            tx: node_to_srv_tx,
-        };
+        let (mut srv_ws, cli_ws) = channel_ws_pair();
         let shutdown = CancellationToken::new();
         let run_shutdown = shutdown.clone();
-        let client_task = tokio::spawn(async move { client.run_session(ws, run_shutdown).await });
+        let task = tokio::spawn(async move {
+            let _ = client.run_session(cli_ws, run_shutdown).await;
+        });
 
-        // 1. Receive Hello, send Welcome.
-        let hello_frame = node_to_srv_rx.recv().await.unwrap();
-        assert!(matches!(hello_frame, WsFrame::Text(t) if t.contains("\"type\":\"hello\"")));
-        srv_to_node_tx
-            .send(Ok(WsFrame::Text(
+        let hello = srv_ws.next().await.unwrap().unwrap();
+        assert!(matches!(hello, WsFrame::Text(t) if t.contains("\"type\":\"hello\"")));
+        srv_ws
+            .send(WsFrame::Text(
                 serde_json::to_string(&NodeMessage::Welcome {
                     protocol_version: 2,
                     labd_instance_id: "inst-1".into(),
@@ -1322,22 +1278,61 @@ mod tests {
                     update_only: false,
                 })
                 .unwrap(),
-            )))
+            ))
             .await
             .unwrap();
+        (srv_ws, shutdown, task)
+    }
 
-        // 2. EnsureImage pulls golden into node cache.
+    async fn call_rpc(
+        ws: &mut ChannelWs,
+        id: u64,
+        op: NodeRpcOp,
+    ) -> Result<NodeRpcResult, RpcError> {
+        ws.send(WsFrame::Text(
+            serde_json::to_string(&NodeMessage::RpcRequest {
+                id,
+                timeout_ms: 15_000,
+                op,
+            })
+            .unwrap(),
+        ))
+        .await
+        .unwrap();
+        loop {
+            if let WsFrame::Text(t) = ws.next().await.unwrap().unwrap()
+                && let Ok(NodeMessage::RpcResponse { id: rid, result }) = serde_json::from_str(&t)
+                && rid == id
+            {
+                return result;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn end_to_end_rpc_artifact_hooks_over_protocol_v2() {
+        let golden_bytes = b"golden-qcow2-image-bytes".to_vec();
+        let golden_sha = hex::encode(Sha256::digest(&golden_bytes));
+        let ctrl = spawn_mock_controller(vec![(golden_sha.clone(), golden_bytes.clone())]).await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let provider = Arc::new(FakeProvider::default());
+        let iso_builder = Arc::new(RecordingIsoBuilder::default());
+        let (cache, hooks) = make_hooks(tmp.path(), &ctrl.base, provider.clone(), iso_builder);
+        let (mut ws, shutdown, task) = spawn_handshaken_client(
+            &ctrl.base,
+            "kvm-test",
+            OsFamily::Linux,
+            provider.clone(),
+            hooks,
+        )
+        .await;
+
         let r1 = call_rpc(
-            &srv_to_node_tx,
-            &mut node_to_srv_rx,
+            &mut ws,
             1,
             NodeRpcOp::EnsureImage {
-                image: ImageRef::Artifact {
-                    image_id: Uuid::new_v4(),
-                    sha256: golden_sha.clone(),
-                    size_bytes: golden_bytes.len() as u64,
-                    format: "qcow2".into(),
-                },
+                image: make_art(&golden_sha, golden_bytes.len(), "qcow2"),
             },
         )
         .await
@@ -1345,43 +1340,20 @@ mod tests {
         assert!(matches!(r1, NodeRpcResult::Unit));
         assert!(cache.artifact_path(&golden_sha, "qcow2").unwrap().is_file());
 
-        // 3. Create with ImageRef::Artifact + SeedSpec resolves both locally.
-        let r2 = call_rpc(
-            &srv_to_node_tx,
-            &mut node_to_srv_rx,
-            2,
-            NodeRpcOp::Create {
-                spec: RemoteCreateSpec {
-                    backend_name: "tl-demo-1".into(),
-                    os: OsFamily::Linux,
-                    os_variant: "ubuntu".into(),
-                    resources: Resources {
-                        vcpus: 2,
-                        memory_mib: 2048,
-                        disk_gib: 20,
-                    },
-                    base_image: Some(ImageRef::Artifact {
-                        image_id: Uuid::new_v4(),
-                        sha256: golden_sha.clone(),
-                        size_bytes: golden_bytes.len() as u64,
-                        format: "qcow2".into(),
-                    }),
-                    install_media: vec![],
-                    seed: Some(SeedSpec {
-                        volume_label: "cidata".into(),
-                        files: vec![("user-data".into(), b"secret-pw".to_vec())],
-                    }),
-                    network: "default".into(),
-                    hardware: MachineHardwareConfig {
-                        disk_bus: DiskBus::Sata,
-                        secure_boot: Some(false),
-                        tpm: Some(true),
-                    },
-                },
-            },
-        )
-        .await
-        .unwrap();
+        let mut create_spec = make_create_spec("tl-demo-1", OsFamily::Linux, "ubuntu");
+        create_spec.base_image = Some(make_art(&golden_sha, golden_bytes.len(), "qcow2"));
+        create_spec.seed = Some(SeedSpec {
+            volume_label: "cidata".into(),
+            files: vec![("user-data".into(), b"secret-pw".to_vec())],
+        });
+        create_spec.hardware = MachineHardwareConfig {
+            disk_bus: DiskBus::Sata,
+            secure_boot: Some(false),
+            tpm: Some(true),
+        };
+        let r2 = call_rpc(&mut ws, 2, NodeRpcOp::Create { spec: create_spec })
+            .await
+            .unwrap();
         assert!(matches!(r2, NodeRpcResult::String(ref s) if s == "tl-demo-1"));
         {
             let created = provider.created.lock().unwrap();
@@ -1400,23 +1372,21 @@ mod tests {
             assert_eq!(created[0].hardware.tpm, Some(true));
         }
 
-        // 4. FlattenAndUpload flattens, uploads, and warms cache.
-        let r3 = call_rpc(
-            &srv_to_node_tx,
-            &mut node_to_srv_rx,
+        let grant = || UploadGrant {
+            grant_id: Uuid::new_v4().to_string(),
+            max_bytes: 1024 * 1024,
+            expires_at: OffsetDateTime::now_utc(),
+        };
+        let NodeRpcResult::Uploaded(flat) = call_rpc(
+            &mut ws,
             3,
             NodeRpcOp::FlattenAndUpload {
                 backend_ref: "tl-demo-1".into(),
-                upload: UploadGrant {
-                    grant_id: Uuid::new_v4().to_string(),
-                    max_bytes: 1024 * 1024,
-                    expires_at: OffsetDateTime::now_utc(),
-                },
+                upload: grant(),
             },
         )
         .await
-        .unwrap();
-        let NodeRpcResult::Uploaded(flat) = r3 else {
+        .unwrap() else {
             panic!("expected Uploaded");
         };
         assert_eq!(flat.size_bytes, 23);
@@ -1427,44 +1397,29 @@ mod tests {
                 .is_file()
         );
 
-        // 5. ExportAndUpload packs tar + uploads -> ImportFromArtifact downloads + unpacks + imports.
-        let r4 = call_rpc(
-            &srv_to_node_tx,
-            &mut node_to_srv_rx,
+        let NodeRpcResult::Uploaded(exported) = call_rpc(
+            &mut ws,
             4,
             NodeRpcOp::ExportAndUpload {
                 backend_ref: "tl-demo-1".into(),
-                upload: UploadGrant {
-                    grant_id: Uuid::new_v4().to_string(),
-                    max_bytes: 1024 * 1024,
-                    expires_at: OffsetDateTime::now_utc(),
-                },
+                upload: grant(),
             },
         )
         .await
-        .unwrap();
-        let NodeRpcResult::Uploaded(exported) = r4 else {
+        .unwrap() else {
             panic!("expected Uploaded");
         };
-        let export_meta = exported.export.clone().unwrap();
-
         let r5 = call_rpc(
-            &srv_to_node_tx,
-            &mut node_to_srv_rx,
+            &mut ws,
             5,
             NodeRpcOp::ImportFromArtifact {
-                export: export_meta,
+                export: exported.export.clone().unwrap(),
                 artifact: ArtifactRef {
                     artifact_id: exported.upload_id,
                     sha256: exported.sha256,
                     size_bytes: exported.size_bytes,
                 },
-                base_image: Some(ImageRef::Artifact {
-                    image_id: Uuid::new_v4(),
-                    sha256: golden_sha.clone(),
-                    size_bytes: golden_bytes.len() as u64,
-                    format: "qcow2".into(),
-                }),
+                base_image: Some(make_art(&golden_sha, golden_bytes.len(), "qcow2")),
             },
         )
         .await
@@ -1486,155 +1441,50 @@ mod tests {
         }
 
         shutdown.cancel();
-        let _ = client_task.await;
-    }
-
-    #[derive(Default)]
-    struct RecordingIsoBuilder {
-        staged_files: Mutex<Vec<String>>,
-    }
-
-    fn collect_rel_files(root: &Path, dir: &Path, out: &mut Vec<String>) {
-        for entry in std::fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                collect_rel_files(root, &path, out);
-            } else {
-                let rel = path
-                    .strip_prefix(root)
-                    .unwrap()
-                    .components()
-                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                    .collect::<Vec<_>>()
-                    .join("/");
-                out.push(rel);
-            }
-        }
-    }
-
-    #[async_trait]
-    impl IsoBuilder for RecordingIsoBuilder {
-        async fn build_iso(
-            &self,
-            stage_dir: &Path,
-            volume_label: &str,
-            out_iso: &Path,
-        ) -> LabResult<()> {
-            let mut files = Vec::new();
-            collect_rel_files(stage_dir, stage_dir, &mut files);
-            files.sort();
-            *self.staged_files.lock().unwrap() = files;
-            std::fs::write(out_iso, format!("ISO:{volume_label}")).unwrap();
-            Ok(())
-        }
+        let _ = task.await;
     }
 
     #[tokio::test]
     async fn create_remote_stages_nested_windows_tlseed_iso() {
         let tmp = tempfile::tempdir().unwrap();
-        let cache = Arc::new(NodeArtifactCache::new(ArtifactCacheConfig::new(tmp.path())));
-        let clients = Arc::new(
-            ArtifactHttpClients::new(ArtifactClientConfig::new(
-                "http://127.0.0.1:9",
-                "labnode_e2e_tok",
-            ))
-            .unwrap(),
-        );
         let provider = Arc::new(FakeProvider::default());
         let iso_builder = Arc::new(RecordingIsoBuilder::default());
-        let hooks = Arc::new(
-            ArtifactNodeHooks::new(
-                Arc::new(DefaultNodeHooks),
-                provider.clone(),
-                clients,
-                cache,
-                tmp.path().join("machines"),
-                tmp.path().join("staging"),
-                None,
-                Arc::new(|| Ok((HashSet::new(), HashSet::new()))),
-            )
-            .with_iso_builder(iso_builder.clone()),
-        );
-
-        let client_cfg = NodeClientConfig::new(
-            "ws://127.0.0.1:9/api/node/ws",
-            "kvm-win",
-            "KVM Win",
-            "labnode_e2e_tok",
-            vec![OsFamily::Windows],
-        );
-        let client = NodeClient::new(
-            client_cfg,
+        let (_, hooks) = make_hooks(
+            tmp.path(),
+            "http://127.0.0.1:9",
             provider.clone(),
-            Arc::new(DummyMetrics),
-            Arc::new(ProviderConsoleDialer::new(provider.clone())),
+            iso_builder.clone(),
+        );
+        let (mut ws, shutdown, task) = spawn_handshaken_client(
+            "ws://127.0.0.1:9",
+            "kvm-win",
+            OsFamily::Windows,
+            provider.clone(),
+            hooks,
         )
-        .with_hooks(hooks);
+        .await;
 
-        let (srv_to_node_tx, srv_to_node_rx) = mpsc::channel::<Result<WsFrame, String>>(64);
-        let (node_to_srv_tx, mut node_to_srv_rx) = mpsc::channel::<WsFrame>(64);
-        let ws = ChannelWs {
-            rx: srv_to_node_rx,
-            tx: node_to_srv_tx,
+        let mut spec = make_create_spec("tl-win11-golden", OsFamily::Windows, "win11");
+        spec.resources = Resources {
+            vcpus: 4,
+            memory_mib: 8192,
+            disk_gib: 64,
         };
-        let shutdown = CancellationToken::new();
-        let run_shutdown = shutdown.clone();
-        let client_task = tokio::spawn(async move { client.run_session(ws, run_shutdown).await });
-
-        let hello_frame = node_to_srv_rx.recv().await.unwrap();
-        assert!(matches!(hello_frame, WsFrame::Text(t) if t.contains("\"type\":\"hello\"")));
-        srv_to_node_tx
-            .send(Ok(WsFrame::Text(
-                serde_json::to_string(&NodeMessage::Welcome {
-                    protocol_version: 2,
-                    labd_instance_id: "inst-win".into(),
-                    effective_max_vms: None,
-                    memory_reserve_mib: 2048,
-                    artifact_chunk_bytes: 64 * 1024,
-                    artifact_storage_origin: None,
-                    controller_version: None,
-                    update_only: false,
-                })
-                .unwrap(),
-            )))
+        spec.seed = Some(SeedSpec {
+            volume_label: "TLSEED".into(),
+            files: vec![
+                ("autounattend.xml".into(), b"<unattend/>".to_vec()),
+                ("testlab/setup.ps1".into(), b"Write-Host setup".to_vec()),
+                ("testlab/generalize.xml".into(), b"<unattend/>".to_vec()),
+                (
+                    "testlab/specialize-bootstrap.ps1".into(),
+                    b"exit 0".to_vec(),
+                ),
+            ],
+        });
+        let res = call_rpc(&mut ws, 1, NodeRpcOp::Create { spec })
             .await
             .unwrap();
-
-        let res = call_rpc(
-            &srv_to_node_tx,
-            &mut node_to_srv_rx,
-            1,
-            NodeRpcOp::Create {
-                spec: RemoteCreateSpec {
-                    backend_name: "tl-win11-golden".into(),
-                    os: OsFamily::Windows,
-                    os_variant: "win11".into(),
-                    resources: Resources {
-                        vcpus: 4,
-                        memory_mib: 8192,
-                        disk_gib: 64,
-                    },
-                    base_image: None,
-                    install_media: vec![],
-                    seed: Some(SeedSpec {
-                        volume_label: "TLSEED".into(),
-                        files: vec![
-                            ("autounattend.xml".into(), b"<unattend/>".to_vec()),
-                            ("testlab/setup.ps1".into(), b"Write-Host setup".to_vec()),
-                            ("testlab/generalize.xml".into(), b"<unattend/>".to_vec()),
-                            (
-                                "testlab/specialize-bootstrap.ps1".into(),
-                                b"exit 0".to_vec(),
-                            ),
-                        ],
-                    }),
-                    network: "default".into(),
-                    hardware: MachineHardwareConfig::default(),
-                },
-            },
-        )
-        .await
-        .unwrap();
         assert!(matches!(res, NodeRpcResult::String(ref s) if s == "tl-win11-golden"));
 
         assert_eq!(
@@ -1650,95 +1500,39 @@ mod tests {
             let created = provider.created.lock().unwrap();
             assert_eq!(created.len(), 1);
             assert_eq!(created[0].install_media.len(), 1);
-            assert!(
-                created[0].install_media[0].ends_with("tl-win11-golden/seed.iso"),
-                "{:?}",
-                created[0].install_media
-            );
+            assert!(created[0].install_media[0].ends_with("tl-win11-golden/seed.iso"));
         }
 
         shutdown.cancel();
-        let _ = client_task.await;
+        let _ = task.await;
     }
 
     #[tokio::test]
     async fn create_remote_handles_duplicate_sha_and_concurrent_reversed_order_without_deadlock() {
-        let img_a = b"artifact-a-qcow2-bytes".to_vec();
-        let img_b = b"artifact-b-iso-bytes".to_vec();
-        let sha_a = hex::encode(Sha256::digest(&img_a));
-        let sha_b = hex::encode(Sha256::digest(&img_b));
-
-        let ctrl_state = MockControllerState {
-            artifacts: Arc::new(Mutex::new(std::collections::HashMap::from([
-                (sha_a.clone(), img_a.clone()),
-                (sha_b.clone(), img_b.clone()),
-            ]))),
-            uploads: Arc::new(Mutex::new(std::collections::HashMap::new())),
-        };
-        let app = Router::new()
-            .route("/api/node/artifacts/{sha}", get(mock_get_artifact))
-            .with_state(ctrl_state);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
+        let (img_a, img_b) = (
+            b"artifact-a-qcow2-bytes".to_vec(),
+            b"artifact-b-iso-bytes".to_vec(),
+        );
+        let (sha_a, sha_b) = (
+            hex::encode(Sha256::digest(&img_a)),
+            hex::encode(Sha256::digest(&img_b)),
+        );
+        let ctrl = spawn_mock_controller(vec![
+            (sha_a.clone(), img_a.clone()),
+            (sha_b.clone(), img_b.clone()),
+        ])
+        .await;
 
         let tmp = tempfile::tempdir().unwrap();
         let provider = Arc::new(FakeProvider::default());
-        let clients = Arc::new(
-            ArtifactHttpClients::new(ArtifactClientConfig::new(
-                format!("http://{addr}"),
-                "labnode_test_tok",
-            ))
-            .unwrap(),
-        );
-        let cache = Arc::new(NodeArtifactCache::new(ArtifactCacheConfig::new(tmp.path())));
-        let hooks = Arc::new(ArtifactNodeHooks::new(
-            Arc::new(DefaultNodeHooks),
+        let (_, hooks) = make_hooks(
+            tmp.path(),
+            &ctrl.base,
             provider.clone(),
-            clients,
-            cache,
-            tmp.path().join("machines"),
-            tmp.path().join("staging"),
-            None,
-            Arc::new(|| Ok((HashSet::new(), HashSet::new()))),
-        ));
+            Arc::new(RecordingIsoBuilder::default()),
+        );
 
-        let make_art = |sha: &str, size: usize, fmt: &str| ImageRef::Artifact {
-            sha256: sha.to_owned(),
-            size_bytes: size as u64,
-            format: fmt.to_owned(),
-            image_id: Uuid::new_v4(),
-        };
-
-        let (s2c_raw_tx, mut s2c_raw_rx) = mpsc::channel::<WsFrame>(64);
-        let (s2c_res_tx, s2c_res_rx) = mpsc::channel::<Result<WsFrame, String>>(64);
-        tokio::spawn(async move {
-            while let Some(f) = s2c_raw_rx.recv().await {
-                if s2c_res_tx.send(Ok(f)).await.is_err() {
-                    break;
-                }
-            }
-        });
-        let (c2s_raw_tx, mut c2s_raw_rx) = mpsc::channel::<WsFrame>(64);
-        let (c2s_res_tx, c2s_res_rx) = mpsc::channel::<Result<WsFrame, String>>(64);
-        tokio::spawn(async move {
-            while let Some(f) = c2s_raw_rx.recv().await {
-                if c2s_res_tx.send(Ok(f)).await.is_err() {
-                    break;
-                }
-            }
-        });
-        let server_ws = ChannelWs {
-            rx: c2s_res_rx,
-            tx: s2c_raw_tx,
-        };
-        let client_ws = ChannelWs {
-            rx: s2c_res_rx,
-            tx: c2s_raw_tx,
-        };
-
+        let (server_ws, client_ws) = channel_ws_pair();
         let session = Arc::new(lab_node::NodeSession::new(
             lab_node::NodeSessionConfig::new("node-deadlock-test", "Deadlock Node", "inst-dl")
                 .with_expected_provider(ProviderKind::Libvirt)
@@ -1755,20 +1549,19 @@ mod tests {
             ),
             provider.clone(),
             Arc::new(DummyMetrics),
-            Arc::new(ProviderConsoleDialer::new(provider.clone())),
+            Arc::new(ProviderConsoleDialer::new(provider)),
         )
         .with_hooks(hooks);
 
         let shutdown = CancellationToken::new();
-        let sess_clone = session.clone();
-        let server_shutdown = shutdown.clone();
-        let server_task =
-            tokio::spawn(
-                async move { sess_clone.accept_session(server_ws, server_shutdown).await },
-            );
-        let client_shutdown = shutdown.clone();
-        let client_task =
-            tokio::spawn(async move { client.run_session(client_ws, client_shutdown).await });
+        let server_task = tokio::spawn({
+            let (s, shut) = (session.clone(), shutdown.clone());
+            async move { s.accept_session(server_ws, shut).await }
+        });
+        let client_task = tokio::spawn({
+            let shut = shutdown.clone();
+            async move { client.run_session(client_ws, shut).await }
+        });
 
         tokio::time::timeout(Duration::from_secs(5), async {
             while !session.is_online() {
@@ -1778,25 +1571,12 @@ mod tests {
         .await
         .unwrap();
 
-        // 1. Duplicate SHA across base_image + install_media (and twice in install_media) must NOT self-deadlock.
-        let dup_spec = RemoteCreateSpec {
-            backend_name: "tl-dup-sha".into(),
-            os: OsFamily::Linux,
-            os_variant: "ubuntu".into(),
-            resources: Resources {
-                vcpus: 2,
-                memory_mib: 2048,
-                disk_gib: 10,
-            },
-            base_image: Some(make_art(&sha_a, img_a.len(), "qcow2")),
-            install_media: vec![
-                make_art(&sha_a, img_a.len(), "qcow2"),
-                make_art(&sha_a, img_a.len(), "qcow2"),
-            ],
-            network: "default".into(),
-            seed: None,
-            hardware: MachineHardwareConfig::default(),
-        };
+        let mut dup_spec = make_create_spec("tl-dup-sha", OsFamily::Linux, "ubuntu");
+        dup_spec.base_image = Some(make_art(&sha_a, img_a.len(), "qcow2"));
+        dup_spec.install_media = vec![
+            make_art(&sha_a, img_a.len(), "qcow2"),
+            make_art(&sha_a, img_a.len(), "qcow2"),
+        ];
         let dup_res = tokio::time::timeout(
             Duration::from_secs(5),
             session.call(NodeRpcOp::Create { spec: dup_spec }, Duration::from_secs(5)),
@@ -1806,37 +1586,12 @@ mod tests {
         .unwrap();
         assert!(matches!(dup_res, NodeRpcResult::String(ref s) if s == "tl-dup-sha"));
 
-        // 2. Concurrent reversed-order creates ({A, B} vs {B, A}) must NOT ABBA-deadlock.
-        let spec_ab = RemoteCreateSpec {
-            backend_name: "tl-ab".into(),
-            os: OsFamily::Linux,
-            os_variant: "ubuntu".into(),
-            resources: Resources {
-                vcpus: 2,
-                memory_mib: 2048,
-                disk_gib: 10,
-            },
-            base_image: Some(make_art(&sha_a, img_a.len(), "qcow2")),
-            install_media: vec![make_art(&sha_b, img_b.len(), "iso")],
-            network: "default".into(),
-            seed: None,
-            hardware: MachineHardwareConfig::default(),
-        };
-        let spec_ba = RemoteCreateSpec {
-            backend_name: "tl-ba".into(),
-            os: OsFamily::Linux,
-            os_variant: "ubuntu".into(),
-            resources: Resources {
-                vcpus: 2,
-                memory_mib: 2048,
-                disk_gib: 10,
-            },
-            base_image: Some(make_art(&sha_b, img_b.len(), "iso")),
-            install_media: vec![make_art(&sha_a, img_a.len(), "qcow2")],
-            network: "default".into(),
-            seed: None,
-            hardware: MachineHardwareConfig::default(),
-        };
+        let mut spec_ab = make_create_spec("tl-ab", OsFamily::Linux, "ubuntu");
+        spec_ab.base_image = Some(make_art(&sha_a, img_a.len(), "qcow2"));
+        spec_ab.install_media = vec![make_art(&sha_b, img_b.len(), "iso")];
+        let mut spec_ba = make_create_spec("tl-ba", OsFamily::Linux, "ubuntu");
+        spec_ba.base_image = Some(make_art(&sha_b, img_b.len(), "iso"));
+        spec_ba.install_media = vec![make_art(&sha_a, img_a.len(), "qcow2")];
 
         let (r1, r2) = tokio::time::timeout(Duration::from_secs(5), async {
             tokio::join!(
@@ -1849,29 +1604,14 @@ mod tests {
         assert!(matches!(r1.unwrap(), NodeRpcResult::String(ref s) if s == "tl-ab"));
         assert!(matches!(r2.unwrap(), NodeRpcResult::String(ref s) if s == "tl-ba"));
 
-        // 3. Duplicate create targeting a VM with an existing seed.iso must return Conflict
-        //    WITHOUT overwriting or deleting the existing VM's seed.iso.
         let existing_seed = tmp.path().join("machines/tl-existing/seed.iso");
         std::fs::create_dir_all(existing_seed.parent().unwrap()).unwrap();
         std::fs::write(&existing_seed, b"original-seed-iso-bytes").unwrap();
-        let dup_seed_spec = RemoteCreateSpec {
-            backend_name: "tl-existing".into(),
-            os: OsFamily::Linux,
-            os_variant: "ubuntu".into(),
-            resources: Resources {
-                vcpus: 2,
-                memory_mib: 2048,
-                disk_gib: 10,
-            },
-            base_image: None,
-            install_media: Vec::new(),
-            network: "default".into(),
-            seed: Some(SeedSpec {
-                volume_label: "CIDATA".into(),
-                files: vec![("user-data".into(), b"#cloud-config\n".to_vec())],
-            }),
-            hardware: MachineHardwareConfig::default(),
-        };
+        let mut dup_seed_spec = make_create_spec("tl-existing", OsFamily::Linux, "ubuntu");
+        dup_seed_spec.seed = Some(SeedSpec {
+            volume_label: "CIDATA".into(),
+            files: vec![("user-data".into(), b"#cloud-config\n".to_vec())],
+        });
         let dup_seed_err = session
             .call(
                 NodeRpcOp::Create {
@@ -1884,53 +1624,12 @@ mod tests {
         assert_eq!(dup_seed_err.code(), "conflict");
         assert_eq!(
             std::fs::read(&existing_seed).unwrap(),
-            b"original-seed-iso-bytes",
-            "existing VM seed.iso must remain untouched on duplicate create"
+            b"original-seed-iso-bytes"
         );
 
         shutdown.cancel();
         let _ = client_task.await;
         let _ = server_task.await;
-    }
-
-    struct ChannelWs {
-        rx: mpsc::Receiver<Result<WsFrame, String>>,
-        tx: mpsc::Sender<WsFrame>,
-    }
-
-    impl futures_util::Stream for ChannelWs {
-        type Item = Result<WsFrame, String>;
-        fn poll_next(
-            mut self: std::pin::Pin<&mut Self>,
-            cx: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<Option<Self::Item>> {
-            self.rx.poll_recv(cx)
-        }
-    }
-
-    impl futures_util::Sink<WsFrame> for ChannelWs {
-        type Error = String;
-        fn poll_ready(
-            self: std::pin::Pin<&mut Self>,
-            _cx: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<Result<(), Self::Error>> {
-            std::task::Poll::Ready(Ok(()))
-        }
-        fn start_send(self: std::pin::Pin<&mut Self>, item: WsFrame) -> Result<(), Self::Error> {
-            self.tx.try_send(item).map_err(|e| e.to_string())
-        }
-        fn poll_flush(
-            self: std::pin::Pin<&mut Self>,
-            _cx: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<Result<(), Self::Error>> {
-            std::task::Poll::Ready(Ok(()))
-        }
-        fn poll_close(
-            self: std::pin::Pin<&mut Self>,
-            _cx: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<Result<(), Self::Error>> {
-            std::task::Poll::Ready(Ok(()))
-        }
     }
 
     #[test]
@@ -1956,120 +1655,40 @@ mod tests {
 
     #[tokio::test]
     async fn create_remote_rolls_back_late_finishing_vm_and_seed_iso_on_cancel() {
-        use lab_node_proto::protocol::RpcErrorCode;
-        use tokio::sync::Notify;
-
-        struct BlockingCreateProvider {
-            entered: Arc<Notify>,
-            release: Arc<Notify>,
-            deleted_notify: Arc<Notify>,
-            deleted: Arc<Mutex<Vec<String>>>,
-        }
-
-        #[async_trait]
-        impl Provider for BlockingCreateProvider {
-            fn kind(&self) -> ProviderKind {
-                ProviderKind::Libvirt
-            }
-            async fn list(&self) -> LabResult<Vec<DiscoveredMachine>> {
-                Ok(Vec::new())
-            }
-            async fn state(&self, _r: &str) -> LabResult<MachineState> {
-                Ok(MachineState::Stopped)
-            }
-            async fn create(&self, spec: &CreateSpec) -> LabResult<String> {
-                self.entered.notify_one();
-                self.release.notified().await;
-                Ok(spec.backend_name.clone())
-            }
-            async fn start(&self, _r: &str) -> LabResult<()> {
-                Ok(())
-            }
-            async fn stop(&self, _r: &str, _force: bool) -> LabResult<()> {
-                Ok(())
-            }
-            async fn reboot(&self, _r: &str) -> LabResult<()> {
-                Ok(())
-            }
-            async fn delete(&self, r: &str) -> LabResult<()> {
-                self.deleted.lock().unwrap().push(r.to_owned());
-                self.deleted_notify.notify_one();
-                Ok(())
-            }
-            async fn consoles(&self, _r: &str) -> LabResult<Vec<ConsoleEndpoint>> {
-                Ok(Vec::new())
-            }
-            async fn ip_address(&self, _r: &str) -> LabResult<Option<String>> {
-                Ok(None)
-            }
-        }
-
         let tmp = tempfile::tempdir().unwrap();
-        let entered = Arc::new(Notify::new());
-        let release = Arc::new(Notify::new());
-        let deleted_notify = Arc::new(Notify::new());
-        let deleted = Arc::new(Mutex::new(Vec::new()));
-        let provider = Arc::new(BlockingCreateProvider {
-            entered: entered.clone(),
-            release: release.clone(),
-            deleted_notify: deleted_notify.clone(),
-            deleted: deleted.clone(),
+        let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let provider = Arc::new(FakeProvider {
+            create_gate: Some((entered.clone(), release.clone())),
+            ..FakeProvider::default()
         });
-        let clients = Arc::new(
-            ArtifactHttpClients::new(ArtifactClientConfig::new(
-                "http://127.0.0.1:9",
-                "labnode_00000000_test",
-            ))
-            .unwrap(),
+        let (_, hooks) = make_hooks(
+            tmp.path(),
+            "http://127.0.0.1:9",
+            provider.clone(),
+            Arc::new(RecordingIsoBuilder::default()),
         );
-        let cache = Arc::new(NodeArtifactCache::new(ArtifactCacheConfig::new(tmp.path())));
-        let hooks = ArtifactNodeHooks::new(
-            Arc::new(DefaultNodeHooks),
-            provider,
-            clients,
-            cache,
-            tmp.path().join("machines"),
-            tmp.path().join("staging"),
-            None,
-            Arc::new(|| Ok((HashSet::new(), HashSet::new()))),
-        )
-        .with_iso_builder(Arc::new(FakeIsoBuilder));
 
-        let spec = RemoteCreateSpec {
-            backend_name: "tl-zombie".into(),
-            os: OsFamily::Linux,
-            os_variant: "ubuntu".into(),
-            resources: Resources {
-                vcpus: 2,
-                memory_mib: 2048,
-                disk_gib: 10,
-            },
-            base_image: None,
-            install_media: Vec::new(),
-            network: "default".into(),
-            seed: Some(SeedSpec {
-                volume_label: "CIDATA".into(),
-                files: vec![("user-data".into(), b"#cloud-config\n".to_vec())],
-            }),
-            hardware: MachineHardwareConfig::default(),
-        };
+        let mut spec = make_create_spec("tl-zombie", OsFamily::Linux, "ubuntu");
+        spec.seed = Some(SeedSpec {
+            volume_label: "CIDATA".into(),
+            files: vec![("user-data".into(), b"#cloud-config\n".to_vec())],
+        });
 
         let (tx, _rx) = mpsc::channel(16);
         let cancel = CancellationToken::new();
         let ctx = RpcContext::new(1, tx, cancel.clone());
         let seed_path = tmp.path().join("machines/tl-zombie/seed.iso");
 
-        let hooks = Arc::new(hooks);
-        let hooks_call = hooks.clone();
-        let call_task = tokio::spawn(async move { hooks_call.create_remote(&spec, &ctx).await });
+        let call_task = tokio::spawn({
+            let hooks = hooks.clone();
+            async move { hooks.create_remote(&spec, &ctx).await }
+        });
 
-        // Wait until `provider.create` has been entered (seed.iso already built).
         tokio::time::timeout(Duration::from_secs(5), entered.notified())
             .await
             .expect("provider.create should be entered");
-        assert!(seed_path.exists(), "seed.iso must exist before create");
+        assert!(seed_path.exists());
 
-        // Cancel while `provider.create` is still running: `create_remote` returns Cancelled at once.
         cancel.cancel();
         let err = tokio::time::timeout(Duration::from_secs(5), call_task)
             .await
@@ -2078,14 +1697,14 @@ mod tests {
             .expect_err("cancelled create_remote must return Err");
         assert_eq!(err.code, RpcErrorCode::Cancelled);
 
-        // Now let the blocking `provider.create` finish late: the detached rollback task must
-        // immediately delete the late-finishing VM and remove `seed.iso`.
         release.notify_one();
-        tokio::time::timeout(Duration::from_secs(5), deleted_notify.notified())
+        tokio::time::timeout(Duration::from_secs(5), provider.deleted_notify.notified())
             .await
             .expect("late-finishing VM must be rolled back via provider.delete");
-        assert_eq!(*deleted.lock().unwrap(), vec!["tl-zombie".to_owned()]);
-        // Wait briefly for `cleanup_seed_iso` right after `provider.delete` in the rollback task.
+        assert_eq!(
+            *provider.deleted.lock().unwrap(),
+            vec!["tl-zombie".to_owned()]
+        );
         for _ in 0..50 {
             if !seed_path.exists() {
                 break;
@@ -2093,116 +1712,39 @@ mod tests {
             tokio::task::yield_now().await;
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        assert!(
-            !seed_path.exists(),
-            "rollback task must remove seed.iso for cancelled create"
-        );
+        assert!(!seed_path.exists());
     }
 
     #[tokio::test]
     async fn attach_media_remote_pulls_iso_artifact_and_dispatches_media_rpcs() {
         let iso_bytes = b"custom-installer-iso-image-payload".to_vec();
         let iso_sha = hex::encode(Sha256::digest(&iso_bytes));
-
-        let ctrl_state = MockControllerState {
-            artifacts: Arc::new(Mutex::new(std::collections::HashMap::from([(
-                iso_sha.clone(),
-                iso_bytes.clone(),
-            )]))),
-            uploads: Arc::new(Mutex::new(std::collections::HashMap::new())),
-        };
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let app = Router::new()
-            .route("/api/node/artifacts/{sha}", get(mock_get_artifact))
-            .with_state(ctrl_state);
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
+        let ctrl = spawn_mock_controller(vec![(iso_sha.clone(), iso_bytes.clone())]).await;
 
         let tmp = tempfile::tempdir().unwrap();
         let provider = Arc::new(FakeProvider::default());
-        let clients = Arc::new(
-            ArtifactHttpClients::new(ArtifactClientConfig::new(&base, "labnode_media_tok"))
-                .unwrap(),
-        );
-        let cache = Arc::new(NodeArtifactCache::new(ArtifactCacheConfig::new(tmp.path())));
-        let hooks = Arc::new(ArtifactNodeHooks::new(
-            Arc::new(DefaultNodeHooks),
+        let (cache, hooks) = make_hooks(
+            tmp.path(),
+            &ctrl.base,
             provider.clone(),
-            clients,
-            cache.clone(),
-            tmp.path().join("machines"),
-            tmp.path().join("staging"),
-            None,
-            Arc::new(|| Ok((HashSet::new(), HashSet::new()))),
-        ));
-
-        let client_cfg = NodeClientConfig::new(
-            format!("{base}/api/node/ws"),
-            "kvm-media",
-            "KVM Media",
-            "labnode_media_tok",
-            vec![OsFamily::Linux],
+            Arc::new(RecordingIsoBuilder::default()),
         );
-        let client = NodeClient::new(
-            client_cfg,
-            provider.clone(),
-            Arc::new(DummyMetrics),
-            Arc::new(ProviderConsoleDialer::new(provider.clone())),
-        )
-        .with_hooks(hooks);
+        let (mut ws, shutdown, task) =
+            spawn_handshaken_client(&ctrl.base, "kvm-media", OsFamily::Linux, provider, hooks)
+                .await;
 
-        let (srv_to_node_tx, srv_to_node_rx) = mpsc::channel::<Result<WsFrame, String>>(64);
-        let (node_to_srv_tx, mut node_to_srv_rx) = mpsc::channel::<WsFrame>(64);
-        let ws = ChannelWs {
-            rx: srv_to_node_rx,
-            tx: node_to_srv_tx,
-        };
-        let shutdown = CancellationToken::new();
-        let run_shutdown = shutdown.clone();
-        let client_task = tokio::spawn(async move { client.run_session(ws, run_shutdown).await });
-
-        // Handshake
-        let _hello = node_to_srv_rx.recv().await.unwrap();
-        srv_to_node_tx
-            .send(Ok(WsFrame::Text(
-                serde_json::to_string(&NodeMessage::Welcome {
-                    protocol_version: 2,
-                    labd_instance_id: "inst-media".into(),
-                    effective_max_vms: None,
-                    memory_reserve_mib: 2048,
-                    artifact_chunk_bytes: 64 * 1024,
-                    artifact_storage_origin: None,
-                    controller_version: None,
-                    update_only: false,
-                })
-                .unwrap(),
-            )))
-            .await
-            .unwrap();
-
-        // 1. AttachMedia with ImageRef::Artifact pulls ISO into cache and attaches cached path.
-        let attached = call_rpc(
-            &srv_to_node_tx,
-            &mut node_to_srv_rx,
+        let NodeRpcResult::MediaSlot(slot) = call_rpc(
+            &mut ws,
             10,
             NodeRpcOp::AttachMedia {
                 backend_ref: "tl-iso-vm".into(),
-                media: ImageRef::Artifact {
-                    image_id: Uuid::new_v4(),
-                    sha256: iso_sha.clone(),
-                    size_bytes: iso_bytes.len() as u64,
-                    format: "iso".into(),
-                },
+                media: make_art(&iso_sha, iso_bytes.len(), "iso"),
                 target_dev: Some("sdb".into()),
             },
         )
         .await
-        .unwrap();
-        let NodeRpcResult::MediaSlot(slot) = attached else {
-            panic!("expected MediaSlot, got {attached:?}");
+        .unwrap() else {
+            panic!("expected MediaSlot");
         };
         let expected_cached = cache.artifact_path(&iso_sha, "iso").unwrap();
         assert!(expected_cached.is_file());
@@ -2212,26 +1754,21 @@ mod tests {
             Some(expected_cached.to_string_lossy().as_ref())
         );
 
-        // 2. ListMedia returns the attached slot.
-        let listed = call_rpc(
-            &srv_to_node_tx,
-            &mut node_to_srv_rx,
+        let NodeRpcResult::MediaSlots(slots) = call_rpc(
+            &mut ws,
             11,
             NodeRpcOp::ListMedia {
                 backend_ref: "tl-iso-vm".into(),
             },
         )
         .await
-        .unwrap();
-        let NodeRpcResult::MediaSlots(slots) = listed else {
-            panic!("expected MediaSlots, got {listed:?}");
+        .unwrap() else {
+            panic!("expected MediaSlots");
         };
         assert_eq!(slots, vec![slot]);
 
-        // 3. EjectMedia clears the tray.
-        let ejected = call_rpc(
-            &srv_to_node_tx,
-            &mut node_to_srv_rx,
+        let NodeRpcResult::MediaSlot(empty) = call_rpc(
+            &mut ws,
             12,
             NodeRpcOp::EjectMedia {
                 backend_ref: "tl-iso-vm".into(),
@@ -2239,14 +1776,13 @@ mod tests {
             },
         )
         .await
-        .unwrap();
-        let NodeRpcResult::MediaSlot(empty) = ejected else {
-            panic!("expected MediaSlot, got {ejected:?}");
+        .unwrap() else {
+            panic!("expected MediaSlot");
         };
         assert_eq!(empty.target_dev, "sdb");
         assert_eq!(empty.source_path, None);
 
         shutdown.cancel();
-        let _ = client_task.await;
+        let _ = task.await;
     }
 }

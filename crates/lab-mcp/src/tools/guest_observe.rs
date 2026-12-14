@@ -14,8 +14,8 @@ use uuid::Uuid;
 
 use super::polling::{DEFAULT_GUEST_WAIT_SECS, MAX_GUEST_WAIT_SECS, wait_for_guest_with_progress};
 use super::{
-    decode_utf8_prefix, default_true, parse_args, parse_uuid, reject_unknown_keys,
-    resolve_target_machine, validate_settle_options_value,
+    ToolErr, ToolResult, decode_utf8_prefix, default_true, parse_args, parse_uuid,
+    reject_unknown_keys, resolve_target_machine, validate_settle_options_value,
 };
 use crate::McpConfig;
 use crate::error::ClientError;
@@ -36,25 +36,19 @@ pub(super) async fn guest_wait<T: ApiTransport + ?Sized>(
     config: &McpConfig,
     args: Value,
     progress: Option<&ProgressSink>,
-) -> CallToolResult {
-    let args: GuestWaitArgs = match parse_args(args) {
-        Ok(a) => a,
-        Err(r) => return r,
-    };
+) -> ToolResult {
+    let args: GuestWaitArgs = parse_args(args)?;
     let mut timeout_secs = args.timeout_secs.unwrap_or(DEFAULT_GUEST_WAIT_SECS);
     if !(1..=MAX_GUEST_WAIT_SECS).contains(&timeout_secs) {
-        return CallToolResult::error(format!(
+        return Err(ToolErr::msg(format!(
             "timeout_secs must be between 1 and {MAX_GUEST_WAIT_SECS} (got {timeout_secs})."
-        ));
+        )));
     }
     if let Some(cap) = config.max_sync_wait_secs() {
         timeout_secs = timeout_secs.min(cap.clamp(1, u64::from(MAX_GUEST_WAIT_SECS)) as u32);
     }
-    let m = match resolve_target_machine(client, config, &args.machine).await {
-        Ok(m) => m,
-        Err(r) => return r,
-    };
-    match wait_for_guest_with_progress(
+    let m = resolve_target_machine(client, config, &args.machine).await?;
+    let resp = wait_for_guest_with_progress(
         client,
         m.id,
         &m.name,
@@ -62,11 +56,8 @@ pub(super) async fn guest_wait<T: ApiTransport + ?Sized>(
         args.wait_for_reboot,
         progress,
     )
-    .await
-    {
-        Ok(resp) => CallToolResult::json(&resp),
-        Err(e) => CallToolResult::from_client_error(&e),
-    }
+    .await?;
+    Ok(CallToolResult::json(&resp))
 }
 
 fn default_shell_true() -> ExecShellOption {
@@ -94,41 +85,30 @@ pub(super) async fn guest_exec<T: ApiTransport + ?Sized>(
     config: &McpConfig,
     args: Value,
     progress: Option<&ProgressSink>,
-) -> CallToolResult {
-    let args: GuestExecArgs = match parse_args(args) {
-        Ok(a) => a,
-        Err(r) => return r,
-    };
+) -> ToolResult {
+    let args: GuestExecArgs = parse_args(args)?;
     if let Some(t) = args.timeout_secs
         && !(1..=MAX_GUEST_WAIT_SECS).contains(&t)
     {
-        return CallToolResult::error(format!(
+        return Err(ToolErr::msg(format!(
             "timeout_secs must be between 1 and {MAX_GUEST_WAIT_SECS} (got {t})."
-        ));
+        )));
     }
-    let m = match resolve_target_machine(client, config, &args.machine).await {
-        Ok(m) => m,
-        Err(r) => return r,
-    };
+    let m = resolve_target_machine(client, config, &args.machine).await?;
     let started = tokio::time::Instant::now();
     let cap_secs = config
         .max_sync_wait_secs()
         .map(|cap| cap.clamp(1, u64::from(MAX_GUEST_WAIT_SECS)) as u32);
     if args.wait_for_guest {
-        let mut wait_secs = DEFAULT_GUEST_WAIT_SECS;
-        if let Some(cap) = cap_secs {
-            wait_secs = wait_secs.min(cap);
-        }
-        match wait_for_guest_with_progress(client, m.id, &m.name, wait_secs, false, progress).await
-        {
-            Ok(resp) if resp.ready => {}
-            Ok(resp) => {
-                return CallToolResult::error(format!(
-                    "QEMU guest agent on '{}' did not become ready within {}ms.",
-                    m.name, resp.elapsed_ms
-                ));
-            }
-            Err(e) => return CallToolResult::from_client_error(&e),
+        let wait_secs =
+            cap_secs.map_or(DEFAULT_GUEST_WAIT_SECS, |c| DEFAULT_GUEST_WAIT_SECS.min(c));
+        let resp =
+            wait_for_guest_with_progress(client, m.id, &m.name, wait_secs, false, progress).await?;
+        if !resp.ready {
+            return Err(ToolErr::msg(format!(
+                "QEMU guest agent on '{}' did not become ready within {}ms.",
+                m.name, resp.elapsed_ms
+            )));
         }
     }
     let mut exec_timeout_secs = args.timeout_secs;
@@ -144,10 +124,7 @@ pub(super) async fn guest_exec<T: ApiTransport + ?Sized>(
         interactive: args.interactive,
         timeout_secs: exec_timeout_secs,
     };
-    match client.guest_exec(m.id, &req).await {
-        Ok(resp) => CallToolResult::json(&resp),
-        Err(e) => CallToolResult::from_client_error(&e),
-    }
+    Ok(CallToolResult::json(&client.guest_exec(m.id, &req).await?))
 }
 
 #[derive(Deserialize)]
@@ -213,22 +190,17 @@ fn build_screenshot_meta(
         .unwrap_or(0);
     let full_width = parse_u32_header(resp, "x-full-width").unwrap_or(width);
     let full_height = parse_u32_header(resp, "x-full-height").unwrap_or(height);
-    let scale_factor = parse_f32_header(resp, "x-scale-factor").unwrap_or(1.0);
-    let logical_width = parse_u32_header(resp, "x-logical-width").unwrap_or(full_width);
-    let logical_height = parse_u32_header(resp, "x-logical-height").unwrap_or(full_height);
-    let crop_x = parse_u32_header(resp, "x-crop-x").unwrap_or_else(|| region.map_or(0, |r| r.0));
-    let crop_y = parse_u32_header(resp, "x-crop-y").unwrap_or_else(|| region.map_or(0, |r| r.1));
 
     ScreenshotMeta {
         width,
         height,
         full_width,
         full_height,
-        logical_width,
-        logical_height,
-        scale_factor,
-        crop_x,
-        crop_y,
+        logical_width: parse_u32_header(resp, "x-logical-width").unwrap_or(full_width),
+        logical_height: parse_u32_header(resp, "x-logical-height").unwrap_or(full_height),
+        scale_factor: parse_f32_header(resp, "x-scale-factor").unwrap_or(1.0),
+        crop_x: parse_u32_header(resp, "x-crop-x").unwrap_or_else(|| region.map_or(0, |r| r.0)),
+        crop_y: parse_u32_header(resp, "x-crop-y").unwrap_or_else(|| region.map_or(0, |r| r.1)),
         format,
     }
 }
@@ -237,23 +209,13 @@ pub(super) async fn guest_screenshot<T: ApiTransport + ?Sized>(
     client: &ApiClient<'_, T>,
     config: &McpConfig,
     args: Value,
-) -> CallToolResult {
-    let args: GuestScreenshotArgs = match parse_args(args) {
-        Ok(a) => a,
-        Err(r) => return r,
-    };
+) -> ToolResult {
+    let args: GuestScreenshotArgs = parse_args(args)?;
     let region = args.region.map(|r| (r.x, r.y, r.width, r.height));
-    let m = match resolve_target_machine(client, config, &args.machine).await {
-        Ok(m) => m,
-        Err(r) => return r,
-    };
-    let bin = match client
+    let m = resolve_target_machine(client, config, &args.machine).await?;
+    let bin = client
         .guest_screenshot_with_options(m.id, args.grid, region, args.max_long_edge, args.format)
-        .await
-    {
-        Ok(b) => b,
-        Err(e) => return CallToolResult::from_client_error(&e),
-    };
+        .await?;
     let meta = build_screenshot_meta(&bin, region, args.format);
     let data = B64.encode(&bin.bytes);
     let format_label = match meta.format {
@@ -298,7 +260,7 @@ pub(super) async fn guest_screenshot<T: ApiTransport + ?Sized>(
         )
     };
     let structured = serde_json::to_value(&meta).unwrap_or_else(|_| json!({}));
-    CallToolResult::blocks_with_structured(
+    Ok(CallToolResult::blocks_with_structured(
         vec![
             ContentBlock::Image {
                 data,
@@ -308,7 +270,7 @@ pub(super) async fn guest_screenshot<T: ApiTransport + ?Sized>(
         ],
         structured,
         false,
-    )
+    ))
 }
 
 #[derive(Deserialize)]
@@ -324,47 +286,41 @@ pub(super) async fn guest_push_file<T: ApiTransport + ?Sized>(
     client: &ApiClient<'_, T>,
     config: &McpConfig,
     args: Value,
-) -> CallToolResult {
-    let args: GuestPushFileArgs = match parse_args(args) {
-        Ok(a) => a,
-        Err(r) => return r,
-    };
+) -> ToolResult {
+    let args: GuestPushFileArgs = parse_args(args)?;
     let (content_base64, bytes_written) = match (args.content, args.content_base64) {
         (Some(text), None) => {
             let len = text.len();
             (B64.encode(text.as_bytes()), len)
         }
-        (None, Some(b64)) => match B64.decode(&b64) {
-            Ok(decoded) => (b64, decoded.len()),
-            Err(e) => return CallToolResult::error(format!("Invalid content_base64: {e}")),
-        },
+        (None, Some(b64)) => {
+            let decoded = B64
+                .decode(&b64)
+                .map_err(|e| ToolErr::msg(format!("Invalid content_base64: {e}")))?;
+            (b64, decoded.len())
+        }
         (Some(_), Some(_)) => {
-            return CallToolResult::error(
+            return Err(ToolErr::msg(
                 "Provide either 'content' or 'content_base64', not both.",
-            );
+            ));
         }
         (None, None) => {
-            return CallToolResult::error(
+            return Err(ToolErr::msg(
                 "Provide exactly one of 'content' (UTF-8 text) or 'content_base64'.",
-            );
+            ));
         }
     };
-    let m = match resolve_target_machine(client, config, &args.machine).await {
-        Ok(m) => m,
-        Err(r) => return r,
-    };
+    let m = resolve_target_machine(client, config, &args.machine).await?;
     let req = GuestPushFileRequest {
         path: args.path.clone(),
         content_base64,
     };
-    match client.guest_push_file(m.id, &req).await {
-        Ok(()) => CallToolResult::json(&json!({
-            "machine": m.name,
-            "path": args.path,
-            "bytes_written": bytes_written,
-        })),
-        Err(e) => CallToolResult::from_client_error(&e),
-    }
+    client.guest_push_file(m.id, &req).await?;
+    Ok(CallToolResult::json(&json!({
+        "machine": m.name,
+        "path": args.path,
+        "bytes_written": bytes_written,
+    })))
 }
 
 #[derive(Deserialize)]
@@ -381,42 +337,33 @@ pub(super) async fn guest_pull_file<T: ApiTransport + ?Sized>(
     client: &ApiClient<'_, T>,
     config: &McpConfig,
     args: Value,
-) -> CallToolResult {
-    let args: GuestPullFileArgs = match parse_args(args) {
-        Ok(a) => a,
-        Err(r) => return r,
-    };
-    let m = match resolve_target_machine(client, config, &args.machine).await {
-        Ok(m) => m,
-        Err(r) => return r,
-    };
+) -> ToolResult {
+    let args: GuestPullFileArgs = parse_args(args)?;
+    let m = resolve_target_machine(client, config, &args.machine).await?;
     let req = GuestPullFileRequest {
         path: args.path.clone(),
         max_bytes: args.max_bytes,
     };
-    let resp = match client.guest_pull_file(m.id, &req).await {
-        Ok(r) => r,
-        Err(e) => return CallToolResult::from_client_error(&e),
-    };
+    let resp = client.guest_pull_file(m.id, &req).await?;
     if args.as_text
         && let Ok(bytes) = B64.decode(&resp.content_base64)
         && let Some(text) = decode_utf8_prefix(&bytes, resp.truncated)
     {
-        return CallToolResult::json(&json!({
+        return Ok(CallToolResult::json(&json!({
             "path": args.path,
             "size_bytes": resp.size_bytes,
             "truncated": resp.truncated,
             "encoding": "utf-8",
             "content": text,
-        }));
+        })));
     }
-    CallToolResult::json(&json!({
+    Ok(CallToolResult::json(&json!({
         "path": args.path,
         "size_bytes": resp.size_bytes,
         "truncated": resp.truncated,
         "encoding": "base64",
         "content_base64": resp.content_base64,
-    }))
+    })))
 }
 
 #[derive(Deserialize)]
@@ -438,43 +385,32 @@ pub(super) async fn guest_ui_tree<T: ApiTransport + ?Sized>(
     client: &ApiClient<'_, T>,
     config: &McpConfig,
     args: Value,
-) -> CallToolResult {
-    let args: GuestUiTreeArgs = match parse_args(args) {
-        Ok(a) => a,
-        Err(r) => return r,
-    };
-    let m = match resolve_target_machine(client, config, &args.machine).await {
-        Ok(m) => m,
-        Err(r) => return r,
-    };
+) -> ToolResult {
+    let args: GuestUiTreeArgs = parse_args(args)?;
+    let m = resolve_target_machine(client, config, &args.machine).await?;
     let req = UiTreeRequest {
         format: Some(args.format),
         window: args.window,
         max_depth: args.max_depth,
         max_elements: args.max_elements,
     };
-    let resp = match client.guest_ui_tree(m.id, &req).await {
-        Ok(r) => r,
-        Err(e) => return CallToolResult::from_client_error(&e),
-    };
+    let resp = client.guest_ui_tree(m.id, &req).await?;
     let structured = json!({
         "epoch": resp.epoch,
         "windows": resp.windows,
         "elements": resp.elements,
         "truncated": resp.truncated,
     });
-    if let Some(yaml) = resp.yaml
-        && args.format == UiTreeFormat::Yaml
-    {
-        return CallToolResult::blocks_with_structured(
-            vec![ContentBlock::Text { text: yaml }],
-            structured,
-            false,
-        );
-    }
-    let text = serde_json::to_string_pretty(&structured)
-        .unwrap_or_else(|e| format!("{{\"serialization_error\": \"{e}\"}}"));
-    CallToolResult::blocks_with_structured(vec![ContentBlock::Text { text }], structured, false)
+    let text = match resp.yaml {
+        Some(yaml) if args.format == UiTreeFormat::Yaml => yaml,
+        _ => serde_json::to_string_pretty(&structured)
+            .unwrap_or_else(|e| format!("{{\"serialization_error\": \"{e}\"}}")),
+    };
+    Ok(CallToolResult::blocks_with_structured(
+        vec![ContentBlock::Text { text }],
+        structured,
+        false,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -490,41 +426,33 @@ pub(super) async fn guest_focus_window<T: ApiTransport + ?Sized>(
     client: &ApiClient<'_, T>,
     config: &McpConfig,
     args: Value,
-) -> CallToolResult {
-    let args: GuestFocusWindowArgs = match parse_args(args) {
-        Ok(a) => a,
-        Err(r) => return r,
-    };
+) -> ToolResult {
+    let args: GuestFocusWindowArgs = parse_args(args)?;
     if args.title.as_deref().is_none_or(|s| s.trim().is_empty())
         && args
             .process_name
             .as_deref()
             .is_none_or(|s| s.trim().is_empty())
     {
-        return CallToolResult::error(
+        return Err(ToolErr::msg(
             "Provide at least one of 'title' or 'process_name' to match a window.",
-        );
+        ));
     }
-    let m = match resolve_target_machine(client, config, &args.machine).await {
-        Ok(m) => m,
-        Err(r) => return r,
-    };
+    let m = resolve_target_machine(client, config, &args.machine).await?;
     let req = FocusWindowRequest {
         title: args.title,
         process_name: args.process_name,
         intent: args.intent,
     };
-    match client.guest_focus_window(m.id, &req).await {
-        Ok(Value::Null) => CallToolResult::json_structured(&json!({
-            "machine": m.name,
-            "focused": true,
-        })),
-        Ok(resp) => CallToolResult::json_structured(&resp),
-        Err(e) => CallToolResult::from_client_error(&e),
+    match client.guest_focus_window(m.id, &req).await? {
+        Value::Null => Ok(CallToolResult::json_structured(
+            &json!({ "machine": m.name, "focused": true }),
+        )),
+        resp => Ok(CallToolResult::json_structured(&resp)),
     }
 }
 
-fn validate_wait_condition_fields(raw: &Value) -> Result<(), CallToolResult> {
+fn validate_wait_condition_fields(raw: &Value) -> Result<(), ToolErr> {
     let Some(cond) = raw.get("condition").and_then(Value::as_object) else {
         return Ok(());
     };
@@ -564,14 +492,9 @@ pub(super) async fn guest_wait_for<T: ApiTransport + ?Sized>(
     client: &ApiClient<'_, T>,
     config: &McpConfig,
     args: Value,
-) -> CallToolResult {
-    if let Err(r) = validate_wait_condition_fields(&args) {
-        return r;
-    }
-    let args: GuestWaitForArgs = match parse_args(args) {
-        Ok(a) => a,
-        Err(r) => return r,
-    };
+) -> ToolResult {
+    validate_wait_condition_fields(&args)?;
+    let args: GuestWaitForArgs = parse_args(args)?;
     if let GuestWaitCondition::UiElement {
         ref name,
         ref control_type,
@@ -581,61 +504,48 @@ pub(super) async fn guest_wait_for<T: ApiTransport + ?Sized>(
         && control_type.as_deref().is_none_or(|s| s.trim().is_empty())
         && window.as_deref().is_none_or(|s| s.trim().is_empty())
     {
-        return CallToolResult::error(
+        return Err(ToolErr::msg(
             "condition (kind='ui_element') requires at least one non-empty filter: 'name', 'control_type', or 'window'.",
-        );
+        ));
     }
     let mut timeout_ms = args.timeout_ms;
     if let Some(cap_secs) = config.max_sync_wait_secs() {
         let cap_ms = u32::try_from(cap_secs.saturating_mul(1000)).unwrap_or(u32::MAX);
         timeout_ms = Some(timeout_ms.unwrap_or(15_000).min(cap_ms.max(1_000)));
     }
-    let m = match resolve_target_machine(client, config, &args.machine).await {
-        Ok(m) => m,
-        Err(r) => return r,
-    };
+    let m = resolve_target_machine(client, config, &args.machine).await?;
     let req = GuestWaitForRequest {
         condition: args.condition,
         timeout_ms,
         poll_ms: args.poll_ms,
         intent: args.intent,
     };
-    match client.guest_wait_for(m.id, &req).await {
-        Ok(resp) => CallToolResult::json_structured(&resp),
-        Err(e) => CallToolResult::from_client_error(&e),
-    }
+    Ok(CallToolResult::json_structured(
+        &client.guest_wait_for(m.id, &req).await?,
+    ))
 }
 
-/// Verify that `recording_id` belongs to an accessible, non-imported machine matching any active
-/// `--prefix` guardrail before returning its trajectory events.
 async fn enforce_recording_access<T: ApiTransport + ?Sized>(
     client: &ApiClient<'_, T>,
     config: &McpConfig,
     recording_id: Uuid,
-) -> Result<(), CallToolResult> {
-    let machines = client
-        .machines(true)
-        .await
-        .map_err(|e| CallToolResult::from_client_error(&e))?;
+) -> Result<(), ToolErr> {
+    let machines = client.machines(true).await?;
     for machine in machines {
-        if machine.imported {
-            continue;
-        }
-        if let Some(prefix) = config.prefix()
-            && !machine.name.starts_with(prefix)
+        if machine.imported
+            || config
+                .prefix()
+                .is_some_and(|p| !machine.name.starts_with(p))
         {
             continue;
         }
         match client.recordings(machine.id).await {
-            Ok(recs) => {
-                if recs.iter().any(|r| r.id == recording_id) {
-                    return Ok(());
-                }
-            }
-            Err(ClientError::Api {
+            Ok(recs) if recs.iter().any(|r| r.id == recording_id) => return Ok(()),
+            Ok(_)
+            | Err(ClientError::Api {
                 status: 403 | 404, ..
             }) => {}
-            Err(e) => return Err(CallToolResult::from_client_error(&e)),
+            Err(e) => return Err(e.into()),
         }
     }
     let msg = match config.prefix() {
@@ -646,7 +556,7 @@ async fn enforce_recording_access<T: ApiTransport + ?Sized>(
             "Refused: recording '{recording_id}' does not belong to an accessible non-imported machine."
         ),
     };
-    Err(CallToolResult::error(msg))
+    Err(ToolErr::msg(msg))
 }
 
 const MAX_TRAJECTORY_LIMIT: u32 = 2000;
@@ -663,59 +573,43 @@ pub(super) async fn get_trajectory<T: ApiTransport + ?Sized>(
     client: &ApiClient<'_, T>,
     config: &McpConfig,
     args: Value,
-) -> CallToolResult {
-    let args: GetTrajectoryArgs = match parse_args(args) {
-        Ok(a) => a,
-        Err(r) => return r,
-    };
+) -> ToolResult {
+    let args: GetTrajectoryArgs = parse_args(args)?;
     if let Some(limit) = args.limit
         && !(1..=MAX_TRAJECTORY_LIMIT).contains(&limit)
     {
-        return CallToolResult::error(format!(
+        return Err(ToolErr::msg(format!(
             "limit must be between 1 and {MAX_TRAJECTORY_LIMIT} (got {limit})."
-        ));
+        )));
     }
     let mut events = match (args.machine, args.recording_id) {
         (Some(machine_query), None) => {
-            let m = match resolve_target_machine(client, config, &machine_query).await {
-                Ok(m) => m,
-                Err(r) => return r,
-            };
-            match client.machine_trajectory(m.id, args.limit).await {
-                Ok(evs) => evs,
-                Err(e) => return CallToolResult::from_client_error(&e),
-            }
+            let m = resolve_target_machine(client, config, &machine_query).await?;
+            client.machine_trajectory(m.id, args.limit).await?
         }
         (None, Some(rec_raw)) => {
-            let rec_id = match parse_uuid(&rec_raw, "recording_id") {
-                Ok(id) => id,
-                Err(r) => return r,
-            };
-            if let Err(r) = enforce_recording_access(client, config, rec_id).await {
-                return r;
-            }
-            match client.recording_trajectory(rec_id, args.limit).await {
-                Ok(evs) => evs,
-                Err(e) => return CallToolResult::from_client_error(&e),
-            }
+            let rec_id = parse_uuid(&rec_raw, "recording_id")?;
+            enforce_recording_access(client, config, rec_id).await?;
+            client.recording_trajectory(rec_id, args.limit).await?
         }
         (Some(_), Some(_)) => {
-            return CallToolResult::error("Specify either 'machine' or 'recording_id', not both.");
+            return Err(ToolErr::msg(
+                "Specify either 'machine' or 'recording_id', not both.",
+            ));
         }
         (None, None) => {
-            return CallToolResult::error("Specify one of 'machine' or 'recording_id'.");
+            return Err(ToolErr::msg("Specify one of 'machine' or 'recording_id'."));
         }
     };
     let total = events.len();
     if let Some(limit) = args.limit
         && events.len() > limit as usize
     {
-        let start = events.len() - limit as usize;
-        events.drain(..start);
+        events.drain(..events.len() - limit as usize);
     }
-    CallToolResult::json_structured(&json!({
+    Ok(CallToolResult::json_structured(&json!({
         "count": events.len(),
         "total": total,
         "events": events,
-    }))
+    })))
 }

@@ -1135,21 +1135,13 @@ async fn generalize_linux(
 
 /// sysprep's log says it gave up: the first error worth showing, else a generic reason.
 async fn sysprep_failure(provider: &Arc<dyn Provider>, vm: &str) -> Option<String> {
-    let args = [
-        "/c".to_owned(),
-        r"type C:\Windows\System32\Sysprep\Panther\setupact.log".to_owned(),
-    ];
-    let o = provider
-        .as_guest()?
-        .exec(
-            vm,
-            r"C:\Windows\System32\cmd.exe",
-            &args,
-            Some(Duration::from_secs(30)),
-        )
-        .await
-        .ok()?;
-    sysprep_failure_in(&o.stdout)
+    let stdout = golden::win_guest_file(
+        provider,
+        vm,
+        r"C:\Windows\System32\Sysprep\Panther\setupact.log",
+    )
+    .await?;
+    sysprep_failure_in(&stdout)
 }
 
 fn sysprep_failure_in(log: &str) -> Option<String> {
@@ -1170,25 +1162,12 @@ fn sysprep_failure_in(log: &str) -> Option<String> {
 }
 
 async fn log_sysprep_errors(ctx: &JobCtx, provider: &Arc<dyn Provider>, vm: &str) {
-    let Some(guest) = provider.as_guest() else {
-        return;
-    };
     for f in [
         r"C:\Windows\System32\Sysprep\Panther\setuperr.log",
         r"C:\Windows\System32\Sysprep\Panther\setupact.log",
     ] {
-        let args = ["/c".to_owned(), "type".to_owned(), f.to_owned()];
-        if let Ok(o) = guest
-            .exec(
-                vm,
-                r"C:\Windows\System32\cmd.exe",
-                &args,
-                Some(Duration::from_secs(30)),
-            )
-            .await
-            && o.exit_code == 0
-        {
-            let lines: Vec<&str> = o.stdout.lines().collect();
+        if let Some(stdout) = golden::win_guest_file(provider, vm, f).await {
+            let lines: Vec<&str> = stdout.lines().collect();
             let tail = &lines[lines.len().saturating_sub(40)..];
             let _ = ctx.log(format!("--- {f} (last lines) ---")).await;
             for l in tail {

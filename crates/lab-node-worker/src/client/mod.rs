@@ -24,8 +24,8 @@ use lab_node_proto::protocol::{
     MIN_UPDATE_PROTOCOL_VERSION, PROTOCOL_VERSION, WsFrame,
 };
 pub use lab_node_proto::{
-    ConsoleDialer, DefaultNodeHooks, NodeHooks, NodeMetricsProbe, ProviderConsoleDialer,
-    RpcContext, WelcomeInfo,
+    ConsoleDialer, DefaultNodeHooks, DoctorHook, NodeHooks, NodeMetricsProbe,
+    ProviderConsoleDialer, RpcContext, UpdateHook, WelcomeInfo,
 };
 use tokio_tungstenite::tungstenite::Message as TungMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
@@ -209,6 +209,8 @@ pub struct NodeClient {
     metrics: Arc<dyn NodeMetricsProbe>,
     console_dialer: Arc<dyn ConsoleDialer>,
     hooks: Arc<dyn NodeHooks>,
+    doctor_hook: Option<Arc<dyn DoctorHook>>,
+    update_hook: Option<Arc<dyn UpdateHook>>,
 }
 
 impl NodeClient {
@@ -225,6 +227,8 @@ impl NodeClient {
             metrics,
             console_dialer,
             hooks: Arc::new(DefaultNodeHooks),
+            doctor_hook: None,
+            update_hook: None,
         }
     }
 
@@ -233,6 +237,27 @@ impl NodeClient {
     pub fn with_hooks(mut self, hooks: Arc<dyn NodeHooks>) -> Self {
         self.hooks = hooks;
         self
+    }
+
+    /// Attach a standalone [`DoctorHook`] handling `NodeRpcOp::Doctor`.
+    #[must_use]
+    pub fn with_doctor_hook(mut self, hook: Arc<dyn DoctorHook>) -> Self {
+        self.doctor_hook = Some(hook);
+        self
+    }
+
+    /// Attach a standalone [`UpdateHook`] handling remote worker self-updates.
+    #[must_use]
+    pub fn with_update_hook(mut self, hook: Arc<dyn UpdateHook>) -> Self {
+        self.update_hook = Some(hook);
+        self
+    }
+
+    async fn notify_connect_error(&self, transient: bool, error: &str) {
+        if let Some(upd) = &self.update_hook {
+            upd.on_connect_error(transient, error).await;
+        }
+        self.hooks.on_connect_error(transient, error).await;
     }
 
     /// Drive a single Protocol v2 WebSocket session over any transport-agnostic [`WsFrame`]
@@ -249,6 +274,8 @@ impl NodeClient {
             &self.metrics,
             &self.console_dialer,
             &self.hooks,
+            self.doctor_hook.as_ref(),
+            self.update_hook.as_ref(),
             shutdown,
         )
         .await
@@ -330,7 +357,7 @@ impl NodeClient {
                                 http_status = status,
                                 "controller rejected node authentication; backing off before retrying"
                             );
-                            self.hooks.on_connect_error(false, &err_str).await;
+                            self.notify_connect_error(false, &err_str).await;
                         }
                         WsConnectOutcome::RateLimited(retry_after) => {
                             tracing::warn!(
@@ -339,7 +366,7 @@ impl NodeClient {
                                 retry_after_secs = retry_after.map(|d| d.as_secs()),
                                 "controller rate-limited WebSocket connect (HTTP 429); backing off"
                             );
-                            self.hooks.on_connect_error(true, &err_str).await;
+                            self.notify_connect_error(true, &err_str).await;
                         }
                         WsConnectOutcome::Connected | WsConnectOutcome::OtherError => {
                             tracing::warn!(
@@ -348,7 +375,7 @@ impl NodeClient {
                                 error = %e,
                                 "failed to connect to controller"
                             );
-                            self.hooks.on_connect_error(true, &err_str).await;
+                            self.notify_connect_error(true, &err_str).await;
                         }
                     }
                     outcome

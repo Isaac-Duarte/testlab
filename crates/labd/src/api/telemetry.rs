@@ -33,19 +33,7 @@ pub struct MetricsQuery {
 }
 
 /// Return recent in-memory performance telemetry points for one compute node.
-#[utoipa::path(
-    get,
-    path = "/api/nodes/{id}/metrics",
-    tag = "host",
-    params(
-        ("id" = String, Path, description = "Compute node identifier"),
-        MetricsQuery
-    ),
-    responses(
-        (status = 200, body = NodeMetricsHistory),
-        (status = 404, body = lab_core::ApiError, description = "Compute node not found"),
-    )
-)]
+#[utoipa::path(get, path = "/nodes/{id}/metrics", tag = "host", params(("id" = String, Path, description = "Compute node identifier"), MetricsQuery), responses((status = 200, body = NodeMetricsHistory)))]
 pub async fn node_metrics(
     State(st): State<AppState>,
     _user: CurrentUser,
@@ -59,20 +47,7 @@ pub async fn node_metrics(
 }
 
 /// Return recent in-memory CPU, memory, and disk telemetry points for one machine.
-#[utoipa::path(
-    get,
-    path = "/api/machines/{id}/metrics",
-    tag = "machines",
-    params(
-        ("id" = Uuid, Path, description = "Machine identifier"),
-        MetricsQuery
-    ),
-    responses(
-        (status = 200, body = MachineMetricsHistory),
-        (status = 403, body = lab_core::ApiError, description = "Token prefix or visibility restriction"),
-        (status = 404, body = lab_core::ApiError, description = "Machine not found"),
-    )
-)]
+#[utoipa::path(get, path = "/machines/{id}/metrics", tag = "machines", params(("id" = Uuid, Path, description = "Machine identifier"), MetricsQuery), responses((status = 200, body = MachineMetricsHistory)))]
 pub async fn machine_metrics(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -85,15 +60,7 @@ pub async fn machine_metrics(
 }
 
 /// Export fleet, node, machine, job, and console metrics in Prometheus text exposition format.
-#[utoipa::path(
-    get,
-    path = "/metrics",
-    tag = "host",
-    responses(
-        (status = 200, content_type = "text/plain; version=0.0.4; charset=utf-8", body = String),
-        (status = 401, body = lab_core::ApiError, description = "Authentication required"),
-    )
-)]
+#[utoipa::path(get, path = "/metrics", tag = "host", responses((status = 200, content_type = "text/plain; version=0.0.4; charset=utf-8", body = String)))]
 pub async fn prometheus_metrics(
     State(st): State<AppState>,
     _user: CurrentUser,
@@ -114,15 +81,7 @@ pub async fn prometheus_metrics(
 ///
 /// Returns `200 OK` when the controller is `ok` or `degraded`, and `503 Service Unavailable`
 /// when a critical control-plane dependency (PostgreSQL or the leader lock) is `down`.
-#[utoipa::path(
-    get,
-    path = "/api/health/ready",
-    tag = "host",
-    responses(
-        (status = 200, body = SystemHealthReport, description = "Controller is ready (ok or degraded)"),
-        (status = 503, body = SystemHealthReport, description = "Critical control-plane component is down"),
-    )
-)]
+#[utoipa::path(get, path = "/health/ready", tag = "host", responses((status = 200, body = SystemHealthReport, description = "Controller is ready (ok or degraded)")))]
 pub async fn health_ready(State(st): State<AppState>) -> (StatusCode, ApiJson<SystemHealthReport>) {
     let report = probe_system_health(&st, false).await;
     let code = if report.status == ComponentStatus::Down {
@@ -134,15 +93,7 @@ pub async fn health_ready(State(st): State<AppState>) -> (StatusCode, ApiJson<Sy
 }
 
 /// Detailed control-plane and subsystem health report for administrators (human session only).
-#[utoipa::path(
-    get,
-    path = "/api/system/health",
-    tag = "host",
-    responses(
-        (status = 200, body = SystemHealthReport),
-        (status = 403, body = lab_core::ApiError, description = "Admin human session required"),
-    )
-)]
+#[utoipa::path(get, path = "/system/health", tag = "host", responses((status = 200, body = SystemHealthReport)))]
 pub async fn system_health(
     State(st): State<AppState>,
     user: CurrentUser,

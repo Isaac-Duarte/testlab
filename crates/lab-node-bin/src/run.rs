@@ -11,13 +11,13 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use async_trait::async_trait;
 use lab_core::{
-    ApplyUpdateAck, CdromSlot, EvictCacheResponse, MachineExport, NodeCapabilities, NodeCapacity,
-    NodeDoctorResponse, OsFamily, Provider, StagedUpdateInfo, WorkerUpdateBootReport,
+    ApplyUpdateAck, NodeCapabilities, NodeCapacity, NodeDoctorResponse, OsFamily, Provider,
+    StagedUpdateInfo, WorkerUpdateBootReport,
 };
-use lab_node_proto::protocol::{
-    ArtifactRef, ImageRef, RemoteCreateSpec, RpcError, UploadGrant, UploadedArtifact,
+use lab_node_proto::protocol::RpcError;
+use lab_node_proto::{
+    ConsoleDialer, DoctorHook, NodeHooks, NodeMetricsProbe, RpcContext, UpdateHook,
 };
-use lab_node_proto::{ConsoleDialer, NodeHooks, NodeMetricsProbe, RpcContext, WelcomeInfo};
 use lab_node_worker::artifacts::{ArtifactNodeHooks, BackingScanner, sweep_orphaned_staging};
 use lab_node_worker::cache::{
     ArtifactCacheConfig, ArtifactClientConfig, ArtifactHttpClients, NodeArtifactCache,
@@ -72,24 +72,17 @@ impl NodeMetricsProbe for UpdateCapabilitiesProbe {
     }
 }
 
-/// [`NodeHooks`] wrapper that serves `NodeRpcOp::Doctor` by running this binary's platform
-/// diagnostic suite ([`crate::doctor::collect_checks`]) while delegating all other hooks to
-/// `inner`.
+/// Standalone [`DoctorHook`] that serves `NodeRpcOp::Doctor` by running this binary's platform
+/// diagnostic suite ([`crate::doctor::collect_checks`]).
 pub struct DoctorNodeHooks {
-    inner: Arc<dyn NodeHooks>,
     node_id: String,
     data_dir: PathBuf,
 }
 
 impl DoctorNodeHooks {
-    /// Wrap `inner` with live `lab-node doctor` execution for `node_id` rooted at `data_dir`.
-    pub fn new(
-        inner: Arc<dyn NodeHooks>,
-        node_id: impl Into<String>,
-        data_dir: impl Into<PathBuf>,
-    ) -> Self {
+    /// Construct a `lab-node doctor` hook for `node_id` rooted at `data_dir`.
+    pub fn new(node_id: impl Into<String>, data_dir: impl Into<PathBuf>) -> Self {
         Self {
-            inner,
             node_id: node_id.into(),
             data_dir: data_dir.into(),
         }
@@ -97,49 +90,7 @@ impl DoctorNodeHooks {
 }
 
 #[async_trait]
-impl NodeHooks for DoctorNodeHooks {
-    async fn on_welcome(&self, welcome: &WelcomeInfo) -> Result<(), RpcError> {
-        self.inner.on_welcome(welcome).await
-    }
-
-    async fn on_welcome_update_only(
-        &self,
-        protocol_version: u32,
-        controller_version: Option<&str>,
-    ) -> Result<(), RpcError> {
-        self.inner
-            .on_welcome_update_only(protocol_version, controller_version)
-            .await
-    }
-
-    async fn create_remote(
-        &self,
-        spec: &RemoteCreateSpec,
-        ctx: &RpcContext,
-    ) -> Result<Option<String>, RpcError> {
-        self.inner.create_remote(spec, ctx).await
-    }
-
-    async fn attach_media_remote(
-        &self,
-        backend_ref: &str,
-        media: &ImageRef,
-        target_dev: Option<&str>,
-        ctx: &RpcContext,
-    ) -> Result<Option<CdromSlot>, RpcError> {
-        self.inner
-            .attach_media_remote(backend_ref, media, target_dev, ctx)
-            .await
-    }
-
-    async fn ensure_image(&self, image: &ImageRef, ctx: &RpcContext) -> Result<(), RpcError> {
-        self.inner.ensure_image(image, ctx).await
-    }
-
-    async fn evict_image(&self, sha256: &str, ctx: &RpcContext) -> Result<bool, RpcError> {
-        self.inner.evict_image(sha256, ctx).await
-    }
-
+impl DoctorHook for DoctorNodeHooks {
     async fn doctor(&self, _ctx: &RpcContext) -> Result<NodeDoctorResponse, RpcError> {
         let checks = crate::doctor::collect_checks(&self.data_dir).await;
         Ok(NodeDoctorResponse::from_checks(
@@ -148,54 +99,12 @@ impl NodeHooks for DoctorNodeHooks {
             OffsetDateTime::now_utc(),
         ))
     }
-
-    async fn evict_cache(
-        &self,
-        sha256s: &[String],
-        all_unused: bool,
-        ctx: &RpcContext,
-    ) -> Result<EvictCacheResponse, RpcError> {
-        self.inner.evict_cache(sha256s, all_unused, ctx).await
-    }
-
-    async fn flatten_and_upload(
-        &self,
-        backend_ref: &str,
-        upload: &UploadGrant,
-        ctx: &RpcContext,
-    ) -> Result<UploadedArtifact, RpcError> {
-        self.inner
-            .flatten_and_upload(backend_ref, upload, ctx)
-            .await
-    }
-
-    async fn export_and_upload(
-        &self,
-        backend_ref: &str,
-        upload: &UploadGrant,
-        ctx: &RpcContext,
-    ) -> Result<UploadedArtifact, RpcError> {
-        self.inner.export_and_upload(backend_ref, upload, ctx).await
-    }
-
-    async fn import_from_artifact(
-        &self,
-        export: &MachineExport,
-        artifact: &ArtifactRef,
-        base_image: Option<&ImageRef>,
-        ctx: &RpcContext,
-    ) -> Result<String, RpcError> {
-        self.inner
-            .import_from_artifact(export, artifact, base_image, ctx)
-            .await
-    }
 }
 
-/// [`NodeHooks`] wrapper implementing Protocol v2 remote updates (`StageUpdate`, `ApplyUpdate`,
+/// Standalone [`UpdateHook`] implementing Protocol v2 remote updates (`StageUpdate`, `ApplyUpdate`,
 /// `ConfirmUpdate`, `RollbackUpdate`), boot update reporting (`pending-verify.json` /
 /// `last-result.json`), and transient controller-restart readiness (`ready.<nonce>`).
 pub struct UpdateNodeHooks {
-    inner: Arc<dyn NodeHooks>,
     cfg: WorkerConfig,
     config_path: PathBuf,
     http_base: String,
@@ -210,16 +119,14 @@ pub struct UpdateNodeHooks {
 }
 
 impl UpdateNodeHooks {
-    /// Wrap `inner` with remote update orchestration backed by `cfg` and `config_path`.
+    /// Construct a remote update hook backed by `cfg` and `config_path`.
     pub fn new(
-        inner: Arc<dyn NodeHooks>,
         cfg: WorkerConfig,
         config_path: PathBuf,
         http_base: String,
         node_token: Zeroizing<String>,
     ) -> Self {
         Self {
-            inner,
             cfg,
             config_path,
             http_base,
@@ -298,23 +205,10 @@ fn spawn_detached_launchd_applier(_config_path: &Path, _action: &str) -> anyhow:
 }
 
 #[async_trait]
-impl NodeHooks for UpdateNodeHooks {
-    async fn on_welcome(&self, welcome: &WelcomeInfo) -> Result<(), RpcError> {
+impl UpdateHook for UpdateNodeHooks {
+    async fn on_welcome(&self) {
         self.reset_transient_tracker();
         self.mark_rollback_reported().await;
-        self.inner.on_welcome(welcome).await
-    }
-
-    async fn on_welcome_update_only(
-        &self,
-        protocol_version: u32,
-        controller_version: Option<&str>,
-    ) -> Result<(), RpcError> {
-        self.reset_transient_tracker();
-        self.mark_rollback_reported().await;
-        self.inner
-            .on_welcome_update_only(protocol_version, controller_version)
-            .await
     }
 
     async fn boot_update_report(&self) -> Option<WorkerUpdateBootReport> {
@@ -408,79 +302,6 @@ impl NodeHooks for UpdateNodeHooks {
                 "wrote local readiness verdict during transient controller outage; rollback backup remains armed"
             );
         }
-    }
-
-    async fn create_remote(
-        &self,
-        spec: &RemoteCreateSpec,
-        ctx: &RpcContext,
-    ) -> Result<Option<String>, RpcError> {
-        self.inner.create_remote(spec, ctx).await
-    }
-
-    async fn attach_media_remote(
-        &self,
-        backend_ref: &str,
-        media: &ImageRef,
-        target_dev: Option<&str>,
-        ctx: &RpcContext,
-    ) -> Result<Option<CdromSlot>, RpcError> {
-        self.inner
-            .attach_media_remote(backend_ref, media, target_dev, ctx)
-            .await
-    }
-
-    async fn ensure_image(&self, image: &ImageRef, ctx: &RpcContext) -> Result<(), RpcError> {
-        self.inner.ensure_image(image, ctx).await
-    }
-
-    async fn evict_image(&self, sha256: &str, ctx: &RpcContext) -> Result<bool, RpcError> {
-        self.inner.evict_image(sha256, ctx).await
-    }
-
-    async fn doctor(&self, ctx: &RpcContext) -> Result<NodeDoctorResponse, RpcError> {
-        self.inner.doctor(ctx).await
-    }
-
-    async fn evict_cache(
-        &self,
-        sha256s: &[String],
-        all_unused: bool,
-        ctx: &RpcContext,
-    ) -> Result<EvictCacheResponse, RpcError> {
-        self.inner.evict_cache(sha256s, all_unused, ctx).await
-    }
-
-    async fn flatten_and_upload(
-        &self,
-        backend_ref: &str,
-        upload: &UploadGrant,
-        ctx: &RpcContext,
-    ) -> Result<UploadedArtifact, RpcError> {
-        self.inner
-            .flatten_and_upload(backend_ref, upload, ctx)
-            .await
-    }
-
-    async fn export_and_upload(
-        &self,
-        backend_ref: &str,
-        upload: &UploadGrant,
-        ctx: &RpcContext,
-    ) -> Result<UploadedArtifact, RpcError> {
-        self.inner.export_and_upload(backend_ref, upload, ctx).await
-    }
-
-    async fn import_from_artifact(
-        &self,
-        export: &MachineExport,
-        artifact: &ArtifactRef,
-        base_image: Option<&ImageRef>,
-        ctx: &RpcContext,
-    ) -> Result<String, RpcError> {
-        self.inner
-            .import_from_artifact(export, artifact, base_image, ctx)
-            .await
     }
 
     async fn stage_update(
@@ -1072,12 +893,10 @@ pub async fn run_worker(
         runtime.backing_scanner,
     ));
     let doctor_hooks = Arc::new(DoctorNodeHooks::new(
-        artifact_hooks,
         cfg.node_id.clone(),
         cfg.data_dir.clone(),
     ));
-    let worker_hooks = Arc::new(UpdateNodeHooks::new(
-        doctor_hooks,
+    let update_hooks = Arc::new(UpdateNodeHooks::new(
         cfg.clone(),
         config_path.to_path_buf(),
         http_base,
@@ -1112,7 +931,9 @@ pub async fn run_worker(
         metrics,
         runtime.console_dialer,
     )
-    .with_hooks(worker_hooks);
+    .with_hooks(artifact_hooks)
+    .with_doctor_hook(doctor_hooks)
+    .with_update_hook(update_hooks);
 
     client
         .run_forever(shutdown)
@@ -1123,14 +944,13 @@ pub async fn run_worker(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lab_node_proto::DefaultNodeHooks;
 
     use crate::upgrade::{PendingVerify, record_failed_version};
 
     #[tokio::test]
     async fn doctor_node_hooks_executes_platform_checks() {
         let tmp = tempfile::tempdir().unwrap();
-        let hooks = DoctorNodeHooks::new(Arc::new(DefaultNodeHooks), "node-doc-1", tmp.path());
+        let hooks = DoctorNodeHooks::new("node-doc-1", tmp.path());
         let (tx, _rx) = tokio::sync::mpsc::channel(4);
         let ctx = RpcContext::new(42, tx, CancellationToken::new());
 
@@ -1154,7 +974,6 @@ mod tests {
             ..WorkerConfig::default()
         };
         let mut hooks = UpdateNodeHooks::new(
-            Arc::new(DefaultNodeHooks),
             cfg,
             tmp.path().join("config.toml"),
             "http://127.0.0.1:1".into(),
@@ -1241,16 +1060,7 @@ mod tests {
             })
         );
         // After Welcome succeeds, last-result.json is marked reported so subsequent boots don't repeat it.
-        hooks
-            .on_welcome(&WelcomeInfo {
-                labd_instance_id: "inst-1".into(),
-                effective_max_vms: None,
-                memory_reserve_mib: 0,
-                artifact_chunk_bytes: 1024,
-                artifact_storage_origin: None,
-            })
-            .await
-            .unwrap();
+        hooks.on_welcome().await;
         assert!(hooks.boot_update_report().await.is_none());
     }
 
@@ -1266,7 +1076,6 @@ mod tests {
             ..WorkerConfig::default()
         };
         let mut hooks = UpdateNodeHooks::new(
-            Arc::new(DefaultNodeHooks),
             cfg,
             tmp.path().join("config.toml"),
             "http://127.0.0.1:1".into(),

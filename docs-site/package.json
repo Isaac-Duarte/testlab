@@ -7,8 +7,9 @@
 		"node": ">=24"
 	},
 	"scripts": {
-		"dev": "astro dev",
-		"build": "astro build && node scripts/check-links.mjs",
+		"sync-diagrams": "node scripts/sync-diagrams.mjs",
+		"dev": "npm run sync-diagrams && astro dev",
+		"build": "npm run sync-diagrams && astro build && node scripts/check-links.mjs",
 		"preview": "astro preview",
 		"format": "prettier --write .",
 		"format:check": "prettier --check ."

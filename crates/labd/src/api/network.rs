@@ -10,8 +10,7 @@ use crate::services::machines::{audit, load_usable};
 use crate::state::AppState;
 
 /// Presets, bounds of custom values, and which conditions this host can apply.
-#[utoipa::path(get, path = "/api/network-conditions", tag = "machines",
-    responses((status = 200, body = NetworkOptions)))]
+#[utoipa::path(get, path = "/network-conditions", tag = "machines", responses((status = 200, body = NetworkOptions)))]
 pub async fn options(State(st): State<AppState>, _user: CurrentUser) -> ApiJson<NetworkOptions> {
     ApiJson(crate::netcond::options(&st))
 }
@@ -19,16 +18,7 @@ pub async fn options(State(st): State<AppState>, _user: CurrentUser) -> ApiJson<
 /// Change a machine's network condition: normal, offline (cable unplugged), isolated
 /// (reaches its group only) or slow (latency, loss, bandwidth). Takes effect at once, no
 /// restart; a stopped machine gets it when it starts. Anyone who can use the machine.
-#[utoipa::path(put, path = "/api/machines/{id}/network", tag = "machines",
-    params(("id" = Uuid, Path, description = "Machine id")),
-    request_body = NetworkCondition,
-    responses(
-        (status = 200, body = Machine),
-        (status = 400, body = lab_core::ApiError, description = "Invalid values"),
-        (status = 403, body = lab_core::ApiError, description = "Not yours, not shared, or imported"),
-        (status = 409, body = lab_core::ApiError, description = "Being deleted"),
-        (status = 422, body = lab_core::ApiError, description = "This host can't apply it (e.g. slow without CAP_NET_ADMIN)"),
-    ))]
+#[utoipa::path(put, path = "/machines/{id}/network", tag = "machines", params(("id" = Uuid, Path, description = "Machine id")), request_body = NetworkCondition, responses((status = 200, body = Machine)))]
 pub async fn set_network(
     State(st): State<AppState>,
     user: CurrentUser,

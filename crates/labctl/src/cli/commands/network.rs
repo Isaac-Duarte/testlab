@@ -1,19 +1,9 @@
 //! Network condition commands (`labctl net` and `labctl net-conditions`) and condition parsing.
 
 use super::Context;
+use crate::cli::args::NetArgs;
 use crate::client::ClientError;
 use crate::render;
-
-/// Parsed arguments for `labctl net`.
-pub(crate) struct NetArgs {
-    pub machine: String,
-    pub condition: Option<String>,
-    pub group: Option<String>,
-    pub delay: Option<u32>,
-    pub jitter: Option<u32>,
-    pub loss: Option<f32>,
-    pub rate: Option<u32>,
-}
 
 pub use lab_mcp::helpers::parse_condition;
 

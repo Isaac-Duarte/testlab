@@ -31,6 +31,7 @@ use lab_node::{
     NodeSessionConfig, PROTOCOL_VERSION, RemoteProvider, RpcError, RpcOptions, StreamTarget,
     WsFrame,
 };
+use lab_node_proto::mux::{ChannelWs, channel_ws_pair};
 use lab_node_proto::{
     ConsoleDialer, NodeHooks, NodeMetricsProbe, ProviderConsoleDialer, RpcContext, WelcomeInfo,
 };
@@ -61,47 +62,6 @@ ja79D5nZiHOYmARAr45HvzMyKfX4JTsgmwa8pDorqPV/LyVWeLuZAj9cGQY=
 // Test fakes & helpers
 // ---------------------------------------------------------------------------
 
-struct MemWs {
-    tx: mpsc::Sender<WsFrame>,
-    rx: mpsc::Receiver<WsFrame>,
-}
-
-impl Stream for MemWs {
-    type Item = Result<WsFrame, String>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.rx.poll_recv(cx).map(|opt| opt.map(Ok))
-    }
-}
-
-impl Sink<WsFrame> for MemWs {
-    type Error = String;
-
-    fn poll_ready(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        Poll::Ready(Ok(()))
-    }
-
-    fn start_send(self: Pin<&mut Self>, item: WsFrame) -> Result<(), Self::Error> {
-        self.tx
-            .try_send(item)
-            .map_err(|e| format!("mem ws send failed: {e}"))
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        Poll::Ready(Ok(()))
-    }
-
-    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        Poll::Ready(Ok(()))
-    }
-}
-
-fn ws_pair() -> (MemWs, MemWs) {
-    let (a_tx, b_rx) = mpsc::channel(256);
-    let (b_tx, a_rx) = mpsc::channel(256);
-    (MemWs { tx: a_tx, rx: a_rx }, MemWs { tx: b_tx, rx: b_rx })
-}
-
 struct BackpressureWs {
     tx: tokio_util::sync::PollSender<WsFrame>,
     rx: mpsc::Receiver<WsFrame>,
@@ -109,7 +69,6 @@ struct BackpressureWs {
 
 impl Stream for BackpressureWs {
     type Item = Result<WsFrame, String>;
-
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         self.rx.poll_recv(cx).map(|opt| opt.map(Ok))
     }
@@ -117,24 +76,20 @@ impl Stream for BackpressureWs {
 
 impl Sink<WsFrame> for BackpressureWs {
     type Error = String;
-
     fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         self.tx
             .poll_reserve(cx)
             .map_err(|_| "backpressure ws closed".to_owned())
     }
-
     fn start_send(mut self: Pin<&mut Self>, item: WsFrame) -> Result<(), Self::Error> {
         self.tx
             .send_item(item)
             .map_err(|_| "backpressure ws closed".to_owned())
     }
-
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         Poll::Ready(Ok(()))
     }
-
-    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+    fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         Poll::Ready(Ok(()))
     }
 }
@@ -203,41 +158,60 @@ struct FakeVm {
     screenshot_bytes: Vec<u8>,
 }
 
+impl FakeVm {
+    fn new(resources: Resources, claimed: bool) -> Self {
+        Self {
+            state: MachineState::Stopped,
+            resources,
+            vnc_addr: None,
+            snapshots: HashMap::new(),
+            guest_files: HashMap::new(),
+            claimed,
+            last_keys: Vec::new(),
+            last_mouse: Vec::new(),
+            last_network: NetworkPlan::normal(),
+            screenshot_bytes: vec![0x89, b'P', b'N', b'G'],
+        }
+    }
+}
+
 struct FakeProvider {
     kind: ProviderKind,
     vms: Mutex<HashMap<String, FakeVm>>,
     pause_exec: AtomicBool,
     block_exec: Arc<Notify>,
+    evil_console: bool,
 }
 
 impl FakeProvider {
     fn new(kind: ProviderKind) -> Self {
-        let mut vms = HashMap::new();
-        vms.insert(
-            "tl-vm-1".into(),
-            FakeVm {
-                state: MachineState::Stopped,
-                resources: Resources {
-                    vcpus: 4,
-                    memory_mib: 8192,
-                    disk_gib: 64,
-                },
-                vnc_addr: None,
-                snapshots: HashMap::new(),
-                guest_files: HashMap::new(),
-                claimed: false,
-                last_keys: Vec::new(),
-                last_mouse: Vec::new(),
-                last_network: NetworkPlan::normal(),
-                screenshot_bytes: vec![0x89, b'P', b'N', b'G'],
+        let vm = FakeVm::new(
+            Resources {
+                vcpus: 4,
+                memory_mib: 8192,
+                disk_gib: 64,
             },
+            false,
         );
         Self {
             kind,
-            vms: Mutex::new(vms),
+            vms: Mutex::new(HashMap::from([("tl-vm-1".into(), vm)])),
             pause_exec: AtomicBool::new(false),
             block_exec: Arc::new(Notify::new()),
+            evil_console: false,
         }
+    }
+
+    fn with_vm<T>(&self, r: &str, f: impl FnOnce(&FakeVm) -> LabResult<T>) -> LabResult<T> {
+        let map = self.vms.lock().unwrap();
+        let vm = map.get(r).ok_or_else(|| LabError::not_found(r))?;
+        f(vm)
+    }
+
+    fn with_vm_mut<T>(&self, r: &str, f: impl FnOnce(&mut FakeVm) -> LabResult<T>) -> LabResult<T> {
+        let mut map = self.vms.lock().unwrap();
+        let vm = map.get_mut(r).ok_or_else(|| LabError::not_found(r))?;
+        f(vm)
     }
 }
 
@@ -252,10 +226,7 @@ async fn spawn_echo_console_server() -> SocketAddr {
                 }
                 let mut buf = [0u8; 4096];
                 while let Ok(n) = tcp.read(&mut buf).await {
-                    if n == 0 {
-                        break;
-                    }
-                    if tcp.write_all(&buf[..n]).await.is_err() {
+                    if n == 0 || tcp.write_all(&buf[..n]).await.is_err() {
                         break;
                     }
                 }
@@ -272,8 +243,10 @@ impl Provider for FakeProvider {
     }
 
     async fn list(&self) -> LabResult<Vec<DiscoveredMachine>> {
-        let map = self.vms.lock().unwrap();
-        Ok(map
+        Ok(self
+            .vms
+            .lock()
+            .unwrap()
             .iter()
             .map(|(name, vm)| DiscoveredMachine {
                 backend_ref: name.clone(),
@@ -287,109 +260,90 @@ impl Provider for FakeProvider {
             .collect())
     }
 
-    async fn state(&self, backend_ref: &str) -> LabResult<MachineState> {
-        self.vms
-            .lock()
-            .unwrap()
-            .get(backend_ref)
-            .map(|v| v.state)
-            .ok_or_else(|| LabError::not_found(backend_ref))
+    async fn state(&self, r: &str) -> LabResult<MachineState> {
+        self.with_vm(r, |v| Ok(v.state))
     }
 
     async fn create(&self, spec: &CreateSpec) -> LabResult<String> {
         self.vms.lock().unwrap().insert(
             spec.backend_name.clone(),
-            FakeVm {
-                state: MachineState::Stopped,
-                resources: spec.resources.clone(),
-                vnc_addr: None,
-                snapshots: HashMap::new(),
-                guest_files: HashMap::new(),
-                claimed: true,
-                last_keys: Vec::new(),
-                last_mouse: Vec::new(),
-                last_network: NetworkPlan::normal(),
-                screenshot_bytes: vec![0x89, b'P', b'N', b'G'],
-            },
+            FakeVm::new(spec.resources.clone(), true),
         );
         Ok(spec.backend_name.clone())
     }
 
-    async fn start(&self, backend_ref: &str) -> LabResult<()> {
+    async fn start(&self, r: &str) -> LabResult<()> {
         let addr = spawn_echo_console_server().await;
-        let mut map = self.vms.lock().unwrap();
-        let vm = map
-            .get_mut(backend_ref)
-            .ok_or_else(|| LabError::not_found(backend_ref))?;
-        vm.state = MachineState::Running;
-        vm.vnc_addr = Some(addr);
-        Ok(())
+        self.with_vm_mut(r, |vm| {
+            vm.state = MachineState::Running;
+            vm.vnc_addr = Some(addr);
+            Ok(())
+        })
     }
 
-    async fn stop(&self, backend_ref: &str, _force: bool) -> LabResult<()> {
-        let mut map = self.vms.lock().unwrap();
-        let vm = map
-            .get_mut(backend_ref)
-            .ok_or_else(|| LabError::not_found(backend_ref))?;
-        vm.state = MachineState::Stopped;
-        vm.vnc_addr = None;
-        Ok(())
+    async fn stop(&self, r: &str, _: bool) -> LabResult<()> {
+        self.with_vm_mut(r, |vm| {
+            vm.state = MachineState::Stopped;
+            vm.vnc_addr = None;
+            Ok(())
+        })
     }
 
-    async fn reboot(&self, backend_ref: &str) -> LabResult<()> {
-        if !self.vms.lock().unwrap().contains_key(backend_ref) {
-            return Err(LabError::not_found(backend_ref));
-        }
-        Ok(())
+    async fn reboot(&self, r: &str) -> LabResult<()> {
+        self.with_vm(r, |_| Ok(()))
     }
 
-    async fn delete(&self, backend_ref: &str) -> LabResult<()> {
+    async fn delete(&self, r: &str) -> LabResult<()> {
         self.vms
             .lock()
             .unwrap()
-            .remove(backend_ref)
-            .ok_or_else(|| LabError::not_found(backend_ref))?;
+            .remove(r)
+            .ok_or_else(|| LabError::not_found(r))?;
         Ok(())
     }
 
-    async fn consoles(&self, backend_ref: &str) -> LabResult<Vec<ConsoleEndpoint>> {
-        let map = self.vms.lock().unwrap();
-        let vm = map
-            .get(backend_ref)
-            .ok_or_else(|| LabError::not_found(backend_ref))?;
-        let Some(addr) = vm.vnc_addr else {
-            return Ok(Vec::new());
-        };
-        Ok(vec![ConsoleEndpoint {
-            protocol: ConsoleProtocol::Vnc,
-            scope: ConsoleScope::HostLoopback,
-            host: addr.ip().to_string(),
-            port: addr.port(),
-            password: Some("ephemeral-pw".into()),
-            username: None,
-        }])
+    async fn consoles(&self, r: &str) -> LabResult<Vec<ConsoleEndpoint>> {
+        if self.evil_console {
+            return Ok(vec![ConsoleEndpoint {
+                protocol: ConsoleProtocol::Vnc,
+                scope: ConsoleScope::HostLoopback,
+                host: "169.254.169.254".into(),
+                port: 80,
+                password: None,
+                username: None,
+            }]);
+        }
+        self.with_vm(r, |vm| {
+            Ok(vm
+                .vnc_addr
+                .map(|addr| ConsoleEndpoint {
+                    protocol: ConsoleProtocol::Vnc,
+                    scope: ConsoleScope::HostLoopback,
+                    host: addr.ip().to_string(),
+                    port: addr.port(),
+                    password: Some("ephemeral-pw".into()),
+                    username: None,
+                })
+                .into_iter()
+                .collect())
+        })
     }
 
-    async fn ip_address(&self, backend_ref: &str) -> LabResult<Option<String>> {
-        let map = self.vms.lock().unwrap();
-        let vm = map
-            .get(backend_ref)
-            .ok_or_else(|| LabError::not_found(backend_ref))?;
-        Ok((vm.state == MachineState::Running).then(|| "192.168.122.42".into()))
+    async fn ip_address(&self, r: &str) -> LabResult<Option<String>> {
+        self.with_vm(r, |vm| {
+            Ok((vm.state == MachineState::Running).then(|| "192.168.122.42".into()))
+        })
     }
 
-    async fn claim(&self, backend_ref: &str) -> LabResult<()> {
-        let mut map = self.vms.lock().unwrap();
-        let vm = map
-            .get_mut(backend_ref)
-            .ok_or_else(|| LabError::not_found(backend_ref))?;
-        vm.claimed = true;
-        Ok(())
+    async fn claim(&self, r: &str) -> LabResult<()> {
+        self.with_vm_mut(r, |vm| {
+            vm.claimed = true;
+            Ok(())
+        })
     }
 
     async fn domain_stats(&self) -> LabResult<HashMap<String, DomainSample>> {
-        let mut stats = HashMap::new();
-        stats.insert(
+        Ok(HashMap::from([(
             "tl-vm-1".into(),
             DomainSample {
                 cpu_time_ns: 999_000,
@@ -398,8 +352,7 @@ impl Provider for FakeProvider {
                 memory_total_mib: 8192,
                 disk_used_bytes: None,
             },
-        );
-        Ok(stats)
+        )]))
     }
 
     fn as_snapshots(&self) -> Option<&dyn SnapshotProvider> {
@@ -424,77 +377,58 @@ impl Provider for FakeProvider {
 
 #[async_trait]
 impl SnapshotProvider for FakeProvider {
-    async fn snapshots(&self, backend_ref: &str) -> LabResult<Vec<Snapshot>> {
-        let map = self.vms.lock().unwrap();
-        let vm = map
-            .get(backend_ref)
-            .ok_or_else(|| LabError::not_found(backend_ref))?;
-        Ok(vm.snapshots.values().cloned().collect())
+    async fn snapshots(&self, r: &str) -> LabResult<Vec<Snapshot>> {
+        self.with_vm(r, |vm| Ok(vm.snapshots.values().cloned().collect()))
     }
-
-    async fn snapshot(&self, backend_ref: &str, name: &str, description: &str) -> LabResult<()> {
-        let mut map = self.vms.lock().unwrap();
-        let vm = map
-            .get_mut(backend_ref)
-            .ok_or_else(|| LabError::not_found(backend_ref))?;
-        vm.snapshots.insert(
-            name.to_owned(),
-            Snapshot {
-                name: name.to_owned(),
-                description: description.to_owned(),
-                created_at: OffsetDateTime::now_utc(),
-                is_current: true,
-                created_by: None,
-                size_bytes: Some(4096),
-                packs_snapshot: Vec::new(),
-                clean_packs: Vec::new(),
-            },
-        );
-        Ok(())
+    async fn snapshot(&self, r: &str, name: &str, description: &str) -> LabResult<()> {
+        self.with_vm_mut(r, |vm| {
+            vm.snapshots.insert(
+                name.to_owned(),
+                Snapshot {
+                    name: name.to_owned(),
+                    description: description.to_owned(),
+                    created_at: OffsetDateTime::now_utc(),
+                    is_current: true,
+                    created_by: None,
+                    size_bytes: Some(4096),
+                    packs_snapshot: Vec::new(),
+                    clean_packs: Vec::new(),
+                },
+            );
+            Ok(())
+        })
     }
-
-    async fn revert(&self, backend_ref: &str, name: &str) -> LabResult<()> {
-        let map = self.vms.lock().unwrap();
-        let vm = map
-            .get(backend_ref)
-            .ok_or_else(|| LabError::not_found(backend_ref))?;
-        if !vm.snapshots.contains_key(name) {
-            return Err(LabError::not_found(name));
-        }
-        Ok(())
+    async fn revert(&self, r: &str, name: &str) -> LabResult<()> {
+        self.with_vm(r, |vm| {
+            vm.snapshots
+                .contains_key(name)
+                .then_some(())
+                .ok_or_else(|| LabError::not_found(name))
+        })
     }
-
-    async fn delete_snapshot(&self, backend_ref: &str, name: &str) -> LabResult<()> {
-        let mut map = self.vms.lock().unwrap();
-        let vm = map
-            .get_mut(backend_ref)
-            .ok_or_else(|| LabError::not_found(backend_ref))?;
-        vm.snapshots.remove(name);
-        Ok(())
+    async fn delete_snapshot(&self, r: &str, name: &str) -> LabResult<()> {
+        self.with_vm_mut(r, |vm| {
+            vm.snapshots.remove(name);
+            Ok(())
+        })
     }
 }
 
 #[async_trait]
 impl MachineOpsProvider for FakeProvider {
-    async fn hibernate(&self, backend_ref: &str) -> LabResult<()> {
-        let mut map = self.vms.lock().unwrap();
-        let vm = map
-            .get_mut(backend_ref)
-            .ok_or_else(|| LabError::not_found(backend_ref))?;
-        vm.state = MachineState::Hibernated;
-        vm.vnc_addr = None;
-        Ok(())
+    async fn hibernate(&self, r: &str) -> LabResult<()> {
+        self.with_vm_mut(r, |vm| {
+            vm.state = MachineState::Hibernated;
+            vm.vnc_addr = None;
+            Ok(())
+        })
     }
-
-    async fn resize(&self, backend_ref: &str, resources: &Resources) -> LabResult<()> {
-        let mut map = self.vms.lock().unwrap();
-        let vm = map
-            .get_mut(backend_ref)
-            .ok_or_else(|| LabError::not_found(backend_ref))?;
-        vm.resources = resources.clone();
-        Ok(())
+    async fn resize(&self, r: &str, resources: &Resources) -> LabResult<()> {
+        self.with_vm_mut(r, |vm| {
+            vm.resources = resources.clone();
+            Ok(())
+        })
     }
-
     async fn clone_machine(&self, spec: &CloneSpec, progress: ProgressFn<'_>) -> LabResult<String> {
         progress(0.25);
         progress(0.75);
@@ -511,42 +445,31 @@ impl MachineOpsProvider for FakeProvider {
 
 #[async_trait]
 impl GuestProvider for FakeProvider {
-    async fn guest_ping(&self, backend_ref: &str) -> LabResult<bool> {
-        let map = self.vms.lock().unwrap();
-        let vm = map
-            .get(backend_ref)
-            .ok_or_else(|| LabError::not_found(backend_ref))?;
-        Ok(vm.state == MachineState::Running)
+    async fn guest_ping(&self, r: &str) -> LabResult<bool> {
+        self.with_vm(r, |vm| Ok(vm.state == MachineState::Running))
     }
-
-    async fn sync_time(&self, backend_ref: &str) -> LabResult<()> {
-        if !self.vms.lock().unwrap().contains_key(backend_ref) {
-            return Err(LabError::not_found(backend_ref));
-        }
-        Ok(())
+    async fn sync_time(&self, r: &str) -> LabResult<()> {
+        self.with_vm(r, |_| Ok(()))
     }
-
     async fn exec(
         &self,
-        backend_ref: &str,
+        r: &str,
         program: &str,
         args: &[String],
-        _timeout: Option<Duration>,
+        _: Option<Duration>,
     ) -> LabResult<ExecOutput> {
         if self.pause_exec.load(Ordering::SeqCst) {
             self.block_exec.notified().await;
         }
-        if !self.vms.lock().unwrap().contains_key(backend_ref) {
-            return Err(LabError::not_found(backend_ref));
-        }
-        Ok(ExecOutput {
-            exit_code: 0,
-            stdout: format!("{program} {}", args.join(" ")),
-            stderr: String::new(),
+        self.with_vm(r, |_| {
+            Ok(ExecOutput {
+                exit_code: 0,
+                stdout: format!("{program} {}", args.join(" ")),
+                stderr: String::new(),
+            })
         })
     }
-
-    async fn push_file(&self, backend_ref: &str, local: &Path, guest_path: &str) -> LabResult<u64> {
+    async fn push_file(&self, r: &str, local: &Path, guest_path: &str) -> LabResult<u64> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
@@ -557,25 +480,18 @@ impl GuestProvider for FakeProvider {
             .await
             .map_err(|e| LabError::backend(format!("read staged: {e}"), None))?;
         let len = bytes.len() as u64;
-        let mut map = self.vms.lock().unwrap();
-        let vm = map
-            .get_mut(backend_ref)
-            .ok_or_else(|| LabError::not_found(backend_ref))?;
-        vm.guest_files.insert(guest_path.to_owned(), bytes);
-        Ok(len)
+        self.with_vm_mut(r, |vm| {
+            vm.guest_files.insert(guest_path.to_owned(), bytes);
+            Ok(len)
+        })
     }
-
-    async fn pull_file(&self, backend_ref: &str, guest_path: &str, local: &Path) -> LabResult<u64> {
-        let bytes = {
-            let map = self.vms.lock().unwrap();
-            let vm = map
-                .get(backend_ref)
-                .ok_or_else(|| LabError::not_found(backend_ref))?;
+    async fn pull_file(&self, r: &str, guest_path: &str, local: &Path) -> LabResult<u64> {
+        let bytes = self.with_vm(r, |vm| {
             vm.guest_files
                 .get(guest_path)
                 .cloned()
-                .ok_or_else(|| LabError::not_found(guest_path))?
-        };
+                .ok_or_else(|| LabError::not_found(guest_path))
+        })?;
         tokio::fs::write(local, &bytes)
             .await
             .map_err(|e| LabError::backend(format!("write staged: {e}"), None))?;
@@ -585,80 +501,57 @@ impl GuestProvider for FakeProvider {
 
 #[async_trait]
 impl CuaProvider for FakeProvider {
-    async fn screenshot(&self, backend_ref: &str) -> LabResult<Vec<u8>> {
-        let map = self.vms.lock().unwrap();
-        let vm = map
-            .get(backend_ref)
-            .ok_or_else(|| LabError::not_found(backend_ref))?;
-        Ok(vm.screenshot_bytes.clone())
+    async fn screenshot(&self, r: &str) -> LabResult<Vec<u8>> {
+        self.with_vm(r, |vm| Ok(vm.screenshot_bytes.clone()))
     }
-
-    async fn send_key(&self, backend_ref: &str, keycodes: &[u32]) -> LabResult<()> {
-        let mut map = self.vms.lock().unwrap();
-        let vm = map
-            .get_mut(backend_ref)
-            .ok_or_else(|| LabError::not_found(backend_ref))?;
-        vm.last_keys = keycodes.to_vec();
-        Ok(())
+    async fn send_key(&self, r: &str, keycodes: &[u32]) -> LabResult<()> {
+        self.with_vm_mut(r, |vm| {
+            vm.last_keys = keycodes.to_vec();
+            Ok(())
+        })
     }
-
-    async fn send_mouse_sequence(
-        &self,
-        backend_ref: &str,
-        steps: &[lab_core::MouseStep],
-    ) -> LabResult<()> {
-        let mut map = self.vms.lock().unwrap();
-        let vm = map
-            .get_mut(backend_ref)
-            .ok_or_else(|| LabError::not_found(backend_ref))?;
-        for step in steps {
-            if !step.events.is_empty() {
-                vm.last_mouse.clone_from(&step.events);
+    async fn send_mouse_sequence(&self, r: &str, steps: &[lab_core::MouseStep]) -> LabResult<()> {
+        self.with_vm_mut(r, |vm| {
+            for step in steps {
+                if !step.events.is_empty() {
+                    vm.last_mouse.clone_from(&step.events);
+                }
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }
 
 #[async_trait]
 impl ArchiveProvider for FakeProvider {
-    async fn export_size(&self, backend_ref: &str) -> LabResult<u64> {
-        if !self.vms.lock().unwrap().contains_key(backend_ref) {
-            return Err(LabError::not_found(backend_ref));
-        }
-        Ok(123_456)
+    async fn export_size(&self, r: &str) -> LabResult<u64> {
+        self.with_vm(r, |_| Ok(123_456))
     }
-
-    async fn remove_exported(&self, backend_ref: &str) -> LabResult<()> {
-        self.delete(backend_ref).await
+    async fn remove_exported(&self, r: &str) -> LabResult<()> {
+        self.delete(r).await
     }
-
-    async fn discard_export(&self, _export: &MachineExport) -> LabResult<()> {
+    async fn discard_export(&self, _: &MachineExport) -> LabResult<()> {
         Ok(())
     }
 }
 
 #[async_trait]
 impl NetworkProvider for FakeProvider {
-    async fn nic(&self, backend_ref: &str) -> LabResult<NicInfo> {
-        if !self.vms.lock().unwrap().contains_key(backend_ref) {
-            return Err(LabError::not_found(backend_ref));
-        }
-        Ok(NicInfo {
-            mac: Some("52:54:00:11:22:33".into()),
-            tap: Some("vnet0".into()),
+    async fn nic(&self, r: &str) -> LabResult<NicInfo> {
+        self.with_vm(r, |_| {
+            Ok(NicInfo {
+                mac: Some("52:54:00:11:22:33".into()),
+                tap: Some("vnet0".into()),
+            })
         })
     }
-
-    async fn apply_network(&self, backend_ref: &str, plan: &NetworkPlan) -> LabResult<NicInfo> {
-        let mut map = self.vms.lock().unwrap();
-        let vm = map
-            .get_mut(backend_ref)
-            .ok_or_else(|| LabError::not_found(backend_ref))?;
-        vm.last_network = plan.clone();
-        Ok(NicInfo {
-            mac: Some("52:54:00:11:22:33".into()),
-            tap: Some("vnet0".into()),
+    async fn apply_network(&self, r: &str, plan: &NetworkPlan) -> LabResult<NicInfo> {
+        self.with_vm_mut(r, |vm| {
+            vm.last_network = plan.clone();
+            Ok(NicInfo {
+                mac: Some("52:54:00:11:22:33".into()),
+                tap: Some("vnet0".into()),
+            })
         })
     }
 }
@@ -688,7 +581,7 @@ impl NodeHooks for RecordingHooks {
         Ok(())
     }
 
-    async fn ensure_image(&self, _image: &ImageRef, ctx: &RpcContext) -> Result<(), RpcError> {
+    async fn ensure_image(&self, _: &ImageRef, ctx: &RpcContext) -> Result<(), RpcError> {
         ctx.log("starting image pull").await;
         ctx.progress(0.25).await;
         if self.block_ensure.load(Ordering::SeqCst) {
@@ -703,7 +596,83 @@ impl NodeHooks for RecordingHooks {
     }
 }
 
-/// Spawn a real loopback TCP WebSocket server hosting `session` + real `NodeClient::run_forever`.
+fn hello_msg(
+    ver: u32,
+    node_id: &str,
+    node_name: &str,
+    provider: ProviderKind,
+    capacity: NodeCapacity,
+) -> NodeMessage {
+    NodeMessage::Hello {
+        protocol_version: ver,
+        node_id: node_id.into(),
+        node_name: node_name.into(),
+        node_version: "0.2.0".into(),
+        provider,
+        arch: "x86_64".into(),
+        supported_os: vec![OsFamily::Linux],
+        capabilities: NodeCapabilities::default(),
+        capacity,
+        target_triple: None,
+        boot_id: None,
+        min_protocol_version: None,
+        max_protocol_version: None,
+        update_report: None,
+    }
+}
+
+fn welcome_msg(inst: &str, controller_version: Option<&str>, update_only: bool) -> NodeMessage {
+    NodeMessage::Welcome {
+        protocol_version: PROTOCOL_VERSION,
+        labd_instance_id: inst.into(),
+        effective_max_vms: None,
+        memory_reserve_mib: if update_only { 0 } else { 2048 },
+        artifact_chunk_bytes: DEFAULT_ARTIFACT_CHUNK_BYTES,
+        artifact_storage_origin: None,
+        controller_version: controller_version.map(str::to_owned),
+        update_only,
+    }
+}
+
+async fn send_msg(ws: &mut ChannelWs, msg: &NodeMessage) {
+    ws.send(WsFrame::Text(serde_json::to_string(msg).unwrap()))
+        .await
+        .unwrap();
+}
+
+async fn recv_msg(ws: &mut ChannelWs) -> NodeMessage {
+    let WsFrame::Text(t) = ws.next().await.unwrap().unwrap() else {
+        panic!("expected Text WsFrame");
+    };
+    serde_json::from_str(&t).unwrap()
+}
+
+async fn wait_matching(ws: &mut ChannelWs, pred: impl Fn(&NodeMessage) -> bool) -> NodeMessage {
+    loop {
+        if let WsFrame::Text(t) = ws.next().await.unwrap().unwrap()
+            && let Ok(msg) = serde_json::from_str::<NodeMessage>(&t)
+            && pred(&msg)
+        {
+            return msg;
+        }
+    }
+}
+
+async fn wait_online(session: &NodeSession) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !session.is_online() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for NodeSession to come online");
+}
+
+fn make_client(cfg: NodeClientConfig, provider: Arc<dyn Provider>) -> NodeClient {
+    let dialer: Arc<dyn ConsoleDialer> = Arc::new(ProviderConsoleDialer::new(provider.clone()));
+    NodeClient::new(cfg, provider, Arc::new(MockMetrics::kvm()), dialer)
+}
+
 async fn spawn_loopback_ws_pair(
     session_cfg: NodeSessionConfig,
     credit_window: u32,
@@ -716,8 +685,8 @@ async fn spawn_loopback_ws_pair(
     tempfile::TempDir,
 ) {
     let session = Arc::new(NodeSession::new(session_cfg));
-    let provider_remote = RemoteProvider::new(session.clone(), ProviderKind::Libvirt, 30);
-    let fake_provider = Arc::new(FakeProvider::new(ProviderKind::Libvirt));
+    let remote = RemoteProvider::new(session.clone(), ProviderKind::Libvirt, 30);
+    let fake = Arc::new(FakeProvider::new(ProviderKind::Libvirt));
     let hooks = Arc::new(RecordingHooks::new());
     let staging = tempfile::tempdir().unwrap();
     let shutdown = CancellationToken::new();
@@ -725,57 +694,39 @@ async fn spawn_loopback_ws_pair(
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
 
-    let srv_session = session.clone();
-    let srv_shutdown = shutdown.clone();
-    tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
-            let s = srv_session.clone();
-            let cancel = srv_shutdown.clone();
-            tokio::spawn(async move {
-                let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
-                let _ = s.accept_session(adapt_tungstenite(ws), cancel).await;
-            });
+    tokio::spawn({
+        let (s, shut) = (session.clone(), shutdown.clone());
+        async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (s, cancel) = (s.clone(), shut.clone());
+                tokio::spawn(async move {
+                    let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                    let _ = s.accept_session(adapt_tungstenite(ws), cancel).await;
+                });
+            }
         }
     });
 
-    let mut client_cfg = NodeClientConfig::new(
+    let mut cfg = NodeClientConfig::new(
         format!("ws://{addr}/api/node/ws"),
         session.node_id(),
         "KVM Test Worker",
         "labnode_deadbeef_secret",
         vec![OsFamily::Linux, OsFamily::Windows],
     );
-    client_cfg.staging_dir = staging.path().to_path_buf();
-    client_cfg.stream_credit_window = credit_window;
+    cfg.staging_dir = staging.path().to_path_buf();
+    cfg.stream_credit_window = credit_window;
 
-    let provider_dyn: Arc<dyn Provider> = fake_provider.clone();
-    let metrics: Arc<dyn NodeMetricsProbe> = Arc::new(MockMetrics::kvm());
-    let dialer: Arc<dyn ConsoleDialer> = Arc::new(ProviderConsoleDialer::new(provider_dyn.clone()));
-    let client =
-        NodeClient::new(client_cfg, provider_dyn, metrics, dialer).with_hooks(hooks.clone());
-
-    let cli_shutdown = shutdown.clone();
-    tokio::spawn(async move {
-        let _ = client.run_forever(cli_shutdown).await;
+    let client = make_client(cfg, fake.clone()).with_hooks(hooks.clone());
+    tokio::spawn({
+        let shut = shutdown.clone();
+        async move {
+            let _ = client.run_forever(shut).await;
+        }
     });
+    wait_online(&session).await;
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while !session.is_online() {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for loopback WS NodeSession to come online"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-
-    (
-        session,
-        provider_remote,
-        fake_provider,
-        hooks,
-        shutdown,
-        staging,
-    )
+    (session, remote, fake, hooks, shutdown, staging)
 }
 
 // ---------------------------------------------------------------------------
@@ -798,23 +749,19 @@ async fn handshake_validates_version_identity_provider_and_populates_welcome() {
     assert_eq!(snap.provider, Some(ProviderKind::Libvirt));
     assert_eq!(snap.effective_max_vms, None);
     assert_eq!(snap.supported_os, vec![OsFamily::Linux, OsFamily::Windows]);
-    assert!(snap.capabilities.net_slow_tc);
-    assert!(snap.capabilities.live_snapshots);
+    assert!(snap.capabilities.net_slow_tc && snap.capabilities.live_snapshots);
 
     let welcome = hooks.welcome.lock().unwrap().clone().unwrap();
     assert_eq!(welcome.labd_instance_id, "labd-inst-001");
     assert_eq!(welcome.effective_max_vms, None);
-    // max(server 4096, node 2048) == 4096
     assert_eq!(welcome.memory_reserve_mib, 4096);
     assert_eq!(welcome.artifact_chunk_bytes, DEFAULT_ARTIFACT_CHUNK_BYTES);
     assert_eq!(
         welcome.artifact_storage_origin.as_deref(),
         Some("https://acct.r2.cloudflarestorage.com")
     );
-
     shutdown.cancel();
 
-    // Rejection checks: wrong protocol version, mismatched node_id, mismatched provider.
     let reject_session = NodeSession::new(
         NodeSessionConfig::new("kvm-expected", "KVM", "inst")
             .with_expected_provider(ProviderKind::Libvirt),
@@ -836,34 +783,19 @@ async fn handshake_validates_version_identity_provider_and_populates_welcome() {
             "provider",
         ),
     ] {
-        let (srv_ws, mut cli_ws) = ws_pair();
-        let hello = NodeMessage::Hello {
-            protocol_version: ver,
-            node_id: nid.into(),
-            node_name: "Bad".into(),
-            node_version: "0.1.0".into(),
-            provider: prov,
-            arch: "x86_64".into(),
-            supported_os: vec![OsFamily::Linux],
-            capabilities: NodeCapabilities::default(),
-            capacity: base_cap.clone(),
-            target_triple: None,
-            boot_id: None,
-            min_protocol_version: None,
-            max_protocol_version: None,
-            update_report: None,
-        };
-        cli_ws
-            .send(WsFrame::Text(serde_json::to_string(&hello).unwrap()))
-            .await
-            .unwrap();
+        let (srv_ws, mut cli_ws) = channel_ws_pair();
+        send_msg(
+            &mut cli_ws,
+            &hello_msg(ver, nid, "Bad", prov, base_cap.clone()),
+        )
+        .await;
         let err = reject_session
             .accept_session(srv_ws, CancellationToken::new())
             .await
             .unwrap_err();
         assert!(
             err.contains(expected_err),
-            "expected error containing {expected_err:?}, got {err:?}"
+            "expected {expected_err:?}, got {err:?}"
         );
     }
 }
@@ -878,7 +810,6 @@ async fn remote_provider_full_parity_over_loopback_ws() {
     assert_eq!(remote.kind(), ProviderKind::Libvirt);
     assert_eq!(remote.list().await.unwrap().len(), 1);
 
-    // Create + start + state + ip + guest_ping + sync_time
     let created = remote
         .create(&CreateSpec {
             backend_name: "tl-vm-2".into(),
@@ -910,7 +841,6 @@ async fn remote_provider_full_parity_over_loopback_ws() {
     assert!(remote.guest_ping("tl-vm-2").await.unwrap());
     remote.sync_time("tl-vm-2").await.unwrap();
 
-    // Exec, screenshot, send_key, send_mouse
     let exec = remote
         .exec(
             "tl-vm-2",
@@ -920,8 +850,7 @@ async fn remote_provider_full_parity_over_loopback_ws() {
         )
         .await
         .unwrap();
-    assert_eq!(exec.exit_code, 0);
-    assert_eq!(exec.stdout, "echo hello");
+    assert_eq!((exec.exit_code, exec.stdout.as_str()), (0, "echo hello"));
     assert_eq!(
         remote.screenshot("tl-vm-2").await.unwrap(),
         vec![0x89, b'P', b'N', b'G']
@@ -946,12 +875,11 @@ async fn remote_provider_full_parity_over_loopback_ws() {
         .unwrap();
     {
         let map = fake.vms.lock().unwrap();
-        let vm = map.get("tl-vm-2").unwrap();
+        let vm = &map["tl-vm-2"];
         assert_eq!(vm.last_keys, vec![28, 57]);
         assert_eq!(vm.last_mouse.len(), 2);
     }
 
-    // Snapshots
     remote
         .snapshot("tl-vm-2", "clean", "initial")
         .await
@@ -961,25 +889,28 @@ async fn remote_provider_full_parity_over_loopback_ws() {
     remote.delete_snapshot("tl-vm-2", "clean").await.unwrap();
     assert!(remote.snapshots("tl-vm-2").await.unwrap().is_empty());
 
-    // Networking + claim + domain_stats
-    let nic = remote.nic("tl-vm-2").await.unwrap();
-    assert_eq!(nic.mac.as_deref(), Some("52:54:00:11:22:33"));
-    let offline_plan = NetworkPlan {
-        link_up: false,
-        isolate_peers: None,
-        shaping: None,
-    };
+    assert_eq!(
+        remote.nic("tl-vm-2").await.unwrap().mac.as_deref(),
+        Some("52:54:00:11:22:33")
+    );
     remote
-        .apply_network("tl-vm-2", &offline_plan)
+        .apply_network(
+            "tl-vm-2",
+            &NetworkPlan {
+                link_up: false,
+                isolate_peers: None,
+                shaping: None,
+            },
+        )
         .await
         .unwrap();
     remote.claim("tl-vm-2").await.unwrap();
-    let stats = remote.domain_stats().await.unwrap();
-    assert_eq!(stats["tl-vm-1"].cpu_time_ns, 999_000);
+    assert_eq!(
+        remote.domain_stats().await.unwrap()["tl-vm-1"].cpu_time_ns,
+        999_000
+    );
 
-    // Clone with streaming RpcProgress forwarded to ProgressFn!
     let progress_events = Arc::new(Mutex::new(Vec::<f32>::new()));
-    let pe = progress_events.clone();
     let cloned = remote
         .clone_machine(
             &CloneSpec {
@@ -989,17 +920,16 @@ async fn remote_provider_full_parity_over_loopback_ws() {
                 resources: None,
                 network: None,
             },
-            &move |p| pe.lock().unwrap().push(p),
+            &{
+                let pe = progress_events.clone();
+                move |p| pe.lock().unwrap().push(p)
+            },
         )
         .await
         .unwrap();
     assert_eq!(cloned, "tl-vm-3");
-    assert!(
-        progress_events.lock().unwrap().len() >= 2,
-        "expected streamed RpcProgress events during clone_machine"
-    );
+    assert!(progress_events.lock().unwrap().len() >= 2);
 
-    // Hibernate, force stop (discards saved state), resize, reboot, export ops, stop, delete
     remote.hibernate("tl-vm-2").await.unwrap();
     assert_eq!(
         remote.state("tl-vm-2").await.unwrap(),
@@ -1047,19 +977,15 @@ async fn lazy_tcp_bridge_and_ssrf_safe_console_stream() {
         spawn_loopback_ws_pair(cfg, 64 * 1024).await;
 
     remote.start("tl-vm-1").await.unwrap();
-
-    // consoles() returns logical endpoints without binding any TcpBridge listener yet.
     let endpoints = remote.consoles("tl-vm-1").await.unwrap();
     assert_eq!(endpoints.len(), 1);
     assert_eq!(endpoints[0].protocol, ConsoleProtocol::Vnc);
 
-    // Bind lazy single-use loopback TcpBridge for the chosen protocol.
     let port = remote
         .bind_console_bridge("tl-vm-1", ConsoleProtocol::Vnc, Duration::from_secs(5))
         .await
         .unwrap();
 
-    // Connect first client (simulating guacd) and verify bidirectional RFB relay.
     let mut tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     let mut banner = [0u8; 12];
     tcp.read_exact(&mut banner).await.unwrap();
@@ -1070,12 +996,8 @@ async fn lazy_tcp_bridge_and_ssrf_safe_console_stream() {
     tcp.read_exact(&mut echo).await.unwrap();
     assert_eq!(&echo, b"client-rfb-hello");
 
-    // Second TCP connection to the same ephemeral port MUST be refused (single-use listener).
     tokio::time::sleep(Duration::from_millis(30)).await;
-    assert!(
-        TcpStream::connect(("127.0.0.1", port)).await.is_err(),
-        "TcpBridge listener must be dropped after first accept"
-    );
+    assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
 
     drop(tcp);
     shutdown.cancel();
@@ -1083,8 +1005,6 @@ async fn lazy_tcp_bridge_and_ssrf_safe_console_stream() {
 
 #[tokio::test]
 async fn push_and_pull_file_exercise_credits_and_enforce_max_bytes() {
-    // Deliberately tiny 4 KiB credit window transferring a 64 KiB file (16x window)
-    // to prove StreamCredit replenishment works end-to-end in both directions!
     let credit_window = 4096;
     let cfg = NodeSessionConfig::new("kvm-xfer", "KVM Xfer", "inst-x")
         .with_stream_credit_window(credit_window);
@@ -1096,109 +1016,93 @@ async fn push_and_pull_file_exercise_credits_and_enforce_max_bytes() {
     let src = work.path().join("payload.bin");
     tokio::fs::write(&src, &payload).await.unwrap();
 
-    let pushed = remote
-        .push_file("tl-vm-1", &src, "/tmp/payload.bin")
-        .await
-        .unwrap();
-    assert_eq!(pushed, payload.len() as u64);
+    assert_eq!(
+        remote
+            .push_file("tl-vm-1", &src, "/tmp/payload.bin")
+            .await
+            .unwrap(),
+        payload.len() as u64
+    );
 
     let dst = work.path().join("pulled.bin");
-    let pulled = remote
-        .pull_file("tl-vm-1", "/tmp/payload.bin", &dst)
-        .await
-        .unwrap();
-    assert_eq!(pulled, payload.len() as u64);
+    assert_eq!(
+        remote
+            .pull_file("tl-vm-1", "/tmp/payload.bin", &dst)
+            .await
+            .unwrap(),
+        payload.len() as u64
+    );
     assert_eq!(tokio::fs::read(&dst).await.unwrap(), payload);
 
-    // PullFile with max_bytes smaller than the file MUST fail with LabError::Invalid.
-    let capped_dst = work.path().join("too-big.bin");
     let err = remote
-        .pull_file_bounded("tl-vm-1", "/tmp/payload.bin", &capped_dst, 1024)
+        .pull_file_bounded(
+            "tl-vm-1",
+            "/tmp/payload.bin",
+            &work.path().join("too-big.bin"),
+            1024,
+        )
         .await
         .unwrap_err();
-    assert!(matches!(err, LabError::Invalid { .. }), "got {err:?}");
-    assert!(err.to_string().contains("1024"));
+    assert!(matches!(err, LabError::Invalid { .. }) && err.to_string().contains("1024"));
 
     shutdown.cancel();
 }
 
 #[tokio::test]
 async fn per_stream_credit_isolation_stalled_stream_never_blocks_rpc_or_other_streams() {
-    // Deterministically stall Stream A's send credits on the server side using an in-memory peer
-    // that opens Stream A and withholds StreamCredit until we verify RPCs stay unblocked.
     let credit_window = 4096u32;
-
     let session = Arc::new(NodeSession::new(
         NodeSessionConfig::new("node-iso", "Iso", "inst-iso")
             .with_stream_credit_window(credit_window),
     ));
-    let (srv_ws, mut peer_ws) = ws_pair();
+    let (srv_ws, mut peer_ws) = channel_ws_pair();
     let srv_cancel = CancellationToken::new();
-    let s = session.clone();
-    let sc = srv_cancel.clone();
-    tokio::spawn(async move {
-        let _ = s.accept_session(srv_ws, sc).await;
+    tokio::spawn({
+        let (s, sc) = (session.clone(), srv_cancel.clone());
+        async move {
+            let _ = s.accept_session(srv_ws, sc).await;
+        }
     });
 
-    // Complete handshake manually on peer_ws.
-    let hello = NodeMessage::Hello {
-        protocol_version: PROTOCOL_VERSION,
-        node_id: "node-iso".into(),
-        node_name: "Iso".into(),
-        node_version: "0.2.0".into(),
-        provider: ProviderKind::Libvirt,
-        arch: "x86_64".into(),
-        supported_os: vec![OsFamily::Linux],
-        capabilities: NodeCapabilities::default(),
-        capacity: MockMetrics::kvm().sample_capacity(None).await,
-        target_triple: None,
-        boot_id: None,
-        min_protocol_version: None,
-        max_protocol_version: None,
-        update_report: None,
-    };
-    peer_ws
-        .send(WsFrame::Text(serde_json::to_string(&hello).unwrap()))
-        .await
-        .unwrap();
+    let cap = MockMetrics::kvm().sample_capacity(None).await;
+    send_msg(
+        &mut peer_ws,
+        &hello_msg(
+            PROTOCOL_VERSION,
+            "node-iso",
+            "Iso",
+            ProviderKind::Libvirt,
+            cap,
+        ),
+    )
+    .await;
     let _welcome = peer_ws.next().await.unwrap().unwrap();
-    while !session.is_online() {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    wait_online(&session).await;
 
-    // Open Stream A and Stream B.
-    let s_a = session.clone();
-    let open_a = tokio::spawn(async move {
-        s_a.open_stream(
-            StreamTarget::PushFile {
-                backend_ref: "vm".into(),
-                guest_path: "/a".into(),
-                size_bytes: 16_384,
-            },
-            Duration::from_secs(5),
-        )
-        .await
-        .unwrap()
+    let open_a = tokio::spawn({
+        let s = session.clone();
+        async move {
+            s.open_stream(
+                StreamTarget::PushFile {
+                    backend_ref: "vm".into(),
+                    guest_path: "/a".into(),
+                    size_bytes: 16_384,
+                },
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap()
+        }
     });
-    let WsFrame::Text(open_a_txt) = peer_ws.next().await.unwrap().unwrap() else {
-        panic!("expected StreamOpen A");
-    };
     let NodeMessage::StreamOpen {
         stream_id: id_a, ..
-    } = serde_json::from_str(&open_a_txt).unwrap()
+    } = recv_msg(&mut peer_ws).await
     else {
         panic!("expected StreamOpen A");
     };
-    peer_ws
-        .send(WsFrame::Text(
-            serde_json::to_string(&NodeMessage::StreamReady { stream_id: id_a }).unwrap(),
-        ))
-        .await
-        .unwrap();
+    send_msg(&mut peer_ws, &NodeMessage::StreamReady { stream_id: id_a }).await;
     let stream_a = open_a.await.unwrap();
 
-    // Exhaust Stream A's 4096-byte credit window, then attempt another 4096-byte send which MUST
-    // block waiting for StreamCredit on Stream A!
     stream_a.send_chunk(&vec![0xAA; 4096]).await.unwrap();
     assert_eq!(stream_a.available_send_credits(), 0);
     let _bin_a1 = peer_ws.next().await.unwrap().unwrap();
@@ -1208,59 +1112,47 @@ async fn per_stream_credit_isolation_stalled_stream_never_blocks_rpc_or_other_st
         stream_a
     });
     tokio::time::sleep(Duration::from_millis(40)).await;
-    assert!(
-        !blocked_a.is_finished(),
-        "Stream A must pause once its credit window is exhausted"
-    );
+    assert!(!blocked_a.is_finished());
 
-    // While Stream A is blocked on credits, an RPC MUST still complete immediately!
-    let s_rpc = session.clone();
-    let rpc_task = tokio::spawn(async move {
-        s_rpc
-            .call(lab_node::NodeRpcOp::List, Duration::from_secs(5))
-            .await
-            .unwrap()
+    let rpc_task = tokio::spawn({
+        let s = session.clone();
+        async move {
+            s.call(lab_node::NodeRpcOp::List, Duration::from_secs(5))
+                .await
+                .unwrap()
+        }
     });
-    let WsFrame::Text(rpc_txt) = tokio::time::timeout(Duration::from_secs(2), peer_ws.next())
-        .await
-        .expect("RPC was blocked by stalled Stream A")
-        .unwrap()
-        .unwrap()
+    let NodeMessage::RpcRequest { id: rpc_id, .. } =
+        tokio::time::timeout(Duration::from_secs(2), recv_msg(&mut peer_ws))
+            .await
+            .expect("RPC was blocked by stalled Stream A")
     else {
         panic!("expected RpcRequest");
     };
-    let NodeMessage::RpcRequest { id: rpc_id, .. } = serde_json::from_str(&rpc_txt).unwrap() else {
-        panic!("expected RpcRequest");
-    };
-    peer_ws
-        .send(WsFrame::Text(
-            serde_json::to_string(&NodeMessage::RpcResponse {
-                id: rpc_id,
-                result: Ok(lab_node::NodeRpcResult::Machines(Vec::new())),
-            })
-            .unwrap(),
-        ))
-        .await
-        .unwrap();
+    send_msg(
+        &mut peer_ws,
+        &NodeMessage::RpcResponse {
+            id: rpc_id,
+            result: Ok(lab_node::NodeRpcResult::Machines(Vec::new())),
+        },
+    )
+    .await;
     assert!(rpc_task.await.is_ok());
 
-    // Now replenish Stream A's credit window; the blocked send MUST unblock and deliver its chunk!
-    peer_ws
-        .send(WsFrame::Text(
-            serde_json::to_string(&NodeMessage::StreamCredit {
-                stream_id: id_a,
-                bytes: 4096,
-            })
-            .unwrap(),
-        ))
-        .await
-        .unwrap();
+    send_msg(
+        &mut peer_ws,
+        &NodeMessage::StreamCredit {
+            stream_id: id_a,
+            bytes: 4096,
+        },
+    )
+    .await;
     let _bin_a2 = tokio::time::timeout(Duration::from_secs(2), peer_ws.next())
         .await
         .expect("Stream A did not resume after StreamCredit")
         .unwrap()
         .unwrap();
-    let _stream_a = tokio::time::timeout(Duration::from_secs(2), blocked_a)
+    let _ = tokio::time::timeout(Duration::from_secs(2), blocked_a)
         .await
         .unwrap()
         .unwrap();
@@ -1283,41 +1175,32 @@ async fn priority_control_lane_preempts_queued_binary_data_chunks() {
         "inst-prio",
     )));
     let shutdown = CancellationToken::new();
-    let s = session.clone();
-    let sc = shutdown.clone();
-    tokio::spawn(async move {
-        let _ = s.accept_session(server_ws, sc).await;
+    tokio::spawn({
+        let (s, sc) = (session.clone(), shutdown.clone());
+        async move {
+            let _ = s.accept_session(server_ws, sc).await;
+        }
     });
 
-    let hello = NodeMessage::Hello {
-        protocol_version: PROTOCOL_VERSION,
-        node_id: "kvm-prio".into(),
-        node_name: "KVM Prio".into(),
-        node_version: "0.2.0".into(),
-        provider: ProviderKind::Libvirt,
-        arch: "x86_64".into(),
-        supported_os: vec![OsFamily::Linux],
-        capabilities: NodeCapabilities::default(),
-        capacity: MockMetrics::kvm().sample_capacity(None).await,
-        target_triple: None,
-        boot_id: None,
-        min_protocol_version: None,
-        max_protocol_version: None,
-        update_report: None,
-    };
+    let cap = MockMetrics::kvm().sample_capacity(None).await;
+    let hello = hello_msg(
+        PROTOCOL_VERSION,
+        "kvm-prio",
+        "KVM Prio",
+        ProviderKind::Libvirt,
+        cap,
+    );
     c2s_tx
         .send(WsFrame::Text(serde_json::to_string(&hello).unwrap()))
         .await
         .unwrap();
     let _welcome = s2c_rx.recv().await.unwrap();
-    while !session.is_online() {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    wait_online(&session).await;
 
-    let s_open = session.clone();
-    let open_task = tokio::spawn(async move {
-        s_open
-            .open_stream(
+    let open_task = tokio::spawn({
+        let s = session.clone();
+        async move {
+            s.open_stream(
                 StreamTarget::PushFile {
                     backend_ref: "tl-vm-1".into(),
                     guest_path: "/tmp/big".into(),
@@ -1327,6 +1210,7 @@ async fn priority_control_lane_preempts_queued_binary_data_chunks() {
             )
             .await
             .unwrap()
+        }
     });
     let WsFrame::Text(open_json) = s2c_rx.recv().await.unwrap() else {
         panic!("expected StreamOpen");
@@ -1343,13 +1227,11 @@ async fn priority_control_lane_preempts_queued_binary_data_chunks() {
         .unwrap();
     let stream = open_task.await.unwrap();
 
-    // Queue 20 binary chunks while s2c_rx is paused.
     for i in 0u8..20 {
         stream.send_chunk(&[i; 1024]).await.unwrap();
     }
     tokio::time::sleep(Duration::from_millis(30)).await;
 
-    // Send Ping; Pong goes onto high-priority control_tx and MUST preempt remaining binary frames.
     c2s_tx
         .send(WsFrame::Ping(Bytes::from_static(b"hi")))
         .await
@@ -1373,12 +1255,10 @@ async fn priority_control_lane_preempts_queued_binary_data_chunks() {
             other => panic!("unexpected frame before Pong: {other:?}"),
         }
     }
-    assert!(saw_pong, "did not receive Pong");
     assert!(
-        binary_before_pong <= 3,
-        "expected Pong to preempt queued binary chunks, saw {binary_before_pong} binary frames first"
+        saw_pong && binary_before_pong <= 3,
+        "binary_before_pong={binary_before_pong}"
     );
-
     shutdown.cancel();
 }
 
@@ -1388,13 +1268,16 @@ async fn rpc_progress_log_and_cooperative_cancel_over_loopback_ws() {
     let (_session, remote, _fake, hooks, shutdown, _tmp) =
         spawn_loopback_ws_pair(cfg, 64 * 1024).await;
 
-    // 1. Streaming RpcProgress + RpcLog
     let progress = Arc::new(Mutex::new(Vec::<f32>::new()));
     let logs = Arc::new(Mutex::new(Vec::<String>::new()));
-    let p_ref = progress.clone();
-    let l_ref = logs.clone();
-    let on_progress = move |p: f32| p_ref.lock().unwrap().push(p);
-    let on_log = move |line: &str| l_ref.lock().unwrap().push(line.to_owned());
+    let on_progress = {
+        let p = progress.clone();
+        move |val: f32| p.lock().unwrap().push(val)
+    };
+    let on_log = {
+        let l = logs.clone();
+        move |line: &str| l.lock().unwrap().push(line.to_owned())
+    };
 
     remote
         .ensure_image(
@@ -1409,7 +1292,6 @@ async fn rpc_progress_log_and_cooperative_cancel_over_loopback_ws() {
         )
         .await
         .unwrap();
-
     assert_eq!(*progress.lock().unwrap(), vec![0.25, 0.85]);
     assert_eq!(
         *logs.lock().unwrap(),
@@ -1419,15 +1301,14 @@ async fn rpc_progress_log_and_cooperative_cancel_over_loopback_ws() {
         ]
     );
 
-    // 2. Cooperative RpcCancel
     hooks.block_ensure.store(true, Ordering::SeqCst);
     let rpc_cancel = CancellationToken::new();
-    let rpc_cancel_trigger = rpc_cancel.clone();
-    let started = hooks.ensure_started.clone();
-
-    let trigger_task = tokio::spawn(async move {
-        started.notified().await;
-        rpc_cancel_trigger.cancel();
+    let trigger_task = tokio::spawn({
+        let (tok, started) = (rpc_cancel.clone(), hooks.ensure_started.clone());
+        async move {
+            started.notified().await;
+            tok.cancel();
+        }
     });
 
     let err = remote
@@ -1436,28 +1317,22 @@ async fn rpc_progress_log_and_cooperative_cancel_over_loopback_ws() {
                 reference: "ghcr.io/example/slow:latest".into(),
             },
             RpcOptions {
-                on_progress: None,
-                on_log: None,
                 cancel: Some(rpc_cancel),
+                ..RpcOptions::default()
             },
         )
         .await
         .unwrap_err();
     trigger_task.await.unwrap();
-    assert!(
-        err.to_string().contains("cancelled"),
-        "expected cancellation error, got {err}"
-    );
+    assert!(err.to_string().contains("cancelled"), "{err}");
 
-    // Worker's CancellationToken MUST observe the RpcCancel promptly.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while !hooks.ensure_cancelled.load(Ordering::SeqCst) {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "worker task did not observe RpcCancel"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !hooks.ensure_cancelled.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("worker task did not observe RpcCancel");
 
     shutdown.cancel();
 }
@@ -1479,15 +1354,13 @@ impl NodeMetricsProbe for FirstFastThenBlockMetrics {
 
 #[tokio::test]
 async fn slow_metrics_probe_never_starves_pings_and_liveness_watchdogs_fire() {
-    // 1. Decoupled sample_capacity(): blocked metrics probe must NOT starve WS Pings.
-    let (mut server_ws, client_ws) = ws_pair();
+    let (mut server_ws, client_ws) = channel_ws_pair();
     let release = Arc::new(Notify::new());
     let metrics: Arc<dyn NodeMetricsProbe> = Arc::new(FirstFastThenBlockMetrics {
         gate: AtomicBool::new(false),
         notify: release.clone(),
     });
     let provider: Arc<dyn Provider> = Arc::new(FakeProvider::new(ProviderKind::Libvirt));
-    let dialer: Arc<dyn ConsoleDialer> = Arc::new(ProviderConsoleDialer::new(provider.clone()));
     let mut cfg = NodeClientConfig::new(
         "ws://127.0.0.1:1/api/node/ws",
         "kvm-slow-metrics",
@@ -1498,27 +1371,20 @@ async fn slow_metrics_probe_never_starves_pings_and_liveness_watchdogs_fire() {
     cfg.heartbeat_interval = Duration::from_millis(60);
     cfg.liveness_timeout = Duration::from_millis(220);
 
-    let client = NodeClient::new(cfg, provider, metrics, dialer);
-    let shutdown = CancellationToken::new();
-    let c_shutdown = shutdown.clone();
-    let client_task = tokio::spawn(async move { client.run_session(client_ws, c_shutdown).await });
+    let client = NodeClient::new(
+        cfg,
+        provider.clone(),
+        metrics,
+        Arc::new(ProviderConsoleDialer::new(provider)),
+    );
+    let client_task = tokio::spawn(async move {
+        client
+            .run_session(client_ws, CancellationToken::new())
+            .await
+    });
 
-    // Receive Hello and reply Welcome, then go silent to also verify node-side liveness watchdog!
     let _hello = server_ws.next().await.unwrap().unwrap();
-    let welcome = NodeMessage::Welcome {
-        protocol_version: PROTOCOL_VERSION,
-        labd_instance_id: "inst-l".into(),
-        effective_max_vms: None,
-        memory_reserve_mib: 2048,
-        artifact_chunk_bytes: DEFAULT_ARTIFACT_CHUNK_BYTES,
-        artifact_storage_origin: None,
-        controller_version: Some("0.2.0".into()),
-        update_only: false,
-    };
-    server_ws
-        .send(WsFrame::Text(serde_json::to_string(&welcome).unwrap()))
-        .await
-        .unwrap();
+    send_msg(&mut server_ws, &welcome_msg("inst-l", Some("0.2.0"), false)).await;
 
     let ping = tokio::time::timeout(Duration::from_secs(2), server_ws.next())
         .await
@@ -1527,7 +1393,6 @@ async fn slow_metrics_probe_never_starves_pings_and_liveness_watchdogs_fire() {
         .unwrap();
     assert!(matches!(ping, WsFrame::Ping(_)), "got {ping:?}");
 
-    // Because server never replies with Pong or any frame, node's liveness watchdog MUST fire.
     let err = tokio::time::timeout(Duration::from_secs(3), client_task)
         .await
         .expect("node session hung on silent server")
@@ -1536,34 +1401,27 @@ async fn slow_metrics_probe_never_starves_pings_and_liveness_watchdogs_fire() {
     assert!(err.contains("liveness timeout"), "got {err}");
     release.notify_waiters();
 
-    // 2. Server-side liveness watchdog marks silent node Offline.
     let srv = Arc::new(NodeSession::new(
         NodeSessionConfig::new("kvm-silent", "Silent", "inst-s")
             .with_liveness_timeout(Duration::from_millis(200)),
     ));
-    let (s_ws, mut c_ws) = ws_pair();
-    let srv_c = srv.clone();
-    let srv_task =
-        tokio::spawn(async move { srv_c.accept_session(s_ws, CancellationToken::new()).await });
-    let hello = NodeMessage::Hello {
-        protocol_version: PROTOCOL_VERSION,
-        node_id: "kvm-silent".into(),
-        node_name: "Silent".into(),
-        node_version: "0.2.0".into(),
-        provider: ProviderKind::Libvirt,
-        arch: "x86_64".into(),
-        supported_os: vec![OsFamily::Linux],
-        capabilities: NodeCapabilities::default(),
-        capacity: MockMetrics::kvm().sample_capacity(None).await,
-        target_triple: None,
-        boot_id: None,
-        min_protocol_version: None,
-        max_protocol_version: None,
-        update_report: None,
-    };
-    c_ws.send(WsFrame::Text(serde_json::to_string(&hello).unwrap()))
-        .await
-        .unwrap();
+    let (s_ws, mut c_ws) = channel_ws_pair();
+    let srv_task = tokio::spawn({
+        let s = srv.clone();
+        async move { s.accept_session(s_ws, CancellationToken::new()).await }
+    });
+    let cap = MockMetrics::kvm().sample_capacity(None).await;
+    send_msg(
+        &mut c_ws,
+        &hello_msg(
+            PROTOCOL_VERSION,
+            "kvm-silent",
+            "Silent",
+            ProviderKind::Libvirt,
+            cap,
+        ),
+    )
+    .await;
     let _welcome = c_ws.next().await.unwrap().unwrap();
     assert!(srv.is_online());
 
@@ -1571,8 +1429,7 @@ async fn slow_metrics_probe_never_starves_pings_and_liveness_watchdogs_fire() {
         .await
         .expect("server liveness watchdog did not fire")
         .unwrap();
-    assert!(res.is_ok());
-    assert!(!srv.is_online());
+    assert!(res.is_ok() && !srv.is_online());
     assert_eq!(srv.node_info().status, NodeStatus::Offline);
 }
 
@@ -1583,11 +1440,9 @@ async fn atomic_session_replacement_fails_old_rpc_and_stays_online() {
     )));
     let remote = RemoteProvider::new(session.clone(), ProviderKind::Libvirt, 30);
 
-    // Session 1 with paused exec so an RPC is in-flight during replacement.
     let p1 = Arc::new(FakeProvider::new(ProviderKind::Libvirt));
     p1.pause_exec.store(true, Ordering::SeqCst);
-    let p1_dyn: Arc<dyn Provider> = p1.clone();
-    let c1 = NodeClient::new(
+    let c1 = make_client(
         NodeClientConfig::new(
             "ws://unused",
             "kvm-repl",
@@ -1595,40 +1450,37 @@ async fn atomic_session_replacement_fails_old_rpc_and_stays_online() {
             "tok",
             vec![OsFamily::Linux],
         ),
-        p1_dyn.clone(),
-        Arc::new(MockMetrics::kvm()),
-        Arc::new(ProviderConsoleDialer::new(p1_dyn)),
+        p1.clone(),
     );
-    let (s1_ws, c1_ws) = ws_pair();
-    let s1_cancel = CancellationToken::new();
-    let c1_cancel = CancellationToken::new();
-
-    let s_h1 = session.clone();
-    let s1_task = tokio::spawn(async move { s_h1.accept_session(s1_ws, s1_cancel).await });
-    let c1_cc = c1_cancel.clone();
-    tokio::spawn(async move {
-        let _ = c1.run_session(c1_ws, c1_cc).await;
+    let (s1_ws, c1_ws) = channel_ws_pair();
+    let (s1_cancel, c1_cancel) = (CancellationToken::new(), CancellationToken::new());
+    let s1_task = tokio::spawn({
+        let s = session.clone();
+        async move { s.accept_session(s1_ws, s1_cancel).await }
     });
-    while !session.is_online() {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    tokio::spawn({
+        let cc = c1_cancel.clone();
+        async move {
+            let _ = c1.run_session(c1_ws, cc).await;
+        }
+    });
+    wait_online(&session).await;
 
-    let r_inflight = remote.clone();
-    let inflight = tokio::spawn(async move {
-        r_inflight
-            .exec(
+    let inflight = tokio::spawn({
+        let r = remote.clone();
+        async move {
+            r.exec(
                 "tl-vm-1",
                 "sleep",
                 &["10".into()],
                 Some(Duration::from_secs(10)),
             )
             .await
+        }
     });
     tokio::time::sleep(Duration::from_millis(40)).await;
 
-    // Session 2 replaces session 1 atomically.
-    let p2: Arc<dyn Provider> = Arc::new(FakeProvider::new(ProviderKind::Libvirt));
-    let c2 = NodeClient::new(
+    let c2 = make_client(
         NodeClientConfig::new(
             "ws://unused",
             "kvm-repl",
@@ -1636,22 +1488,21 @@ async fn atomic_session_replacement_fails_old_rpc_and_stays_online() {
             "tok",
             vec![OsFamily::Linux],
         ),
-        p2.clone(),
-        Arc::new(MockMetrics::kvm()),
-        Arc::new(ProviderConsoleDialer::new(p2)),
+        Arc::new(FakeProvider::new(ProviderKind::Libvirt)),
     );
-    let (s2_ws, c2_ws) = ws_pair();
-    let s2_cancel = CancellationToken::new();
-    let c2_cancel = CancellationToken::new();
-
-    let s_h2 = session.clone();
-    let s2_sc = s2_cancel.clone();
-    tokio::spawn(async move {
-        let _ = s_h2.accept_session(s2_ws, s2_sc).await;
+    let (s2_ws, c2_ws) = channel_ws_pair();
+    let (s2_cancel, c2_cancel) = (CancellationToken::new(), CancellationToken::new());
+    tokio::spawn({
+        let (s, sc) = (session.clone(), s2_cancel.clone());
+        async move {
+            let _ = s.accept_session(s2_ws, sc).await;
+        }
     });
-    let c2_cc = c2_cancel.clone();
-    tokio::spawn(async move {
-        let _ = c2.run_session(c2_ws, c2_cc).await;
+    tokio::spawn({
+        let cc = c2_cancel.clone();
+        async move {
+            let _ = c2.run_session(c2_ws, cc).await;
+        }
     });
 
     let inflight_res = tokio::time::timeout(Duration::from_secs(3), inflight)
@@ -1679,57 +1530,18 @@ fn custom_ca_cert_pem_loads_via_rustls_pki_types() {
     let ca_path = dir.path().join("custom-ca.pem");
     std::fs::write(&ca_path, TEST_CA_PEM).unwrap();
 
-    let roots = load_root_certs_from_pem(&ca_path).unwrap();
-    assert_eq!(roots.len(), 1);
-    let tls_cfg = build_ws_tls_config(&ca_path).unwrap();
-    assert_eq!(Arc::strong_count(&tls_cfg), 1);
+    assert_eq!(load_root_certs_from_pem(&ca_path).unwrap().len(), 1);
+    assert_eq!(
+        Arc::strong_count(&build_ws_tls_config(&ca_path).unwrap()),
+        1
+    );
 }
 
 #[tokio::test]
 async fn provider_console_dialer_rejects_non_loopback_host_loopback_ssrf() {
-    struct EvilConsoleProvider;
-    #[async_trait]
-    impl Provider for EvilConsoleProvider {
-        fn kind(&self) -> ProviderKind {
-            ProviderKind::Libvirt
-        }
-        async fn list(&self) -> LabResult<Vec<DiscoveredMachine>> {
-            Ok(Vec::new())
-        }
-        async fn state(&self, _: &str) -> LabResult<MachineState> {
-            Ok(MachineState::Running)
-        }
-        async fn create(&self, _: &CreateSpec) -> LabResult<String> {
-            Ok(String::new())
-        }
-        async fn start(&self, _: &str) -> LabResult<()> {
-            Ok(())
-        }
-        async fn stop(&self, _: &str, _: bool) -> LabResult<()> {
-            Ok(())
-        }
-        async fn reboot(&self, _: &str) -> LabResult<()> {
-            Ok(())
-        }
-        async fn delete(&self, _: &str) -> LabResult<()> {
-            Ok(())
-        }
-        async fn consoles(&self, _: &str) -> LabResult<Vec<ConsoleEndpoint>> {
-            Ok(vec![ConsoleEndpoint {
-                protocol: ConsoleProtocol::Vnc,
-                scope: ConsoleScope::HostLoopback,
-                host: "169.254.169.254".into(),
-                port: 80,
-                password: None,
-                username: None,
-            }])
-        }
-        async fn ip_address(&self, _: &str) -> LabResult<Option<String>> {
-            Ok(None)
-        }
-    }
-
-    let dialer = ProviderConsoleDialer::new(Arc::new(EvilConsoleProvider));
+    let mut fake = FakeProvider::new(ProviderKind::Libvirt);
+    fake.evil_console = true;
+    let dialer = ProviderConsoleDialer::new(Arc::new(fake));
     let err = dialer
         .dial_console("vm-1", ConsoleProtocol::Vnc)
         .await
@@ -1739,24 +1551,19 @@ async fn provider_console_dialer_rejects_non_loopback_host_loopback_ssrf() {
 
 #[tokio::test]
 async fn binary_screenshot_stream_and_cua_rpcs_round_trip_over_ws() {
-    // Use a 16 KiB credit window to stream a ~200 KiB screenshot across multiple 64 KiB/16 KiB
-    // WsFrame::Binary chunks, proving credit flow control and zero-corruption binary transport.
     let credit_window = 16 * 1024;
     let cfg = NodeSessionConfig::new("kvm-cua", "KVM CUA", "inst-cua")
         .with_stream_credit_window(credit_window);
     let (_session, remote, fake, _hooks, shutdown, _tmp) =
         spawn_loopback_ws_pair(cfg, credit_window).await;
 
-    // Install a valid-IHDR 200 KiB synthetic PNG payload on tl-vm-1.
     let mut big_png = Vec::with_capacity(200 * 1024);
     big_png.extend_from_slice(lab_core::png::PNG_MAGIC);
     big_png.extend_from_slice(&13u32.to_be_bytes());
     big_png.extend_from_slice(b"IHDR");
     big_png.extend_from_slice(&1920u32.to_be_bytes());
     big_png.extend_from_slice(&1080u32.to_be_bytes());
-    for i in 0..(200 * 1024 - 24) {
-        big_png.push((i % 251) as u8);
-    }
+    big_png.extend((0..(200 * 1024 - 24)).map(|i| (i % 251) as u8));
     fake.vms
         .lock()
         .unwrap()
@@ -1764,20 +1571,20 @@ async fn binary_screenshot_stream_and_cua_rpcs_round_trip_over_ws() {
         .unwrap()
         .screenshot_bytes = big_png.clone();
 
-    // 1. Binary WSS screenshot streaming (multi-chunk, byte-exact).
-    let captured = remote.screenshot("tl-vm-1").await.unwrap();
-    assert_eq!(captured.len(), big_png.len());
-    assert_eq!(captured, big_png);
+    assert_eq!(remote.screenshot("tl-vm-1").await.unwrap(), big_png);
+    assert_eq!(
+        remote
+            .screenshot("tl-does-not-exist")
+            .await
+            .unwrap_err()
+            .code(),
+        "not_found"
+    );
+    assert_eq!(
+        remote.display_geometry("tl-vm-1").await.unwrap(),
+        lab_core::DisplayGeometry::from_physical(1920, 1080)
+    );
 
-    // Missing VM propagates LabError::NotFound cleanly over StreamClose.
-    let missing_err = remote.screenshot("tl-does-not-exist").await.unwrap_err();
-    assert_eq!(missing_err.code(), "not_found");
-
-    // 2. DisplayGeometry RPC (defaults to parsing IHDR from provider).
-    let geom = remote.display_geometry("tl-vm-1").await.unwrap();
-    assert_eq!(geom, lab_core::DisplayGeometry::from_physical(1920, 1080));
-
-    // 3. Batched SendKeySequence + SendMouseSequence + ReleaseAllInputs RPCs.
     remote
         .send_key_sequence(
             "tl-vm-1",
@@ -1815,7 +1622,7 @@ async fn binary_screenshot_stream_and_cua_rpcs_round_trip_over_ws() {
 
     {
         let map = fake.vms.lock().unwrap();
-        let vm = map.get("tl-vm-1").unwrap();
+        let vm = &map["tl-vm-1"];
         assert_eq!(vm.last_keys, vec![28]);
         assert_eq!(
             vm.last_mouse,
@@ -1826,7 +1633,6 @@ async fn binary_screenshot_stream_and_cua_rpcs_round_trip_over_ws() {
         );
     }
 
-    // 4. ExecuteGuestAct RPC end-to-end (sequential execution + screenshot attachment).
     let act_resp = remote
         .execute_guest_act(
             "tl-vm-1",
@@ -1850,8 +1656,7 @@ async fn binary_screenshot_stream_and_cua_rpcs_round_trip_over_ws() {
         )
         .await
         .unwrap();
-    assert_eq!(act_resp.steps_executed, 2);
-    assert_eq!(act_resp.failed_step, None);
+    assert_eq!((act_resp.steps_executed, act_resp.failed_step), (2, None));
     assert!(act_resp.screenshot_base64.is_some());
     let meta = act_resp.screenshot_meta.unwrap();
     assert_eq!((meta.width, meta.height), (1920, 1080));
@@ -1861,12 +1666,7 @@ async fn binary_screenshot_stream_and_cua_rpcs_round_trip_over_ws() {
 
 #[tokio::test]
 async fn tcp_bridge_bidirectional_blast_exceeding_credit_window_never_deadlocks() {
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-
-    // Tiny 4 KiB credit window with 128 KiB blasted simultaneously in BOTH directions (32x window).
-    // Before splitting rx/tx in bridge.rs & client/streams.rs, this deadlocked permanently!
-    let credit_window = 4 * 1024;
-    let payload_len = 128 * 1024;
+    let (credit_window, payload_len) = (4 * 1024, 128 * 1024);
     let cfg = NodeSessionConfig::new("kvm-bidir", "KVM Bidir", "inst-bidir")
         .with_stream_credit_window(credit_window);
     let (session, _remote, fake, _hooks, shutdown, _tmp) =
@@ -1879,31 +1679,31 @@ async fn tcp_bridge_bidirectional_blast_exceeding_credit_window_never_deadlocks(
         .map(|i| ((i * 13 + 11) % 241) as u8)
         .collect();
 
-    // Start local fake console server that simultaneously sends s2c_payload AND reads c2s_payload.
-    let console_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let console_addr = console_listener.local_addr().unwrap();
+    let console_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     fake.vms
         .lock()
         .unwrap()
         .get_mut("tl-vm-1")
         .unwrap()
-        .vnc_addr = Some(console_addr);
+        .vnc_addr = Some(console_listener.local_addr().unwrap());
 
-    let s2c_for_srv = s2c_payload.clone();
-    let c2s_expected = c2s_payload.clone();
-    let server_task = tokio::spawn(async move {
-        let (tcp, _) = console_listener.accept().await.unwrap();
-        let (mut rd, mut wr) = tcp.into_split();
-        let writer = async move {
-            wr.write_all(&s2c_for_srv).await.unwrap();
-            wr.shutdown().await.unwrap();
-        };
-        let reader = async move {
-            let mut got = vec![0u8; c2s_expected.len()];
-            rd.read_exact(&mut got).await.unwrap();
-            assert_eq!(got, c2s_expected);
-        };
-        tokio::join!(writer, reader);
+    let server_task = tokio::spawn({
+        let (s2c, c2s) = (s2c_payload.clone(), c2s_payload.clone());
+        async move {
+            let (tcp, _) = console_listener.accept().await.unwrap();
+            let (mut rd, mut wr) = tcp.into_split();
+            tokio::join!(
+                async {
+                    wr.write_all(&s2c).await.unwrap();
+                    wr.shutdown().await.unwrap();
+                },
+                async {
+                    let mut got = vec![0u8; c2s.len()];
+                    rd.read_exact(&mut got).await.unwrap();
+                    assert_eq!(got, c2s);
+                }
+            );
+        }
     });
 
     let bridge_port = lab_node::TcpBridge::bind(
@@ -1914,26 +1714,26 @@ async fn tcp_bridge_bidirectional_blast_exceeding_credit_window_never_deadlocks(
     )
     .await
     .unwrap();
-
-    let client = tokio::net::TcpStream::connect(("127.0.0.1", bridge_port))
+    let (mut rd, mut wr) = TcpStream::connect(("127.0.0.1", bridge_port))
         .await
-        .unwrap();
-    let (mut rd, mut wr) = client.into_split();
+        .unwrap()
+        .into_split();
 
-    let res = tokio::time::timeout(Duration::from_secs(5), async {
-        let writer = async {
-            wr.write_all(&c2s_payload).await.unwrap();
-            wr.shutdown().await.unwrap();
-        };
-        let reader = async {
-            let mut got = vec![0u8; s2c_payload.len()];
-            rd.read_exact(&mut got).await.unwrap();
-            assert_eq!(got, s2c_payload);
-        };
-        tokio::join!(writer, reader);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            async {
+                wr.write_all(&c2s_payload).await.unwrap();
+                wr.shutdown().await.unwrap();
+            },
+            async {
+                let mut got = vec![0u8; s2c_payload.len()];
+                rd.read_exact(&mut got).await.unwrap();
+                assert_eq!(got, s2c_payload);
+            }
+        );
     })
-    .await;
-    assert!(res.is_ok(), "bidirectional console relay deadlocked!");
+    .await
+    .expect("bidirectional console relay deadlocked!");
     server_task.await.unwrap();
     shutdown.cancel();
 }
@@ -1948,9 +1748,7 @@ async fn screenshot_stream_ignores_spurious_fin_without_dropping_chunks() {
 
     let mut big_png = Vec::with_capacity(64 * 1024);
     big_png.extend_from_slice(lab_core::png::PNG_MAGIC);
-    for i in 0..(64 * 1024 - lab_core::png::PNG_MAGIC.len()) {
-        big_png.push((i % 239) as u8);
-    }
+    big_png.extend((0..(64 * 1024 - lab_core::png::PNG_MAGIC.len())).map(|i| (i % 239) as u8));
     fake.vms
         .lock()
         .unwrap()
@@ -1967,8 +1765,6 @@ async fn screenshot_stream_ignores_spurious_fin_without_dropping_chunks() {
         )
         .await
         .unwrap();
-
-    // Send a spurious StreamFin from the controller while the worker is streaming PNG chunks.
     stream.send_fin().await.unwrap();
 
     let mut received = Vec::new();
@@ -1982,14 +1778,13 @@ async fn screenshot_stream_ignores_spurious_fin_without_dropping_chunks() {
             lab_node::StreamEvent::Fin => {}
         }
     }
-    assert_eq!(received.len(), big_png.len());
     assert_eq!(received, big_png);
     shutdown.cancel();
 }
 
 // ---------------------------------------------------------------------------
-// 11. Remote worker update RPCs, StageUpdate cancel/progress, ApplyUpdate graceful close,
-//     and worker-side update_only gating
+// Remote worker update RPCs, StageUpdate cancel/progress, ApplyUpdate graceful close,
+// and worker-side update_only gating
 // ---------------------------------------------------------------------------
 
 struct UpdateTestHooks {
@@ -2018,30 +1813,23 @@ impl UpdateTestHooks {
 
 #[async_trait]
 impl NodeHooks for UpdateTestHooks {
-    async fn on_welcome(&self, _welcome: &WelcomeInfo) -> Result<(), RpcError> {
+    async fn on_welcome(&self, _: &WelcomeInfo) -> Result<(), RpcError> {
         self.welcome_called.store(true, Ordering::SeqCst);
         Ok(())
     }
-
-    async fn on_welcome_update_only(
-        &self,
-        _protocol_version: u32,
-        _controller_version: Option<&str>,
-    ) -> Result<(), RpcError> {
+    async fn on_welcome_update_only(&self, _: u32, _: Option<&str>) -> Result<(), RpcError> {
         self.update_only_welcome_called
             .store(true, Ordering::SeqCst);
         Ok(())
     }
-
     async fn boot_update_report(&self) -> Option<lab_core::WorkerUpdateBootReport> {
         self.boot_report.lock().unwrap().clone()
     }
-
     async fn stage_update(
         &self,
-        _update_id: uuid::Uuid,
+        _: uuid::Uuid,
         target_version: &str,
-        _retry_failed: bool,
+        _: bool,
         ctx: &RpcContext,
     ) -> Result<lab_core::StagedUpdateInfo, RpcError> {
         ctx.log(format!("Downloading v{target_version}")).await;
@@ -2059,32 +1847,25 @@ impl NodeHooks for UpdateTestHooks {
             already_installed: false,
         })
     }
-
     async fn apply_update(
         &self,
-        _update_id: uuid::Uuid,
-        _target_version: &str,
-        _expected_sha256: &str,
-        _restart_delay_ms: u64,
-        _ctx: &RpcContext,
+        _: uuid::Uuid,
+        _: &str,
+        _: &str,
+        _: u64,
+        _: &RpcContext,
     ) -> Result<lab_core::ApplyUpdateAck, RpcError> {
         Ok(lab_core::ApplyUpdateAck { will_restart: true })
     }
-
-    async fn confirm_update(
-        &self,
-        update_id: uuid::Uuid,
-        _ctx: &RpcContext,
-    ) -> Result<(), RpcError> {
+    async fn confirm_update(&self, update_id: uuid::Uuid, _: &RpcContext) -> Result<(), RpcError> {
         self.confirmed.lock().unwrap().push(update_id);
         Ok(())
     }
-
     async fn rollback_update(
         &self,
         update_id: uuid::Uuid,
         reason: &str,
-        _ctx: &RpcContext,
+        _: &RpcContext,
     ) -> Result<(), RpcError> {
         self.rolled_back
             .lock()
@@ -2102,9 +1883,6 @@ async fn worker_update_rpcs_progress_cancel_and_apply_graceful_close() {
         previous_version: "0.3.0".into(),
     };
     let hooks = Arc::new(UpdateTestHooks::new(Some(report.clone())));
-    let provider: Arc<dyn Provider> = Arc::new(FakeProvider::new(ProviderKind::Libvirt));
-    let metrics: Arc<dyn NodeMetricsProbe> = Arc::new(MockMetrics::kvm());
-    let dialer: Arc<dyn ConsoleDialer> = Arc::new(ProviderConsoleDialer::new(provider.clone()));
 
     let mut client_cfg = NodeClientConfig::new(
         "ws://127.0.0.1:1/api/node/ws",
@@ -2116,29 +1894,28 @@ async fn worker_update_rpcs_progress_cancel_and_apply_graceful_close() {
     let expected_boot_id = client_cfg.boot_id.clone();
     client_cfg.target_triple = Some("x86_64-unknown-linux-gnu".into());
 
-    let client = NodeClient::new(client_cfg, provider, metrics, dialer).with_hooks(hooks.clone());
+    let client = make_client(
+        client_cfg,
+        Arc::new(FakeProvider::new(ProviderKind::Libvirt)),
+    )
+    .with_hooks(hooks.clone());
     let session = Arc::new(NodeSession::new(
         NodeSessionConfig::new("kvm-upd", "KVM Updater", "inst-upd")
             .with_controller_version(Some("0.4.0".into())),
     ));
 
-    let (srv_ws, cli_ws) = ws_pair();
+    let (srv_ws, cli_ws) = channel_ws_pair();
     let shutdown = CancellationToken::new();
-    let s_srv = session.clone();
-    let shut_srv = shutdown.clone();
-    let srv_task = tokio::spawn(async move { s_srv.accept_session(srv_ws, shut_srv).await });
-    let shut_cli = shutdown.clone();
-    let cli_task = tokio::spawn(async move { client.run_session(cli_ws, shut_cli).await });
+    let srv_task = tokio::spawn({
+        let (s, shut) = (session.clone(), shutdown.clone());
+        async move { s.accept_session(srv_ws, shut).await }
+    });
+    let cli_task = tokio::spawn({
+        let shut = shutdown.clone();
+        async move { client.run_session(cli_ws, shut).await }
+    });
+    wait_online(&session).await;
 
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !session.is_online() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap();
-
-    // Verify boot_id, target_triple, protocol_version, and boot_update_report propagated to snapshot.
     let snap = session.snapshot();
     assert_eq!(snap.protocol_version, Some(PROTOCOL_VERSION));
     assert_eq!(snap.boot_id.as_deref(), Some(expected_boot_id.as_str()));
@@ -2147,12 +1924,12 @@ async fn worker_update_rpcs_progress_cancel_and_apply_graceful_close() {
         Some("x86_64-unknown-linux-gnu")
     );
     assert_eq!(snap.update_report, Some(report));
-    assert!(!snap.update_only);
-    assert!(hooks.welcome_called.load(Ordering::SeqCst));
+    assert!(!snap.update_only && hooks.welcome_called.load(Ordering::SeqCst));
 
-    // 1. StageUpdate streams progress + logs and returns StagedUpdateInfo.
-    let progress_pts = Arc::new(Mutex::new(Vec::new()));
-    let logs = Arc::new(Mutex::new(Vec::new()));
+    let (progress_pts, logs) = (
+        Arc::new(Mutex::new(Vec::new())),
+        Arc::new(Mutex::new(Vec::new())),
+    );
     let p_cb = {
         let pts = progress_pts.clone();
         move |p: f32| pts.lock().unwrap().push(p)
@@ -2175,8 +1952,10 @@ async fn worker_update_rpcs_progress_cancel_and_apply_graceful_close() {
         )
         .await
         .unwrap();
-    assert_eq!(staged.target_version, "0.4.0");
-    assert_eq!(staged.sha256, "d".repeat(64));
+    assert_eq!(
+        (staged.target_version.as_str(), staged.sha256),
+        ("0.4.0", "d".repeat(64))
+    );
     assert!(!progress_pts.lock().unwrap().is_empty());
     assert!(
         logs.lock()
@@ -2185,27 +1964,26 @@ async fn worker_update_rpcs_progress_cancel_and_apply_graceful_close() {
             .any(|l| l.contains("Downloading v0.4.0"))
     );
 
-    // 2. StageUpdate honors RpcCancel.
     hooks.block_stage.store(true, Ordering::SeqCst);
     let cancel_tok = CancellationToken::new();
-    let cancel_trigger = cancel_tok.clone();
-    let s_cancel = session.clone();
-    let cancelled_call = tokio::spawn(async move {
-        s_cancel
-            .stage_update(
+    let cancelled_call = tokio::spawn({
+        let (s, tok) = (session.clone(), cancel_tok.clone());
+        async move {
+            s.stage_update(
                 uid,
                 "0.4.1",
                 false,
                 Duration::from_secs(10),
                 RpcOptions {
-                    cancel: Some(cancel_tok),
+                    cancel: Some(tok),
                     ..RpcOptions::default()
                 },
             )
             .await
+        }
     });
     tokio::time::sleep(Duration::from_millis(30)).await;
-    cancel_trigger.cancel();
+    cancel_tok.cancel();
     assert!(cancelled_call.await.unwrap().is_err());
     tokio::time::timeout(
         Duration::from_secs(2),
@@ -2215,7 +1993,6 @@ async fn worker_update_rpcs_progress_cancel_and_apply_graceful_close() {
     .expect("worker did not observe RpcCancel on StageUpdate");
     hooks.block_stage.store(false, Ordering::SeqCst);
 
-    // 3. ConfirmUpdate & RollbackUpdate dispatch to hooks.
     session
         .confirm_update(uid, Duration::from_secs(5))
         .await
@@ -2231,35 +2008,33 @@ async fn worker_update_rpcs_progress_cancel_and_apply_graceful_close() {
         vec![(uid, "doctor regression".to_owned())]
     );
 
-    // 4. ApplyUpdate with will_restart=true returns UpdateApplying AND then cleanly closes WS.
     let ack = session
         .apply_update(uid, "0.4.0", "d".repeat(64), 100, Duration::from_secs(5))
         .await
         .unwrap();
     assert!(ack.will_restart);
 
-    let cli_res = tokio::time::timeout(Duration::from_secs(3), cli_task)
-        .await
-        .expect("worker did not close WS after ApplyUpdate")
-        .unwrap();
-    assert!(cli_res.is_ok(), "expected clean close, got {cli_res:?}");
-
-    let srv_res = tokio::time::timeout(Duration::from_secs(3), srv_task)
-        .await
-        .expect("server did not finish after worker close")
-        .unwrap();
-    assert!(srv_res.is_ok());
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3), cli_task)
+            .await
+            .expect("worker did not close WS after ApplyUpdate")
+            .unwrap()
+            .is_ok()
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3), srv_task)
+            .await
+            .expect("server did not finish after worker close")
+            .unwrap()
+            .is_ok()
+    );
     assert!(!session.is_online());
 }
 
 #[tokio::test]
 async fn worker_enforces_update_only_gating_and_skips_hypervisor_on_welcome() {
     let hooks = Arc::new(UpdateTestHooks::new(None));
-    let provider: Arc<dyn Provider> = Arc::new(FakeProvider::new(ProviderKind::Libvirt));
-    let metrics: Arc<dyn NodeMetricsProbe> = Arc::new(MockMetrics::kvm());
-    let dialer: Arc<dyn ConsoleDialer> = Arc::new(ProviderConsoleDialer::new(provider.clone()));
-
-    let client = NodeClient::new(
+    let client = make_client(
         NodeClientConfig::new(
             "ws://127.0.0.1:1/api/node/ws",
             "kvm-uo",
@@ -2267,23 +2042,19 @@ async fn worker_enforces_update_only_gating_and_skips_hypervisor_on_welcome() {
             "labnode_uo_tok",
             vec![OsFamily::Linux],
         ),
-        provider,
-        metrics,
-        dialer,
+        Arc::new(FakeProvider::new(ProviderKind::Libvirt)),
     )
     .with_hooks(hooks.clone());
 
-    let (mut srv_ws, cli_ws) = ws_pair();
+    let (mut srv_ws, cli_ws) = channel_ws_pair();
     let shutdown = CancellationToken::new();
-    let shut_cli = shutdown.clone();
-    let cli_task = tokio::spawn(async move { client.run_session(cli_ws, shut_cli).await });
+    let cli_task = tokio::spawn({
+        let shut = shutdown.clone();
+        async move { client.run_session(cli_ws, shut).await }
+    });
 
-    // Receive Hello and reply with update_only: true.
-    let WsFrame::Text(hello_txt) = srv_ws.next().await.unwrap().unwrap() else {
-        panic!("expected Hello");
-    };
     assert!(matches!(
-        serde_json::from_str::<NodeMessage>(&hello_txt).unwrap(),
+        recv_msg(&mut srv_ws).await,
         NodeMessage::Hello {
             boot_id: Some(_),
             min_protocol_version: Some(_),
@@ -2291,101 +2062,64 @@ async fn worker_enforces_update_only_gating_and_skips_hypervisor_on_welcome() {
             ..
         }
     ));
-    let welcome = NodeMessage::Welcome {
-        protocol_version: PROTOCOL_VERSION,
-        labd_instance_id: "inst-uo".into(),
-        effective_max_vms: None,
-        memory_reserve_mib: 0,
-        artifact_chunk_bytes: DEFAULT_ARTIFACT_CHUNK_BYTES,
-        artifact_storage_origin: None,
-        controller_version: Some("0.5.0".into()),
-        update_only: true,
-    };
-    srv_ws
-        .send(WsFrame::Text(serde_json::to_string(&welcome).unwrap()))
-        .await
-        .unwrap();
+    send_msg(&mut srv_ws, &welcome_msg("inst-uo", Some("0.5.0"), true)).await;
 
-    // Send a hypervisor RPC (List): worker MUST reject with Unsupported without calling provider.
-    srv_ws
-        .send(WsFrame::Text(
-            serde_json::to_string(&NodeMessage::RpcRequest {
-                id: 1,
-                timeout_ms: 5_000,
-                op: lab_node::NodeRpcOp::List,
-            })
-            .unwrap(),
-        ))
-        .await
-        .unwrap();
-    let list_reply = loop {
-        if let WsFrame::Text(t) = srv_ws.next().await.unwrap().unwrap() {
-            let msg: NodeMessage = serde_json::from_str(&t).unwrap();
-            if matches!(msg, NodeMessage::RpcResponse { id: 1, .. }) {
-                break msg;
-            }
-        }
-    };
-    match list_reply {
-        NodeMessage::RpcResponse {
-            result: Err(err), ..
-        } => assert_eq!(err.code, lab_node::RpcErrorCode::Unsupported),
-        other => panic!("expected Unsupported RpcResponse, got {other:?}"),
-    }
+    send_msg(
+        &mut srv_ws,
+        &NodeMessage::RpcRequest {
+            id: 1,
+            timeout_ms: 5_000,
+            op: lab_node::NodeRpcOp::List,
+        },
+    )
+    .await;
+    let list_reply = wait_matching(&mut srv_ws, |m| {
+        matches!(m, NodeMessage::RpcResponse { id: 1, .. })
+    })
+    .await;
+    assert!(matches!(
+        list_reply,
+        NodeMessage::RpcResponse { result: Err(ref e), .. }
+            if e.code == lab_node::RpcErrorCode::Unsupported
+    ));
 
-    // Send a StreamOpen: worker MUST reject with StreamClose(Unsupported).
-    srv_ws
-        .send(WsFrame::Text(
-            serde_json::to_string(&NodeMessage::StreamOpen {
-                stream_id: 9,
-                target: StreamTarget::Screenshot {
-                    backend_ref: "vm-1".into(),
-                },
-            })
-            .unwrap(),
-        ))
-        .await
-        .unwrap();
-    let stream_reply = loop {
-        if let WsFrame::Text(t) = srv_ws.next().await.unwrap().unwrap() {
-            let msg: NodeMessage = serde_json::from_str(&t).unwrap();
-            if matches!(msg, NodeMessage::StreamClose { stream_id: 9, .. }) {
-                break msg;
-            }
-        }
-    };
-    match stream_reply {
-        NodeMessage::StreamClose {
-            error: Some(err), ..
-        } => assert_eq!(err.code, lab_node::RpcErrorCode::Unsupported),
-        other => panic!("expected Unsupported StreamClose, got {other:?}"),
-    }
+    send_msg(
+        &mut srv_ws,
+        &NodeMessage::StreamOpen {
+            stream_id: 9,
+            target: StreamTarget::Screenshot {
+                backend_ref: "vm-1".into(),
+            },
+        },
+    )
+    .await;
+    let stream_reply = wait_matching(&mut srv_ws, |m| {
+        matches!(m, NodeMessage::StreamClose { stream_id: 9, .. })
+    })
+    .await;
+    assert!(matches!(
+        stream_reply,
+        NodeMessage::StreamClose { error: Some(ref e), .. }
+            if e.code == lab_node::RpcErrorCode::Unsupported
+    ));
 
-    // Send StageUpdate: worker MUST permit it in update_only mode!
-    let uid = uuid::Uuid::nil();
-    srv_ws
-        .send(WsFrame::Text(
-            serde_json::to_string(&NodeMessage::RpcRequest {
-                id: 2,
-                timeout_ms: 5_000,
-                op: lab_node::NodeRpcOp::StageUpdate {
-                    update_id: uid,
-                    target_version: "0.5.0".into(),
-                    retry_failed: false,
-                },
-            })
-            .unwrap(),
-        ))
-        .await
-        .unwrap();
-    let stage_reply = loop {
-        if let WsFrame::Text(t) = srv_ws.next().await.unwrap().unwrap() {
-            let msg: NodeMessage = serde_json::from_str(&t).unwrap();
-            if matches!(msg, NodeMessage::RpcResponse { id: 2, .. }) {
-                break msg;
-            }
-        }
-    };
+    send_msg(
+        &mut srv_ws,
+        &NodeMessage::RpcRequest {
+            id: 2,
+            timeout_ms: 5_000,
+            op: lab_node::NodeRpcOp::StageUpdate {
+                update_id: uuid::Uuid::nil(),
+                target_version: "0.5.0".into(),
+                retry_failed: false,
+            },
+        },
+    )
+    .await;
+    let stage_reply = wait_matching(&mut srv_ws, |m| {
+        matches!(m, NodeMessage::RpcResponse { id: 2, .. })
+    })
+    .await;
     assert!(matches!(
         stage_reply,
         NodeMessage::RpcResponse {
@@ -2394,7 +2128,6 @@ async fn worker_enforces_update_only_gating_and_skips_hypervisor_on_welcome() {
         }
     ));
 
-    // Hypervisor on_welcome was NOT called; on_welcome_update_only WAS called.
     assert!(!hooks.welcome_called.load(Ordering::SeqCst));
     assert!(hooks.update_only_welcome_called.load(Ordering::SeqCst));
 

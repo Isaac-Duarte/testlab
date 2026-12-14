@@ -337,7 +337,11 @@ pub(crate) async fn ps(
         .await
 }
 
-async fn guest_file(provider: &Arc<dyn Provider>, vm: &str, path: &str) -> Option<String> {
+pub(crate) async fn win_guest_file(
+    provider: &Arc<dyn Provider>,
+    vm: &str,
+    path: &str,
+) -> Option<String> {
     let out = provider
         .as_guest()?
         .exec(
@@ -494,50 +498,72 @@ pub(crate) async fn fail_image_before_node(
     .ok();
 }
 
-/// The whole Windows build (runs inside a `BuildGolden` job).
-///
-/// Runs in its own task: when the job is cancelled the job manager drops this future, but the
-/// task notices the cancellation, stops at the next await and still cleans up (build VM,
-/// image row) like after a failure.
-pub async fn run_windows_build(st: AppState, ctx: JobCtx, b: WindowsBuild) -> LabResult<()> {
-    tokio::spawn(build_task(st, ctx, b))
-        .await
-        .map_err(|e| LabError::backend(format!("the build task stopped unexpectedly: {e}"), None))?
+/// Shared inputs for a golden build task (Windows unattended or Linux cloud-build).
+pub(crate) struct GoldenTaskMeta<'a> {
+    pub entry_id: &'a str,
+    pub vm_prefix: &'a str,
+    pub node_id: &'a str,
+    pub golden_id: Uuid,
+    pub keep_vm_on_failure: bool,
+    pub banner: String,
 }
 
-async fn build_task(st: AppState, ctx: JobCtx, b: WindowsBuild) -> LabResult<()> {
+/// Shared runtime handles passed into a golden build body.
+pub(crate) struct GoldenBuildCtx<'a> {
+    pub st: &'a AppState,
+    pub node: &'a Arc<crate::providers::NodeHandle>,
+    pub provider: &'a Arc<dyn Provider>,
+    pub vm: &'a str,
+    pub work: &'a Path,
+    pub log: &'a BuildLog<'a>,
+}
+
+/// Shared outer build-VM task wrapper for Windows unattended and Linux cloud-build golden images.
+pub(crate) async fn run_golden_build_task<const N: usize, B, F>(
+    st: AppState,
+    ctx: JobCtx,
+    meta: GoldenTaskMeta<'_>,
+    titles: &'static [&'static str; N],
+    payload: &B,
+    run_body: F,
+) -> LabResult<()>
+where
+    F: for<'a> FnOnce(
+        &'a GoldenBuildCtx<'a>,
+        &'a B,
+        &'a mut Steps<'a, N>,
+        &'a mut bool,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = LabResult<()>> + Send + 'a>,
+    >,
+{
     let token = ctx.cancellation().clone();
     let images = st.config.data_dir.join("images");
     let log = BuildLog::new(images.join("logs").join(format!("{}.log", ctx.id())), &ctx);
-    let vm = build_vm_name_with(&b.vm_prefix, &b.entry.id);
+    let vm = build_vm_name_with(meta.vm_prefix, meta.entry_id);
     let work = images.join("build").join(&vm);
-    let node = match resolve_build_node(&st, &b.node_id) {
+    let node = match resolve_build_node(&st, meta.node_id) {
         Ok(node) => node,
         Err(e) => {
-            fail_image_before_node(&st, b.golden_id, &log, &e).await;
+            fail_image_before_node(&st, meta.golden_id, &log, &e).await;
             return Err(e);
         }
     };
     let provider = node.provider();
     let _ = crate::db::register_active_build_vm(&st.db, &node.id, &vm, Some(ctx.id())).await;
-    log.line(format!(
-        "Building the golden image for {} ({}) in VM {vm}",
-        b.entry.name, b.entry.id
-    ))
-    .await;
-    let mut steps = Steps::new(&ctx, &log, &BUILD_STEPS);
+    log.line(format!("{} in VM {vm}", meta.banner)).await;
+    let mut steps = Steps::new(&ctx, &log, titles);
     let mut created = false;
-    let run = BuildRun {
+    let run = GoldenBuildCtx {
         st: &st,
         node: &node,
         provider: &provider,
-        b: &b,
         vm: &vm,
         work: &work,
         log: &log,
     };
     let result = tokio::select! {
-        r = build_steps(&run, &mut steps, &mut created) => r,
+        r = run_body(&run, payload, &mut steps, &mut created) => r,
         () = token.cancelled() => Err(LabError::conflict(
             "the build was cancelled",
             Some("Start the build again."),
@@ -549,9 +575,9 @@ async fn build_task(st: AppState, ctx: JobCtx, b: WindowsBuild) -> LabResult<()>
         &node,
         &provider,
         &vm,
-        b.golden_id,
+        meta.golden_id,
         created,
-        b.keep_vm_on_failure,
+        meta.keep_vm_on_failure,
         &log,
         &result,
     )
@@ -559,14 +585,163 @@ async fn build_task(st: AppState, ctx: JobCtx, b: WindowsBuild) -> LabResult<()>
     result
 }
 
-struct BuildRun<'a> {
-    st: &'a AppState,
-    node: &'a Arc<crate::providers::NodeHandle>,
-    provider: &'a Arc<dyn Provider>,
-    b: &'a WindowsBuild,
-    vm: &'a str,
-    work: &'a Path,
-    log: &'a BuildLog<'a>,
+/// Spec for provisioning a temporary build VM (remote Protocol v2 worker or local `FakeProvider`).
+pub(crate) struct BuildVmCreate<'a> {
+    pub os: OsFamily,
+    pub os_variant: &'a str,
+    pub resources: Resources,
+    pub base_image: Option<&'a ImageRecord>,
+    pub install_media: &'a [&'a ImageRecord],
+    pub seed_label: &'a str,
+    pub seed_files: &'a [(&'a str, String)],
+    pub step_index: usize,
+    pub total_steps: usize,
+}
+
+/// Write a local seed ISO (when non-remote) and create the build VM on either a remote worker
+/// (`RemoteCreateSpec` + in-memory `SeedSpec`) or a local `FakeProvider`.
+pub(crate) async fn create_build_vm(
+    run: &GoldenBuildCtx<'_>,
+    ctx: &JobCtx,
+    spec: BuildVmCreate<'_>,
+) -> LabResult<()> {
+    let remote_session = run.node.v2_session();
+    if let Some(session) = remote_session {
+        let remote_spec = lab_node::RemoteCreateSpec {
+            backend_name: run.vm.to_owned(),
+            os: spec.os,
+            os_variant: spec.os_variant.to_owned(),
+            resources: spec.resources,
+            base_image: spec.base_image.map(image_ref_for_record),
+            install_media: spec
+                .install_media
+                .iter()
+                .map(|r| image_ref_for_record(r))
+                .collect(),
+            seed: Some(lab_node::SeedSpec {
+                volume_label: spec.seed_label.to_owned(),
+                files: spec
+                    .seed_files
+                    .iter()
+                    .map(|(k, v)| ((*k).to_owned(), v.as_bytes().to_vec()))
+                    .collect(),
+            }),
+            network: run.st.config.network.clone(),
+            hardware: lab_core::MachineHardwareConfig::default(),
+        };
+        let remote =
+            lab_node::RemoteProvider::new(session, run.node.kind, run.st.config.stop_timeout_secs);
+        let bridge = crate::artifacts::JobRpcBridge::start(ctx, spec.step_index, spec.total_steps);
+        let res = remote.create_remote(remote_spec, bridge.options()).await;
+        bridge.finish().await;
+        res.map(|_| ())
+    } else {
+        let seed_iso = run.work.join("seed.iso");
+        seed::write_iso(&seed_iso, spec.seed_label, spec.seed_files).await?;
+        let mut media: Vec<String> = spec
+            .install_media
+            .iter()
+            .map(|r| r.image.path.clone())
+            .collect();
+        media.push(seed_iso.to_string_lossy().into_owned());
+        let local_spec = CreateSpec {
+            backend_name: run.vm.to_owned(),
+            os: spec.os,
+            os_variant: spec.os_variant.to_owned(),
+            resources: spec.resources,
+            base_image: spec.base_image.map(|r| r.image.path.clone()),
+            install_media: media,
+            network: run.st.config.network.clone(),
+            hardware: lab_core::MachineHardwareConfig::default(),
+        };
+        run.provider.create(&local_spec).await.map(|_| ())
+    }
+}
+
+/// Flatten/upload the build VM disk into the central golden store, delete the build VM, and
+/// mark the image row `Ready`.
+pub(crate) async fn save_and_finish_golden<const N: usize>(
+    run: &GoldenBuildCtx<'_>,
+    steps: &mut Steps<'_, N>,
+    created: &mut bool,
+    golden_id: Uuid,
+    entry_id: &str,
+    save_step_idx: usize,
+    done_message: String,
+) -> LabResult<()> {
+    steps.begin("Saving the golden image").await?;
+    let (stored_path, size, sha) = if run.node.is_remote() {
+        remote_flatten_golden(run.st, steps.ctx, run.node, run.vm, save_step_idx, N).await?
+    } else {
+        let src = run
+            .st
+            .config
+            .data_dir
+            .join("machines")
+            .join(run.vm)
+            .join("disk0.qcow2");
+        let stamp = crate::db::fmt_ts(crate::db::now())[..16]
+            .replace([':', '-'], "")
+            .replace('T', "-");
+        let dest = run
+            .st
+            .config
+            .data_dir
+            .join("images")
+            .join("golden")
+            .join(format!("{entry_id}-{stamp}.qcow2"));
+        let (size, sha) = save_golden(&src, &dest).await?;
+        (dest.to_string_lossy().into_owned(), size, sha)
+    };
+    store::set_image_path(&run.st.db, golden_id, &stored_path).await?;
+    run.log.file(format!("Saved {stored_path}")).await;
+    run.log
+        .line(format!(
+            "Saved the golden image ({:.1} GB, sha256 {sha})",
+            size as f64 / 1e9
+        ))
+        .await;
+
+    steps.begin("Removing the build machine").await?;
+    run.provider.delete(run.vm).await?;
+    *created = false;
+    store::set_image_result(
+        &run.st.db,
+        golden_id,
+        ImageState::Ready,
+        Some(size),
+        Some(&sha),
+        None,
+    )
+    .await?;
+    steps.ctx.update(done_message, Some(1.0)).await
+}
+
+/// The whole Windows build (runs inside a `BuildGolden` job).
+///
+/// Runs in its own task: when the job is cancelled the job manager drops this future, but the
+/// task notices the cancellation, stops at the next await and still cleans up (build VM,
+/// image row) like after a failure.
+pub async fn run_windows_build(st: AppState, ctx: JobCtx, b: WindowsBuild) -> LabResult<()> {
+    tokio::spawn(async move {
+        let meta = GoldenTaskMeta {
+            entry_id: &b.entry.id,
+            vm_prefix: &b.vm_prefix,
+            node_id: &b.node_id,
+            golden_id: b.golden_id,
+            keep_vm_on_failure: b.keep_vm_on_failure,
+            banner: format!(
+                "Building the golden image for {} ({})",
+                b.entry.name, b.entry.id
+            ),
+        };
+        run_golden_build_task(st, ctx, meta, &BUILD_STEPS, &b, |run, b, steps, created| {
+            Box::pin(build_steps(run, b, steps, created))
+        })
+        .await
+    })
+    .await
+    .map_err(|e| LabError::backend(format!("the build task stopped unexpectedly: {e}"), None))?
 }
 
 /// Build a logical [`lab_node::ImageRef`] from an [`ImageRecord`] (`Artifact` when SHA-256 is set,
@@ -654,24 +829,19 @@ pub(crate) async fn remote_flatten_golden(
 }
 
 async fn build_steps(
-    run: &BuildRun<'_>,
+    run: &GoldenBuildCtx<'_>,
+    b: &WindowsBuild,
     steps: &mut Steps<'_, { BUILD_STEPS.len() }>,
     created: &mut bool,
 ) -> LabResult<()> {
-    let BuildRun {
-        st,
-        node,
-        provider,
-        b,
-        vm,
-        work,
-        log,
+    let GoldenBuildCtx {
+        provider, vm, log, ..
     } = *run;
     let win = b.entry.windows.as_ref().ok_or_else(|| {
         LabError::invalid(format!("{} has no Windows settings", b.entry.id), None)
     })?;
 
-    // 1. Answer file + setup script (in-memory SeedSpec for remote workers; local ISO for FakeProvider).
+    // 1. Answer file + setup script.
     steps.begin("Writing the answer file").await?;
     let seed_files = [
         (
@@ -688,57 +858,25 @@ async fn build_steps(
             seed::WIN_SPECIALIZE_BOOTSTRAP.to_owned(),
         ),
     ];
-    let remote_session = node.v2_session();
-    let seed_iso = work.join("seed.iso");
-    if remote_session.is_none() {
-        seed::write_iso(&seed_iso, "TLSEED", &seed_files).await?;
-    }
 
     // 2. Build VM.
     steps.begin("Creating the build machine").await?;
-    if let Some(session) = remote_session {
-        let remote_spec = lab_node::RemoteCreateSpec {
-            backend_name: vm.to_owned(),
+    create_build_vm(
+        run,
+        steps.ctx,
+        BuildVmCreate {
             os: OsFamily::Windows,
-            os_variant: b.entry.id.clone(),
+            os_variant: &b.entry.id,
             resources: BUILD_RESOURCES,
             base_image: None,
-            install_media: vec![
-                image_ref_for_record(&b.iso),
-                image_ref_for_record(&b.virtio),
-            ],
-            seed: Some(lab_node::SeedSpec {
-                volume_label: "TLSEED".into(),
-                files: seed_files
-                    .into_iter()
-                    .map(|(k, v)| (k.to_owned(), v.into_bytes()))
-                    .collect(),
-            }),
-            network: st.config.network.clone(),
-            hardware: lab_core::MachineHardwareConfig::default(),
-        };
-        let remote = lab_node::RemoteProvider::new(session, node.kind, st.config.stop_timeout_secs);
-        let bridge = crate::artifacts::JobRpcBridge::start(steps.ctx, 1, BUILD_STEPS.len());
-        let res = remote.create_remote(remote_spec, bridge.options()).await;
-        bridge.finish().await;
-        res?;
-    } else {
-        let spec = CreateSpec {
-            backend_name: vm.to_owned(),
-            os: OsFamily::Windows,
-            os_variant: b.entry.id.clone(),
-            resources: BUILD_RESOURCES,
-            base_image: None,
-            install_media: vec![
-                b.iso.image.path.clone(),
-                b.virtio.image.path.clone(),
-                seed_iso.to_string_lossy().into_owned(),
-            ],
-            network: st.config.network.clone(),
-            hardware: lab_core::MachineHardwareConfig::default(),
-        };
-        provider.create(&spec).await?;
-    }
+            install_media: &[&b.iso, &b.virtio],
+            seed_label: "TLSEED",
+            seed_files: &seed_files,
+            step_index: 1,
+            total_steps: BUILD_STEPS.len(),
+        },
+    )
+    .await?;
     *created = true;
     log.line(format!("Created {vm}: 4 vCPUs, 8 GB memory, 64 GB disk"))
         .await;
@@ -809,11 +947,11 @@ async fn build_steps(
     // The script's step running now, and since when (labd's clock; the guest's may be off).
     let mut current: Option<(String, Instant)> = None;
     loop {
-        if guest_file(provider, vm, SETUP_DONE).await.is_some() {
+        if win_guest_file(provider, vm, SETUP_DONE).await.is_some() {
             break;
         }
         if beat.due() {
-            let log_now = guest_file(provider, vm, SETUP_LOG)
+            let log_now = win_guest_file(provider, vm, SETUP_LOG)
                 .await
                 .unwrap_or_default();
             let step = current_setup_step(&log_now);
@@ -834,7 +972,7 @@ async fn build_steps(
             log.line(line).await;
         }
         if started.elapsed() > b.timeouts.setup {
-            if let Some(l) = guest_file(provider, vm, SETUP_LOG).await {
+            if let Some(l) = win_guest_file(provider, vm, SETUP_LOG).await {
                 log.line(format!("--- testlab-setup.log ---\n{l}")).await;
             }
             return Err(LabError::backend(
@@ -852,7 +990,7 @@ async fn build_steps(
         tokio::time::sleep(b.timeouts.poll).await;
     }
     let mut no_ssh = None;
-    if let Some(l) = guest_file(provider, vm, SETUP_LOG).await {
+    if let Some(l) = win_guest_file(provider, vm, SETUP_LOG).await {
         log.line(format!("--- testlab-setup.log ---\n{}", l.trim_end()))
             .await;
         no_ssh = ssh_failure(&l);
@@ -909,7 +1047,7 @@ async fn build_steps(
                 r"C:\Windows\System32\Sysprep\Panther\setuperr.log",
                 r"C:\Windows\System32\Sysprep\Panther\setupact.log",
             ] {
-                if let Some(l) = guest_file(provider, vm, f).await {
+                if let Some(l) = win_guest_file(provider, vm, f).await {
                     let tail: Vec<&str> = l.lines().rev().take(60).collect();
                     let tail: Vec<&str> = tail.into_iter().rev().collect();
                     log.line(format!("--- {f} (last lines) ---\n{}", tail.join("\n")))
@@ -937,47 +1075,7 @@ async fn build_steps(
     ))
     .await;
 
-    // 7. Copy/upload the disk into the central artifact store, read-only.
-    steps.begin("Saving the golden image").await?;
-    let (stored_path, size, sha) = if node.is_remote() {
-        remote_flatten_golden(st, steps.ctx, node, vm, 6, BUILD_STEPS.len()).await?
-    } else {
-        let src = st
-            .config
-            .data_dir
-            .join("machines")
-            .join(vm)
-            .join("disk0.qcow2");
-        let golden_dir = st.config.data_dir.join("images").join("golden");
-        let stamp = crate::db::fmt_ts(crate::db::now())[..16]
-            .replace([':', '-'], "")
-            .replace('T', "-");
-        let dest = golden_dir.join(format!("{}-{stamp}.qcow2", b.entry.id));
-        let (size, sha) = save_golden(&src, &dest).await?;
-        (dest.to_string_lossy().into_owned(), size, sha)
-    };
-    store::set_image_path(&st.db, b.golden_id, &stored_path).await?;
-    // Host paths stay out of the job log (people see it); the build's log file has it.
-    log.file(format!("Saved {stored_path}")).await;
-    log.line(format!(
-        "Saved the golden image ({:.1} GB, sha256 {sha})",
-        size as f64 / 1e9
-    ))
-    .await;
-
-    // 8. Remove the build VM.
-    steps.begin("Removing the build machine").await?;
-    provider.delete(vm).await?;
-    *created = false;
-    store::set_image_result(
-        &st.db,
-        b.golden_id,
-        ImageState::Ready,
-        Some(size),
-        Some(&sha),
-        None,
-    )
-    .await?;
+    // 7–8. Save the golden image and remove the build VM.
     let done = match no_ssh {
         Some(_) => format!(
             "{} golden image is ready, without OpenSSH Server",
@@ -985,7 +1083,7 @@ async fn build_steps(
         ),
         None => format!("{} golden image is ready", b.entry.name),
     };
-    steps.ctx.update(done, Some(1.0)).await
+    save_and_finish_golden(run, steps, created, b.golden_id, &b.entry.id, 6, done).await
 }
 
 /// Repeatedly press [`BOOT_PROMPT_KEY`] to answer UEFI `cdboot.efi`'s

@@ -1,11 +1,11 @@
 //! PostgreSQL CRUD and `GitOps` sync/prune helpers for `software_packs` and its group/user
 //! audience join tables (`pack_access_groups`, `pack_access_users`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use lab_core::{
-    LabError, LabResult, PackArtifactInfo, PackManifest, PackSource, ResourceScope,
-    ResourceVisibility, Role, SoftwarePack, SoftwarePackSummary,
+    LabError, LabResult, PackArtifactInfo, PackManifest, PackSource, ResourceScope, Role,
+    SoftwarePack, SoftwarePackSummary,
 };
 use sqlx::FromRow;
 use sqlx::types::Json;
@@ -14,8 +14,15 @@ use uuid::Uuid;
 
 use super::ResourceAccessSpec;
 use super::artifacts::list_pack_artifacts;
+use super::common::{AccessTables, prune_missing_gitops};
 use crate::db::{Db, DbExt, dec, enc, is_foreign_key_violation, is_unique_violation, now};
 use crate::error::internal;
+
+const PACK_ACCESS: AccessTables = AccessTables {
+    groups: "pack_access_groups",
+    users: "pack_access_users",
+    id_col: "pack_id",
+};
 
 #[derive(FromRow)]
 struct PackRow {
@@ -131,113 +138,11 @@ const PACK_SELECT: &str = "SELECT p.id, p.slug, p.name, p.description, p.version
     FROM software_packs p
     LEFT JOIN users u ON u.id = p.owner_id";
 
-async fn load_pack_access_ids(db: &Db, pack_id: Uuid) -> LabResult<(Vec<Uuid>, Vec<Uuid>)> {
-    let groups: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT group_id FROM pack_access_groups WHERE pack_id = $1 ORDER BY group_id",
-    )
-    .bind(pack_id)
-    .fetch_all(db)
-    .await
-    .db()?;
-    let users: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT user_id FROM pack_access_users WHERE pack_id = $1 ORDER BY user_id",
-    )
-    .bind(pack_id)
-    .fetch_all(db)
-    .await
-    .db()?;
-    Ok((groups, users))
-}
-
-async fn load_all_pack_access_maps(
-    db: &Db,
-) -> LabResult<(HashMap<Uuid, Vec<Uuid>>, HashMap<Uuid, Vec<Uuid>>)> {
-    let group_rows: Vec<(Uuid, Uuid)> = sqlx::query_as(
-        "SELECT pack_id, group_id FROM pack_access_groups ORDER BY pack_id, group_id",
-    )
-    .fetch_all(db)
-    .await
-    .db()?;
-    let user_rows: Vec<(Uuid, Uuid)> =
-        sqlx::query_as("SELECT pack_id, user_id FROM pack_access_users ORDER BY pack_id, user_id")
-            .fetch_all(db)
-            .await
-            .db()?;
-    let mut group_map: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
-    for (pid, gid) in group_rows {
-        group_map.entry(pid).or_default().push(gid);
-    }
-    let mut user_map: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
-    for (pid, uid) in user_rows {
-        user_map.entry(pid).or_default().push(uid);
-    }
-    Ok((group_map, user_map))
-}
-
-async fn replace_pack_access_rows(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    pack_id: Uuid,
-    access: &ResourceAccessSpec,
-) -> LabResult<()> {
-    sqlx::query("DELETE FROM pack_access_groups WHERE pack_id = $1")
-        .bind(pack_id)
-        .execute(&mut **tx)
-        .await
-        .db()?;
-    sqlx::query("DELETE FROM pack_access_users WHERE pack_id = $1")
-        .bind(pack_id)
-        .execute(&mut **tx)
-        .await
-        .db()?;
-
-    if access.visibility != ResourceVisibility::Scoped {
-        return Ok(());
-    }
-
-    for &gid in &access.allowed_group_ids {
-        let res = sqlx::query(
-            "INSERT INTO pack_access_groups (pack_id, group_id) VALUES ($1, $2)
-             ON CONFLICT DO NOTHING",
-        )
-        .bind(pack_id)
-        .bind(gid)
-        .execute(&mut **tx)
-        .await;
-        match res {
-            Ok(_) => {}
-            Err(e) if is_foreign_key_violation(&e) => {
-                return Err(LabError::invalid(
-                    format!("group '{gid}' does not exist"),
-                    Some("Verify group IDs via GET /api/groups."),
-                )
-                .on_field("allowed_group_ids"));
-            }
-            Err(e) => return Err(internal(e)),
-        }
-    }
-
-    for &uid in &access.shared_user_ids {
-        let res = sqlx::query(
-            "INSERT INTO pack_access_users (pack_id, user_id) VALUES ($1, $2)
-             ON CONFLICT DO NOTHING",
-        )
-        .bind(pack_id)
-        .bind(uid)
-        .execute(&mut **tx)
-        .await;
-        match res {
-            Ok(_) => {}
-            Err(e) if is_foreign_key_violation(&e) => {
-                return Err(LabError::invalid(
-                    format!("user '{uid}' does not exist"),
-                    Some("Verify user IDs via GET /api/users/directory."),
-                )
-                .on_field("shared_user_ids"));
-            }
-            Err(e) => return Err(internal(e)),
-        }
-    }
-    Ok(())
+async fn hydrate_pack(db: &Db, row: PackRow) -> LabResult<SoftwarePack> {
+    let id = row.id;
+    let artifacts = list_pack_artifacts(db, id).await?;
+    let (groups, users) = PACK_ACCESS.load_ids(db, id).await?;
+    row.into_pack(artifacts, groups, users)
 }
 
 pub async fn list_pack_summaries(db: &Db) -> LabResult<Vec<SoftwarePackSummary>> {
@@ -247,7 +152,7 @@ pub async fn list_pack_summaries(db: &Db) -> LabResult<Vec<SoftwarePackSummary>>
     .fetch_all(db)
     .await
     .db()?;
-    let (mut group_map, mut user_map) = load_all_pack_access_maps(db).await?;
+    let (mut group_map, mut user_map) = PACK_ACCESS.load_all_maps(db).await?;
     rows.into_iter()
         .map(|row| {
             let groups = group_map.remove(&row.id).unwrap_or_default();
@@ -265,12 +170,10 @@ pub async fn get_pack(db: &Db, id: Uuid) -> LabResult<Option<SoftwarePack>> {
     .fetch_optional(db)
     .await
     .db()?;
-    let Some(row) = row else {
-        return Ok(None);
-    };
-    let artifacts = list_pack_artifacts(db, id).await?;
-    let (groups, users) = load_pack_access_ids(db, id).await?;
-    Ok(Some(row.into_pack(artifacts, groups, users)?))
+    match row {
+        Some(row) => Ok(Some(hydrate_pack(db, row).await?)),
+        None => Ok(None),
+    }
 }
 
 /// Look up a pack by slug, preferring global scope over user-scoped packs when both exist.
@@ -284,13 +187,10 @@ pub async fn get_pack_by_slug(db: &Db, slug: &str) -> LabResult<Option<SoftwareP
     .fetch_optional(db)
     .await
     .db()?;
-    let Some(row) = row else {
-        return Ok(None);
-    };
-    let id = row.id;
-    let artifacts = list_pack_artifacts(db, id).await?;
-    let (groups, users) = load_pack_access_ids(db, id).await?;
-    Ok(Some(row.into_pack(artifacts, groups, users)?))
+    match row {
+        Some(row) => Ok(Some(hydrate_pack(db, row).await?)),
+        None => Ok(None),
+    }
 }
 
 /// Look up a pack by slug within a specific `(scope, owner_id)` uniqueness namespace.
@@ -317,13 +217,10 @@ pub async fn get_pack_by_slug_in_scope(
         .await
         .db()?,
     };
-    let Some(row) = row else {
-        return Ok(None);
-    };
-    let id = row.id;
-    let artifacts = list_pack_artifacts(db, id).await?;
-    let (groups, users) = load_pack_access_ids(db, id).await?;
-    Ok(Some(row.into_pack(artifacts, groups, users)?))
+    match row {
+        Some(row) => Ok(Some(hydrate_pack(db, row).await?)),
+        None => Ok(None),
+    }
 }
 
 pub async fn require_pack(db: &Db, id: Uuid) -> LabResult<SoftwarePack> {
@@ -391,7 +288,7 @@ pub async fn insert_pack_with_access(
         Err(e) => return Err(internal(e)),
     }
 
-    replace_pack_access_rows(&mut tx, id, access).await?;
+    PACK_ACCESS.replace_rows(&mut tx, id, access).await?;
     tx.commit().await.db()?;
     require_pack(db, id).await
 }
@@ -476,7 +373,7 @@ pub async fn update_pack_with_access(
         Err(e) => return Err(internal(e)),
     }
 
-    replace_pack_access_rows(&mut tx, id, access).await?;
+    PACK_ACCESS.replace_rows(&mut tx, id, access).await?;
     tx.commit().await.db()?;
     require_pack(db, id).await
 }
@@ -505,7 +402,7 @@ pub async fn update_pack_access(
     if r.rows_affected() == 0 {
         return Err(LabError::not_found(format!("Software pack {id}")));
     }
-    replace_pack_access_rows(&mut tx, id, access).await?;
+    PACK_ACCESS.replace_rows(&mut tx, id, access).await?;
     tx.commit().await.db()?;
     require_pack(db, id).await
 }
@@ -556,31 +453,11 @@ pub async fn prune_missing_gitops_packs<S: std::hash::BuildHasher>(
     db: &Db,
     keep_slugs_lower: &HashSet<String, S>,
 ) -> LabResult<Vec<String>> {
-    let rows: Vec<(Uuid, String)> = sqlx::query_as(
-        "SELECT id, slug FROM software_packs WHERE scope = 'global' AND source = 'gitops'",
+    prune_missing_gitops(
+        db,
+        "software_packs",
+        keep_slugs_lower,
+        Some("keeping removed gitops pack because profiles or machines still reference it"),
     )
-    .fetch_all(db)
     .await
-    .db()?;
-    let mut removed = Vec::new();
-    for (id, slug) in rows {
-        if keep_slugs_lower.contains(&slug.to_ascii_lowercase()) {
-            continue;
-        }
-        match sqlx::query("DELETE FROM software_packs WHERE id = $1")
-            .bind(id)
-            .execute(db)
-            .await
-        {
-            Ok(_) => removed.push(slug),
-            Err(e) if is_foreign_key_violation(&e) => {
-                tracing::warn!(
-                    slug = %slug,
-                    "keeping removed gitops pack because profiles or machines still reference it"
-                );
-            }
-            Err(e) => return Err(internal(e)),
-        }
-    }
-    Ok(removed)
 }

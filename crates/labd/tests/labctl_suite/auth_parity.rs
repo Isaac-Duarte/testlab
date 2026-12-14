@@ -14,42 +14,24 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
-use clap::{CommandFactory as _, Parser as _};
+use clap::CommandFactory as _;
 use lab_core::{
-    CreatePackProfileRequest, CreatePackRequest, CreateRunbookRequest, CustomIsoInfo, ExecOutput,
-    Image, ImageKind, ImageState, OsFamily, PackManifest, PackOsOverrides, ProviderKind,
-    RunbookManifest, TokenScope,
+    CreatePackProfileRequest, CreatePackRequest, CreateRunbookRequest, CustomIsoInfo, OsFamily,
+    PackManifest, PackOsOverrides, ProviderKind, RunbookManifest, TokenScope,
 };
-use labctl::cli::{Cli, run};
 use labd::auth::{AuthMethod, CompositeAuth, CurrentUser};
 use labd::capacity::FixedProbe;
-use labd::catalog::Catalog;
 use labd::config::Config;
 use labd::db;
-use labd::images::ImageLibrary;
-use labd::images::store::{ImageRecord, insert_image};
+use labd::images::store::insert_image;
 use labd::providers::{NodeHandle, NodeRegistry};
-use labd::test_support::{FakeProvider, roomy_host};
+use labd::test_support::roomy_host;
 use labd::{AppState, Deps};
 use tokio::net::TcpListener;
-use tokio::task::JoinHandle;
-use uuid::Uuid;
 
-struct ServerGuard(JoinHandle<()>);
-
-impl Drop for ServerGuard {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
-struct Out {
-    code: i32,
-    stdout: String,
-    stderr: String,
-}
+use super::*;
 
 async fn run_labctl(url: &str, token: &str, args: &[&str]) -> Out {
     let argv = ["labctl", "--url", url, "--token", token]
@@ -273,50 +255,13 @@ async fn every_api_backed_labctl_command_works_with_scoped_bearer_tokens() {
                 return None;
             }
             // Check latest pushed script.sh inside the guest.
-            let pushed = {
-                let latest = prov
-                    .pushes
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .rev()
-                    .find(|(_, p, _)| p.ends_with("script.sh"))
-                    .map(|(_, p, _)| p.clone());
-                latest
-                    .and_then(|p| prov.guest_files.lock().unwrap().get(&p).cloned())
-                    .map(|v| String::from_utf8_lossy(&v).into_owned())
-                    .unwrap_or_default()
-            };
-            if pushed.contains("HOOK=INSTALL") {
-                installed.store(true, Ordering::SeqCst);
-                return ok("installed ok\n".into());
-            }
-            if pushed.contains("HOOK=UNINSTALL") {
-                installed.store(false, Ordering::SeqCst);
-                return ok("uninstalled ok\n".into());
-            }
-            if pushed.contains("HOOK=CHECK") {
-                if installed.load(Ordering::SeqCst) {
-                    return ok(
-                        r#"{"state":"installed","healthy":true,"version":"1.0.0","summary":"ok"}"#
-                            .into(),
-                    );
-                }
-                return Some(ExecOutput {
-                    exit_code: 3,
-                    stdout:
-                        r#"{"state":"not_installed","healthy":false,"summary":"not installed"}"#
-                            .into(),
-                    stderr: String::new(),
-                });
-            }
-            if pushed.contains("HOOK=ACTION") {
-                return ok("action ok\n".into());
-            }
-            if pushed.contains("HOOK=RUNBOOK") {
-                return ok("runbook ok\n".into());
-            }
-            None
+            let pushed = latest_pushed_script(&prov, "script.sh");
+            dispatch_pack_hook(
+                &pushed,
+                &installed,
+                r#"{"state":"installed","healthy":true,"version":"1.0.0","summary":"ok"}"#,
+                "runbook ok\n",
+            )
         }));
     }
 

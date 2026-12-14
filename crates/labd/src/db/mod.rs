@@ -1017,365 +1017,72 @@ mod tests {
         })
         .to_string();
 
-        sqlx::query(
-            "INSERT INTO users (id, login, display_name, role, quota_max_vcpus, quota_max_memory_mib,
-                                quota_max_disk_gib, quota_max_running, disabled_at, created_at, last_seen_at)
-             VALUES ($1, 'alice@example.com', 'Alice', 'admin', 16, 32768, 400, 3, '', $2, $3)",
-        )
-        .bind(user_id.to_string())
-        .bind(&t0_s)
-        .bind(&t1_s)
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        sqlx::query(
-            "INSERT INTO user_sessions (id, user_id, token_hash, created_at, expires_at, last_seen_at, revoked_at)
-             VALUES ($1, $2, 'sess_hash_1', $3, $4, $3, NULL)",
-        )
-        .bind(session_id.to_string())
-        .bind(user_id.to_string())
-        .bind(&t0_s)
-        .bind(&t2_s)
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        sqlx::query(
-            "INSERT INTO user_invites (id, email, role, purpose, token_hash, created_by, expires_at, used_at, created_at)
-             VALUES ($1, 'bob@example.com', 'member', 'invite', 'inv_hash_1', $2, $3, NULL, $4)",
-        )
-        .bind(invite_id.to_string())
-        .bind(user_id.to_string())
-        .bind(&t2_s)
-        .bind(&t0_s)
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        sqlx::query(
-            "INSERT INTO user_totp_recovery_codes (id, user_id, code_hash, used_at, created_at)
-             VALUES ($1, $2, 'rec_hash_1', NULL, $3)",
-        )
-        .bind(recovery_id.to_string())
-        .bind(user_id.to_string())
-        .bind(&t0_s)
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        sqlx::query(
-            "INSERT INTO api_tokens (id, user_id, name, token_prefix, token_hash, scopes, created_at, expires_at, last_used_at, revoked_at)
-             VALUES ($1, $2, 'ci-token', 'lab_12345678', 'tok_hash_1', '[\"lab:read\",\"lab:vm\"]', $3, $4, $5, NULL)",
-        )
-        .bind(token_id.to_string())
-        .bind(user_id.to_string())
-        .bind(&t0_s)
-        .bind(&t2_s)
-        .bind(&t1_s)
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        sqlx::query("INSERT INTO user_tours (user_id, tour, seen_at) VALUES ($1, 'welcome', $2)")
-            .bind(user_id.to_string())
-            .bind(&t1_s)
+        let pack_json_sql = pack_manifest_json.replace('\'', "''");
+        let seed_sql = format!(
+            "INSERT INTO users (id, login, display_name, role, quota_max_vcpus, quota_max_memory_mib, quota_max_disk_gib, quota_max_running, disabled_at, created_at, last_seen_at)
+             VALUES ('{user_id}', 'alice@example.com', 'Alice', 'admin', 16, 32768, 400, 3, '', '{t0_s}', '{t1_s}');
+             INSERT INTO user_sessions (id, user_id, token_hash, created_at, expires_at, last_seen_at, revoked_at)
+             VALUES ('{session_id}', '{user_id}', 'sess_hash_1', '{t0_s}', '{t2_s}', '{t0_s}', NULL);
+             INSERT INTO user_invites (id, email, role, purpose, token_hash, created_by, expires_at, used_at, created_at)
+             VALUES ('{invite_id}', 'bob@example.com', 'member', 'invite', 'inv_hash_1', '{user_id}', '{t2_s}', NULL, '{t0_s}');
+             INSERT INTO user_totp_recovery_codes (id, user_id, code_hash, used_at, created_at)
+             VALUES ('{recovery_id}', '{user_id}', 'rec_hash_1', NULL, '{t0_s}');
+             INSERT INTO api_tokens (id, user_id, name, token_prefix, token_hash, scopes, created_at, expires_at, last_used_at, revoked_at)
+             VALUES ('{token_id}', '{user_id}', 'ci-token', 'lab_12345678', 'tok_hash_1', '[\"lab:read\",\"lab:vm\"]', '{t0_s}', '{t2_s}', '{t1_s}', NULL);
+             INSERT INTO user_tours (user_id, tour, seen_at) VALUES ('{user_id}', 'welcome', '{t1_s}');
+             INSERT INTO nodes (id, name, provider, arch, token_prefix, token_hash, labels_json, capabilities_json, last_seen_at, created_at)
+             VALUES ('kvm-1', 'KVM One', 'libvirt', 'x86_64', 'labnode_11223344', 'node_hash_1', '[\"gpu\",\"nvme\"]', '{{\"live_snapshots\":true,\"hibernate\":true}}', '{t1_s}', '{t0_s}');
+             INSERT INTO node_join_tokens (id, token_prefix, token_hash, created_by, created_at, expires_at, used_at, used_by_node_id)
+             VALUES ('{join_token_id}', 'labjoin_aabbccdd', 'join_hash_1', '{user_id}', '{t0_s}', '{t2_s}', '{t1_s}', 'kvm-1');
+             INSERT INTO machines (id, name, owner_id, os, os_variant, provider, node_id, backend_ref, state, vcpus, memory_mib, disk_gib, created_at, expires_at, state_changed_at, last_activity_at, expires_set_at, expiry_warned_at, network_condition, forked_from_machine_id)
+             VALUES ('{machine_id}', 'win-lab', '{user_id}', 'windows', 'win11-24h2', 'libvirt', 'kvm-1', 'tl-win-lab', 'running', 4, 8192, 80, '{t0_s}', '{t2_s}', '{t1_s}', '{t1_s}', '{t0_s}', NULL, '{{\"mode\":\"offline\"}}', '{parent_machine_id}');
+             INSERT INTO images (id, catalog_id, kind, name, path, managed, state, created_at, baked_packs_json)
+             VALUES ('{iso_image_id}', 'win11-24h2', 'iso', 'Win11 ISO', '/var/lib/labd/iso/win11.iso', TRUE, 'ready', '{t0_s}', '[]'::jsonb);
+             INSERT INTO images (id, catalog_id, kind, name, path, managed, state, built_from, job_id, created_at, created_by, source_machine_id, baked_packs_json)
+             VALUES ('{golden_image_id}', 'win11-24h2', 'golden', 'Win11 Golden', '/var/lib/labd/golden/win11.qcow2', TRUE, 'ready', '{iso_image_id}', '{job_id}', '{t1_s}', '{user_id}', '', '[]'::jsonb);
+             INSERT INTO image_build_inputs (image_id, source_image_id) VALUES ('{golden_image_id}', '{iso_image_id}');
+             INSERT INTO machine_guest (machine_id, image_id, hostname, username, password, password_sealed, seed_path, created_at)
+             VALUES ('{machine_id}', '{golden_image_id}', 'TL-WINLAB', 'lab', '{guest_pw_sealed}', TRUE, '/var/lib/labd/seeds/tl-win-lab.iso', '{t0_s}');
+             INSERT INTO snapshot_meta (machine_id, name, created_by, created_at, running, packs_snapshot_json)
+             VALUES ('{machine_id}', 'clean', 'alice@example.com', '{t1_s}', TRUE, '[]'::jsonb);
+             INSERT INTO machine_archives (machine_id, path, size_bytes, archived_at, snapshots_json)
+             VALUES ('{machine_id}', '/archive/win-lab.tar.zst', 1048576, '{t1_s}', '[\"clean\",\"before-agent\"]');
+             INSERT INTO console_recordings (id, machine_id, machine_name, started_by, started_at, ended_at, duration_secs, size_bytes, protocol, file_path, capped)
+             VALUES ('{recording_id}', '{machine_id}', 'win-lab', 'alice@example.com', '{t0_s}', '{t1_s}', 3600, 4096, 'rdp', '/rec/1.guac', FALSE);
+             INSERT INTO jobs (id, kind, state, machine_id, user_id, message, error_json, created_at, updated_at, steps_json, step_index)
+             VALUES ('{job_id}', 'create_machine', 'failed', '{machine_id}', '{user_id}', 'boom', '{{\"code\":\"backend\",\"message\":\"boom\",\"hint\":null,\"field\":null}}', '{t0_s}', '{t1_s}', '[\"Clone\",\"Boot\"]', 1);
+             INSERT INTO job_log (job_id, at, message) VALUES ('{job_id}', '{t0_s}', 'started');
+             INSERT INTO job_timings (kind, key, seconds, finished_at) VALUES ('create', 'win11-24h2', 120, '{t1_s}');
+             INSERT INTO audit_log (at, user_id, user_login, action, target_kind, target_id, detail_json)
+             VALUES ('{t0_s}', '{user_id}', 'alice@example.com', 'machine.create', 'machine', '{machine_id}', '{{\"name\":\"win-lab\"}}'),
+                    ('{t1_s}', NULL, 'system', 'machine.stop', 'machine', '{machine_id}', '{{}}');
+             INSERT INTO settings (key, value_json, updated_at, updated_by)
+             VALUES ('migration_test_flag', '{{\"enabled\":true}}', '{t1_s}', 'alice@example.com');
+             INSERT INTO labd_instance (id, instance_id, created_at) VALUES (1, '{instance_uuid}', '{t0_s}');
+             INSERT INTO active_build_vms (node_id, vm_name, job_id, created_at) VALUES ('kvm-1', 'tl-build-1', '{job_id}', '{t0_s}');
+             INSERT INTO upload_sessions (id, node_id, user_id, job_id, purpose, target_kind, storage_backend, object_key, part_size_bytes, max_bytes, written_bytes, expires_at, created_at)
+             VALUES ('{upload_id}', 'kvm-1', '{user_id}', '{job_id}', 'golden', 'data', 'local_fs', 'golden/win11.qcow2', 67108864, 1073741824, 1024, '{t2_s}', '{t0_s}');
+             INSERT INTO software_packs (id, slug, name, description, version, category, source, manifest_json, created_at, updated_at)
+             VALUES ('{pack_id}', 'endpoint-agent', 'Acme Endpoint Agent', 'Agent', '1.0.0', 'endpoint-agent', 'ui', '{pack_json_sql}'::jsonb, '{t0_s}', '{t1_s}');
+             INSERT INTO pack_profiles (id, pack_id, name, params_json, help_overrides_json, os_overrides_json, created_at, updated_at)
+             VALUES ('{profile_id}', '{pack_id}', 'Prod', '{{\"tenant\":\"acme\"}}'::jsonb, '{{}}'::jsonb, '{{}}'::jsonb, '{t0_s}', '{t1_s}');
+             INSERT INTO pack_artifacts (id, pack_id, profile_id, os, source, file_name, sha256, size_bytes, fetched_at, created_at)
+             VALUES ('{artifact_id}', '{pack_id}', '{profile_id}', 'windows', 'upload', 'agent.msi', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 2048, '{t1_s}', '{t0_s}');
+             INSERT INTO pack_profile_secrets (profile_id, param_key, ciphertext, updated_at)
+             VALUES ('{profile_id}', 'reg_code', 'v1:placeholder', '{t1_s}');
+             INSERT INTO machine_packs (machine_id, pack_id, profile_id, state, healthy, installed_at, checked_at, logs_job_id, logs_collected_at, logs_size_bytes, updated_at)
+             VALUES ('{machine_id}', '{pack_id}', '{profile_id}', 'installed', TRUE, '{t0_s}', '{t1_s}', '{job_id}', '{t1_s}', 512, '{t1_s}');
+             INSERT INTO machine_pack_steps (machine_id, pack_id, step_index, done_by, done_at)
+             VALUES ('{machine_id}', '{pack_id}', 0, '{user_id}', '{t1_s}');
+             INSERT INTO runbook_scripts (id, slug, name, description, category, source, manifest_json, created_at, updated_at)
+             VALUES ('{runbook_id}', 'diag-check', 'Diagnostics', '', 'general', 'ui', '{runbook_manifest_json}'::jsonb, '{t0_s}', '{t1_s}');
+             INSERT INTO runbook_secrets (script_id, param_key, ciphertext, updated_at)
+             VALUES ('{runbook_id}', 'api_key', 'v1:placeholder', '{t1_s}');"
+        );
+        sqlx::raw_sql(sqlx::AssertSqlSafe(seed_sql))
             .execute(&pool)
             .await
             .unwrap();
-
-        sqlx::query(
-            "INSERT INTO nodes (id, name, provider, arch, token_prefix, token_hash, labels_json, capabilities_json, last_seen_at, created_at)
-             VALUES ('kvm-1', 'KVM One', 'libvirt', 'x86_64', 'labnode_11223344', 'node_hash_1',
-                     '[\"gpu\",\"nvme\"]', '{\"live_snapshots\":true,\"hibernate\":true}', $1, $2)",
-        )
-        .bind(&t1_s)
-        .bind(&t0_s)
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        sqlx::query(
-            "INSERT INTO node_join_tokens (id, token_prefix, token_hash, created_by, created_at, expires_at, used_at, used_by_node_id)
-             VALUES ($1, 'labjoin_aabbccdd', 'join_hash_1', $2, $3, $4, $5, 'kvm-1')",
-        )
-        .bind(join_token_id.to_string())
-        .bind(user_id.to_string())
-        .bind(&t0_s)
-        .bind(&t2_s)
-        .bind(&t1_s)
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        sqlx::query(
-            "INSERT INTO machines (id, name, owner_id, os, os_variant, provider, node_id, backend_ref,
-                                   state, vcpus, memory_mib, disk_gib, created_at, expires_at,
-                                   state_changed_at, last_activity_at, expires_set_at, expiry_warned_at,
-                                   network_condition, forked_from_machine_id)
-             VALUES ($1, 'win-lab', $2, 'windows', 'win11-24h2', 'libvirt', 'kvm-1', 'tl-win-lab',
-                     'running', 4, 8192, 80, $3, $4, $5, $5, $3, NULL, '{\"mode\":\"offline\"}', $6)",
-        )
-        .bind(machine_id.to_string())
-        .bind(user_id.to_string())
-        .bind(&t0_s)
-        .bind(&t2_s)
-        .bind(&t1_s)
-        .bind(parent_machine_id.to_string())
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        sqlx::query(
-            "INSERT INTO images (id, catalog_id, kind, name, path, managed, state, created_at, baked_packs_json)
-             VALUES ($1, 'win11-24h2', 'iso', 'Win11 ISO', '/var/lib/labd/iso/win11.iso', TRUE, 'ready', $2, '[]'::jsonb)",
-        )
-        .bind(iso_image_id.to_string())
-        .bind(&t0_s)
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        sqlx::query(
-            "INSERT INTO images (id, catalog_id, kind, name, path, managed, state, built_from, job_id, created_at, created_by, source_machine_id, baked_packs_json)
-             VALUES ($1, 'win11-24h2', 'golden', 'Win11 Golden', '/var/lib/labd/golden/win11.qcow2', TRUE, 'ready', $2, $3, $4, $5, '', '[]'::jsonb)",
-        )
-        .bind(golden_image_id.to_string())
-        .bind(iso_image_id.to_string())
-        .bind(job_id.to_string())
-        .bind(&t1_s)
-        .bind(user_id.to_string())
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        sqlx::query("INSERT INTO image_build_inputs (image_id, source_image_id) VALUES ($1, $2)")
-            .bind(golden_image_id.to_string())
-            .bind(iso_image_id.to_string())
-            .execute(&pool)
-            .await
-            .unwrap();
-
-        sqlx::query(
-            "INSERT INTO machine_guest (machine_id, image_id, hostname, username, password, password_sealed, seed_path, created_at)
-             VALUES ($1, $2, 'TL-WINLAB', 'lab', $3, TRUE, '/var/lib/labd/seeds/tl-win-lab.iso', $4)",
-        )
-        .bind(machine_id.to_string())
-        .bind(golden_image_id.to_string())
-        .bind(&guest_pw_sealed)
-        .bind(&t0_s)
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        sqlx::query(
-            "INSERT INTO snapshot_meta (machine_id, name, created_by, created_at, running, packs_snapshot_json)
-             VALUES ($1, 'clean', 'alice@example.com', $2, TRUE, '[]'::jsonb)",
-        )
-        .bind(machine_id.to_string())
-        .bind(&t1_s)
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        sqlx::query(
-            "INSERT INTO machine_archives (machine_id, path, size_bytes, archived_at, snapshots_json)
-             VALUES ($1, '/archive/win-lab.tar.zst', 1048576, $2, '[\"clean\",\"before-agent\"]')",
-        )
-        .bind(machine_id.to_string())
-        .bind(&t1_s)
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        sqlx::query(
-            "INSERT INTO console_recordings (id, machine_id, machine_name, started_by, started_at, ended_at, duration_secs, size_bytes, protocol, file_path, capped)
-             VALUES ($1, $2, 'win-lab', 'alice@example.com', $3, $4, 3600, 4096, 'rdp', '/rec/1.guac', FALSE)",
-        )
-        .bind(recording_id.to_string())
-        .bind(machine_id.to_string())
-        .bind(&t0_s)
-        .bind(&t1_s)
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        sqlx::query(
-            "INSERT INTO jobs (id, kind, state, machine_id, user_id, message, error_json, created_at, updated_at, steps_json, step_index)
-             VALUES ($1, 'create_machine', 'failed', $2, $3, 'boom',
-                     '{\"code\":\"backend\",\"message\":\"boom\",\"hint\":null,\"field\":null}',
-                     $4, $5, '[\"Clone\",\"Boot\"]', 1)",
-        )
-        .bind(job_id.to_string())
-        .bind(machine_id.to_string())
-        .bind(user_id.to_string())
-        .bind(&t0_s)
-        .bind(&t1_s)
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        sqlx::query("INSERT INTO job_log (job_id, at, message) VALUES ($1, $2, 'started')")
-            .bind(job_id.to_string())
-            .bind(&t0_s)
-            .execute(&pool)
-            .await
-            .unwrap();
-
-        sqlx::query(
-            "INSERT INTO job_timings (kind, key, seconds, finished_at) VALUES ('create', 'win11-24h2', 120, $1)",
-        )
-        .bind(&t1_s)
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        sqlx::query(
-            "INSERT INTO audit_log (at, user_id, user_login, action, target_kind, target_id, detail_json)
-             VALUES ($1, $2, 'alice@example.com', 'machine.create', 'machine', $3, '{\"name\":\"win-lab\"}'),
-                    ($4, NULL, 'system', 'machine.stop', 'machine', $3, '{}')",
-        )
-        .bind(&t0_s)
-        .bind(user_id.to_string())
-        .bind(machine_id.to_string())
-        .bind(&t1_s)
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        sqlx::query(
-            "INSERT INTO settings (key, value_json, updated_at, updated_by)
-             VALUES ('migration_test_flag', '{\"enabled\":true}', $1, 'alice@example.com')",
-        )
-        .bind(&t1_s)
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        sqlx::query("INSERT INTO labd_instance (id, instance_id, created_at) VALUES (1, $1, $2)")
-            .bind(instance_uuid.to_string())
-            .bind(&t0_s)
-            .execute(&pool)
-            .await
-            .unwrap();
-
-        sqlx::query(
-            "INSERT INTO active_build_vms (node_id, vm_name, job_id, created_at) VALUES ('kvm-1', 'tl-build-1', $1, $2)",
-        )
-        .bind(job_id.to_string())
-        .bind(&t0_s)
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        sqlx::query(
-            "INSERT INTO upload_sessions (id, node_id, user_id, job_id, purpose, target_kind, storage_backend,
-                                          object_key, part_size_bytes, max_bytes, written_bytes, expires_at, created_at)
-             VALUES ($1, 'kvm-1', $2, $3, 'golden', 'data', 'local_fs', 'golden/win11.qcow2', 67108864, 1073741824, 1024, $4, $5)",
-        )
-        .bind(upload_id.to_string())
-        .bind(user_id.to_string())
-        .bind(job_id.to_string())
-        .bind(&t2_s)
-        .bind(&t0_s)
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        sqlx::query(
-            "INSERT INTO software_packs (id, slug, name, description, version, category, source, manifest_json, created_at, updated_at)
-             VALUES ($1, 'endpoint-agent', 'Acme Endpoint Agent', 'Agent', '1.0.0', 'endpoint-agent', 'ui', $2::jsonb, $3, $4)",
-        )
-        .bind(pack_id.to_string())
-        .bind(&pack_manifest_json)
-        .bind(&t0_s)
-        .bind(&t1_s)
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        sqlx::query(
-            "INSERT INTO pack_profiles (id, pack_id, name, params_json, help_overrides_json, os_overrides_json, created_at, updated_at)
-             VALUES ($1, $2, 'Prod', '{\"tenant\":\"acme\"}'::jsonb, '{}'::jsonb, '{}'::jsonb, $3, $4)",
-        )
-        .bind(profile_id.to_string())
-        .bind(pack_id.to_string())
-        .bind(&t0_s)
-        .bind(&t1_s)
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        sqlx::query(
-            "INSERT INTO pack_artifacts (id, pack_id, profile_id, os, source, file_name, sha256, size_bytes, fetched_at, created_at)
-             VALUES ($1, $2, $3, 'windows', 'upload', 'agent.msi', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 2048, $4, $5)",
-        )
-        .bind(artifact_id.to_string())
-        .bind(pack_id.to_string())
-        .bind(profile_id.to_string())
-        .bind(&t1_s)
-        .bind(&t0_s)
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        sqlx::query(
-            "INSERT INTO pack_profile_secrets (profile_id, param_key, ciphertext, updated_at)
-             VALUES ($1, 'reg_code', 'v1:placeholder', $2)",
-        )
-        .bind(profile_id.to_string())
-        .bind(&t1_s)
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        sqlx::query(
-            "INSERT INTO machine_packs (machine_id, pack_id, profile_id, state, healthy, installed_at, checked_at, logs_job_id, logs_collected_at, logs_size_bytes, updated_at)
-             VALUES ($1, $2, $3, 'installed', TRUE, $4, $5, $6, $5, 512, $5)",
-        )
-        .bind(machine_id.to_string())
-        .bind(pack_id.to_string())
-        .bind(profile_id.to_string())
-        .bind(&t0_s)
-        .bind(&t1_s)
-        .bind(job_id.to_string())
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        sqlx::query(
-            "INSERT INTO machine_pack_steps (machine_id, pack_id, step_index, done_by, done_at)
-             VALUES ($1, $2, 0, $3, $4)",
-        )
-        .bind(machine_id.to_string())
-        .bind(pack_id.to_string())
-        .bind(user_id.to_string())
-        .bind(&t1_s)
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        sqlx::query(
-            "INSERT INTO runbook_scripts (id, slug, name, description, category, source, manifest_json, created_at, updated_at)
-             VALUES ($1, 'diag-check', 'Diagnostics', '', 'general', 'ui', $2::jsonb, $3, $4)",
-        )
-        .bind(runbook_id.to_string())
-        .bind(&runbook_manifest_json)
-        .bind(&t0_s)
-        .bind(&t1_s)
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        sqlx::query(
-            "INSERT INTO runbook_secrets (script_id, param_key, ciphertext, updated_at)
-             VALUES ($1, 'api_key', 'v1:placeholder', $2)",
-        )
-        .bind(runbook_id.to_string())
-        .bind(&t1_s)
-        .execute(&pool)
-        .await
-        .unwrap();
 
         // 3. Run full MIGRATOR (validates 0001+0002 checksums and applies 0003).
         MIGRATOR.run(&pool).await.unwrap();

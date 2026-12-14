@@ -14,22 +14,7 @@ use crate::state::AppState;
 
 /// Capture a lossless PNG or WebP screenshot of a running machine's graphical display, with
 /// optional cropping, full-screen coordinate grid overlay, and aspect-preserving downscaling.
-#[utoipa::path(
-    get,
-    path = "/api/machines/{id}/screenshot",
-    tag = "machines",
-    params(
-        ("id" = Uuid, Path, description = "Machine id"),
-        ScreenshotQuery,
-    ),
-    responses(
-        (status = 200, content_type = "image/png", body = Vec<u8>, description = "Lossless PNG or WebP screenshot with coordinate headers"),
-        (status = 400, body = lab_core::ApiError, description = "Invalid crop, format, or max_long_edge parameters"),
-        (status = 403, body = lab_core::ApiError, description = "Not owner/admin/shared, or imported machine"),
-        (status = 404, body = lab_core::ApiError, description = "Machine not found"),
-        (status = 409, body = lab_core::ApiError, description = "Machine is archived or not running"),
-    )
-)]
+#[utoipa::path(get, path = "/machines/{id}/screenshot", tag = "machines", params(("id" = Uuid, Path, description = "Machine id"), ScreenshotQuery), responses((status = 200, content_type = "image/png", body = Vec<u8>, description = "Lossless PNG or WebP screenshot with coordinate headers")))]
 pub async fn screenshot(
     State(st): State<AppState>,
     user: CurrentUser,

@@ -51,8 +51,7 @@ pub async fn prune_audit(db: &db::Db, now: time::OffsetDateTime) -> LabResult<u6
 }
 
 /// The quota new members get and how long the audit log is kept.
-#[utoipa::path(get, path = "/api/team/settings", tag = "admin",
-    responses((status = 200, body = TeamSettings)))]
+#[utoipa::path(get, path = "/team/settings", tag = "admin", responses((status = 200, body = TeamSettings)))]
 pub async fn get_team_settings(
     State(st): State<AppState>,
     _user: CurrentUser,
@@ -62,10 +61,7 @@ pub async fn get_team_settings(
 
 /// Admins: change the default quota for new members and the audit log's retention.
 /// Audited (`team.settings`).
-#[utoipa::path(patch, path = "/api/team/settings", tag = "admin",
-    request_body = UpdateTeamSettingsRequest,
-    responses((status = 200, body = TeamSettings), (status = 400, body = lab_core::ApiError),
-        (status = 403, body = lab_core::ApiError)))]
+#[utoipa::path(patch, path = "/team/settings", tag = "admin", request_body = UpdateTeamSettingsRequest, responses((status = 200, body = TeamSettings)))]
 pub async fn update_team_settings(
     State(st): State<AppState>,
     user: CurrentUser,

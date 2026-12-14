@@ -1,11 +1,9 @@
 //! PostgreSQL CRUD, sealed-secret, and audience access helpers for `pack_profiles`,
 //! `pack_profile_secrets`, `pack_profile_access_groups`, and `pack_profile_access_users`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
-use lab_core::{
-    LabError, LabResult, PackManifest, PackOsOverrides, PackProfile, ResourceVisibility, Role,
-};
+use lab_core::{LabError, LabResult, PackManifest, PackOsOverrides, PackProfile, Role};
 use sqlx::FromRow;
 use sqlx::types::Json;
 use time::OffsetDateTime;
@@ -13,10 +11,23 @@ use uuid::Uuid;
 
 use super::ResourceAccessSpec;
 use super::artifacts::list_profile_artifacts;
-use crate::db::{Db, DbExt, dec, enc, is_foreign_key_violation, is_unique_violation, now};
+use super::common::{AccessTables, SecretTable};
+use crate::db::{Db, DbExt, dec, enc, is_unique_violation, now};
 use crate::error::internal;
 use crate::packs::scrub::pack_secret_aad;
 use crate::secrets::SecretBox;
+
+const PROFILE_ACCESS: AccessTables = AccessTables {
+    groups: "pack_profile_access_groups",
+    users: "pack_profile_access_users",
+    id_col: "profile_id",
+};
+
+const PROFILE_SECRETS: SecretTable = SecretTable {
+    table: "pack_profile_secrets",
+    id_col: "profile_id",
+    aad: pack_secret_aad,
+};
 
 #[derive(FromRow)]
 struct ProfileRow {
@@ -48,116 +59,6 @@ const PROFILE_SELECT: &str = "SELECT pp.id, pp.pack_id, p.slug AS pack_slug, pp.
     JOIN software_packs p ON p.id = pp.pack_id
     LEFT JOIN users u ON u.id = pp.owner_id";
 
-async fn load_profile_access_ids(db: &Db, profile_id: Uuid) -> LabResult<(Vec<Uuid>, Vec<Uuid>)> {
-    let groups: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT group_id FROM pack_profile_access_groups WHERE profile_id = $1 ORDER BY group_id",
-    )
-    .bind(profile_id)
-    .fetch_all(db)
-    .await
-    .db()?;
-    let users: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT user_id FROM pack_profile_access_users WHERE profile_id = $1 ORDER BY user_id",
-    )
-    .bind(profile_id)
-    .fetch_all(db)
-    .await
-    .db()?;
-    Ok((groups, users))
-}
-
-async fn load_all_profile_access_maps(
-    db: &Db,
-) -> LabResult<(HashMap<Uuid, Vec<Uuid>>, HashMap<Uuid, Vec<Uuid>>)> {
-    let group_rows: Vec<(Uuid, Uuid)> = sqlx::query_as(
-        "SELECT profile_id, group_id FROM pack_profile_access_groups ORDER BY profile_id, group_id",
-    )
-    .fetch_all(db)
-    .await
-    .db()?;
-    let user_rows: Vec<(Uuid, Uuid)> = sqlx::query_as(
-        "SELECT profile_id, user_id FROM pack_profile_access_users ORDER BY profile_id, user_id",
-    )
-    .fetch_all(db)
-    .await
-    .db()?;
-    let mut group_map: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
-    for (pid, gid) in group_rows {
-        group_map.entry(pid).or_default().push(gid);
-    }
-    let mut user_map: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
-    for (pid, uid) in user_rows {
-        user_map.entry(pid).or_default().push(uid);
-    }
-    Ok((group_map, user_map))
-}
-
-async fn replace_profile_access_rows(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    profile_id: Uuid,
-    access: &ResourceAccessSpec,
-) -> LabResult<()> {
-    sqlx::query("DELETE FROM pack_profile_access_groups WHERE profile_id = $1")
-        .bind(profile_id)
-        .execute(&mut **tx)
-        .await
-        .db()?;
-    sqlx::query("DELETE FROM pack_profile_access_users WHERE profile_id = $1")
-        .bind(profile_id)
-        .execute(&mut **tx)
-        .await
-        .db()?;
-
-    if access.visibility != ResourceVisibility::Scoped {
-        return Ok(());
-    }
-
-    for &gid in &access.allowed_group_ids {
-        let res = sqlx::query(
-            "INSERT INTO pack_profile_access_groups (profile_id, group_id) VALUES ($1, $2)
-             ON CONFLICT DO NOTHING",
-        )
-        .bind(profile_id)
-        .bind(gid)
-        .execute(&mut **tx)
-        .await;
-        match res {
-            Ok(_) => {}
-            Err(e) if is_foreign_key_violation(&e) => {
-                return Err(LabError::invalid(
-                    format!("group '{gid}' does not exist"),
-                    Some("Verify group IDs via GET /api/groups."),
-                )
-                .on_field("allowed_group_ids"));
-            }
-            Err(e) => return Err(internal(e)),
-        }
-    }
-
-    for &uid in &access.shared_user_ids {
-        let res = sqlx::query(
-            "INSERT INTO pack_profile_access_users (profile_id, user_id) VALUES ($1, $2)
-             ON CONFLICT DO NOTHING",
-        )
-        .bind(profile_id)
-        .bind(uid)
-        .execute(&mut **tx)
-        .await;
-        match res {
-            Ok(_) => {}
-            Err(e) if is_foreign_key_violation(&e) => {
-                return Err(LabError::invalid(
-                    format!("user '{uid}' does not exist"),
-                    Some("Verify user IDs via GET /api/users/directory."),
-                )
-                .on_field("shared_user_ids"));
-            }
-            Err(e) => return Err(internal(e)),
-        }
-    }
-    Ok(())
-}
-
 async fn hydrate_profile_with_access(
     db: &Db,
     row: ProfileRow,
@@ -165,13 +66,7 @@ async fn hydrate_profile_with_access(
     shared_user_ids: Vec<Uuid>,
 ) -> LabResult<PackProfile> {
     let id = row.id;
-    let secret_keys_set: Vec<String> = sqlx::query_scalar(
-        "SELECT param_key FROM pack_profile_secrets WHERE profile_id = $1 ORDER BY param_key",
-    )
-    .bind(id)
-    .fetch_all(db)
-    .await
-    .db()?;
+    let secret_keys_set = PROFILE_SECRETS.list_keys(db, id).await?;
     let artifacts = list_profile_artifacts(db, id).await?;
     Ok(PackProfile {
         id,
@@ -198,7 +93,7 @@ async fn hydrate_profile_with_access(
 }
 
 async fn hydrate_profile(db: &Db, row: ProfileRow) -> LabResult<PackProfile> {
-    let (groups, users) = load_profile_access_ids(db, row.id).await?;
+    let (groups, users) = PROFILE_ACCESS.load_ids(db, row.id).await?;
     hydrate_profile_with_access(db, row, groups, users).await
 }
 
@@ -218,7 +113,7 @@ pub async fn list_profiles(db: &Db, pack_id: Option<Uuid>) -> LabResult<Vec<Pack
         .await
         .db()?,
     };
-    let (mut group_map, mut user_map) = load_all_profile_access_maps(db).await?;
+    let (mut group_map, mut user_map) = PROFILE_ACCESS.load_all_maps(db).await?;
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
         let groups = group_map.remove(&row.id).unwrap_or_default();
@@ -342,25 +237,10 @@ pub async fn insert_profile_with_access(
         Err(e) => return Err(internal(e)),
     }
 
-    replace_profile_access_rows(&mut tx, id, access).await?;
-
-    for (key, plain) in secrets {
-        if plain.is_empty() {
-            continue;
-        }
-        let ct = sb.seal(&pack_secret_aad(id, key), plain)?;
-        sqlx::query(
-            "INSERT INTO pack_profile_secrets (profile_id, param_key, ciphertext, updated_at)
-             VALUES ($1, $2, $3, $4)",
-        )
-        .bind(id)
-        .bind(key)
-        .bind(ct)
-        .bind(ts)
-        .execute(&mut *tx)
-        .await
-        .db()?;
-    }
+    PROFILE_ACCESS.replace_rows(&mut tx, id, access).await?;
+    PROFILE_SECRETS
+        .insert_all(&mut tx, sb, id, secrets, ts)
+        .await?;
 
     tx.commit().await.db()?;
     require_profile(db, id).await
@@ -415,46 +295,10 @@ pub async fn update_profile_with_access(
         Err(e) => return Err(internal(e)),
     }
 
-    replace_profile_access_rows(&mut tx, id, access).await?;
-
-    for key in clear_secrets {
-        sqlx::query("DELETE FROM pack_profile_secrets WHERE profile_id = $1 AND param_key = $2")
-            .bind(id)
-            .bind(key)
-            .execute(&mut *tx)
-            .await
-            .db()?;
-    }
-
-    if let Some(map) = secrets {
-        for (key, plain) in map {
-            if plain.is_empty() {
-                sqlx::query(
-                    "DELETE FROM pack_profile_secrets WHERE profile_id = $1 AND param_key = $2",
-                )
-                .bind(id)
-                .bind(key)
-                .execute(&mut *tx)
-                .await
-                .db()?;
-            } else {
-                let ct = sb.seal(&pack_secret_aad(id, key), plain)?;
-                sqlx::query(
-                    "INSERT INTO pack_profile_secrets (profile_id, param_key, ciphertext, updated_at)
-                     VALUES ($1, $2, $3, $4)
-                     ON CONFLICT (profile_id, param_key)
-                     DO UPDATE SET ciphertext = EXCLUDED.ciphertext, updated_at = EXCLUDED.updated_at",
-                )
-                .bind(id)
-                .bind(key)
-                .bind(ct)
-                .bind(ts)
-                .execute(&mut *tx)
-                .await
-                .db()?;
-            }
-        }
-    }
+    PROFILE_ACCESS.replace_rows(&mut tx, id, access).await?;
+    PROFILE_SECRETS
+        .sync(&mut tx, sb, id, secrets, clear_secrets, ts)
+        .await?;
 
     tx.commit().await.db()?;
     require_profile(db, id).await
@@ -486,19 +330,7 @@ pub async fn open_profile_secrets(
     sb: &SecretBox,
     profile_id: Uuid,
 ) -> LabResult<BTreeMap<String, String>> {
-    let rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT param_key, ciphertext FROM pack_profile_secrets WHERE profile_id = $1",
-    )
-    .bind(profile_id)
-    .fetch_all(db)
-    .await
-    .db()?;
-    let mut out = BTreeMap::new();
-    for (key, ct) in rows {
-        let plain = sb.open(&pack_secret_aad(profile_id, &key), &ct)?;
-        out.insert(key, plain);
-    }
-    Ok(out)
+    PROFILE_SECRETS.open_all(db, sb, profile_id).await
 }
 
 /// Decrypt one secret parameter on `profile_id` (used for audited reveal).
@@ -525,10 +357,7 @@ pub async fn open_profile_secret(
 }
 
 pub async fn list_all_profile_secrets_sealed(db: &Db) -> LabResult<Vec<(Uuid, String, String)>> {
-    sqlx::query_as("SELECT profile_id, param_key, ciphertext FROM pack_profile_secrets")
-        .fetch_all(db)
-        .await
-        .db()
+    PROFILE_SECRETS.list_all_sealed(db).await
 }
 
 pub async fn list_all_scrubbable_profile_param_values(

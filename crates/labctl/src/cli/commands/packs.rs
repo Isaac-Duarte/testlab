@@ -413,142 +413,62 @@ mod tests {
     use axum::http::StatusCode;
     use axum::response::IntoResponse as _;
     use axum::{
-        Router,
+        Json, Router,
         routing::{get, post},
     };
-    use clap::Parser as _;
+    use lab_core::{JobKind, JobState};
     use uuid::Uuid;
 
-    use crate::cli::{Cli, run};
+    use crate::client::tests::{MockServer, job, machine, run_cli};
 
     #[tokio::test]
     async fn runbook_run_propagates_runbook_result_error_as_nonzero_exit() {
-        let mid = Uuid::new_v4();
-        let jid = Uuid::new_v4();
-        let rbid = Uuid::new_v4();
+        let (mid, jid, rbid) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let vm = machine("app-vm", &mid.to_string());
+        let srv = MockServer::start(
+            Router::new()
+                .route("/api/machines", get(move || { let l = vec![vm.clone()]; async move { Json(l) } }))
+                .route(
+                    "/api/runbooks",
+                    get(move || async move {
+                        Json(serde_json::json!([{
+                            "id": rbid, "slug": "collect-diag", "name": "Collect Diagnostics",
+                            "description": "", "category": "diagnostics", "source": "imported",
+                            "manifest": {
+                                "schema_version": 1, "slug": "collect-diag", "name": "Collect Diagnostics",
+                                "description": "", "params": [], "os": { "linux": { "script": "echo hi" } }
+                            },
+                            "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z"
+                        }]))
+                    }),
+                )
+                .route(
+                    "/api/machines/{id}/runbooks/collect-diag/run",
+                    post(move || async move { Json(job(jid, JobKind::RunRunbook, JobState::Queued, Some(mid), "Running")) }),
+                )
+                .route(
+                    "/api/jobs/{id}",
+                    get(move || async move { Json(job(jid, JobKind::RunRunbook, JobState::Succeeded, Some(mid), "Done")) }),
+                )
+                .route(
+                    "/api/machines/{id}/runbooks/runs/{job}",
+                    get(|| async {
+                        (StatusCode::INTERNAL_SERVER_ERROR, r#"{"code":"internal","message":"result storage unavailable"}"#)
+                            .into_response()
+                    }),
+                ),
+        )
+        .await;
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let app = Router::new()
-            .route(
-                "/api/machines",
-                get(move || async move {
-                    serde_json::json!([{
-                        "id": mid,
-                        "name": "app-vm",
-                        "owner_id": Uuid::nil(),
-                        "owner_login": "alice@example.com",
-                        "os": "linux",
-                        "os_variant": "ubuntu-24.04-server",
-                        "provider": "libvirt",
-                        "node_id": "local",
-                        "node_name": "local",
-                        "backend_ref": "tl-app-vm",
-                        "state": "running",
-                        "resources": { "vcpus": 2, "memory_mib": 2048, "disk_gib": 20 },
-                        "ip_address": "10.0.0.2",
-                        "notes": "",
-                        "shared": false,
-                        "imported": false,
-                        "created_at": "2026-01-01T00:00:00Z",
-                        "state_changed_at": "2026-01-01T00:00:00Z",
-                        "expires_at": null
-                    }])
-                    .to_string()
-                }),
-            )
-            .route(
-                "/api/runbooks",
-                get(move || async move {
-                    serde_json::json!([{
-                        "id": rbid,
-                        "slug": "collect-diag",
-                        "name": "Collect Diagnostics",
-                        "description": "",
-                        "category": "diagnostics",
-                        "source": "imported",
-                        "manifest": {
-                            "schema_version": 1,
-                            "slug": "collect-diag",
-                            "name": "Collect Diagnostics",
-                            "description": "",
-                            "params": [],
-                            "os": { "linux": { "script": "echo hi" } }
-                        },
-                        "created_at": "2026-01-01T00:00:00Z",
-                        "updated_at": "2026-01-01T00:00:00Z"
-                    }])
-                    .to_string()
-                }),
-            )
-            .route(
-                "/api/machines/{id}/runbooks/collect-diag/run",
-                post(move || async move {
-                    serde_json::json!({
-                        "id": jid,
-                        "kind": "run_runbook",
-                        "state": "queued",
-                        "machine_id": mid,
-                        "user_id": Uuid::nil(),
-                        "message": "Running",
-                        "created_at": "2026-01-01T00:00:00Z",
-                        "updated_at": "2026-01-01T00:00:00Z"
-                    })
-                    .to_string()
-                }),
-            )
-            .route(
-                "/api/jobs/{id}",
-                get(move || async move {
-                    serde_json::json!({
-                        "id": jid,
-                        "kind": "run_runbook",
-                        "state": "succeeded",
-                        "machine_id": mid,
-                        "user_id": Uuid::nil(),
-                        "message": "Done",
-                        "created_at": "2026-01-01T00:00:00Z",
-                        "updated_at": "2026-01-01T00:00:00Z"
-                    })
-                    .to_string()
-                }),
-            )
-            .route(
-                "/api/machines/{id}/runbooks/runs/{job}",
-                get(|| async {
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        r#"{"code":"internal","message":"result storage unavailable"}"#,
-                    )
-                        .into_response()
-                }),
-            );
-        let srv = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-
-        let cli = Cli::try_parse_from([
-            "labctl",
-            "--url",
-            &format!("http://{addr}"),
-            "runbook",
-            "run",
-            "app-vm",
-            "collect-diag",
-        ])
-        .unwrap();
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = run(cli, &mut out, &mut err).await;
+        let (code, _, stderr) =
+            run_cli(&srv.url, &["runbook", "run", "app-vm", "collect-diag"]).await;
         assert_ne!(
             code, 0,
             "runbook_result error must fail with non-zero exit code"
         );
-        let stderr = String::from_utf8(err).unwrap();
         assert!(
             stderr.contains("result storage unavailable"),
             "stderr: {stderr}"
         );
-
-        srv.abort();
     }
 }

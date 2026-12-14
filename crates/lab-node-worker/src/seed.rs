@@ -15,7 +15,7 @@
 //!   directory on exit or error.
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use async_trait::async_trait;
 use lab_core::{LabError, LabResult};
@@ -274,25 +274,7 @@ pub fn validate_seed_filename(name: &str) -> LabResult<()> {
     Ok(())
 }
 
-/// Drop guard that ensures temporary seed staging directory and partial ISO are removed even
-/// if the task is cancelled or returns early.
-struct CleanupGuard {
-    stage_dir: PathBuf,
-    tmp_iso: PathBuf,
-    armed_stage_dir: bool,
-    armed_tmp_iso: bool,
-}
-
-impl Drop for CleanupGuard {
-    fn drop(&mut self) {
-        if self.armed_stage_dir {
-            let _ = std::fs::remove_dir_all(&self.stage_dir);
-        }
-        if self.armed_tmp_iso {
-            let _ = std::fs::remove_file(&self.tmp_iso);
-        }
-    }
-}
+use lab_node_proto::fsutil::TempPathGuard;
 
 /// Generate a node-local seed ISO at `dest_iso` from `spec` using [`XorrisoIsoBuilder`].
 ///
@@ -328,12 +310,8 @@ pub async fn build_seed_iso_with(
     // while `xorriso` writes the ISO before `chmod 0640` + atomic rename to `dest_iso`.
     let tmp_iso = stage_dir.join("seed.iso.part");
 
-    let mut guard = CleanupGuard {
-        stage_dir: stage_dir.clone(),
-        tmp_iso: tmp_iso.clone(),
-        armed_stage_dir: true,
-        armed_tmp_iso: true,
-    };
+    let mut stage_guard = TempPathGuard::single(stage_dir.clone());
+    let mut iso_guard = TempPathGuard::single(tmp_iso.clone());
 
     // Create 0700 staging directory and 0700 content directory before writing any plaintext
     // seed material.
@@ -404,11 +382,11 @@ pub async fn build_seed_iso_with(
             None,
         )
     })?;
-    guard.armed_tmp_iso = false;
+    iso_guard.disarm();
 
     // Best-effort async removal before guard drop so we don't block the async thread on Drop.
     if tokio::fs::remove_dir_all(&stage_dir).await.is_ok() {
-        guard.armed_stage_dir = false;
+        stage_guard.disarm();
     }
     Ok(())
 }

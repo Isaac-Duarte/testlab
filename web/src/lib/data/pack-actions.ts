@@ -4,120 +4,95 @@ import type { InstallPackRequest } from '#lib/api/types/InstallPackRequest.js';
 import type { Job } from '#lib/api/types/Job.js';
 import type { Machine } from '#lib/api/types/Machine.js';
 import type { MachinePackDetail } from '#lib/api/types/MachinePackDetail.js';
-import { attempt, refresh } from './actions.js';
-import { jobs } from './jobs.svelte.js';
+import { attempt, refresh, trackAttemptedJob } from './actions.js';
 import { keys } from './query.js';
 import { toasts } from './toasts.svelte.js';
 
 type M = Pick<Machine, 'id' | 'name'>;
 
-export async function installMachinePack(
+function refreshMachinePacks(id: string) {
+	void refresh(keys.machinePacks(id));
+	void refresh(keys.machine(id));
+	void refresh(keys.machines);
+}
+
+export const installMachinePack = (
 	m: M,
 	packId: string,
 	packName: string,
 	req: InstallPackRequest
-): Promise<Job | undefined> {
-	const failed = `Couldn’t install ${packName} on ${m.name}`;
-	const job = await attempt(
+): Promise<Job | undefined> =>
+	trackAttemptedJob(
 		() => packsApi.installPack(m.id, packId, req),
-		failed,
-		() => void installMachinePack(m, packId, packName, req)
-	);
-	if (job) {
-		jobs.track(job, {
+		{
 			running: `Installing ${packName} on ${m.name}`,
 			done: `${packName} installed on ${m.name}`,
-			failed
-		});
-	}
-	return job;
-}
+			failed: `Couldn’t install ${packName} on ${m.name}`
+		},
+		{ retryAttempt: () => void installMachinePack(m, packId, packName, req) }
+	);
 
-export async function uninstallMachinePack(
+export const uninstallMachinePack = (
 	m: M,
 	packId: string,
 	packName: string
-): Promise<Job | undefined> {
-	const failed = `Couldn’t uninstall ${packName} from ${m.name}`;
-	const job = await attempt(
+): Promise<Job | undefined> =>
+	trackAttemptedJob(
 		() => packsApi.uninstallPack(m.id, packId),
-		failed,
-		() => void uninstallMachinePack(m, packId, packName)
-	);
-	if (job) {
-		jobs.track(job, {
+		{
 			running: `Uninstalling ${packName} from ${m.name}`,
 			done: `${packName} uninstalled from ${m.name}`,
-			failed
-		});
-	}
-	return job;
-}
+			failed: `Couldn’t uninstall ${packName} from ${m.name}`
+		},
+		{ retryAttempt: () => void uninstallMachinePack(m, packId, packName) }
+	);
 
-export async function checkMachinePack(
+export const checkMachinePack = (
 	m: M,
 	packId: string,
 	packName: string
-): Promise<Job | undefined> {
-	const failed = `Couldn’t check ${packName} on ${m.name}`;
-	const job = await attempt(
+): Promise<Job | undefined> =>
+	trackAttemptedJob(
 		() => packsApi.checkPack(m.id, packId),
-		failed,
-		() => void checkMachinePack(m, packId, packName)
-	);
-	if (job) {
-		jobs.track(job, {
+		{
 			running: `Checking ${packName} on ${m.name}`,
 			done: `${packName} health check complete`,
-			failed
-		});
-	}
-	return job;
-}
+			failed: `Couldn’t check ${packName} on ${m.name}`
+		},
+		{ retryAttempt: () => void checkMachinePack(m, packId, packName) }
+	);
 
-export async function collectMachinePackLogs(
+export const collectMachinePackLogs = (
 	m: M,
 	packId: string,
 	packName: string
-): Promise<Job | undefined> {
-	const failed = `Couldn’t collect ${packName} logs from ${m.name}`;
-	const job = await attempt(
+): Promise<Job | undefined> =>
+	trackAttemptedJob(
 		() => packsApi.collectPackLogs(m.id, packId),
-		failed,
-		() => void collectMachinePackLogs(m, packId, packName)
-	);
-	if (job) {
-		jobs.track(job, {
+		{
 			running: `Collecting ${packName} logs from ${m.name}`,
 			done: `${packName} logs ready to download`,
-			failed
-		});
-	}
-	return job;
-}
+			failed: `Couldn’t collect ${packName} logs from ${m.name}`
+		},
+		{ retryAttempt: () => void collectMachinePackLogs(m, packId, packName) }
+	);
 
-export async function runMachinePackAction(
+export const runMachinePackAction = (
 	m: M,
 	packId: string,
 	actionSlug: string,
 	actionLabel: string,
 	params: Record<string, unknown> = {}
-): Promise<Job | undefined> {
-	const failed = `Couldn’t run “${actionLabel}” on ${m.name}`;
-	const job = await attempt(
+): Promise<Job | undefined> =>
+	trackAttemptedJob(
 		() => packsApi.runPackAction(m.id, packId, actionSlug, { params }),
-		failed,
-		() => void runMachinePackAction(m, packId, actionSlug, actionLabel, params)
-	);
-	if (job) {
-		jobs.track(job, {
+		{
 			running: `Running ${actionLabel} on ${m.name}`,
 			done: `${actionLabel} finished on ${m.name}`,
-			failed
-		});
-	}
-	return job;
-}
+			failed: `Couldn’t run “${actionLabel}” on ${m.name}`
+		},
+		{ retryAttempt: () => void runMachinePackAction(m, packId, actionSlug, actionLabel, params) }
+	);
 
 export async function tickGuidedPackStep(
 	m: M,
@@ -135,11 +110,7 @@ export async function tickGuidedPackStep(
 			}),
 		'Couldn’t update checklist step'
 	);
-	if (detail) {
-		void refresh(keys.machinePacks(m.id));
-		void refresh(keys.machine(m.id));
-		void refresh(keys.machines);
-	}
+	if (detail) refreshMachinePacks(m.id);
 	return detail;
 }
 
@@ -158,31 +129,23 @@ export async function completeGuidedPack(
 	);
 	if (detail) {
 		toasts.success(`${packName} marked installed`);
-		void refresh(keys.machinePacks(m.id));
-		void refresh(keys.machine(m.id));
-		void refresh(keys.machines);
+		refreshMachinePacks(m.id);
 	}
 	return detail;
 }
 
-export async function runMachineRunbook(
+export const runMachineRunbook = (
 	m: M,
 	slug: string,
 	name: string,
 	params: Record<string, unknown> = {}
-): Promise<Job | undefined> {
-	const failed = `Couldn’t run “${name}” on ${m.name}`;
-	const job = await attempt(
+): Promise<Job | undefined> =>
+	trackAttemptedJob(
 		() => packsApi.runRunbook(m.id, slug, { params }),
-		failed,
-		() => void runMachineRunbook(m, slug, name, params)
-	);
-	if (job) {
-		jobs.track(job, {
+		{
 			running: `Running ${name} on ${m.name}`,
 			done: `${name} finished on ${m.name}`,
-			failed
-		});
-	}
-	return job;
-}
+			failed: `Couldn’t run “${name}” on ${m.name}`
+		},
+		{ retryAttempt: () => void runMachineRunbook(m, slug, name, params) }
+	);

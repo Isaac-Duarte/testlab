@@ -42,8 +42,7 @@ async fn audit_image(
 }
 
 /// What can be created right now (with the reason when not), and the size presets.
-#[utoipa::path(get, path = "/api/catalog", tag = "images",
-    responses((status = 200, body = CatalogResponse)))]
+#[utoipa::path(get, path = "/catalog", tag = "images", responses((status = 200, body = CatalogResponse)))]
 pub async fn catalog(
     State(st): State<AppState>,
     _user: CurrentUser,
@@ -54,8 +53,7 @@ pub async fn catalog(
 }
 
 /// Every installer disc and golden image in the library.
-#[utoipa::path(get, path = "/api/images", tag = "images",
-    responses((status = 200, body = Vec<Image>)))]
+#[utoipa::path(get, path = "/images", tag = "images", responses((status = 200, body = Vec<Image>)))]
 pub async fn list_images(
     State(st): State<AppState>,
     _user: CurrentUser,
@@ -68,10 +66,7 @@ pub async fn list_images(
 }
 
 /// Admins: download a catalog entry's file (checked against its SHA-256). 202 + job.
-#[utoipa::path(post, path = "/api/images/download", tag = "images",
-    request_body = DownloadImageRequest,
-    responses((status = 202, body = Job), (status = 403, body = lab_core::ApiError),
-        (status = 409, body = lab_core::ApiError, description = "Already downloaded or in progress")))]
+#[utoipa::path(post, path = "/images/download", tag = "images", request_body = DownloadImageRequest, responses((status = 202, body = Job)))]
 pub async fn download_image(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -95,9 +90,7 @@ pub async fn download_image(
 
 /// Admins: use a file that's already on the host (e.g. a Windows ISO or custom ISO). It is
 /// never moved, modified or deleted by Testlab. 202 + the checksum job.
-#[utoipa::path(post, path = "/api/images/register", tag = "images",
-    request_body = RegisterImageRequest,
-    responses((status = 202, body = Job), (status = 400, body = lab_core::ApiError), (status = 403, body = lab_core::ApiError)))]
+#[utoipa::path(post, path = "/images/register", tag = "images", request_body = RegisterImageRequest, responses((status = 202, body = Job)))]
 pub async fn register_image(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -175,9 +168,7 @@ pub async fn register_image(
 
 /// Admins: build the golden image machines are cloned from. Windows: a fully unattended
 /// install (about 15 minutes). Cloud images: the verified download. 202 + job.
-#[utoipa::path(post, path = "/api/images/build", tag = "images",
-    request_body = BuildImageRequest,
-    responses((status = 202, body = Job), (status = 400, body = lab_core::ApiError), (status = 403, body = lab_core::ApiError)))]
+#[utoipa::path(post, path = "/images/build", tag = "images", request_body = BuildImageRequest, responses((status = 202, body = Job)))]
 pub async fn build_image(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -252,11 +243,7 @@ async fn load_changeable(
 /// API tokens custom base images only (never catalog images; must match `machine_prefix` if
 /// set). Refused while a machine is cloned from it or a golden image was built from it
 /// (ADR-0002 #9). Registered host files are only forgotten, never deleted.
-#[utoipa::path(delete, path = "/api/images/{id}", tag = "images",
-    params(("id" = Uuid, Path, description = "Image id")),
-    responses((status = 204), (status = 403, body = lab_core::ApiError),
-        (status = 404, body = lab_core::ApiError),
-        (status = 409, body = lab_core::ApiError, description = "In use or pending")))]
+#[utoipa::path(delete, path = "/images/{id}", tag = "images", params(("id" = Uuid, Path, description = "Image id")), responses((status = 204)))]
 pub async fn delete_image(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -277,11 +264,7 @@ pub async fn delete_image(
 }
 
 /// Rename a custom image or custom ISO, or update its description (creator or admin).
-#[utoipa::path(patch, path = "/api/images/{id}", tag = "images",
-    params(("id" = Uuid, Path, description = "Image id")),
-    request_body = UpdateImageRequest,
-    responses((status = 200, body = Image), (status = 400, body = lab_core::ApiError),
-        (status = 403, body = lab_core::ApiError)))]
+#[utoipa::path(patch, path = "/images/{id}", tag = "images", params(("id" = Uuid, Path, description = "Image id")), request_body = UpdateImageRequest, responses((status = 200, body = Image)))]
 pub async fn update_image(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -398,13 +381,7 @@ pub async fn update_image(
 /// is generalized (sysprep on Windows, cloud-init on Linux) under a safety snapshot and put
 /// back as it was afterwards; the image is independent of the image the machine came from.
 /// 202 + the image (pending) and the job.
-#[utoipa::path(post, path = "/api/machines/{id}/make-image", tag = "images",
-    params(("id" = Uuid, Path, description = "Machine id")),
-    request_body = MakeImageRequest,
-    responses((status = 202, body = MakeImageResponse),
-        (status = 400, body = lab_core::ApiError, description = "Not a supported Windows or Linux machine made by Testlab, or a bad name"),
-        (status = 403, body = lab_core::ApiError),
-        (status = 409, body = lab_core::ApiError, description = "Busy, not running or stopped, or not enough disk space")))]
+#[utoipa::path(post, path = "/machines/{id}/make-image", tag = "images", params(("id" = Uuid, Path, description = "Machine id")), request_body = MakeImageRequest, responses((status = 202, body = MakeImageResponse)))]
 pub async fn make_image(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -428,9 +405,7 @@ pub async fn make_image(
 }
 
 /// Admins: the log of a golden-image build job (plain text).
-#[utoipa::path(get, path = "/api/images/logs/{job_id}", tag = "images",
-    params(("job_id" = Uuid, Path, description = "The build job's id")),
-    responses((status = 200, content_type = "text/plain", body = String), (status = 404, body = lab_core::ApiError)))]
+#[utoipa::path(get, path = "/images/logs/{job_id}", tag = "images", params(("job_id" = Uuid, Path, description = "The build job's id")), responses((status = 200, content_type = "text/plain", body = String)))]
 pub async fn build_log(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -447,10 +422,7 @@ pub async fn build_log(
 
 /// The local account inside the machine, for anyone who may use it (owner, admins, and
 /// everyone when it is shared). Every reveal is audited; the password is never logged.
-#[utoipa::path(get, path = "/api/machines/{id}/login", tag = "machines",
-    params(("id" = Uuid, Path, description = "Machine id")),
-    responses((status = 200, body = MachineLogin), (status = 403, body = lab_core::ApiError),
-        (status = 404, body = lab_core::ApiError, description = "No such machine, or it has no Testlab-made account")))]
+#[utoipa::path(get, path = "/machines/{id}/login", tag = "machines", params(("id" = Uuid, Path, description = "Machine id")), responses((status = 200, body = MachineLogin)))]
 pub async fn machine_login(
     State(st): State<AppState>,
     user: CurrentUser,

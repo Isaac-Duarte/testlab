@@ -1,103 +1,16 @@
 //! labctl against a real labd router (labd's `test-support`: `FakeProvider`, temp SQLite),
 //! served on a random loopback port. Commands run end to end through `labctl::cli::run`.
 
-#![expect(clippy::unwrap_used, reason = "integration test helpers")]
-
-use axum::extract::Request;
-use axum::http::HeaderValue;
-use axum::middleware::{self, Next};
-use clap::Parser;
-use labctl::cli::{Cli, run};
-use labctl::client::Client;
-use labd::test_support::{TEST_USER_HEADER, TestApp, test_app};
-use serde_json::{Value, json};
-
-const ALICE: &str = "alice@example.com";
-
-async fn serve(router: axum::Router) -> String {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
-    });
-    format!("http://{addr}")
-}
-
-/// labd where every request is Alice.
-async fn labd_as_alice() -> (TestApp, String) {
-    let app = test_app().await;
-    let router = app.router.clone().layer(middleware::from_fn(
-        |mut req: Request, next: Next| async move {
-            req.headers_mut()
-                .insert(TEST_USER_HEADER, HeaderValue::from_static(ALICE));
-            next.run(req).await
-        },
-    ));
-    let url = serve(router).await;
-    (app, url)
-}
-
-struct Out {
-    code: i32,
-    stdout: String,
-    stderr: String,
-}
-
-struct RawOut {
-    code: i32,
-    stdout: Vec<u8>,
-    stderr: String,
-}
-
-async fn labctl_raw(url: &str, args: &[&str]) -> RawOut {
-    let argv = ["labctl", "--url", url]
-        .into_iter()
-        .chain(args.iter().copied());
-    let cli = Cli::try_parse_from(argv).expect("args parse");
-    let (mut out, mut err) = (Vec::new(), Vec::new());
-    let code = run(cli, &mut out, &mut err).await;
-    RawOut {
-        code,
-        stdout: out,
-        stderr: String::from_utf8(err).unwrap(),
-    }
-}
-
-async fn labctl(url: &str, args: &[&str]) -> Out {
-    let raw = labctl_raw(url, args).await;
-    Out {
-        code: raw.code,
-        stdout: String::from_utf8(raw.stdout).unwrap(),
-        stderr: raw.stderr,
-    }
-}
-
-/// Create a running Linux machine through the API and wait for its job.
-async fn create(url: &str, name: &str) -> Value {
-    let c = Client::new(url).unwrap();
-    let body = json!({ "name": name, "os": "linux", "os_variant": "ubuntu-24.04-server", "size": "small", "take_clean_snapshot": false });
-    let v = c
-        .request(reqwest::Method::POST, "/api/machines", Some(body))
-        .await
-        .unwrap();
-    let job: uuid::Uuid = v["job"]["id"].as_str().unwrap().parse().unwrap();
-    let job = c
-        .wait_job(job, std::time::Duration::from_secs(10))
-        .await
-        .unwrap();
-    assert_eq!(job.state, lab_core::JobState::Succeeded, "{job:?}");
-    v["machine"].clone()
-}
+use super::*;
+use crate::{create_linux as create, serve_labd as serve};
 
 #[tokio::test]
 async fn me_shows_login_role_and_quota() {
     let (_app, url) = labd_as_alice().await;
-    let o = labctl(&url, &["me"]).await;
-    assert_eq!(o.code, 0, "{}", o.stderr);
-    assert!(o.stdout.starts_with("Login:        alice@example.com\nName:         alice\nRole:         admin\nQuota:        3 running machines"), "{}", o.stdout);
+    let out = labctl_ok(&url, &["me"]).await;
+    assert!(out.starts_with("Login:        alice@example.com\nName:         alice\nRole:         admin\nQuota:        3 running machines"), "{out}");
 
-    let o = labctl(&url, &["me", "--json"]).await;
-    let v: Value = serde_json::from_str(&o.stdout).unwrap();
+    let v = labctl_json(&url, &["me", "--json"]).await;
     assert_eq!(v["login"], ALICE);
 }
 
@@ -423,207 +336,50 @@ async fn unreachable_and_non_labd_servers() {
     );
 }
 
-/// A fake Windows guest for the software pack & runbook commands: simulates `GuestScriptRunner`
-/// hooks (install, check, uninstall, action, runbook) and log staging.
-fn fake_windows_pack_guest(app: &TestApp) {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    let installed = Arc::new(AtomicBool::new(false));
-    let provider = app.provider.clone();
-    *app.provider.exec_handler.lock().unwrap() = Some(Arc::new(move |_program, args| {
-        let ok = |s: String| {
-            Some(lab_core::ExecOutput {
-                exit_code: 0,
-                stdout: s,
-                stderr: String::new(),
-            })
-        };
-        let script = labd::fake::decode_powershell(args)?;
-        if script.contains("Get-ChildItem") && script.contains("ConvertTo-Json") {
-            provider.guest_files.lock().unwrap().insert(
-                r"C:\Windows\Temp\testlab-stage\f-0001.bin".to_owned(),
-                b"2026-12-11 INFO sample-pack connected\n".to_vec(),
-            );
-            return ok(
-                r#"[{"staged":"C:\\Windows\\Temp\\testlab-stage\\f-0001.bin","source":"C:\\ProgramData\\SamplePack\\app.log","size":39,"copied":39,"truncated":false,"error":null}]"#
-                    .into(),
-            );
-        }
-        // Inspect the most recently pushed script.ps1 inside the run directory.
-        let pushed_script = {
-            let latest = provider
-                .pushes
-                .lock()
-                .unwrap()
-                .iter()
-                .rev()
-                .find(|(_, p, _)| p.ends_with("script.ps1"))
-                .map(|(_, p, _)| p.clone());
-            latest
-                .and_then(|p| provider.guest_files.lock().unwrap().get(&p).cloned())
-                .map(|v| String::from_utf8_lossy(&v).into_owned())
-                .unwrap_or_default()
-        };
-        if pushed_script.contains("HOOK=INSTALL") {
-            installed.store(true, Ordering::SeqCst);
-            return ok("installed ok\n".into());
-        }
-        if pushed_script.contains("HOOK=UNINSTALL") {
-            installed.store(false, Ordering::SeqCst);
-            return ok("uninstalled ok\n".into());
-        }
-        if pushed_script.contains("HOOK=CHECK") {
-            if installed.load(Ordering::SeqCst) {
-                return ok(
-                    r#"{"state":"installed","healthy":true,"version":"2.18.1.411","summary":"Sample Pack 2.18.1.411 running","checks":[{"name":"service","status":"ok","detail":"Running"}]}"#
-                        .into(),
-                );
-            }
-            return Some(lab_core::ExecOutput {
-                exit_code: 3,
-                stdout: r#"{"state":"not_installed","healthy":false,"summary":"Not installed"}"#
-                    .into(),
-                stderr: String::new(),
-            });
-        }
-        if pushed_script.contains("HOOK=ACTION") {
-            return ok("action ok\n".into());
-        }
-        if pushed_script.contains("HOOK=RUNBOOK") {
-            return ok("runbook stdout ok\n".into());
-        }
-        ok(String::new())
-    }));
-}
-
 #[tokio::test]
 async fn packs_profiles_software_and_runbook_cli_flow() {
     let (app, url) = labd_as_alice().await;
-    fake_windows_pack_guest(&app);
+    install_fake_windows_pack_guest(&app, "runbook stdout ok\n");
 
-    let o = labctl(&url, &["pack", "list"]).await;
-    assert_eq!(o.code, 0, "{}", o.stderr);
-    assert!(o.stdout.contains("No software packs yet"), "{}", o.stdout);
+    assert!(
+        labctl_ok(&url, &["pack", "list"])
+            .await
+            .contains("No software packs yet")
+    );
+    assert!(
+        labctl_ok(&url, &["pack-profile", "list"])
+            .await
+            .contains("No pack profiles yet")
+    );
 
-    let o = labctl(&url, &["pack-profile", "list"]).await;
-    assert_eq!(o.code, 0, "{}", o.stderr);
-    assert!(o.stdout.contains("No pack profiles yet"), "{}", o.stdout);
+    seed_windows_pack_fixture(
+        &url,
+        &PackFixtureSpec {
+            slug: "sample-pack",
+            name: "Sample Pack",
+            action_slug: "restart-svc",
+            action_label: "Restart Service",
+            artifact_name: "sample.msi",
+            profile_name: "Lab",
+            tenant: "ten.example",
+            secret_key: "api_key",
+            secret_val: "c0de42-secret",
+            runbook_slug: "diag-check",
+            runbook_name: "Diag Check",
+        },
+    )
+    .await;
+
+    assert!(
+        labctl_ok(&url, &["pack", "list"])
+            .await
+            .contains("sample-pack")
+    );
+    let profiles_out = labctl_ok(&url, &["pack-profile", "list"]).await;
+    assert!(profiles_out.contains("Lab"), "{profiles_out}");
+    assert!(!profiles_out.contains("c0de42-secret"));
 
     let c = Client::new(&url).unwrap();
-    let pack = c
-        .request(
-            reqwest::Method::POST,
-            "/api/packs",
-            Some(json!({
-                "manifest": {
-                    "schema_version": 1,
-                    "slug": "sample-pack",
-                    "name": "Sample Pack",
-                    "category": "monitoring",
-                    "params": [
-                        { "key": "tenant", "label": "Tenant", "kind": "string", "required": true, "member_visible": true },
-                        { "key": "api_key", "label": "API Key", "kind": "secret", "required": true }
-                    ],
-                    "actions": [
-                        {
-                            "slug": "restart-svc",
-                            "label": "Restart Service",
-                            "os": { "windows": { "shell": "powershell", "script": "# HOOK=ACTION\nWrite-Host ok" } }
-                        }
-                    ],
-                    "os": {
-                        "windows": {
-                            "mode": "automatic",
-                            "shell": "powershell",
-                            "artifact": { "default_source": "upload", "fallback_filename": "sample.msi", "magic_check": "msi" },
-                            "install": { "script": "# HOOK=INSTALL\nexit 0" },
-                            "health_check": { "script": "# HOOK=CHECK\nexit 0" },
-                            "uninstall": { "script": "# HOOK=UNINSTALL\nexit 0" },
-                            "logs": { "paths": [{ "root": "C:\\ProgramData\\SamplePack", "extensions": [".log"] }] }
-                        }
-                    }
-                }
-            })),
-        )
-        .await
-        .unwrap();
-    let pack_id = pack["id"].as_str().unwrap();
-
-    let msi_bytes = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1MSI".to_vec();
-    let msi_sha = {
-        use sha2::{Digest as _, Sha256};
-        hex::encode(Sha256::digest(&msi_bytes))
-    };
-    let start = c
-        .request(
-            reqwest::Method::POST,
-            "/api/packs/uploads",
-            Some(json!({
-                "purpose": "pack_artifact",
-                "pack_id": pack_id,
-                "os": "windows",
-                "file_name": "sample.msi",
-                "size_bytes": msi_bytes.len(),
-                "sha256": msi_sha
-            })),
-        )
-        .await
-        .unwrap();
-    let upload_id = start["upload_id"].as_str().unwrap();
-    reqwest::Client::new()
-        .patch(format!("{url}/api/packs/uploads/{upload_id}?offset=0"))
-        .body(msi_bytes)
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap();
-    c.request(
-        reqwest::Method::POST,
-        &format!("/api/packs/uploads/{upload_id}/complete"),
-        Some(json!({ "sha256": msi_sha })),
-    )
-    .await
-    .unwrap();
-
-    c.request(
-        reqwest::Method::POST,
-        "/api/pack-profiles",
-        Some(json!({
-            "pack_id": pack_id,
-            "name": "Lab",
-            "params": { "tenant": "ten.example" },
-            "secrets": { "api_key": "c0de42-secret" }
-        })),
-    )
-    .await
-    .unwrap();
-
-    c.request(
-        reqwest::Method::POST,
-        "/api/runbooks",
-        Some(json!({
-            "manifest": {
-                "schema_version": 1,
-                "slug": "diag-check",
-                "name": "Diag Check",
-                "category": "diagnostics",
-                "os": { "windows": { "shell": "powershell", "script": "# HOOK=RUNBOOK\nWrite-Host ok" } }
-            }
-        })),
-    )
-    .await
-    .unwrap();
-
-    let o = labctl(&url, &["pack", "list"]).await;
-    assert_eq!(o.code, 0, "{}", o.stderr);
-    assert!(o.stdout.contains("sample-pack"), "{}", o.stdout);
-
-    let o = labctl(&url, &["pack-profile", "list"]).await;
-    assert_eq!(o.code, 0, "{}", o.stderr);
-    assert!(o.stdout.contains("Lab"), "{}", o.stdout);
-    assert!(!o.stdout.contains("c0de42-secret"));
-
     let body = json!({ "name": "w1", "os": "windows", "os_variant": "win11-24h2", "size": "small", "take_clean_snapshot": false });
     let v = c
         .request(reqwest::Method::POST, "/api/machines", Some(body))
@@ -636,15 +392,15 @@ async fn packs_profiles_software_and_runbook_cli_flow() {
     .await
     .unwrap();
 
-    let o = labctl(
-        &url,
-        &["software", "check", "w1", "sample-pack", "--cached"],
-    )
-    .await;
-    assert_eq!(o.code, 0, "{}", o.stderr);
-    assert!(o.stdout.contains("not installed"), "{}", o.stdout);
-
-    let o = labctl(
+    assert!(
+        labctl_ok(
+            &url,
+            &["software", "check", "w1", "sample-pack", "--cached"]
+        )
+        .await
+        .contains("not installed")
+    );
+    let err = labctl_err(
         &url,
         &[
             "software",
@@ -656,27 +412,27 @@ async fn packs_profiles_software_and_runbook_cli_flow() {
         ],
     )
     .await;
-    assert_eq!(o.code, 1);
-    assert!(o.stderr.contains("no pack profile called"), "{}", o.stderr);
+    assert!(err.contains("no pack profile called"), "{err}");
 
-    let o = labctl(&url, &["software", "install", "w1", "sample-pack"]).await;
-    assert_eq!(o.code, 0, "{}", o.stderr);
-    assert!(o.stdout.contains("2.18.1.411"), "{}", o.stdout);
-
-    let o = labctl(&url, &["software", "check", "w1", "sample-pack"]).await;
-    assert_eq!(o.code, 0, "{}", o.stderr);
-    assert!(o.stdout.contains("installed"), "{}", o.stdout);
-
-    let o = labctl(
+    assert!(
+        labctl_ok(&url, &["software", "install", "w1", "sample-pack"])
+            .await
+            .contains("2.18.1.411")
+    );
+    assert!(
+        labctl_ok(&url, &["software", "check", "w1", "sample-pack"])
+            .await
+            .contains("installed")
+    );
+    labctl_ok(
         &url,
         &["software", "action", "w1", "sample-pack", "restart-svc"],
     )
     .await;
-    assert_eq!(o.code, 0, "{}", o.stderr);
 
     let dir = tempfile::tempdir().unwrap();
     let zip = dir.path().join("l.zip");
-    let o = labctl(
+    labctl_ok(
         &url,
         &[
             "software",
@@ -688,26 +444,28 @@ async fn packs_profiles_software_and_runbook_cli_flow() {
         ],
     )
     .await;
-    assert_eq!(o.code, 0, "{}", o.stderr);
     assert!(std::fs::read(&zip).unwrap().starts_with(b"PK"));
 
-    let o = labctl(&url, &["runbook", "list"]).await;
-    assert_eq!(o.code, 0, "{}", o.stderr);
-    assert!(o.stdout.contains("diag-check"), "{}", o.stdout);
+    assert!(
+        labctl_ok(&url, &["runbook", "list"])
+            .await
+            .contains("diag-check")
+    );
+    assert!(
+        labctl_ok(&url, &["runbook", "run", "w1", "diag-check"])
+            .await
+            .contains("runbook stdout ok")
+    );
 
-    let o = labctl(&url, &["runbook", "run", "w1", "diag-check"]).await;
-    assert_eq!(o.code, 0, "{}", o.stderr);
-    assert!(o.stdout.contains("runbook stdout ok"), "{}", o.stdout);
-
-    let o = labctl(&url, &["software", "uninstall", "w1", "sample-pack"]).await;
-    assert_eq!(o.code, 0, "{}", o.stderr);
-    let o = labctl(
-        &url,
-        &["software", "check", "w1", "sample-pack", "--cached"],
-    )
-    .await;
-    assert_eq!(o.code, 0, "{}", o.stderr);
-    assert!(o.stdout.contains("not installed"), "{}", o.stdout);
+    labctl_ok(&url, &["software", "uninstall", "w1", "sample-pack"]).await;
+    assert!(
+        labctl_ok(
+            &url,
+            &["software", "check", "w1", "sample-pack", "--cached"]
+        )
+        .await
+        .contains("not installed")
+    );
 }
 
 #[tokio::test]
@@ -1284,44 +1042,30 @@ async fn guest_cp_push_pull_roundtrip_json_truncation_and_errors() {
     assert_eq!(std::fs::read(sub.join("roundtrip.bin")).unwrap(), payload);
 
     // Invalid invocations fail with exit 1 and helpful hints.
-    let o = labctl(&url, &["cp", "./a.txt", "./b.txt"]).await;
-    assert_eq!(o.code, 1);
-    assert!(
-        o.stderr.contains("both source and destination are local"),
-        "{}",
-        o.stderr
-    );
-
-    let o = labctl(&url, &["cp", "cp-vm:/tmp/a", "cp-vm:/tmp/b"]).await;
-    assert_eq!(o.code, 1);
-    assert!(o.stderr.contains("between two machines"), "{}", o.stderr);
-
-    let o = labctl(&url, &["cp", src_file.to_str().unwrap(), "cp-vm:"]).await;
-    assert_eq!(o.code, 1);
-    assert!(o.stderr.contains("missing guest path"), "{}", o.stderr);
-
-    let o = labctl(
-        &url,
-        &[
-            "cp",
-            src_file.to_str().unwrap(),
-            "cp-vm:/tmp/x",
-            "--max-bytes",
-            "10",
-        ],
-    )
-    .await;
-    assert_eq!(o.code, 1);
-    assert!(o.stderr.contains("--max-bytes"), "{}", o.stderr);
-
-    let o = labctl(&url, &["cp", dir.path().to_str().unwrap(), "cp-vm:/tmp/x"]).await;
-    assert_eq!(o.code, 1);
-    assert!(o.stderr.contains("is a directory"), "{}", o.stderr);
-
+    let src_s = src_file.to_str().unwrap();
+    let dir_s = dir.path().to_str().unwrap();
     let missing = dir.path().join("does-not-exist.bin");
-    let o = labctl(&url, &["cp", missing.to_str().unwrap(), "cp-vm:/tmp/x"]).await;
-    assert_eq!(o.code, 1);
-    assert!(o.stderr.contains("can't read"), "{}", o.stderr);
+    let miss_s = missing.to_str().unwrap();
+    for (args, needle) in [
+        (
+            &["cp", "./a.txt", "./b.txt"][..],
+            "both source and destination are local",
+        ),
+        (
+            &["cp", "cp-vm:/tmp/a", "cp-vm:/tmp/b"][..],
+            "between two machines",
+        ),
+        (&["cp", src_s, "cp-vm:"][..], "missing guest path"),
+        (
+            &["cp", src_s, "cp-vm:/tmp/x", "--max-bytes", "10"][..],
+            "--max-bytes",
+        ),
+        (&["cp", dir_s, "cp-vm:/tmp/x"][..], "is a directory"),
+        (&["cp", miss_s, "cp-vm:/tmp/x"][..], "can't read"),
+    ] {
+        let stderr = labctl_err(&url, args).await;
+        assert!(stderr.contains(needle), "{args:?}: {stderr}");
+    }
 }
 
 #[tokio::test]
@@ -1343,14 +1087,7 @@ async fn create_with_image_name_prefix_ambiguity_and_missing() {
         c.ready_timeout_secs = 0;
     })
     .await;
-    let router = app.router.clone().layer(middleware::from_fn(
-        |mut req: Request, next: Next| async move {
-            req.headers_mut()
-                .insert(TEST_USER_HEADER, HeaderValue::from_static(ALICE));
-            next.run(req).await
-        },
-    ));
-    let url = serve(router).await;
+    let (app, url) = wrap_as_alice(app).await;
 
     let golden_dir = dir.path().join("images/golden");
     std::fs::create_dir_all(&golden_dir).unwrap();
@@ -1409,74 +1146,44 @@ async fn create_with_image_name_prefix_ambiguity_and_missing() {
     dup2.image.custom = None;
     store::insert_image(&app.state.db, &dup2).await.unwrap();
 
-    // 1. Create using exact image name (no --os needed: inferred from base image).
-    let o = labctl(
-        &url,
-        &[
-            "create",
-            "clone-by-name",
-            "--image",
-            "ifd-lin-agent-base",
-            "--no-clean-snapshot",
-            "--wait",
-        ],
-    )
-    .await;
-    assert_eq!(o.code, 0, "{}", o.stderr);
-    assert_eq!(o.stdout, "clone-by-name: ready.\n");
-
-    // 2. Create using case-insensitive image name.
-    let o = labctl(
-        &url,
-        &[
-            "create",
-            "clone-by-ci-name",
-            "--image",
-            "IFD-LIN-AGENT-BASE",
-            "--no-clean-snapshot",
-            "--wait",
-        ],
-    )
-    .await;
-    assert_eq!(o.code, 0, "{}", o.stderr);
-    assert_eq!(o.stdout, "clone-by-ci-name: ready.\n");
-
-    // 3. Create using unambiguous UUID prefix.
-    let o = labctl(
-        &url,
-        &[
-            "create",
-            "clone-by-prefix",
-            "--image",
-            "11223344",
-            "--no-clean-snapshot",
-            "--wait",
-        ],
-    )
-    .await;
-    assert_eq!(o.code, 0, "{}", o.stderr);
-    assert_eq!(o.stdout, "clone-by-prefix: ready.\n");
+    // 1-3. Create using exact image name, case-insensitive name, and unambiguous UUID prefix.
+    for (vm, image_ref) in [
+        ("clone-by-name", "ifd-lin-agent-base"),
+        ("clone-by-ci-name", "IFD-LIN-AGENT-BASE"),
+        ("clone-by-prefix", "11223344"),
+    ] {
+        let out = labctl_ok(
+            &url,
+            &[
+                "create",
+                vm,
+                "--image",
+                image_ref,
+                "--no-clean-snapshot",
+                "--wait",
+            ],
+        )
+        .await;
+        assert_eq!(out, format!("{vm}: ready.\n"));
+    }
 
     // 4. Ambiguous name fails with candidate IDs in hint.
-    let o = labctl(&url, &["create", "clone-ambig", "--image", "ambig-base"]).await;
-    assert_eq!(o.code, 1);
+    let stderr = labctl_err(&url, &["create", "clone-ambig", "--image", "ambig-base"]).await;
     assert!(
-        o.stderr.contains("2 images are called 'ambig-base'"),
-        "{}",
-        o.stderr
+        stderr.contains("2 images are called 'ambig-base'"),
+        "{stderr}"
     );
-    assert!(o.stderr.contains(&dup1_id.to_string()), "{}", o.stderr);
-    assert!(o.stderr.contains(&dup2_id.to_string()), "{}", o.stderr);
+    assert!(stderr.contains(&dup1_id.to_string()), "{stderr}");
+    assert!(stderr.contains(&dup2_id.to_string()), "{stderr}");
 
     // 5. Missing image fails with clear message and hint.
-    let o = labctl(
+    let stderr = labctl_err(
         &url,
         &["create", "clone-missing", "--image", "no-such-base"],
     )
     .await;
-    assert_eq!(o.code, 1);
     assert_eq!(
-        o.stderr,
+        stderr,
         "error: There's no image called 'no-such-base'\n  hint: Run `labctl images` to list names and ids.\n"
     );
 }
@@ -1485,52 +1192,25 @@ async fn create_with_image_name_prefix_ambiguity_and_missing() {
 async fn create_picks_smallest_fitting_size_and_honors_explicit_small() {
     let (_app, url) = labd_as_alice().await;
 
-    // Ubuntu Desktop requires >=4 GiB RAM / 25 GiB disk: omitting --size picks medium.
-    let o = labctl(
-        &url,
-        &[
-            "create",
-            "desk-auto",
-            "--os",
-            "ubuntu-24.04-desktop",
-            "--no-clean-snapshot",
-            "--wait",
-        ],
-    )
-    .await;
-    assert_eq!(o.code, 0, "{}", o.stderr);
-    assert_eq!(o.stdout, "desk-auto: ready.\n");
-
-    let o = labctl(&url, &["--json", "machine", "desk-auto"]).await;
-    assert_eq!(o.code, 0, "{}", o.stderr);
-    let m: Value = serde_json::from_str(&o.stdout).unwrap();
-    assert_eq!(m["resources"]["vcpus"], 4);
-    assert_eq!(m["resources"]["memory_mib"], 4096);
-    assert_eq!(m["resources"]["disk_gib"], 40);
-
-    // Ubuntu Server fits small when --size is omitted.
-    let o = labctl(
-        &url,
-        &[
-            "create",
-            "srv-auto",
-            "--os",
-            "ubuntu-24.04-server",
-            "--no-clean-snapshot",
-            "--wait",
-        ],
-    )
-    .await;
-    assert_eq!(o.code, 0, "{}", o.stderr);
-    let o = labctl(&url, &["--json", "machine", "srv-auto"]).await;
-    assert_eq!(o.code, 0, "{}", o.stderr);
-    let m: Value = serde_json::from_str(&o.stdout).unwrap();
-    assert_eq!(m["resources"]["vcpus"], 2);
-    assert_eq!(m["resources"]["memory_mib"], 2048);
-    assert_eq!(m["resources"]["disk_gib"], 24);
+    // Ubuntu Desktop requires >=4 GiB RAM / 25 GiB disk (picks medium); Server fits small.
+    for (vm, os, vcpus, mem, disk) in [
+        ("desk-auto", "ubuntu-24.04-desktop", 4, 4096, 40),
+        ("srv-auto", "ubuntu-24.04-server", 2, 2048, 24),
+    ] {
+        let out = labctl_ok(
+            &url,
+            &["create", vm, "--os", os, "--no-clean-snapshot", "--wait"],
+        )
+        .await;
+        assert_eq!(out, format!("{vm}: ready.\n"));
+        let m = labctl_json(&url, &["--json", "machine", vm]).await;
+        assert_eq!(m["resources"]["vcpus"], vcpus);
+        assert_eq!(m["resources"]["memory_mib"], mem);
+        assert_eq!(m["resources"]["disk_gib"], disk);
+    }
 
     // Explicit --size small is still passed through to labd and rejected with its minimum hint.
-    let o = labctl(
+    let stderr = labctl_err(
         &url,
         &[
             "create",
@@ -1542,8 +1222,7 @@ async fn create_picks_smallest_fitting_size_and_honors_explicit_small() {
         ],
     )
     .await;
-    assert_eq!(o.code, 1);
-    assert!(o.stderr.contains("needs at least"), "{}", o.stderr);
+    assert!(stderr.contains("needs at least"), "{stderr}");
 }
 
 #[tokio::test]
@@ -1552,16 +1231,14 @@ async fn resize_stopped_and_running_with_restart() {
     create(&url, "resize-box").await;
 
     // 1. Resizing a running machine without --restart is rejected by labd.
-    let o = labctl(&url, &["resize", "resize-box", "--cpus", "4", "--wait"]).await;
-    assert_eq!(o.code, 1);
+    let stderr = labctl_err(&url, &["resize", "resize-box", "--cpus", "4", "--wait"]).await;
     assert!(
-        o.stderr.contains("running") || o.stderr.contains("Stop"),
-        "{}",
-        o.stderr
+        stderr.contains("running") || stderr.contains("Stop"),
+        "{stderr}"
     );
 
     // 2. Disk shrink is rejected by labd.
-    let o = labctl(
+    let stderr = labctl_err(
         &url,
         &[
             "resize",
@@ -1573,15 +1250,13 @@ async fn resize_stopped_and_running_with_restart() {
         ],
     )
     .await;
-    assert_eq!(o.code, 1);
     assert!(
-        o.stderr.to_lowercase().contains("shrink") || o.stderr.to_lowercase().contains("grow"),
-        "{}",
-        o.stderr
+        stderr.to_lowercase().contains("shrink") || stderr.to_lowercase().contains("grow"),
+        "{stderr}"
     );
 
     // 3. Resize while running with --restart: stops, resizes, and starts again.
-    let o = labctl(
+    let out = labctl_ok(
         &url,
         &[
             "resize",
@@ -1597,40 +1272,31 @@ async fn resize_stopped_and_running_with_restart() {
         ],
     )
     .await;
-    assert_eq!(o.code, 0, "{}", o.stderr);
     assert_eq!(
-        o.stdout,
+        out,
         "Resize resize-box (4 vCPUs, 6 GiB RAM, 40 GiB disk): done.\n"
     );
-    let o = labctl(&url, &["--json", "machine", "resize-box"]).await;
-    assert_eq!(o.code, 0, "{}", o.stderr);
-    let m: Value = serde_json::from_str(&o.stdout).unwrap();
+    let m = labctl_json(&url, &["--json", "machine", "resize-box"]).await;
     assert_eq!(m["state"], "running");
     assert_eq!(m["resources"]["vcpus"], 4);
     assert_eq!(m["resources"]["memory_mib"], 6144);
     assert_eq!(m["resources"]["disk_gib"], 40);
 
-    // 4. Stop the machine and resize while stopped (no --restart).
-    let o = labctl(&url, &["stop", "resize-box", "--force"]).await;
-    assert_eq!(o.code, 0, "{}", o.stderr);
-
-    // Preset downgrade (`--size small`) preserves the already-grown 40 GiB disk.
-    let o = labctl(&url, &["resize", "resize-box", "--size", "small", "--wait"]).await;
-    assert_eq!(o.code, 0, "{}", o.stderr);
+    // 4. Stop the machine and resize while stopped (no --restart); preset downgrade preserves 40 GiB disk.
+    labctl_ok(&url, &["stop", "resize-box", "--force"]).await;
+    let out = labctl_ok(&url, &["resize", "resize-box", "--size", "small", "--wait"]).await;
     assert_eq!(
-        o.stdout,
+        out,
         "Resize resize-box (2 vCPUs, 2 GiB RAM, 40 GiB disk): done.\n"
     );
-    let o = labctl(&url, &["--json", "machine", "resize-box"]).await;
-    assert_eq!(o.code, 0, "{}", o.stderr);
-    let m: Value = serde_json::from_str(&o.stdout).unwrap();
+    let m = labctl_json(&url, &["--json", "machine", "resize-box"]).await;
     assert_eq!(m["state"], "stopped");
     assert_eq!(m["resources"]["vcpus"], 2);
     assert_eq!(m["resources"]["memory_mib"], 2048);
     assert_eq!(m["resources"]["disk_gib"], 40);
 
     // Explicit flags while stopped with --json + --wait return the succeeded job JSON.
-    let o = labctl(
+    let job = labctl_json(
         &url,
         &[
             "--json",
@@ -1646,14 +1312,9 @@ async fn resize_stopped_and_running_with_restart() {
         ],
     )
     .await;
-    assert_eq!(o.code, 0, "{}", o.stderr);
-    let job: Value = serde_json::from_str(&o.stdout).unwrap();
     assert_eq!(job["kind"], "resize_machine");
     assert_eq!(job["state"], "succeeded");
-
-    let o = labctl(&url, &["--json", "machine", "resize-box"]).await;
-    assert_eq!(o.code, 0, "{}", o.stderr);
-    let m: Value = serde_json::from_str(&o.stdout).unwrap();
+    let m = labctl_json(&url, &["--json", "machine", "resize-box"]).await;
     assert_eq!(m["state"], "stopped");
     assert_eq!(m["resources"]["vcpus"], 3);
     assert_eq!(m["resources"]["memory_mib"], 4096);

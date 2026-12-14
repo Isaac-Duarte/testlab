@@ -84,8 +84,7 @@ pub struct ListPackProfilesQuery {
 // ===========================================================================
 
 /// List all software packs visible to the caller (sanitized summaries).
-#[utoipa::path(get, path = "/api/packs", tag = "packs",
-    responses((status = 200, body = Vec<SoftwarePackSummary>)))]
+#[utoipa::path(get, path = "/packs", tag = "packs", responses((status = 200, body = Vec<SoftwarePackSummary>)))]
 pub async fn list_packs(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -94,9 +93,7 @@ pub async fn list_packs(
 }
 
 /// Inspect one software pack (script bodies stripped unless owner, admin, or global operator human session).
-#[utoipa::path(get, path = "/api/packs/{id}", tag = "packs",
-    params(("id" = Uuid, Path, description = "Software pack ID")),
-    responses((status = 200, body = SoftwarePack), (status = 404, body = lab_core::ApiError)))]
+#[utoipa::path(get, path = "/packs/{id}", tag = "packs", params(("id" = Uuid, Path, description = "Software pack ID")), responses((status = 200, body = SoftwarePack)))]
 pub async fn get_pack(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -106,10 +103,7 @@ pub async fn get_pack(
 }
 
 /// Create a global (admin/operator) or personal user software pack (human session only).
-#[utoipa::path(post, path = "/api/packs", tag = "packs",
-    request_body = CreatePackRequest,
-    responses((status = 201, body = SoftwarePack), (status = 400, body = lab_core::ApiError),
-        (status = 403, body = lab_core::ApiError), (status = 409, body = lab_core::ApiError)))]
+#[utoipa::path(post, path = "/packs", tag = "packs", request_body = CreatePackRequest, responses((status = 201, body = SoftwarePack)))]
 pub async fn create_pack(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -122,11 +116,7 @@ pub async fn create_pack(
 }
 
 /// Update a software pack (owner, admin, or global operator human session; `GitOps` manifests are read-only).
-#[utoipa::path(patch, path = "/api/packs/{id}", tag = "packs",
-    params(("id" = Uuid, Path, description = "Software pack ID")),
-    request_body = UpdatePackRequest,
-    responses((status = 200, body = SoftwarePack), (status = 400, body = lab_core::ApiError),
-        (status = 403, body = lab_core::ApiError), (status = 409, body = lab_core::ApiError)))]
+#[utoipa::path(patch, path = "/packs/{id}", tag = "packs", params(("id" = Uuid, Path, description = "Software pack ID")), request_body = UpdatePackRequest, responses((status = 200, body = SoftwarePack)))]
 pub async fn update_pack(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -139,10 +129,7 @@ pub async fn update_pack(
 }
 
 /// Delete a software pack (owner, admin, or global operator human session).
-#[utoipa::path(delete, path = "/api/packs/{id}", tag = "packs",
-    params(("id" = Uuid, Path, description = "Software pack ID")),
-    responses((status = 204), (status = 403, body = lab_core::ApiError),
-        (status = 409, body = lab_core::ApiError)))]
+#[utoipa::path(delete, path = "/packs/{id}", tag = "packs", params(("id" = Uuid, Path, description = "Software pack ID")), responses((status = 204)))]
 pub async fn delete_pack(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -154,11 +141,7 @@ pub async fn delete_pack(
 }
 
 /// Import a `.pack.toml` manifest (human session: global for admin/operator, personal for members).
-#[utoipa::path(post, path = "/api/packs/import", tag = "packs",
-    params(PackImportQuery),
-    request_body(content = String, content_type = "application/toml"),
-    responses((status = 200, body = SoftwarePack), (status = 400, body = lab_core::ApiError),
-        (status = 403, body = lab_core::ApiError)))]
+#[utoipa::path(post, path = "/packs/import", tag = "packs", params(PackImportQuery), request_body(content = String, content_type = "application/toml"), responses((status = 200, body = SoftwarePack)))]
 pub async fn import_pack(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -174,10 +157,7 @@ pub async fn import_pack(
 }
 
 /// Export a software pack as canonical `.pack.toml` (owner, admin, or global operator human session).
-#[utoipa::path(get, path = "/api/packs/{id}/export", tag = "packs",
-    params(("id" = Uuid, Path, description = "Software pack ID")),
-    responses((status = 200, content_type = "application/toml", body = String),
-        (status = 403, body = lab_core::ApiError), (status = 404, body = lab_core::ApiError)))]
+#[utoipa::path(get, path = "/packs/{id}/export", tag = "packs", params(("id" = Uuid, Path, description = "Software pack ID")), responses((status = 200, content_type = "application/toml", body = String)))]
 pub async fn export_pack(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -201,9 +181,7 @@ pub async fn export_pack(
 }
 
 /// Sync `.pack.toml` and `.runbook.toml` manifests from configured `packs_dir` (admin/operator human session only).
-#[utoipa::path(post, path = "/api/packs/sync", tag = "packs",
-    responses((status = 200, body = PackSyncResponse), (status = 400, body = lab_core::ApiError),
-        (status = 403, body = lab_core::ApiError)))]
+#[utoipa::path(post, path = "/packs/sync", tag = "packs", responses((status = 200, body = PackSyncResponse)))]
 pub async fn sync_packs(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -213,14 +191,7 @@ pub async fn sync_packs(
 }
 
 /// Download and cache a pack-level installer artifact from its configured URL (pack owner, admin, or global operator human session).
-#[utoipa::path(post, path = "/api/packs/{id}/artifacts/{os}/download", tag = "packs",
-    params(
-        ("id" = Uuid, Path, description = "Software pack ID"),
-        ("os" = String, Path, description = "windows, linux, or mac_os"),
-    ),
-    request_body = Option<DownloadPackArtifactRequest>,
-    responses((status = 200, body = PackArtifactInfo), (status = 400, body = lab_core::ApiError),
-        (status = 403, body = lab_core::ApiError), (status = 502, body = lab_core::ApiError)))]
+#[utoipa::path(post, path = "/packs/{id}/artifacts/{os}/download", tag = "packs", params(("id" = Uuid, Path, description = "Software pack ID"), ("os" = String, Path, description = "windows, linux, or mac_os")), request_body = Option<DownloadPackArtifactRequest>, responses((status = 200, body = PackArtifactInfo)))]
 pub async fn download_pack_artifact(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -238,9 +209,7 @@ pub async fn download_pack_artifact(
 // ===========================================================================
 
 /// List pack profiles (non-`member_visible` params stripped for members and API tokens).
-#[utoipa::path(get, path = "/api/pack-profiles", tag = "packs",
-    params(ListPackProfilesQuery),
-    responses((status = 200, body = Vec<PackProfile>)))]
+#[utoipa::path(get, path = "/pack-profiles", tag = "packs", params(ListPackProfilesQuery), responses((status = 200, body = Vec<PackProfile>)))]
 pub async fn list_profiles(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -250,9 +219,7 @@ pub async fn list_profiles(
 }
 
 /// Inspect one pack profile (secrets are never returned; non-`member_visible` params stripped for members/tokens).
-#[utoipa::path(get, path = "/api/pack-profiles/{id}", tag = "packs",
-    params(("id" = Uuid, Path, description = "Pack profile ID")),
-    responses((status = 200, body = PackProfile), (status = 404, body = lab_core::ApiError)))]
+#[utoipa::path(get, path = "/pack-profiles/{id}", tag = "packs", params(("id" = Uuid, Path, description = "Pack profile ID")), responses((status = 200, body = PackProfile)))]
 pub async fn get_profile(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -262,10 +229,7 @@ pub async fn get_profile(
 }
 
 /// Create a global or personal pack profile with AEAD-sealed secrets (human session only).
-#[utoipa::path(post, path = "/api/pack-profiles", tag = "packs",
-    request_body = CreatePackProfileRequest,
-    responses((status = 201, body = PackProfile), (status = 400, body = lab_core::ApiError),
-        (status = 403, body = lab_core::ApiError), (status = 409, body = lab_core::ApiError)))]
+#[utoipa::path(post, path = "/pack-profiles", tag = "packs", request_body = CreatePackProfileRequest, responses((status = 201, body = PackProfile)))]
 pub async fn create_profile(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -278,11 +242,7 @@ pub async fn create_profile(
 }
 
 /// Update a pack profile (owner, admin, or global operator human session).
-#[utoipa::path(patch, path = "/api/pack-profiles/{id}", tag = "packs",
-    params(("id" = Uuid, Path, description = "Pack profile ID")),
-    request_body = UpdatePackProfileRequest,
-    responses((status = 200, body = PackProfile), (status = 400, body = lab_core::ApiError),
-        (status = 403, body = lab_core::ApiError)))]
+#[utoipa::path(patch, path = "/pack-profiles/{id}", tag = "packs", params(("id" = Uuid, Path, description = "Pack profile ID")), request_body = UpdatePackProfileRequest, responses((status = 200, body = PackProfile)))]
 pub async fn update_profile(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -295,9 +255,7 @@ pub async fn update_profile(
 }
 
 /// Delete a pack profile (owner, admin, or global operator human session).
-#[utoipa::path(delete, path = "/api/pack-profiles/{id}", tag = "packs",
-    params(("id" = Uuid, Path, description = "Pack profile ID")),
-    responses((status = 204), (status = 403, body = lab_core::ApiError)))]
+#[utoipa::path(delete, path = "/pack-profiles/{id}", tag = "packs", params(("id" = Uuid, Path, description = "Pack profile ID")), responses((status = 204)))]
 pub async fn delete_profile(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -309,13 +267,7 @@ pub async fn delete_profile(
 }
 
 /// Reveal one sealed secret parameter on a pack profile (profile owner or global admin/operator human session; audited).
-#[utoipa::path(post, path = "/api/pack-profiles/{id}/secrets/{key}/reveal", tag = "packs",
-    params(
-        ("id" = Uuid, Path, description = "Pack profile ID"),
-        ("key" = String, Path, description = "Secret parameter key"),
-    ),
-    responses((status = 200, body = RevealPackSecretResponse),
-        (status = 403, body = lab_core::ApiError), (status = 404, body = lab_core::ApiError)))]
+#[utoipa::path(post, path = "/pack-profiles/{id}/secrets/{key}/reveal", tag = "packs", params(("id" = Uuid, Path, description = "Pack profile ID"), ("key" = String, Path, description = "Secret parameter key")), responses((status = 200, body = RevealPackSecretResponse)))]
 pub async fn reveal_secret(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -328,14 +280,7 @@ pub async fn reveal_secret(
 }
 
 /// Download and cache a profile-level artifact override (profile owner, admin, or global operator human session).
-#[utoipa::path(post, path = "/api/pack-profiles/{id}/artifacts/{os}/download", tag = "packs",
-    params(
-        ("id" = Uuid, Path, description = "Pack profile ID"),
-        ("os" = String, Path, description = "windows, linux, or mac_os"),
-    ),
-    request_body = Option<DownloadPackArtifactRequest>,
-    responses((status = 200, body = PackArtifactInfo), (status = 400, body = lab_core::ApiError),
-        (status = 403, body = lab_core::ApiError), (status = 502, body = lab_core::ApiError)))]
+#[utoipa::path(post, path = "/pack-profiles/{id}/artifacts/{os}/download", tag = "packs", params(("id" = Uuid, Path, description = "Pack profile ID"), ("os" = String, Path, description = "windows, linux, or mac_os")), request_body = Option<DownloadPackArtifactRequest>, responses((status = 200, body = PackArtifactInfo)))]
 pub async fn download_profile_artifact(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -353,9 +298,7 @@ pub async fn download_profile_artifact(
 // ===========================================================================
 
 /// List all software packs recorded on a machine with structured health and checklist details.
-#[utoipa::path(get, path = "/api/machines/{id}/packs", tag = "packs",
-    params(("id" = Uuid, Path, description = "Machine ID")),
-    responses((status = 200, body = Vec<MachinePackDetail>), (status = 404, body = lab_core::ApiError)))]
+#[utoipa::path(get, path = "/machines/{id}/packs", tag = "packs", params(("id" = Uuid, Path, description = "Machine ID")), responses((status = 200, body = Vec<MachinePackDetail>)))]
 pub async fn list_machine_packs(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -365,14 +308,7 @@ pub async fn list_machine_packs(
 }
 
 /// Install a software pack onto a running machine (`lab:packs`).
-#[utoipa::path(post, path = "/api/machines/{id}/packs/{pack_id}/install", tag = "packs",
-    params(
-        ("id" = Uuid, Path, description = "Machine ID"),
-        ("pack_id" = Uuid, Path, description = "Software pack ID"),
-    ),
-    request_body = InstallPackRequest,
-    responses((status = 202, body = Job), (status = 400, body = lab_core::ApiError),
-        (status = 409, body = lab_core::ApiError)))]
+#[utoipa::path(post, path = "/machines/{id}/packs/{pack_id}/install", tag = "packs", params(("id" = Uuid, Path, description = "Machine ID"), ("pack_id" = Uuid, Path, description = "Software pack ID")), request_body = InstallPackRequest, responses((status = 202, body = Job)))]
 pub async fn install_pack(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -384,12 +320,7 @@ pub async fn install_pack(
 }
 
 /// Uninstall a software pack from a running machine (`lab:packs`).
-#[utoipa::path(post, path = "/api/machines/{id}/packs/{pack_id}/uninstall", tag = "packs",
-    params(
-        ("id" = Uuid, Path, description = "Machine ID"),
-        ("pack_id" = Uuid, Path, description = "Software pack ID"),
-    ),
-    responses((status = 202, body = Job), (status = 409, body = lab_core::ApiError)))]
+#[utoipa::path(post, path = "/machines/{id}/packs/{pack_id}/uninstall", tag = "packs", params(("id" = Uuid, Path, description = "Machine ID"), ("pack_id" = Uuid, Path, description = "Software pack ID")), responses((status = 202, body = Job)))]
 pub async fn uninstall_pack(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -400,12 +331,7 @@ pub async fn uninstall_pack(
 }
 
 /// Probe a software pack's health inside a running machine (`lab:packs`).
-#[utoipa::path(post, path = "/api/machines/{id}/packs/{pack_id}/check", tag = "packs",
-    params(
-        ("id" = Uuid, Path, description = "Machine ID"),
-        ("pack_id" = Uuid, Path, description = "Software pack ID"),
-    ),
-    responses((status = 202, body = Job), (status = 409, body = lab_core::ApiError)))]
+#[utoipa::path(post, path = "/machines/{id}/packs/{pack_id}/check", tag = "packs", params(("id" = Uuid, Path, description = "Machine ID"), ("pack_id" = Uuid, Path, description = "Software pack ID")), responses((status = 202, body = Job)))]
 pub async fn check_pack(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -416,12 +342,7 @@ pub async fn check_pack(
 }
 
 /// Collect scrubbed diagnostic logs for a pack into a downloadable zip (`lab:packs`).
-#[utoipa::path(post, path = "/api/machines/{id}/packs/{pack_id}/logs", tag = "packs",
-    params(
-        ("id" = Uuid, Path, description = "Machine ID"),
-        ("pack_id" = Uuid, Path, description = "Software pack ID"),
-    ),
-    responses((status = 202, body = Job), (status = 409, body = lab_core::ApiError)))]
+#[utoipa::path(post, path = "/machines/{id}/packs/{pack_id}/logs", tag = "packs", params(("id" = Uuid, Path, description = "Machine ID"), ("pack_id" = Uuid, Path, description = "Software pack ID")), responses((status = 202, body = Job)))]
 pub async fn collect_pack_logs(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -432,14 +353,7 @@ pub async fn collect_pack_logs(
 }
 
 /// Download a collected scrubbed pack diagnostic logs zip (`lab:packs`).
-#[utoipa::path(get, path = "/api/machines/{id}/packs/{pack_id}/logs/{job_id}", tag = "packs",
-    params(
-        ("id" = Uuid, Path, description = "Machine ID"),
-        ("pack_id" = Uuid, Path, description = "Software pack ID"),
-        ("job_id" = Uuid, Path, description = "Log collection job ID"),
-    ),
-    responses((status = 200, content_type = "application/zip", body = Vec<u8>),
-        (status = 404, body = lab_core::ApiError)))]
+#[utoipa::path(get, path = "/machines/{id}/packs/{pack_id}/logs/{job_id}", tag = "packs", params(("id" = Uuid, Path, description = "Machine ID"), ("pack_id" = Uuid, Path, description = "Software pack ID"), ("job_id" = Uuid, Path, description = "Log collection job ID")), responses((status = 200, content_type = "application/zip", body = Vec<u8>)))]
 pub async fn download_pack_logs(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -460,13 +374,7 @@ pub async fn download_pack_logs(
 }
 
 /// Tick or untick one guided checklist step (`lab:packs`).
-#[utoipa::path(post, path = "/api/machines/{id}/packs/{pack_id}/guided-step", tag = "packs",
-    params(
-        ("id" = Uuid, Path, description = "Machine ID"),
-        ("pack_id" = Uuid, Path, description = "Software pack ID"),
-    ),
-    request_body = GuidedStepTickRequest,
-    responses((status = 200, body = MachinePackDetail), (status = 400, body = lab_core::ApiError)))]
+#[utoipa::path(post, path = "/machines/{id}/packs/{pack_id}/guided-step", tag = "packs", params(("id" = Uuid, Path, description = "Machine ID"), ("pack_id" = Uuid, Path, description = "Software pack ID")), request_body = GuidedStepTickRequest, responses((status = 200, body = MachinePackDetail)))]
 pub async fn guided_step(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -479,13 +387,7 @@ pub async fn guided_step(
 }
 
 /// Mark all guided checklist steps done (`lab:packs`).
-#[utoipa::path(post, path = "/api/machines/{id}/packs/{pack_id}/guided-complete", tag = "packs",
-    params(
-        ("id" = Uuid, Path, description = "Machine ID"),
-        ("pack_id" = Uuid, Path, description = "Software pack ID"),
-    ),
-    request_body = GuidedPackCompleteRequest,
-    responses((status = 200, body = MachinePackDetail), (status = 400, body = lab_core::ApiError)))]
+#[utoipa::path(post, path = "/machines/{id}/packs/{pack_id}/guided-complete", tag = "packs", params(("id" = Uuid, Path, description = "Machine ID"), ("pack_id" = Uuid, Path, description = "Software pack ID")), request_body = GuidedPackCompleteRequest, responses((status = 200, body = MachinePackDetail)))]
 pub async fn guided_complete(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -498,15 +400,7 @@ pub async fn guided_complete(
 }
 
 /// Run a Day-2 custom action defined on a software pack (`lab:packs`).
-#[utoipa::path(post, path = "/api/machines/{id}/packs/{pack_id}/actions/{action_slug}", tag = "packs",
-    params(
-        ("id" = Uuid, Path, description = "Machine ID"),
-        ("pack_id" = Uuid, Path, description = "Software pack ID"),
-        ("action_slug" = String, Path, description = "Action slug"),
-    ),
-    request_body = RunPackActionRequest,
-    responses((status = 202, body = Job), (status = 400, body = lab_core::ApiError),
-        (status = 409, body = lab_core::ApiError)))]
+#[utoipa::path(post, path = "/machines/{id}/packs/{pack_id}/actions/{action_slug}", tag = "packs", params(("id" = Uuid, Path, description = "Machine ID"), ("pack_id" = Uuid, Path, description = "Software pack ID"), ("action_slug" = String, Path, description = "Action slug")), request_body = RunPackActionRequest, responses((status = 202, body = Job)))]
 pub async fn run_pack_action(
     State(st): State<AppState>,
     user: CurrentUser,

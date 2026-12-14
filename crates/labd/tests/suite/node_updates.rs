@@ -26,7 +26,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tower::ServiceExt as _;
 use uuid::Uuid;
 
-use crate::{ALICE, BOB, call, get, post};
+use crate::{ALICE, BOB, call, get, post, serve_router};
 use labd::db;
 use labd::services::node_updates::{
     self, UpdateTimingConfig, is_in_maintenance_window, parse_release_asset_name,
@@ -56,13 +56,6 @@ async fn get_text(app: &TestApp, uri: &str, user: &str) -> (StatusCode, String) 
         .await
         .unwrap();
     (status, String::from_utf8_lossy(&bytes).into_owned())
-}
-
-struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
-impl<T> Drop for AbortOnDrop<T> {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
 }
 
 fn fast_timing() -> UpdateTimingConfig {
@@ -131,18 +124,8 @@ fn make_multipart_release(
     body
 }
 
-async fn bind_test_server(app: &TestApp) -> (std::net::SocketAddr, AbortOnDrop<()>) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let router = app.router.clone();
-    let srv = AbortOnDrop(tokio::spawn(async move {
-        let _ = axum::serve(
-            listener,
-            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-        )
-        .await;
-    }));
-    (addr, srv)
+async fn bind_test_server(app: &TestApp) -> (std::net::SocketAddr, AbortOnDrop) {
+    serve_router(app.router.clone()).await
 }
 
 async fn enroll_remote_node(

@@ -14,21 +14,7 @@ use crate::services::guest::FocusWindowResponse;
 use crate::state::AppState;
 
 /// Inspect visible desktop windows and interactive UI elements inside the active guest desktop.
-#[utoipa::path(
-    post,
-    path = "/api/machines/{id}/ui-tree",
-    tag = "machines",
-    params(("id" = Uuid, Path, description = "Machine id")),
-    request_body(content = Option<UiTreeRequest>, description = "Optional format, window filter, and traversal limits"),
-    responses(
-        (status = 200, body = UiTreeResponse),
-        (status = 400, body = lab_core::ApiError, description = "Invalid window filter"),
-        (status = 403, body = lab_core::ApiError, description = "Not owner/admin/shared, or imported machine"),
-        (status = 404, body = lab_core::ApiError, description = "Machine not found"),
-        (status = 409, body = lab_core::ApiError, description = "Machine not running, guest agent unavailable, or no active desktop session"),
-        (status = 422, body = lab_core::ApiError, description = "Accessibility permission missing on guest OS"),
-    )
-)]
+#[utoipa::path(post, path = "/machines/{id}/ui-tree", tag = "machines", params(("id" = Uuid, Path, description = "Machine id")), request_body(content = Option<UiTreeRequest>, description = "Optional format, window filter, and traversal limits"), responses((status = 200, body = UiTreeResponse)))]
 pub async fn ui_tree(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -39,20 +25,7 @@ pub async fn ui_tree(
 }
 
 /// Focus and raise a visible desktop window matching `title` and/or `process_name`.
-#[utoipa::path(
-    post,
-    path = "/api/machines/{id}/focus-window",
-    tag = "machines",
-    params(("id" = Uuid, Path, description = "Machine id")),
-    request_body = FocusWindowRequest,
-    responses(
-        (status = 200, body = FocusWindowResponse),
-        (status = 400, body = lab_core::ApiError, description = "Missing or invalid title/process_name filter"),
-        (status = 403, body = lab_core::ApiError, description = "Not owner/admin/shared, or imported machine"),
-        (status = 404, body = lab_core::ApiError, description = "Machine not found"),
-        (status = 409, body = lab_core::ApiError, description = "Machine not running, no active desktop session, or window_not_found"),
-    )
-)]
+#[utoipa::path(post, path = "/machines/{id}/focus-window", tag = "machines", params(("id" = Uuid, Path, description = "Machine id")), request_body = FocusWindowRequest, responses((status = 200, body = FocusWindowResponse)))]
 pub async fn focus_window(
     State(st): State<AppState>,
     user: CurrentUser,

@@ -30,8 +30,6 @@ uuid.workspace = true
 virt.workspace = true
 
 [dev-dependencies]
-crc32fast.workspace = true
-flate2.workspace = true
 lab-libvirt = { path = ".", features = ["testing"] }
 tempfile.workspace = true
 

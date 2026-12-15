@@ -259,7 +259,7 @@ impl RealTartRunner {
                 "/bin/sh",
                 &[
                     "-c".into(),
-                    "if [ -f \"$1\" ]; then umask 077 && sudo cp -- \"$1\" \"$2\" && sudo chmod 0600 -- \"$2\" && exit 0; else exit 44; fi"
+                    "if [ -f \"$1\" ]; then umask 077 && sudo cp -- \"$1\" \"$2\" && sudo chmod -- 0600 \"$2\" && exit 0; else exit 44; fi"
                         .into(),
                     "sh".into(),
                     guest_share_path,
@@ -285,7 +285,7 @@ impl RealTartRunner {
                 backend_ref.to_owned(),
                 "/bin/sh".into(),
                 "-c".into(),
-                "umask 077 && base64 -D | sudo sh -c 'cat > \"$1\" && chmod 0600 -- \"$1\"' sh \"$1\""
+                "umask 077 && base64 -D | sudo sh -c 'cat > \"$1\" && chmod -- 0600 \"$1\"' sh \"$1\""
                     .into(),
                 "sh".into(),
                 guest_path.to_owned(),
@@ -339,7 +339,7 @@ impl RealTartRunner {
                 "/bin/sh",
                 &[
                     "-c".into(),
-                    "if [ -d \"$2\" ]; then sudo cp -- \"$1\" \"$3\" && sudo chmod 600 -- \"$3\" && exit 0; else exit 44; fi".into(),
+                    "if [ -d \"$2\" ]; then sudo cp -- \"$1\" \"$3\" && sudo chmod -- 0600 \"$3\" && exit 0; else exit 44; fi".into(),
                     "sh".into(),
                     guest_path.to_owned(),
                     GUEST_VIRTIOFS_DIR.to_owned(),
@@ -374,7 +374,7 @@ impl RealTartRunner {
                 backend_ref.to_owned(),
                 "/bin/sh".into(),
                 "-c".into(),
-                "sudo base64 -i -- \"$1\"".into(),
+                "sudo base64 -i \"$1\"".into(),
                 "sh".into(),
                 guest_path.to_owned(),
             ];
@@ -642,6 +642,63 @@ mod tests {
             .unwrap();
         assert_eq!(n, payload.len() as u64);
         assert_eq!(std::fs::read(&staged_out).unwrap(), payload);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn guest_file_transfer_commands_use_bsd_compatible_chmod_and_base64() {
+        let tmp = tempfile::tempdir().unwrap();
+        let argv_log = tmp.path().join("argv.log");
+        let staged_in = tmp.path().join("params.json");
+        std::fs::write(&staged_in, b"{}").unwrap();
+
+        let runner = runner_for_script(
+            tmp.path(),
+            "fake-tart-bsd.sh",
+            &format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> '{}'\n\
+                 case \"$*\" in\n\
+                   *\"base64 -i\"*) printf 'e30='; exit 0 ;;\n\
+                   *\"base64 -D\"*) cat >/dev/null; exit 0 ;;\n\
+                   *\"sudo cp --\"*) exit 44 ;;\n\
+                   *) exit 0 ;;\n\
+                 esac\n",
+                argv_log.display()
+            ),
+        );
+
+        runner
+            .push_staged_file("tl-vm1", &staged_in, "/var/tmp/params.json")
+            .await
+            .unwrap();
+        let staged_out = tmp.path().join("data/xfer/tl-vm1/pull.tmp");
+        runner
+            .pull_to_staged_file("tl-vm1", "/var/tmp/params.json", &staged_out)
+            .await
+            .unwrap();
+
+        let logged = std::fs::read_to_string(&argv_log).unwrap();
+        assert!(
+            logged.contains("chmod -- 0600"),
+            "missing BSD chmod:\n{logged}"
+        );
+        assert!(
+            logged.contains("base64 -i \"$1\""),
+            "missing BSD base64:\n{logged}"
+        );
+        assert!(
+            !logged.contains("chmod 0600 --"),
+            "GNU-only chmod syntax:\n{logged}"
+        );
+        assert!(
+            !logged.contains("chmod 600 --"),
+            "GNU-only chmod syntax:\n{logged}"
+        );
+        assert!(
+            !logged.contains("base64 -i --"),
+            "invalid BSD base64 syntax:\n{logged}"
+        );
     }
 
     #[cfg(unix)]

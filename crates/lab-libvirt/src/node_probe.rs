@@ -433,7 +433,6 @@ gate_async_impl! {
 /// [`NodeMetricsProbe`] implementation for Linux KVM/libvirt worker nodes.
 pub struct LinuxNodeMetricsProbe {
     data_dir: PathBuf,
-    local_memory_reserve_mib: u64,
     effective_memory_reserve_mib: AtomicU64,
     tc_command: Vec<String>,
     provider: Option<Arc<GatedLibvirtProvider>>,
@@ -445,7 +444,6 @@ impl LinuxNodeMetricsProbe {
     pub fn new(data_dir: impl Into<PathBuf>, memory_reserve_mib: u64) -> Self {
         Self {
             data_dir: data_dir.into(),
-            local_memory_reserve_mib: memory_reserve_mib,
             effective_memory_reserve_mib: AtomicU64::new(memory_reserve_mib),
             tc_command: vec!["tc".into()],
             provider: None,
@@ -469,12 +467,10 @@ impl LinuxNodeMetricsProbe {
         self
     }
 
-    /// Apply a controller-supplied `memory_reserve_mib` floor from `Welcome`, taking
-    /// `max(server_override, node_local_reserve)` per §3.1.
+    /// Apply the controller-supplied authoritative `memory_reserve_mib` from `Welcome`.
     pub fn update_memory_reserve_mib(&self, server_override_mib: u64) {
-        let effective = self.local_memory_reserve_mib.max(server_override_mib);
         self.effective_memory_reserve_mib
-            .store(effective, Ordering::Relaxed);
+            .store(server_override_mib, Ordering::Relaxed);
     }
 
     /// Current effective memory reservation in MiB.
@@ -889,6 +885,18 @@ mod tests {
         .unwrap();
         let cap2 = metrics.sample_capacity(None).await;
         assert_eq!(cap2.cache_used_bytes, Some(4096));
+
+        // Controller can lower memory_reserve_mib below both prior Welcome and local config.
+        let lowered = WelcomeInfo {
+            memory_reserve_mib: 2048,
+            ..welcome
+        };
+        hooks.on_welcome(&lowered).await.unwrap();
+        assert_eq!(metrics.effective_memory_reserve_mib(), 2048);
+        assert_eq!(
+            metrics.sample_capacity(None).await.memory_reserved_mib,
+            2048
+        );
         let caps = metrics.probe_capabilities().await;
         assert!(caps.live_snapshots);
         assert!(caps.hibernate);

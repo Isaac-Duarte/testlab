@@ -165,7 +165,7 @@ impl NodeBudget {
         }
 
         if let Some(cap) = handle.capacity() {
-            let reserve_mib = handle.memory_reserve_mib().max(cap.memory_reserved_mib);
+            let reserve_mib = handle.memory_reserve_mib();
             let mut effective_max_vms = handle.max_vms();
             if handle.kind == ProviderKind::Tart {
                 let cap_limit = if cap.max_vms == 0 {
@@ -176,12 +176,10 @@ impl NodeBudget {
                 effective_max_vms = Some(
                     effective_max_vms
                         .unwrap_or(cap_limit)
-                        .min(cap_limit)
                         .min(MAX_MACOS_CONCURRENT_VMS),
                 );
-            } else if cap.max_vms > 0 {
-                effective_max_vms =
-                    Some(effective_max_vms.map_or(cap.max_vms, |l| l.min(cap.max_vms)));
+            } else if effective_max_vms.is_none() && cap.max_vms > 0 {
+                effective_max_vms = Some(cap.max_vms);
             }
             Ok(Self {
                 handle,

@@ -421,6 +421,20 @@ async fn local_provider_enforces_welcome_gate_and_delegates_ops() {
         (cap.max_vms, cap.memory_reserved_mib, cap.running_vms),
         (MAX_MACOS_CONCURRENT_VMS, 16_384, 1)
     );
+
+    // Controller can also lower memory_reserve_mib below both the prior Welcome and local default.
+    hooks
+        .on_welcome(&WelcomeInfo {
+            labd_instance_id: "inst-mac".into(),
+            effective_max_vms: Some(1),
+            memory_reserve_mib: 4_096,
+            artifact_chunk_bytes: 64 * 1024 * 1024,
+            artifact_storage_origin: None,
+        })
+        .await
+        .unwrap();
+    let lowered_cap = metrics.sample_capacity(Some(1)).await;
+    assert_eq!(lowered_cap.memory_reserved_mib, 4_096);
     assert_eq!(
         cap.cached_images,
         vec!["ghcr.io/cirruslabs/macos-sequoia-base:latest"]

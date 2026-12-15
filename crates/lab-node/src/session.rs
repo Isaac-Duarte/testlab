@@ -117,7 +117,7 @@ pub struct NodeSessionConfig {
     pub labd_instance_id: String,
     /// Optional server-side concurrent VM cap (`None` = unlimited, e.g. KVM; `Some(1..=2)` on macOS).
     pub max_vms: Option<u32>,
-    /// Server-side minimum RAM reserve in MiB (`Welcome` advertises `max(server, node)`).
+    /// Server-side authoritative RAM reserve in MiB advertised in `Welcome`.
     pub memory_reserve_mib: u64,
     /// Fixed chunk/part size for artifact uploads (defaults to 64 MiB).
     pub artifact_chunk_bytes: u64,
@@ -367,12 +367,24 @@ struct SessionState {
     last_seen_at: Option<OffsetDateTime>,
     capacity: Option<NodeCapacity>,
     capabilities: NodeCapabilities,
+    configured_memory_reserve_mib: u64,
+    configured_max_vms: Option<u32>,
     effective_max_vms: Option<u32>,
     ws_rtt_ms: Option<u64>,
     connected_since: Option<OffsetDateTime>,
     has_ever_connected: bool,
     reconnect_count: u64,
     active: Option<ActiveSession>,
+}
+
+impl SessionState {
+    fn apply_policy_to_capacity(&self, mut cap: NodeCapacity) -> NodeCapacity {
+        cap.memory_reserved_mib = self.configured_memory_reserve_mib;
+        if let Some(limit) = self.effective_max_vms {
+            cap.max_vms = limit;
+        }
+        cap
+    }
 }
 
 /// Coordinates the active outbound WebSocket session of one authenticated worker node.
@@ -395,6 +407,7 @@ impl NodeSession {
     pub fn new(config: NodeSessionConfig) -> Self {
         let initial_name = config.node_name.clone();
         let initial_provider = config.expected_provider;
+        let initial_memory_reserve_mib = config.memory_reserve_mib;
         let initial_max_vms = config.max_vms;
         Self {
             config,
@@ -413,6 +426,8 @@ impl NodeSession {
                 last_seen_at: None,
                 capacity: None,
                 capabilities: NodeCapabilities::default(),
+                configured_memory_reserve_mib: initial_memory_reserve_mib,
+                configured_max_vms: initial_max_vms,
                 effective_max_vms: initial_max_vms,
                 ws_rtt_ms: None,
                 connected_since: None,
@@ -517,6 +532,16 @@ impl NodeSession {
             .map_or(0, |a| a.streams.len())
     }
 
+    /// Update the controller-configured RAM reserve and VM concurrency cap live so capacity
+    /// snapshots, heartbeats, and future `Welcome` handshakes reflect admin edits immediately
+    /// without restarting `labd`.
+    pub fn update_policy(&self, memory_reserve_mib: u64, max_vms: Option<u32>) {
+        let mut st = write_unpoison(&self.state);
+        st.configured_memory_reserve_mib = memory_reserve_mib;
+        st.configured_max_vms = max_vms;
+        st.effective_max_vms = max_vms;
+    }
+
     /// Current effective VM concurrency cap (`None` = unlimited).
     pub fn effective_max_vms(&self) -> Option<u32> {
         read_unpoison(&self.state).effective_max_vms
@@ -525,12 +550,7 @@ impl NodeSession {
     /// Latest capacity snapshot reported by the node.
     pub fn capacity(&self) -> Option<NodeCapacity> {
         let s = read_unpoison(&self.state);
-        s.capacity.clone().map(|mut c| {
-            if let Some(cap) = s.effective_max_vms {
-                c.max_vms = cap;
-            }
-            c
-        })
+        s.capacity.clone().map(|c| s.apply_policy_to_capacity(c))
     }
 
     /// Remove `sha256` (case-insensitive) from this session's in-memory `capacity.cached_images`
@@ -758,12 +778,7 @@ impl NodeSession {
     pub fn snapshot(&self) -> NodeSessionSnapshot {
         let (snap_base, streams) = {
             let s = read_unpoison(&self.state);
-            let capacity = s.capacity.clone().map(|mut c| {
-                if let Some(cap) = s.effective_max_vms {
-                    c.max_vms = cap;
-                }
-                c
-            });
+            let capacity = s.capacity.clone().map(|c| s.apply_policy_to_capacity(c));
             (
                 NodeSessionSnapshot {
                     node_id: self.config.node_id.clone(),
@@ -816,6 +831,10 @@ impl NodeSession {
 
     /// Public [`NodeInfo`] projection for `GET /api/nodes`.
     pub fn node_info(&self) -> NodeInfo {
+        let (configured_memory_reserve_mib, configured_max_vms) = {
+            let s = read_unpoison(&self.state);
+            (s.configured_memory_reserve_mib, s.configured_max_vms)
+        };
         let snap = self.snapshot();
         NodeInfo {
             id: snap.node_id,
@@ -826,8 +845,8 @@ impl NodeSession {
             status: snap.status,
             draining: false,
             schedulable: true,
-            memory_reserve_mib: self.config.memory_reserve_mib,
-            max_vms: snap.effective_max_vms.or(self.config.max_vms),
+            memory_reserve_mib: configured_memory_reserve_mib,
+            max_vms: snap.effective_max_vms.or(configured_max_vms),
             labels: Vec::new(),
             capabilities: snap.capabilities,
             version: snap.version,
@@ -1279,17 +1298,10 @@ impl NodeSession {
             }
         };
 
-        let effective_max_vms = self.config.max_vms.map(|limit| {
-            if capacity.max_vms > 0 {
-                limit.min(capacity.max_vms)
-            } else {
-                limit
-            }
-        });
-        let effective_reserve = self
-            .config
-            .memory_reserve_mib
-            .max(capacity.memory_reserved_mib);
+        let (effective_reserve, effective_max_vms) = {
+            let st = read_unpoison(&self.state);
+            (st.configured_memory_reserve_mib, st.configured_max_vms)
+        };
 
         // 2. Send Welcome before activating session.
         let welcome = NodeMessage::Welcome {
@@ -1358,10 +1370,7 @@ impl NodeSession {
             st.capacity = Some(capacity.clone());
             st.capabilities = capabilities;
             st.effective_max_vms = effective_max_vms;
-            let mut reported_cap = capacity;
-            if let Some(cap) = effective_max_vms {
-                reported_cap.max_vms = cap;
-            }
+            let reported_cap = st.apply_policy_to_capacity(capacity);
             let transport = NodeTransportStats {
                 ws_rtt_ms: st.ws_rtt_ms,
                 connected_since: st.connected_since,
@@ -1606,10 +1615,7 @@ impl NodeSession {
                         st.capacity = Some(capacity.clone());
                         st.capabilities = capabilities;
                         st.last_seen_at = Some(OffsetDateTime::now_utc());
-                        let mut reported_cap = capacity;
-                        if let Some(cap) = st.effective_max_vms {
-                            reported_cap.max_vms = cap;
-                        }
+                        let reported_cap = st.apply_policy_to_capacity(capacity);
                         Some((
                             reported_cap,
                             NodeTransportStats {
@@ -2625,5 +2631,86 @@ mod tests {
 
         shut.cancel();
         srv_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn update_policy_overrides_live_capacity_and_subsequent_welcome() {
+        let cfg = NodeSessionConfig::new("mac-1", "Mac", "inst-1")
+            .with_max_vms(Some(1))
+            .with_memory_reserve_mib(16_384);
+        let ns = Arc::new(NodeSession::new(cfg));
+
+        let (srv_ws1, mut cli_ws1) = channel_ws_pair();
+        let shut1 = CancellationToken::new();
+        let srv1 = tokio::spawn({
+            let (ns, shut) = (Arc::clone(&ns), shut1.clone());
+            async move { ns.accept_session(srv_ws1, shut).await }
+        });
+
+        let worker_cap = NodeCapacity {
+            hostname: "mac-1".into(),
+            memory_total_mib: 49_152,
+            memory_available_mib: 32_768,
+            memory_reserved_mib: 16_384,
+            max_vms: 1,
+            ..NodeCapacity::default()
+        };
+        let hello = sample_hello(
+            "mac-1",
+            "Mac",
+            "0.1.4",
+            "boot-1",
+            NodeCapabilities::default(),
+            worker_cap,
+            None,
+        );
+        send_ws_msg(&mut cli_ws1, &hello).await;
+        match recv_ws_msg(&mut cli_ws1).await {
+            NodeMessage::Welcome {
+                memory_reserve_mib,
+                effective_max_vms,
+                ..
+            } => {
+                assert_eq!(memory_reserve_mib, 16_384);
+                assert_eq!(effective_max_vms, Some(1));
+            }
+            other => panic!("expected Welcome, got {other:?}"),
+        }
+
+        // Lower reserve below worker's local config and raise max_vms live.
+        ns.update_policy(4_096, Some(2));
+        let live_cap = ns.capacity().expect("capacity present");
+        assert_eq!(live_cap.memory_reserved_mib, 4_096);
+        assert_eq!(live_cap.max_vms, 2);
+        let info = ns.node_info();
+        assert_eq!(info.memory_reserve_mib, 4_096);
+        assert_eq!(info.max_vms, Some(2));
+
+        // Reconnect: Welcome must deliver the updated controller policy even though Hello still
+        // advertises the worker's old 16_384 MiB / max_vms=1 local config.
+        shut1.cancel();
+        srv1.await.unwrap().unwrap();
+
+        let (srv_ws2, mut cli_ws2) = channel_ws_pair();
+        let shut2 = CancellationToken::new();
+        let srv2 = tokio::spawn({
+            let (ns, shut) = (Arc::clone(&ns), shut2.clone());
+            async move { ns.accept_session(srv_ws2, shut).await }
+        });
+        send_ws_msg(&mut cli_ws2, &hello).await;
+        match recv_ws_msg(&mut cli_ws2).await {
+            NodeMessage::Welcome {
+                memory_reserve_mib,
+                effective_max_vms,
+                ..
+            } => {
+                assert_eq!(memory_reserve_mib, 4_096);
+                assert_eq!(effective_max_vms, Some(2));
+            }
+            other => panic!("expected Welcome, got {other:?}"),
+        }
+
+        shut2.cancel();
+        srv2.await.unwrap().unwrap();
     }
 }

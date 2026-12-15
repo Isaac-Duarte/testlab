@@ -244,30 +244,35 @@ impl NodeHandle {
 
     /// Synchronize live in-memory metadata from an updated PostgreSQL [`NodeRecord`].
     pub fn apply_record(&self, rec: &NodeRecord) {
-        let mut meta = crate::write_unpoison(&self.meta);
-        meta.name.clone_from(&rec.name);
-        if !rec.arch.is_empty() {
-            meta.arch.clone_from(&rec.arch);
+        {
+            let mut meta = crate::write_unpoison(&self.meta);
+            meta.name.clone_from(&rec.name);
+            if !rec.arch.is_empty() {
+                meta.arch.clone_from(&rec.arch);
+            }
+            if !rec.target_triple.is_empty() {
+                meta.target_triple.clone_from(&rec.target_triple);
+            }
+            meta.draining = rec.draining;
+            meta.schedulable = rec.schedulable;
+            meta.memory_reserve_mib = rec.memory_reserve_mib;
+            meta.max_vms = rec.max_vms;
+            meta.labels.clone_from(&rec.labels);
+            meta.persisted_capabilities = rec.capabilities.clone();
+            if rec.version.is_some() {
+                meta.persisted_version.clone_from(&rec.version);
+            }
+            if rec.last_seen_at.is_some() {
+                meta.persisted_last_seen_at = rec.last_seen_at;
+            }
+            meta.update_policy = rec.update_policy;
+            meta.update_hold_reason.clone_from(&rec.update_hold_reason);
+            meta.last_update_at = rec.last_update_at;
+            meta.last_update_error.clone_from(&rec.last_update_error);
         }
-        if !rec.target_triple.is_empty() {
-            meta.target_triple.clone_from(&rec.target_triple);
+        if let NodeTransport::RemoteV2 { session, .. } = &self.transport {
+            session.update_policy(rec.memory_reserve_mib, rec.max_vms);
         }
-        meta.draining = rec.draining;
-        meta.schedulable = rec.schedulable;
-        meta.memory_reserve_mib = rec.memory_reserve_mib;
-        meta.max_vms = rec.max_vms;
-        meta.labels.clone_from(&rec.labels);
-        meta.persisted_capabilities = rec.capabilities.clone();
-        if rec.version.is_some() {
-            meta.persisted_version.clone_from(&rec.version);
-        }
-        if rec.last_seen_at.is_some() {
-            meta.persisted_last_seen_at = rec.last_seen_at;
-        }
-        meta.update_policy = rec.update_policy;
-        meta.update_hold_reason.clone_from(&rec.update_hold_reason);
-        meta.last_update_at = rec.last_update_at;
-        meta.last_update_error.clone_from(&rec.last_update_error);
     }
 
     /// Human-readable display name.
@@ -576,17 +581,17 @@ impl NodeHandle {
         match &self.transport {
             NodeTransport::Local { capacity, .. } => {
                 let mut cap = crate::read_unpoison(capacity).as_deref().cloned()?;
-                cap.memory_reserved_mib = cap.memory_reserved_mib.max(reserve);
+                cap.memory_reserved_mib = reserve;
                 Some(cap)
             }
             NodeTransport::RemoteV2 { session, .. } => {
                 let mut cap = session.capacity()?;
-                cap.memory_reserved_mib = cap.memory_reserved_mib.max(reserve);
+                cap.memory_reserved_mib = reserve;
                 if let Some(limit) = self.max_vms() {
-                    cap.max_vms = if cap.max_vms == 0 {
-                        limit
+                    cap.max_vms = if self.kind == ProviderKind::Tart {
+                        limit.min(lab_core::MAX_MACOS_CONCURRENT_VMS)
                     } else {
-                        cap.max_vms.min(limit)
+                        limit
                     };
                 }
                 Some(cap)

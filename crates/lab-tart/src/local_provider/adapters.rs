@@ -18,6 +18,7 @@ use crate::node::metrics::HostMetrics;
 use crate::node::runner::RealTartRunner;
 
 const CONSOLE_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+const UNSET_MEMORY_RESERVE: u64 = u64::MAX;
 
 /// [`NodeMetricsProbe`] adapter for Apple Silicon macOS Tart worker nodes.
 ///
@@ -28,7 +29,7 @@ pub struct MacNodeMetricsProbe {
     metrics: Arc<dyn HostMetrics>,
     default_max_vms: u32,
     suspendable: bool,
-    memory_reserve_floor_mib: AtomicU64,
+    server_memory_reserve_mib: AtomicU64,
 }
 
 impl MacNodeMetricsProbe {
@@ -44,14 +45,14 @@ impl MacNodeMetricsProbe {
             metrics,
             default_max_vms: default_max_vms.clamp(1, MAX_MACOS_CONCURRENT_VMS),
             suspendable,
-            memory_reserve_floor_mib: AtomicU64::new(0),
+            server_memory_reserve_mib: AtomicU64::new(UNSET_MEMORY_RESERVE),
         }
     }
 
-    /// Apply a controller-supplied `memory_reserve_mib` floor from `Welcome`.
+    /// Apply the controller-supplied authoritative `memory_reserve_mib` from `Welcome`.
     pub fn update_memory_reserve_mib(&self, server_override_mib: u64) {
-        self.memory_reserve_floor_mib
-            .fetch_max(server_override_mib, Ordering::Relaxed);
+        self.server_memory_reserve_mib
+            .store(server_override_mib, Ordering::Relaxed);
     }
 }
 
@@ -66,8 +67,10 @@ impl NodeMetricsProbe for MacNodeMetricsProbe {
             .metrics
             .sample(max_vms, running_vms, cached_images)
             .await;
-        let floor = self.memory_reserve_floor_mib.load(Ordering::Relaxed);
-        cap.memory_reserved_mib = cap.memory_reserved_mib.max(floor);
+        let server_reserve = self.server_memory_reserve_mib.load(Ordering::Relaxed);
+        if server_reserve != UNSET_MEMORY_RESERVE {
+            cap.memory_reserved_mib = server_reserve;
+        }
         cap
     }
 

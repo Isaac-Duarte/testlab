@@ -214,7 +214,8 @@ impl Drop for ConnectedNode {
 
 impl ConnectedNode {
     pub(super) async fn send_heartbeat(&self, cap: NodeCapacity) {
-        let expected = cap.clone();
+        let mut expected = cap.clone();
+        expected.memory_reserved_mib = self.session.node_info().memory_reserve_mib;
         let _ = self.heartbeat_tx.send(cap);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {

@@ -221,9 +221,34 @@ async fn nodes_api_host_capacity_and_token_scopes() {
         .expect("mac-node present");
     assert_eq!(mac_node["status"], "online");
     assert_eq!(mac_node["name"], "MacBook Pro");
-    // Clamped to labd's max_vms=1 and reserve=max(16384, 8192)=16384.
+    // Controller policy (max_vms=1, memory_reserve_mib=16384) applies authoritatively.
     assert_eq!(mac_node["capacity"]["max_vms"], 1);
     assert_eq!(mac_node["capacity"]["memory_reserved_mib"], 16_384);
+
+    // Lowering memory_reserve_mib below the worker's reported 8192 MiB takes effect live.
+    let (s, patched) = crate::call(
+        &env.app,
+        "PATCH",
+        "/api/nodes/mac-node",
+        Some(ALICE),
+        Some(serde_json::json!({ "memory_reserve_mib": 4096 })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(patched["memory_reserve_mib"], 4_096);
+    assert_eq!(patched["capacity"]["memory_reserved_mib"], 4_096);
+
+    // Restore 16384 so subsequent assertions see the initial state.
+    let (s, restored) = crate::call(
+        &env.app,
+        "PATCH",
+        "/api/nodes/mac-node",
+        Some(ALICE),
+        Some(serde_json::json!({ "memory_reserve_mib": 16_384 })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(restored["capacity"]["memory_reserved_mib"], 16_384);
 
     let (_, cap) = get(&env.app, "/api/host/capacity", ALICE).await;
     assert_eq!(cap["nodes"], nodes);

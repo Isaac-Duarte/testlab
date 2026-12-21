@@ -17,7 +17,7 @@ use lab_core::{
     DisplayGeometry, DomainSample, EvictCacheResponse, ExecOutput, GuestActRequest,
     GuestActResponse, KeyChordStep, LabError, MachineExport, MachineHardwareConfig, MachineState,
     MouseStep, NetworkPlan, NicInfo, NodeCapacity, NodeDoctorResponse, OsFamily, ProviderKind,
-    Resources, Snapshot,
+    Resources, Snapshot, ThermalConfig,
 };
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -533,6 +533,13 @@ define_rpc_ops! {
         target_dev: Option<String>,
     },
 
+    // Virtual thermal sensors (IPMI 2.0 BMC)
+    ThermalState => "thermal_state", direct { backend_ref: String },
+    ApplyThermal => "apply_thermal", direct {
+        backend_ref: String,
+        config: ThermalConfig,
+    },
+
     // Artifacts & archives
     EnsureImage => "ensure_image", none { image: ImageRef },
     EvictImage => "evict_image", none { sha256: String },
@@ -650,6 +657,11 @@ pub enum NodeRpcResult {
     GuestAct(GuestActResponse),
     MediaSlots(Vec<CdromSlot>),
     MediaSlot(CdromSlot),
+    ThermalState {
+        hardware_attached: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        config: Option<ThermalConfig>,
+    },
     Doctor(NodeDoctorResponse),
     EvictCache(EvictCacheResponse),
     UpdateStaged(StagedUpdateInfo),
@@ -696,6 +708,14 @@ impl fmt::Debug for NodeRpcResult {
                 .field("count", &slots.len())
                 .finish(),
             Self::MediaSlot(slot) => f.debug_tuple("MediaSlot").field(slot).finish(),
+            Self::ThermalState {
+                hardware_attached,
+                config,
+            } => f
+                .debug_struct("ThermalState")
+                .field("hardware_attached", hardware_attached)
+                .field("sensor_count", &config.as_ref().map(|c| c.sensors.len()))
+                .finish(),
             Self::Doctor(report) => f
                 .debug_struct("Doctor")
                 .field("exit_code", &report.exit_code)
@@ -866,6 +886,7 @@ mod tests {
             domain_stats: true,
             cdrom_media: true,
             remote_update: true,
+            thermal_sensors: true,
         };
         let cap = NodeCapacity {
             hostname: "kvm-1.internal".into(),

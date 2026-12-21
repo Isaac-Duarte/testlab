@@ -1140,6 +1140,7 @@ mod tests {
             iso_boot: false,
             attached_media: Vec::new(),
             hardware: None,
+            thermal: None,
             visibility: lab_core::MachineVisibility::Private,
             group_id: None,
             group_name: None,

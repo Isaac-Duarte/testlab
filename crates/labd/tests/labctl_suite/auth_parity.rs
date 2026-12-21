@@ -580,6 +580,8 @@ async fn every_api_backed_labctl_command_works_with_scoped_bearer_tokens() {
             &["wait-guest", "parity-vm", "--timeout", "5"][..],
         ),
         ("software list", &["software", "list", "parity-vm"][..]),
+        ("thermal presets", &["thermal", "presets"][..]),
+        ("thermal get", &["thermal", "get", "parity-vm"][..]),
     ] {
         let o = run_labctl(&url, &read_token, args).await;
         assert_ok(leaf, &o, &mut exercised);
@@ -726,9 +728,28 @@ async fn every_api_backed_labctl_command_works_with_scoped_bearer_tokens() {
     }
     *provider.exec_handler.lock().unwrap() = None;
 
-    // --- Remaining `lab:vm` lifecycle commands: stop, resize, rename, delete ---
+    // --- Remaining `lab:vm` lifecycle commands: stop, thermal, resize, rename, delete ---
     let o = run_labctl(&url, &vm_token, &["stop", "parity-vm", "--force"]).await;
     assert_ok("stop", &o, &mut exercised);
+
+    for (leaf, args) in [
+        (
+            "thermal enable",
+            &["thermal", "enable", "parity-vm", "--preset", "normal"][..],
+        ),
+        (
+            "thermal preset",
+            &["thermal", "preset", "parity-vm", "warm"][..],
+        ),
+        (
+            "thermal set",
+            &["thermal", "set", "parity-vm", "cpu", "--temp", "84"][..],
+        ),
+        ("thermal disable", &["thermal", "disable", "parity-vm"][..]),
+    ] {
+        let o = run_labctl(&url, &vm_token, args).await;
+        assert_ok(leaf, &o, &mut exercised);
+    }
 
     let o = run_labctl(
         &url,

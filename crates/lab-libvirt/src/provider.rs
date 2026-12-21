@@ -16,7 +16,7 @@ use lab_core::{
     DiscoveredMachine, DisplayGeometry, DomainSample, ExecOutput, GuestActRequest,
     GuestActResponse, GuestProvider, KeyChordStep, LabError, LabResult, MachineOpsProvider,
     MachineState, MediaProvider, MouseStep, NetworkProvider, OsFamily, Ownership, Provider,
-    ProviderKind, Resources, Snapshot, SnapshotProvider,
+    ProviderKind, Resources, Snapshot, SnapshotProvider, ThermalConfig, ThermalProvider,
 };
 use virt::connect::Connect;
 use virt::domain::Domain;
@@ -42,6 +42,7 @@ use crate::snapshots;
 use crate::state::domain_state;
 use crate::stats;
 use crate::storage;
+use crate::thermal;
 
 /// Default libvirt QEMU directory for managed-save (hibernation) memory images.
 const LIBVIRT_SAVE_DIR: &str = "/var/lib/libvirt/qemu/save";
@@ -125,6 +126,7 @@ impl LibvirtProvider {
             ));
         }
         let uri = uri.to_owned();
+        let rt_handle = tokio::runtime::Handle::current();
         tokio::task::spawn_blocking(move || {
             // Suppress libvirt's default stderr error printer; errors are surfaced via LabError.
             virt::error::clear_error_callback();
@@ -169,6 +171,7 @@ impl LibvirtProvider {
                     rfb_pool: Arc::new(lab_rfb::RfbSessionPool::with_timeout(
                         settle::RFB_CONNECT_TIMEOUT,
                     )),
+                    thermal: Arc::new(thermal::server::ThermalBmcManager::new(rt_handle)),
                 }),
             })
         })
@@ -363,6 +366,7 @@ impl Provider for LibvirtProvider {
             if is_active(&dom, &name)? {
                 return Ok(());
             }
+            thermal::ensure_bmc_for_start(inner, &dom, &name)?;
             dom.create().map_err(|e| {
                 let m = e.message().to_owned();
                 if m.contains("Cannot allocate memory") || m.contains("cannot set up guest memory")
@@ -542,6 +546,10 @@ impl Provider for LibvirtProvider {
     }
 
     fn as_media(&self) -> Option<&dyn MediaProvider> {
+        Some(self)
+    }
+
+    fn as_thermal(&self) -> Option<&dyn ThermalProvider> {
         Some(self)
     }
 }
@@ -924,6 +932,23 @@ impl MediaProvider for LibvirtProvider {
         let (name, dev) = (backend_ref.to_owned(), target_dev.map(str::to_owned));
         self.blocking(move |inner, conn| {
             media::eject_media_blocking(inner, conn, &name, dev.as_deref())
+        })
+        .await
+    }
+}
+
+#[async_trait]
+impl ThermalProvider for LibvirtProvider {
+    async fn thermal_state(&self, backend_ref: &str) -> LabResult<(bool, Option<ThermalConfig>)> {
+        let name = backend_ref.to_owned();
+        self.blocking(move |inner, conn| thermal::thermal_state_blocking(inner, conn, &name))
+            .await
+    }
+
+    async fn apply_thermal(&self, backend_ref: &str, config: &ThermalConfig) -> LabResult<bool> {
+        let (name, config) = (backend_ref.to_owned(), config.clone());
+        self.blocking(move |inner, conn| {
+            thermal::apply_thermal_blocking(inner, conn, &name, &config)
         })
         .await
     }

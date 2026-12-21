@@ -99,6 +99,7 @@ pub mod stats;
 pub mod storage;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
+pub mod thermal;
 pub mod xml;
 
 use std::path::PathBuf;

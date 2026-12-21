@@ -21,6 +21,7 @@ Commands:
   create          Create a machine, or several at once with --count (named NAME-1 to NAME-N; quota and host RAM are checked for all of them first). Examples: `labctl create test-vm --os ubuntu-24.04-server --count 3 --net offline --wait`, `labctl create win-iso --iso "Windows 11" --disk-bus sata --wait`
   net             Show or change a machine's network condition, live (no restart). Examples: `labctl net web-1 offline`, `labctl net web-1 slow_wan`, `labctl net web-1 slow --delay 200 --loss 2 --rate 1000`, `labctl net web-1 isolated --group lab1`, `labctl net web-1 normal`
   net-conditions  The slow-network presets, the bounds of custom values, and what this host supports
+  thermal         Manage virtual IPMI thermal sensors on KVM machines (Linux and Windows)
   start           Start a stopped machine, or resume a hibernated machine
   stop            Shut a machine down (asks the guest OS; --force powers it off or discards saved hibernation state)
   hibernate       Hibernate a running machine: save its memory state to disk and power it off (holds no RAM or vCPUs). Start it again to resume where it left off, or use `labctl stop --force` to discard saved state
@@ -274,6 +275,9 @@ Options:
           
           [default: normal]
 
+      --thermal <PRESET>
+          Enable virtual IPMI thermal sensors at creation (`on`, `normal`, `warm`, `throttling`, `overheat`, or `cold`; KVM Linux and Windows only)
+
       --node <NODE>
           Pin creation to a specific compute node id (default: automatic placement)
 
@@ -368,6 +372,242 @@ Options:
 
       --json
           Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help
+```
+
+## labctl thermal
+
+```text
+Manage virtual IPMI thermal sensors on KVM machines (Linux and Windows)
+
+Usage: labctl thermal [OPTIONS] <COMMAND>
+
+Commands:
+  presets  List built-in thermal presets (`normal`, `warm`, `throttling`, `overheat`, `cold`) and bounds
+  get      Inspect virtual thermal sensors on a machine
+  enable   Enable virtual IPMI thermal sensors on a machine (stopped VM to attach hardware)
+  disable  Disable and detach virtual IPMI thermal hardware on a stopped machine
+  preset   Switch an enabled machine's sensors to a built-in preset live
+  set      Live-update a single virtual thermal sensor's temperature, thresholds, name, or fault state
+  help     Print this message or the help of the given subcommand(s)
+
+Options:
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help
+```
+
+## labctl thermal presets
+
+```text
+List built-in thermal presets (`normal`, `warm`, `throttling`, `overheat`, `cold`) and bounds
+
+Usage: labctl thermal presets [OPTIONS]
+
+Options:
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help
+```
+
+## labctl thermal get
+
+```text
+Inspect virtual thermal sensors on a machine
+
+Usage: labctl thermal get [OPTIONS] <MACHINE>
+
+Arguments:
+  <MACHINE>
+          Machine name, id, or id prefix
+
+Options:
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help
+```
+
+## labctl thermal enable
+
+```text
+Enable virtual IPMI thermal sensors on a machine (stopped VM to attach hardware)
+
+Usage: labctl thermal enable [OPTIONS] <MACHINE>
+
+Arguments:
+  <MACHINE>
+          Machine name, id, or id prefix
+
+Options:
+      --preset <PRESET>
+          Optional initial preset (`normal`, `warm`, `throttling`, `overheat`, `cold`)
+
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help
+```
+
+## labctl thermal disable
+
+```text
+Disable and detach virtual IPMI thermal hardware on a stopped machine
+
+Usage: labctl thermal disable [OPTIONS] <MACHINE>
+
+Arguments:
+  <MACHINE>
+          Machine name, id, or id prefix
+
+Options:
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help
+```
+
+## labctl thermal preset
+
+```text
+Switch an enabled machine's sensors to a built-in preset live
+
+Usage: labctl thermal preset [OPTIONS] <MACHINE> <PRESET>
+
+Arguments:
+  <MACHINE>
+          Machine name, id, or id prefix
+
+  <PRESET>
+          Preset id (`normal`, `warm`, `throttling`, `overheat`, `cold`)
+
+Options:
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help
+```
+
+## labctl thermal set
+
+```text
+Live-update a single virtual thermal sensor's temperature, thresholds, name, or fault state
+
+Usage: labctl thermal set [OPTIONS] <MACHINE> <SENSOR>
+
+Arguments:
+  <MACHINE>
+          Machine name, id, or id prefix
+
+  <SENSOR>
+          Target sensor id or name (e.g. `cpu`, `ambient`, `exhaust`)
+
+Options:
+      --temp <TEMP>
+          New temperature in degrees Celsius (-128 to 127)
+
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --warning <WARNING>
+          New warning (Upper Non-Critical) threshold (°C)
+
+      --clear-warning
+          Clear the warning threshold
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+      --critical <CRITICAL>
+          New critical (Upper Critical) threshold (°C)
+
+      --clear-critical
+          Clear the critical threshold
+
+      --name <NAME>
+          Rename the sensor (1-16 printable ASCII chars)
+
+      --fault <BOOL>
+          Simulate a faulted/unavailable sensor (`true`) or restore normal reading (`false`)
+          
+          [possible values: true, false]
 
   -h, --help
           Print help

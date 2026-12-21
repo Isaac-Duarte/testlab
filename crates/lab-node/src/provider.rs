@@ -16,6 +16,7 @@ use lab_core::{
     GuestActResponse, GuestProvider, KeyAction, KeyChordStep, LabError, LabResult, MachineExport,
     MachineOpsProvider, MachineState, MediaProvider, MouseStep, NetworkPlan, NetworkProvider,
     NicInfo, ProgressFn, Provider, ProviderKind, Resources, Snapshot, SnapshotProvider,
+    ThermalConfig, ThermalProvider,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -466,6 +467,9 @@ impl Provider for RemoteProvider {
         Some(self)
     }
     fn as_media(&self) -> Option<&dyn MediaProvider> {
+        Some(self)
+    }
+    fn as_thermal(&self) -> Option<&dyn ThermalProvider> {
         Some(self)
     }
 }
@@ -978,6 +982,39 @@ impl MediaProvider for RemoteProvider {
             },
             QUICK_RPC_TIMEOUT,
             MediaSlot
+        )
+    }
+}
+
+#[async_trait]
+impl ThermalProvider for RemoteProvider {
+    async fn thermal_state(&self, backend_ref: &str) -> LabResult<(bool, Option<ThermalConfig>)> {
+        let op = NodeRpcOp::ThermalState {
+            backend_ref: backend_ref.to_owned(),
+        };
+        let name = op.op_name();
+        match self
+            .session
+            .call_with_options(op, QUICK_RPC_TIMEOUT, RpcOptions::default())
+            .await?
+        {
+            NodeRpcResult::ThermalState {
+                hardware_attached,
+                config,
+            } => Ok((hardware_attached, config)),
+            other => Err(self.unexpected_reply(name, &other)),
+        }
+    }
+
+    async fn apply_thermal(&self, backend_ref: &str, config: &ThermalConfig) -> LabResult<bool> {
+        call_expect!(
+            self,
+            NodeRpcOp::ApplyThermal {
+                backend_ref: backend_ref.to_owned(),
+                config: config.clone(),
+            },
+            QUICK_RPC_TIMEOUT,
+            Bool
         )
     }
 }

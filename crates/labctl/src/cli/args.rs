@@ -92,6 +92,11 @@ pub enum Command {
     Net(NetArgs),
     /// The slow-network presets, the bounds of custom values, and what this host supports.
     NetConditions,
+    /// Manage virtual IPMI thermal sensors on KVM machines (Linux and Windows).
+    Thermal {
+        #[command(subcommand)]
+        command: ThermalCommand,
+    },
     /// Start a stopped machine, or resume a hibernated machine.
     Start {
         /// Machine name, id, or id prefix.
@@ -461,6 +466,10 @@ pub struct CreateArgs {
     /// (`slow_wan`, lossy, satellite, `mobile_3g`; see `labctl net-conditions`).
     #[arg(long, default_value = "normal")]
     pub net: String,
+    /// Enable virtual IPMI thermal sensors at creation (`on`, `normal`, `warm`, `throttling`,
+    /// `overheat`, or `cold`; KVM Linux and Windows only).
+    #[arg(long, value_name = "PRESET")]
+    pub thermal: Option<String>,
     /// Pin creation to a specific compute node id (default: automatic placement).
     #[arg(long)]
     pub node: Option<String>,
@@ -482,6 +491,66 @@ pub struct CreateArgs {
     /// Wait until they're ready.
     #[arg(long)]
     pub wait: bool,
+}
+
+/// Subcommands for `labctl thermal`.
+#[derive(Debug, Subcommand)]
+pub enum ThermalCommand {
+    /// List built-in thermal presets (`normal`, `warm`, `throttling`, `overheat`, `cold`) and bounds.
+    Presets,
+    /// Inspect virtual thermal sensors on a machine.
+    Get {
+        /// Machine name, id, or id prefix.
+        machine: String,
+    },
+    /// Enable virtual IPMI thermal sensors on a machine (stopped VM to attach hardware).
+    Enable {
+        /// Machine name, id, or id prefix.
+        machine: String,
+        /// Optional initial preset (`normal`, `warm`, `throttling`, `overheat`, `cold`).
+        #[arg(long)]
+        preset: Option<String>,
+    },
+    /// Disable and detach virtual IPMI thermal hardware on a stopped machine.
+    Disable {
+        /// Machine name, id, or id prefix.
+        machine: String,
+    },
+    /// Switch an enabled machine's sensors to a built-in preset live.
+    Preset {
+        /// Machine name, id, or id prefix.
+        machine: String,
+        /// Preset id (`normal`, `warm`, `throttling`, `overheat`, `cold`).
+        preset: String,
+    },
+    /// Live-update a single virtual thermal sensor's temperature, thresholds, name, or fault state.
+    Set {
+        /// Machine name, id, or id prefix.
+        machine: String,
+        /// Target sensor id or name (e.g. `cpu`, `ambient`, `exhaust`).
+        sensor: String,
+        /// New temperature in degrees Celsius (-128 to 127).
+        #[arg(long, allow_hyphen_values = true)]
+        temp: Option<f32>,
+        /// New warning (Upper Non-Critical) threshold (°C).
+        #[arg(long, allow_hyphen_values = true)]
+        warning: Option<f32>,
+        /// Clear the warning threshold.
+        #[arg(long, conflicts_with = "warning")]
+        clear_warning: bool,
+        /// New critical (Upper Critical) threshold (°C).
+        #[arg(long, allow_hyphen_values = true)]
+        critical: Option<f32>,
+        /// Clear the critical threshold.
+        #[arg(long, conflicts_with = "critical")]
+        clear_critical: bool,
+        /// Rename the sensor (1-16 printable ASCII chars).
+        #[arg(long)]
+        name: Option<String>,
+        /// Simulate a faulted/unavailable sensor (`true`) or restore normal reading (`false`).
+        #[arg(long, value_name = "BOOL")]
+        fault: Option<bool>,
+    },
 }
 
 /// Parsed arguments for `labctl net`.

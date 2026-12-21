@@ -638,6 +638,7 @@ async fn prefix_isolation_and_imported_machine_refusal() {
             tpm: None,
             attach_virtio_win: None,
             network_condition: None,
+            thermal: None,
             node_id: None,
             node_labels: Vec::new(),
             tags: Vec::new(),

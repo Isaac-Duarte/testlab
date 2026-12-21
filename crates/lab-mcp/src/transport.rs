@@ -17,10 +17,12 @@ use lab_core::{
     InstallPackRequest, Job, JobLogLine, KeepRunningRequest, Machine, MachineMetricsHistory,
     MachinePackDetail, MakeImageRequest, MakeImageResponse, MouseRequest, MouseResponse,
     MoveMachineRequest, NetworkCondition, NetworkOptions, NodeInfo, NodeMetricsHistory,
-    PackProfile, ResizeMachineRequest, RunPackActionRequest, RunRunbookRequest, RunbookRunResult,
-    RunbookScript, ScreenshotFormat, SendKeysRequest, SendKeysResponse, SetExpiryRequest, Snapshot,
-    SoftwarePack, SoftwarePackSummary, TrajectoryEvent, UiTreeRequest, UiTreeResponse,
-    UnlockGuestResponse, UpdateMachineRequest, User, WaitGuestRequest, WaitGuestResponse,
+    PackProfile, PatchThermalRequest, ResizeMachineRequest, RunPackActionRequest,
+    RunRunbookRequest, RunbookRunResult, RunbookScript, ScreenshotFormat, SendKeysRequest,
+    SendKeysResponse, SetExpiryRequest, SetThermalRequest, Snapshot, SoftwarePack,
+    SoftwarePackSummary, ThermalOptions, ThermalStateResponse, TrajectoryEvent, UiTreeRequest,
+    UiTreeResponse, UnlockGuestResponse, UpdateMachineRequest, User, WaitGuestRequest,
+    WaitGuestResponse,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -238,6 +240,10 @@ impl<'a, T: ApiTransport + ?Sized> ApiClient<'a, T> {
         post make_image(id: Uuid, req: &MakeImageRequest) -> MakeImageResponse => format!("/api/machines/{id}/make-image"), body req;
         get network_options() -> NetworkOptions => "/api/network-conditions";
         put set_network(id: Uuid, cond: &NetworkCondition) -> Machine => format!("/api/machines/{id}/network"), body cond;
+        get thermal_presets() -> ThermalOptions => "/api/thermal-presets";
+        get get_thermal(id: Uuid) -> ThermalStateResponse => format!("/api/machines/{id}/thermal");
+        put set_thermal(id: Uuid, req: &SetThermalRequest) -> ThermalStateResponse => format!("/api/machines/{id}/thermal"), body req;
+        patch patch_thermal(id: Uuid, req: &PatchThermalRequest) -> ThermalStateResponse => format!("/api/machines/{id}/thermal"), body req;
         get machine_packs(id: Uuid) -> Vec<MachinePackDetail> => format!("/api/machines/{id}/packs");
         post install_pack(machine_id: Uuid, pack_id: Uuid, req: &InstallPackRequest) -> Job => format!("/api/machines/{machine_id}/packs/{pack_id}/install"), body req;
         post_empty uninstall_pack(machine_id: Uuid, pack_id: Uuid) -> Job => format!("/api/machines/{machine_id}/packs/{pack_id}/uninstall");

@@ -662,17 +662,23 @@ pub fn check_api_token_route(
         )
         | ("PATCH" | "DELETE", ["machines", _])
         | ("DELETE", ["machines", _, "snapshots", _] | ["images", _])
-        | ("PUT", ["machines", _, "expiry" | "keep-running" | "network"]) => {
-            Some(&[TokenScope::Vm])
-        }
+        | (
+            "PUT",
+            [
+                "machines",
+                _,
+                "expiry" | "keep-running" | "network" | "thermal",
+            ],
+        )
+        | ("PATCH", ["machines", _, "thermal"]) => Some(&[TokenScope::Vm]),
 
         // Read-only discovery & inspection (`lab:read`).
         ("POST", ["machines", _, "wait-guest"])
         | (
             "GET",
             [
-                "me" | "metrics" | "nodes" | "network-conditions" | "machines" | "jobs" | "events"
-                | "catalog" | "images" | "openapi.json",
+                "me" | "metrics" | "nodes" | "network-conditions" | "thermal-presets" | "machines"
+                | "jobs" | "events" | "catalog" | "images" | "openapi.json",
             ]
             | ["me", "tour"]
             | ["host", "capacity" | "lifecycle"]
@@ -682,7 +688,8 @@ pub fn check_api_token_route(
             | [
                 "machines",
                 _,
-                "snapshots" | "recordings" | "jobs" | "hitl" | "trajectory" | "media" | "metrics",
+                "snapshots" | "recordings" | "jobs" | "hitl" | "trajectory" | "media" | "metrics"
+                | "thermal",
             ]
             | ["machines", _, "hitl", _]
             | ["recordings", _, "trajectory"]

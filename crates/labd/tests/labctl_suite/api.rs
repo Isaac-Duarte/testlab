@@ -612,6 +612,7 @@ async fn client_guest_ops_and_extended_methods() {
             tpm: None,
             attach_virtio_win: None,
             network_condition: None,
+            thermal: None,
             node_id: None,
             node_labels: Vec::new(),
             tags: Vec::new(),

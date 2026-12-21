@@ -167,6 +167,7 @@ impl NodeHandle {
             domain_stats: true,
             cdrom_media: kind == ProviderKind::Libvirt,
             remote_update: false,
+            thermal_sensors: kind == ProviderKind::Libvirt,
         };
         Self {
             id: id.into(),

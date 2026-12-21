@@ -94,18 +94,38 @@ pub(crate) fn create_blocking(
         .collect::<LabResult<Vec<_>>>()?;
 
     let mdir = inner.machine_dir(name);
-    let p = plan::plan(plan::PlanInputs {
+    let uuid = uuid::Uuid::new_v4();
+    let thermal_bmc_port = if spec.hardware.thermal_sensors == Some(true) {
+        Some(inner.thermal.ensure_running(
+            name,
+            0,
+            lab_core::ThermalConfig::default_enabled(),
+            uuid,
+        )?)
+    } else {
+        None
+    };
+    let p = match plan::plan(plan::PlanInputs {
         spec,
         network,
         firmware: &inner.firmware,
         machine_dir: &mdir,
         created: now_rfc3339(),
-        uuid: uuid::Uuid::new_v4(),
+        uuid,
         console_password: random_password(),
         base_image: base.clone(),
         install_media: media,
         instance: cfg.instance_id.clone(),
-    })?;
+        thermal_bmc_port,
+    }) {
+        Ok(p) => p,
+        Err(e) => {
+            if thermal_bmc_port.is_some() {
+                inner.thermal.stop(name);
+            }
+            return Err(e);
+        }
+    };
     // A base inside machines_dir would be another machine's disk, which deleting that
     // machine would remove and break this clone. Golden images must live elsewhere.
     let machines_root = cfg
@@ -172,6 +192,9 @@ pub(crate) fn create_blocking(
         Ok(())
     };
     if let Err(e) = build() {
+        if thermal_bmc_port.is_some() {
+            inner.thermal.stop(name);
+        }
         // Roll back only what we just created inside the fresh machine directory.
         for f in [&p.disk_path, &p.nvram_path] {
             let _ = std::fs::remove_file(f);
@@ -235,6 +258,7 @@ pub(crate) fn delete_blocking(
         dom.destroy()
             .map_err(|e| from_virt(&e, &format!("power off '{name}'")))?;
     }
+    inner.thermal.stop(name);
     let flags = sys::VIR_DOMAIN_UNDEFINE_MANAGED_SAVE
         | sys::VIR_DOMAIN_UNDEFINE_SNAPSHOTS_METADATA
         | sys::VIR_DOMAIN_UNDEFINE_CHECKPOINTS_METADATA

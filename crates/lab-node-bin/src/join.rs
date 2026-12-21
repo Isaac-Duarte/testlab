@@ -68,6 +68,7 @@ pub fn local_capabilities() -> NodeCapabilities {
             domain_stats: true,
             cdrom_media: true,
             remote_update: false,
+            thermal_sensors: true,
         }
     }
     #[cfg(target_os = "macos")]

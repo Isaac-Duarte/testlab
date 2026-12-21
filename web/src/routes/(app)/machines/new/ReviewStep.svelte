@@ -41,6 +41,7 @@
 		diskGib,
 		netChoice,
 		netText,
+		thermalPreset = 'off',
 		expiryDays,
 		keptText,
 		nodeLabel,
@@ -79,6 +80,7 @@
 		diskGib: number;
 		netChoice: NetChoice;
 		netText: string;
+		thermalPreset?: 'off' | 'normal' | 'warm' | 'throttling' | 'overheat' | 'cold';
 		expiryDays: number | null;
 		keptText: string;
 		nodeLabel: string;
@@ -128,7 +130,7 @@
 		},
 		{
 			k: 'Options',
-			v: `${netChoice === 'normal' ? 'Normal network' : `Network: ${netText}`}, ${expiryDays === null ? 'kept until you delete it' : keptText}`,
+			v: `${netChoice === 'normal' ? 'Normal network' : `Network: ${netText}`}${thermalPreset !== 'off' ? `, Thermal: ${thermalPreset}` : ''}, ${expiryDays === null ? 'kept until you delete it' : keptText}`,
 			step: 2
 		},
 		...(isIsoBoot

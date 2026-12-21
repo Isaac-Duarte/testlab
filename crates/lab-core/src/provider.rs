@@ -9,6 +9,8 @@
 //! - [`CuaProvider`] (`as_cua` — screenshots, keyboard/mouse input, display geometry, macro execution)
 //! - [`ArchiveProvider`] (`as_archive` — export, import, disk flattening)
 //! - [`NetworkProvider`] (`as_network` — NIC inspection and traffic conditioning)
+//! - [`MediaProvider`] (`as_media` — virtual CD-ROM ISO attach/eject)
+//! - [`ThermalProvider`] (`as_thermal` — virtual IPMI thermal sensors)
 //!
 //! Implementations must be safe to share behind `Arc<dyn Provider>` and handle concurrent calls.
 
@@ -199,6 +201,11 @@ pub trait Provider: Send + Sync {
 
     /// Virtual optical media (CD-ROM) attach/eject capability ([`MediaProvider`]).
     fn as_media(&self) -> Option<&dyn MediaProvider> {
+        None
+    }
+
+    /// Virtual thermal sensor emulation capability ([`ThermalProvider`]).
+    fn as_thermal(&self) -> Option<&dyn ThermalProvider> {
         None
     }
 }
@@ -448,6 +455,33 @@ pub trait MediaProvider: Send + Sync {
     ) -> LabResult<CdromSlot>;
 }
 
+/// Optional virtual thermal sensor management capability for a [`Provider`].
+///
+/// Implementations attach a virtual IPMI 2.0 BMC (`ipmi-bmc-extern` + `isa-ipmi-kcs`) to KVM
+/// domains and serve live sensor readings, thresholds, and fault states over a host-local socket.
+#[async_trait]
+pub trait ThermalProvider: Send + Sync {
+    /// Inspect whether virtual thermal hardware is currently attached to `backend_ref` and return
+    /// the active [`crate::ThermalConfig`] served by the node, if any.
+    async fn thermal_state(
+        &self,
+        backend_ref: &str,
+    ) -> LabResult<(bool, Option<crate::ThermalConfig>)>;
+
+    /// Apply `config` to `backend_ref`.
+    ///
+    /// * On a stopped machine, attaches or detaches the virtual thermal BMC in the domain
+    ///   definition and stages the desired sensor state.
+    /// * On a running machine that already has the virtual thermal BMC attached, updates the live
+    ///   sensor readings, thresholds, and fault states immediately without restarting the guest.
+    /// * Returns `true` when the virtual thermal BMC hardware is attached after applying.
+    async fn apply_thermal(
+        &self,
+        backend_ref: &str,
+        config: &crate::ThermalConfig,
+    ) -> LabResult<bool>;
+}
+
 impl dyn Provider + '_ {
     /// Require snapshot support on this provider or return [`crate::LabError::Unsupported`].
     pub fn require_snapshots(&self) -> LabResult<&dyn SnapshotProvider> {
@@ -490,6 +524,12 @@ impl dyn Provider + '_ {
     pub fn require_media(&self) -> LabResult<&dyn MediaProvider> {
         self.as_media()
             .ok_or_else(|| crate::LabError::unsupported("Optical media (CD-ROM) management"))
+    }
+
+    /// Require virtual thermal sensor support or return [`crate::LabError::Unsupported`].
+    pub fn require_thermal(&self) -> LabResult<&dyn ThermalProvider> {
+        self.as_thermal()
+            .ok_or_else(|| crate::LabError::unsupported("Virtual thermal sensors"))
     }
 
     /// Apply `plan` when the backend implements [`NetworkProvider`], or treat a

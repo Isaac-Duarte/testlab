@@ -262,6 +262,74 @@ pub fn network(m: &Machine) -> String {
     out
 }
 
+/// `labctl thermal presets`: built-in thermal profiles and cluster availability.
+pub fn thermal_options(o: &lab_core::ThermalOptions) -> String {
+    let mut out = table_rows(&o.presets, &["PRESET", "LABEL", "TEMPERATURES"], |p| {
+        vec![p.id.clone(), p.label.clone(), p.summary.clone()]
+    });
+    let _ = writeln!(
+        out,
+        "\nRange: {:.0}°C to {:.0}°C · Max sensors: {} · Max name: {} ASCII chars",
+        o.limits.min_temp_c, o.limits.max_temp_c, o.limits.max_sensors, o.limits.max_name_len
+    );
+    if !o.available
+        && let Some(reason) = &o.reason
+    {
+        let _ = writeln!(out, "Unavailable: {reason}");
+    }
+    out
+}
+
+/// `labctl thermal get|enable|disable|set|preset`: sensor table and attachment status.
+pub fn thermal_state(machine_name: &str, state: &lab_core::ThermalStateResponse) -> String {
+    let mut out = String::new();
+    if !state.config.enabled {
+        let _ = writeln!(out, "{machine_name}: virtual thermal sensors disabled");
+        return out;
+    }
+    let hw = if state.hardware_attached {
+        "BMC attached"
+    } else {
+        "pending start"
+    };
+    let _ = writeln!(out, "{machine_name}: thermal sensors enabled ({hw})\n");
+    out.push_str(&table_rows(
+        &state.config.sensors,
+        &["ID", "NAME", "TEMP", "WARNING", "CRITICAL", "STATE"],
+        |s| {
+            let temp = if s.fault {
+                "-".into()
+            } else {
+                format!("{:.1}°C", s.temperature_c)
+            };
+            let warn = s
+                .warning_c
+                .map_or_else(|| "-".into(), |v| format!("{v:.0}°C"));
+            let crit = s
+                .critical_c
+                .map_or_else(|| "-".into(), |v| format!("{v:.0}°C"));
+            let status = if s.fault {
+                "fault"
+            } else if s.critical_c.is_some_and(|c| s.temperature_c >= c) {
+                "critical"
+            } else if s.warning_c.is_some_and(|w| s.temperature_c >= w) {
+                "warning"
+            } else {
+                "ok"
+            };
+            vec![
+                s.id.clone(),
+                s.name.clone(),
+                temp,
+                warn,
+                crit,
+                status.into(),
+            ]
+        },
+    ));
+    out
+}
+
 /// `labctl net-conditions`: the presets and what this host can do.
 pub fn network_options(o: &lab_core::NetworkOptions) -> String {
     let mut out = table_rows(&o.presets, &["PRESET", "NAME", "VALUES"], |p| {
@@ -1675,6 +1743,7 @@ Member since: 1970-01-01 00:00Z
             disk_bus: DiskBus::Sata,
             secure_boot: Some(true),
             tpm: Some(true),
+            thermal_sensors: None,
         });
         x.attached_media = vec![
             AttachedMedia {

@@ -170,6 +170,8 @@ export function describeAudit(a: AuditEntry, names?: ReadonlyMap<string, string>
 			return m(str(d.snapshot) ? 'Forked machine from snapshot' : 'Cloned machine', 'ok');
 		case 'machine.network':
 			return m('Changed the network');
+		case 'machine.thermal':
+			return m(d.enabled === false ? 'Removed thermal sensors' : 'Changed thermal sensors');
 		case 'machine.media.attach':
 			return m('Attached an ISO');
 		case 'machine.media.eject':

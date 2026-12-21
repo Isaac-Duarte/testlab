@@ -5,6 +5,7 @@ import type { MachineVisibility } from "./MachineVisibility.js";
 import type { NetworkCondition } from "./NetworkCondition.js";
 import type { OsFamily } from "./OsFamily.js";
 import type { Resources } from "./Resources.js";
+import type { SetThermalRequest } from "./SetThermalRequest.js";
 import type { SizePreset } from "./SizePreset.js";
 
 /**
@@ -53,6 +54,10 @@ base_image_id?: string,
  * (clean snapshot and automatic software pack installs) completes.
  */
 network_condition?: NetworkCondition, 
+/**
+ * Optional initial virtual thermal sensor configuration (KVM Linux and Windows VMs).
+ */
+thermal?: SetThermalRequest, 
 /**
  * Optional target compute node id to pin placement to (omit for automatic scheduling).
  */

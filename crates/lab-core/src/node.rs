@@ -80,6 +80,9 @@ api_type! {
         /// Node supports controller-orchestrated remote binary updates (`StageUpdate`/`ApplyUpdate`).
         #[serde(default)]
         pub remote_update: bool,
+        /// Node supports virtual IPMI thermal sensors (`ThermalProvider`).
+        #[serde(default)]
+        pub thermal_sensors: bool,
     }
 
     /// Live hardware capacity, performance telemetry, and VM slot usage reported by a remote compute node.
@@ -1692,6 +1695,7 @@ mod tests {
             domain_stats: true,
             cdrom_media: true,
             remote_update: true,
+            thermal_sensors: true,
         };
         let json = serde_json::to_string(&kvm).unwrap();
         let decoded: NodeCapabilities = serde_json::from_str(&json).unwrap();

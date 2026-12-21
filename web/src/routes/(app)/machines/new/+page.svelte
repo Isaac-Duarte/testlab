@@ -90,6 +90,7 @@
 								bind:netChoice={w.netChoice}
 								bind:netGroup={w.netGroup}
 								bind:netShaping={w.netShaping}
+								bind:thermalPreset={w.thermalPreset}
 								bind:expiry={w.expiry}
 								bind:expiryCustom={w.expiryCustom}
 								bind:nodeId={w.nodeId}
@@ -155,6 +156,7 @@
 								diskGib={w.diskGib}
 								netChoice={w.netChoice}
 								netText={w.netText}
+								thermalPreset={w.thermalPreset}
 								expiryDays={w.expiryDays}
 								keptText={w.keptText}
 								nodeLabel={w.nodeReviewLabel}

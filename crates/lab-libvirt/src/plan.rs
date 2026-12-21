@@ -23,6 +23,8 @@ pub struct PlanInputs<'a> {
     pub install_media: Vec<PathBuf>,
     /// The labd instance id stamped into the domain's Testlab metadata.
     pub instance: String,
+    /// Optional loopback TCP port for Testlab's virtual thermal IPMI BMC.
+    pub thermal_bmc_port: Option<u16>,
 }
 
 const FIRMWARE_HINT: &str = "Install the UEFI firmware package (Arch: `pacman -S edk2-ovmf`, \
@@ -88,6 +90,7 @@ pub fn plan(i: PlanInputs<'_>) -> LabResult<DomainPlan> {
         tpm,
         hyperv,
         console_password: i.console_password,
+        thermal_bmc_port: i.thermal_bmc_port,
         meta: TestlabMeta {
             os: spec.os,
             variant: spec.os_variant.clone(),
@@ -158,6 +161,7 @@ mod tests {
             base_image: s.base_image.as_ref().map(PathBuf::from),
             install_media: s.install_media.iter().map(PathBuf::from).collect(),
             instance: "0f0e0d0c-test-inst".into(),
+            thermal_bmc_port: None,
         })
         .unwrap();
         render_domain(&p)
@@ -194,6 +198,7 @@ mod tests {
             base_image: None,
             install_media: vec![],
             instance: "0f0e0d0c-test-inst".into(),
+            thermal_bmc_port: None,
         })
         .unwrap();
         let xml = render_domain(&p);
@@ -393,6 +398,7 @@ mod tests {
             base_image: None,
             install_media: vec![],
             instance: String::new(),
+            thermal_bmc_port: None,
         })
         .unwrap_err();
         assert_eq!(e.code(), "unsupported");
@@ -412,6 +418,7 @@ mod tests {
             base_image: None,
             install_media: vec![],
             instance: String::new(),
+            thermal_bmc_port: None,
         })
         .unwrap_err();
         assert!(e.hint().unwrap().contains("edk2-ovmf"));
@@ -444,6 +451,7 @@ mod tests {
             disk_bus: DiskBus::Sata,
             secure_boot: Some(true),
             tpm: Some(true),
+            thermal_sensors: None,
         };
         let xml = render(&win_sata);
         let doc = Document::parse(&xml).unwrap();
@@ -476,6 +484,7 @@ mod tests {
             disk_bus: DiskBus::Virtio,
             secure_boot: Some(false),
             tpm: Some(false),
+            thermal_sensors: None,
         };
         let xml2 = render(&win_no_sb);
         let doc2 = Document::parse(&xml2).unwrap();
@@ -506,6 +515,7 @@ mod tests {
             disk_bus: DiskBus::Sata,
             secure_boot: Some(true),
             tpm: Some(true),
+            thermal_sensors: None,
         };
         let xml3 = render(&linux_sata);
         let doc3 = Document::parse(&xml3).unwrap();

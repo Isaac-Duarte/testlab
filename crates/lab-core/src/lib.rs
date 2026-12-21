@@ -57,6 +57,7 @@ pub mod procfs;
 pub mod provider;
 pub mod stats;
 pub mod storage;
+pub mod thermal;
 pub mod xml;
 
 pub use agent::*;
@@ -80,6 +81,10 @@ pub use provider::{
     ArchiveProvider, CdromSlot, CloneSpec, ConsoleEndpoint, ConsoleScope, CreateSpec, CuaProvider,
     DiscoveredMachine, DomainSample, ExecOutput, GuestProvider, MachineExport, MachineOpsProvider,
     MediaProvider, NetworkPlan, NetworkProvider, NicInfo, Ownership, ProgressFn, Provider,
-    SnapshotProvider,
+    SnapshotProvider, ThermalProvider,
 };
 pub use storage::*;
+pub use thermal::{
+    PatchThermalRequest, SetThermalRequest, ThermalConfig, ThermalLimits, ThermalOptions,
+    ThermalPreset, ThermalSensor, ThermalSensorPatch, ThermalStateResponse,
+};

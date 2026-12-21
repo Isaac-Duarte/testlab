@@ -74,6 +74,10 @@ pub const INFRA_PROFILE_TOOLS: &[&str] = &[
     "delete_image",
     "get_network_options",
     "set_network_condition",
+    "get_thermal_presets",
+    "get_thermal_sensors",
+    "set_thermal_sensors",
+    "update_thermal_sensor",
     // Software packs & runbooks
     "list_packs",
     "list_pack_profiles",

@@ -29,6 +29,7 @@ pub(crate) struct Inner {
     pub(crate) firmware: FirmwareSet,
     pub(crate) conn: Mutex<Option<Connect>>,
     pub(crate) rfb_pool: Arc<lab_rfb::RfbSessionPool>,
+    pub(crate) thermal: Arc<crate::thermal::server::ThermalBmcManager>,
 }
 
 /// Open a new libvirt connection to `uri`.

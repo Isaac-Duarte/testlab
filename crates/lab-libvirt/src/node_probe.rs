@@ -28,7 +28,7 @@ use lab_core::{
     GuestActResponse, GuestProvider, KeyChordStep, LabError, LabResult, MachineExport,
     MachineOpsProvider, MachineState, MediaProvider, MouseStep, NetworkPlan, NetworkProvider,
     NicInfo, NodeCapabilities, NodeCapacity, ProgressFn, Provider, ProviderKind, Resources,
-    Snapshot, SnapshotProvider,
+    Snapshot, SnapshotProvider, ThermalConfig, ThermalProvider,
 };
 use lab_node_proto::protocol::RpcError;
 use lab_node_proto::{ConsoleDialer, NodeHooks, NodeMetricsProbe, WelcomeInfo};
@@ -350,6 +350,7 @@ gate_async_impl! {
             fn as_archive(&self) -> Option<&dyn ArchiveProvider> { Some(self) }
             fn as_network(&self) -> Option<&dyn NetworkProvider> { Some(self) }
             fn as_media(&self) -> Option<&dyn MediaProvider> { Some(self) }
+            fn as_thermal(&self) -> Option<&dyn ThermalProvider> { Some(self) }
         }
         fn list(&self) -> LabResult<Vec<DiscoveredMachine>>;
         fn state(&self, backend_ref: &str) -> LabResult<MachineState>;
@@ -427,6 +428,13 @@ gate_async_impl! {
         fn list_media(&self, backend_ref: &str) -> LabResult<Vec<CdromSlot>>;
         fn attach_media(&self, backend_ref: &str, iso_path: &str, target_dev: Option<&str>) -> LabResult<CdromSlot>;
         fn eject_media(&self, backend_ref: &str, target_dev: Option<&str>) -> LabResult<CdromSlot>;
+    }
+}
+
+gate_async_impl! {
+    impl ThermalProvider for GatedLibvirtProvider {
+        fn thermal_state(&self, backend_ref: &str) -> LabResult<(bool, Option<ThermalConfig>)>;
+        fn apply_thermal(&self, backend_ref: &str, config: &ThermalConfig) -> LabResult<bool>;
     }
 }
 
@@ -577,6 +585,7 @@ impl NodeMetricsProbe for LinuxNodeMetricsProbe {
             domain_stats: true,
             cdrom_media: true,
             remote_update: false,
+            thermal_sensors: true,
         }
     }
 }

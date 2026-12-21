@@ -14,6 +14,7 @@ use uuid::Uuid;
 use super::network::parse_network_condition_value;
 use super::packs::resolve_optional_profile;
 use super::polling::{emit_progress, poll_job};
+use super::thermal::parse_create_thermal_value;
 use super::{
     DEFAULT_WAIT_SECS, ToolErr, ToolResult, check_create_prefix, default_true, parse_args,
     trim_opt, wait_timeout,
@@ -61,6 +62,7 @@ struct CreateMachineArgs {
     group_id: Option<Uuid>,
     visibility: Option<MachineVisibility>,
     network_condition: Option<Value>,
+    thermal: Option<Value>,
     #[serde(default = "default_true")]
     wait: bool,
     timeout_secs: Option<u64>,
@@ -220,6 +222,7 @@ async fn build_create_machine_request<T: ApiTransport + ?Sized>(
         },
         None => None,
     };
+    let thermal = args.thermal.map(parse_create_thermal_value).transpose()?;
     if args.iso_image_id.is_some() && !args.packs.is_empty() {
         return Err(ToolErr::msg(
             "Software packs cannot be installed automatically when booting from an ISO.",
@@ -293,6 +296,7 @@ async fn build_create_machine_request<T: ApiTransport + ?Sized>(
         expires_in_days: args.expires_in_days,
         base_image_id: target.base_image_id,
         network_condition,
+        thermal,
         node_id: args.node_id,
         iso_image_id: target.iso_image_id,
         disk_bus: args.disk_bus,

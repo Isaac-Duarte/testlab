@@ -104,6 +104,9 @@ Test machines.
 | `GET` | `/api/machines/{id}/screenshot` | Capture a lossless PNG or WebP screenshot of a running machine's graphical display, with optional cropping, full-screen coordinate grid overlay, and aspect-preserving downscaling. |
 | `POST` | `/api/machines/{id}/start` | Start a stopped or hibernated machine (subject to your running-machine limit and free host RAM). |
 | `POST` | `/api/machines/{id}/stop` | Shut down (`force: true` = power off, or discard saved state on a hibernated machine). Body is optional. A graceful stop that takes longer than `stop_timeout_secs` fails with the hint "Use Force stop." |
+| `GET` | `/api/machines/{id}/thermal` | Inspect a machine's virtual thermal sensor configuration and live readings. |
+| `PUT` | `/api/machines/{id}/thermal` | Replace a machine's virtual thermal sensor configuration (enable/disable, preset, or full sensor list). Attaching or detaching virtual BMC hardware requires the machine to be stopped; once attached, sensor changes apply live without restarting the guest. |
+| `PATCH` | `/api/machines/{id}/thermal` | Live-update one or more virtual thermal sensors (temperature, warning/critical thresholds, or fault state) or switch to a built-in preset on a machine with thermal sensors enabled. |
 | `GET` | `/api/machines/{id}/trajectory` | Return recent intent-annotated trajectory events for a machine in chronological order. |
 | `POST` | `/api/machines/{id}/transfer` | Admin human-only: transfer ownership of a machine to another active non-viewer user. |
 | `POST` | `/api/machines/{id}/type-secret` | Inject an admin-managed vault/pack/runbook secret into a running guest while atomically pausing active `.guac` recordings (never reveals plaintext). |
@@ -116,6 +119,7 @@ Test machines.
 | `DELETE` | `/api/recordings/{id}` | Delete a console recording (owner of the machine or admin; human session only). |
 | `GET` | `/api/recordings/{id}/stream` | Stream a recorded `.guac` session for in-browser playback or download. Restricted to human browser sessions and callers permitted to open the machine's console (owner, admin, or any member when the machine is shared). Supports HTTP `Range` requests. |
 | `GET` | `/api/recordings/{id}/trajectory` | Return the intent-annotated `JSONL` trajectory events paired with a `.guac` recording. |
+| `GET` | `/api/thermal-presets` | Built-in thermal sensor presets, bounds, and cluster capability availability. |
 
 ## snapshots
 

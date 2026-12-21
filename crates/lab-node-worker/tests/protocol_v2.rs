@@ -115,6 +115,7 @@ impl MockMetrics {
                 domain_stats: true,
                 cdrom_media: true,
                 remote_update: true,
+                thermal_sensors: true,
             },
             reserve_mib: 2048,
         }

@@ -35,6 +35,7 @@ pub mod ssrf;
 pub mod state;
 pub mod storage;
 pub mod telemetry;
+pub mod thermal;
 pub mod webhooks;
 
 #[cfg(any(test, feature = "test-support"))]

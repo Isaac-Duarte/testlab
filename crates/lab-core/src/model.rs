@@ -245,6 +245,10 @@ api_type! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         pub tpm: Option<bool>,
+        /// Attach virtual IPMI thermal sensor BMC hardware (`None` = disabled).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub thermal_sensors: Option<bool>,
     }
 
     /// One virtual optical drive (CD-ROM) slot attached to a machine.
@@ -706,6 +710,10 @@ api_type! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         pub hardware: Option<MachineHardwareConfig>,
+        /// Virtual thermal sensor configuration and current readings (omitted when disabled).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub thermal: Option<crate::ThermalConfig>,
         /// Visibility scope (`private`, `group`, or `everyone`).
         #[serde(default)]
         pub visibility: MachineVisibility,

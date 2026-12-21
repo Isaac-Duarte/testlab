@@ -327,6 +327,7 @@ pub(crate) async fn create(ctx: &mut Context<'_>, args: CreateArgs) -> Result<()
         no_clean_snapshot,
         expires,
         net,
+        thermal,
         node,
         node_labels,
         tags,
@@ -422,6 +423,22 @@ pub(crate) async fn create(ctx: &mut Context<'_>, args: CreateArgs) -> Result<()
             ));
         }
     };
+    let thermal_req = match thermal.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None => None,
+        Some(v) if v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") => {
+            Some(lab_core::SetThermalRequest {
+                enabled: Some(true),
+                preset: None,
+                sensors: None,
+            })
+        }
+        Some(v) if v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") => None,
+        Some(preset) => Some(lab_core::SetThermalRequest {
+            enabled: Some(true),
+            preset: Some(preset.to_owned()),
+            sensors: None,
+        }),
+    };
     let req = lab_core::CreateMachineRequest {
         name,
         os: target.os,
@@ -434,6 +451,7 @@ pub(crate) async fn create(ctx: &mut Context<'_>, args: CreateArgs) -> Result<()
         expires_in_days,
         base_image_id: target.base_image_id,
         network_condition: (!condition.is_normal()).then_some(condition),
+        thermal: thermal_req,
         node_id: node
             .as_deref()
             .map(str::trim)

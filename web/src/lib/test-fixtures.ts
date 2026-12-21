@@ -143,6 +143,7 @@ export function nodeCapabilities(p: Partial<NodeCapabilities> = {}): NodeCapabil
 		domain_stats: true,
 		cdrom_media: false,
 		remote_update: false,
+		thermal_sensors: false,
 		...p
 	};
 }

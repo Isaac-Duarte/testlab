@@ -257,6 +257,28 @@ pub(super) async fn dispatch_rpc(
                 MediaSlot
             )
         }
+        NodeRpcOp::ThermalState { backend_ref } => {
+            let thermal = provider.require_thermal().map_err(RpcError::from)?;
+            let (hardware_attached, config) = thermal
+                .thermal_state(&backend_ref)
+                .await
+                .map_err(RpcError::from)?;
+            Ok(NodeRpcResult::ThermalState {
+                hardware_attached,
+                config,
+            })
+        }
+        NodeRpcOp::ApplyThermal {
+            backend_ref,
+            config,
+        } => {
+            sub_rpc!(
+                provider,
+                require_thermal,
+                apply_thermal(&backend_ref, &config),
+                Bool
+            )
+        }
 
         NodeRpcOp::EnsureImage { image } => {
             hooks.ensure_image(&image, ctx).await?;

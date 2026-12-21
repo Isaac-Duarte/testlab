@@ -16,4 +16,8 @@ secure_boot?: boolean,
 /**
  * Emulated TPM 2.0 override (`None` = OS default: `true` for Windows, `false` for Linux).
  */
-tpm?: boolean, };
+tpm?: boolean, 
+/**
+ * Attach virtual IPMI thermal sensor BMC hardware (`None` = disabled).
+ */
+thermal_sensors?: boolean, };

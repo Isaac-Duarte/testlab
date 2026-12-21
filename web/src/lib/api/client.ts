@@ -22,6 +22,10 @@ import type { CreateMachinesRequest } from './types/CreateMachinesRequest.js';
 import type { CreateMachinesResponse } from './types/CreateMachinesResponse.js';
 import type { NetworkCondition } from './types/NetworkCondition.js';
 import type { NetworkOptions } from './types/NetworkOptions.js';
+import type { PatchThermalRequest } from './types/PatchThermalRequest.js';
+import type { SetThermalRequest } from './types/SetThermalRequest.js';
+import type { ThermalOptions } from './types/ThermalOptions.js';
+import type { ThermalStateResponse } from './types/ThermalStateResponse.js';
 import type { PageQuery } from './types/PageQuery.js';
 import type { CreateSnapshotRequest } from './types/CreateSnapshotRequest.js';
 import type { DeleteMachineRequest } from './types/DeleteMachineRequest.js';
@@ -253,6 +257,21 @@ export const api = {
 	/** Change the network condition live (anyone who can use the machine). */
 	setNetwork: (id: string, c: NetworkCondition) =>
 		request<Machine, NetworkCondition>('PUT', `/machines/${enc(id)}/network`, c),
+	/** Built-in thermal sensor presets, bounds, and cluster availability. */
+	thermalPresets: (signal?: AbortSignal) => get<ThermalOptions>('/thermal-presets', signal),
+	/** Inspect a machine's virtual thermal sensor state and hardware attachment. */
+	getThermal: (id: string, signal?: AbortSignal) =>
+		get<ThermalStateResponse>(`/machines/${enc(id)}/thermal`, signal),
+	/** Replace a machine's virtual thermal sensor configuration (enable/disable, preset, sensors). */
+	setThermal: (id: string, req: SetThermalRequest) =>
+		request<ThermalStateResponse, SetThermalRequest>('PUT', `/machines/${enc(id)}/thermal`, req),
+	/** Live-update one or more virtual thermal sensors or apply a preset. */
+	patchThermal: (id: string, req: PatchThermalRequest) =>
+		request<ThermalStateResponse, PatchThermalRequest>(
+			'PATCH',
+			`/machines/${enc(id)}/thermal`,
+			req
+		),
 	updateMachine: (id: string, req: UpdateMachineRequest) =>
 		request<Machine, UpdateMachineRequest>('PATCH', `/machines/${enc(id)}`, req),
 	startMachine: (id: string) => request<Job>('POST', `/machines/${enc(id)}/start`),

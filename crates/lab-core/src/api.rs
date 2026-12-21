@@ -68,6 +68,10 @@ api_type! {
         #[serde(default)]
         #[ts(optional)]
         pub network_condition: Option<crate::NetworkCondition>,
+        /// Optional initial virtual thermal sensor configuration (KVM Linux and Windows VMs).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub thermal: Option<crate::SetThermalRequest>,
         /// Optional target compute node id to pin placement to (omit for automatic scheduling).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]

@@ -83,6 +83,8 @@ struct MachineRow {
     #[sqlx(default)]
     hardware_json: Option<serde_json::Value>,
     #[sqlx(default)]
+    thermal_config: Option<serde_json::Value>,
+    #[sqlx(default)]
     visibility: Option<String>,
     #[sqlx(default)]
     group_id: Option<Uuid>,
@@ -168,6 +170,9 @@ impl TryFrom<MachineRow> for MachineWithNode {
             iso_boot: r.iso_boot,
             attached_media: Vec::new(),
             hardware: r.hardware_json.and_then(|v| serde_json::from_value(v).ok()),
+            thermal: r
+                .thermal_config
+                .and_then(|v| serde_json::from_value(v).ok()),
             visibility,
             group_id: r.group_id,
             group_name: r.group_name,
@@ -241,6 +246,11 @@ fn hardware_json(h: Option<&MachineHardwareConfig>) -> Option<Json<&MachineHardw
     h.map(Json)
 }
 
+/// The stored form of optional virtual thermal sensor config.
+fn thermal_json(t: Option<&lab_core::ThermalConfig>) -> Option<Json<&lab_core::ThermalConfig>> {
+    t.filter(|c| c.enabled).map(Json)
+}
+
 /// Insert a machine row assigned to the default local node (`"local"`).
 ///
 /// Use [`insert_machine_on_node`] whenever placing a machine on a specific compute node.
@@ -266,10 +276,10 @@ pub async fn insert_machine_on_node(db: &Db, m: &Machine, node_id: &str) -> LabR
                                state_changed_at, keep_running,
                                last_activity_at, expires_set_at, network_condition,
                                forked_from_machine_id, forked_from_machine_name, forked_from_snapshot,
-                               iso_boot, hardware_json, visibility, group_id, tags)
+                               iso_boot, hardware_json, thermal_config, visibility, group_id, tags)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20,
                  $21, CASE WHEN $18::timestamptz IS NULL THEN NULL ELSE $17 END, $22, $23, $24, $25, $26, $27,
-                 $28, $29, $30)",
+                 $28, $29, $30, $31)",
     )
     .bind(m.id)
     .bind(&m.name)
@@ -298,6 +308,7 @@ pub async fn insert_machine_on_node(db: &Db, m: &Machine, node_id: &str) -> LabR
     .bind(&m.forked_from_snapshot)
     .bind(m.iso_boot)
     .bind(hardware_json(m.hardware.as_ref()))
+    .bind(thermal_json(m.thermal.as_ref()))
     .bind(enc(&visibility)?)
     .bind(m.group_id)
     .bind(Json(&m.tags))
@@ -609,6 +620,36 @@ pub async fn set_network_condition(
     sqlx::query("UPDATE machines SET network_condition = $2 WHERE id = $1")
         .bind(id)
         .bind(network_json(c))
+        .execute(db)
+        .await
+        .db()?;
+    Ok(())
+}
+
+/// Store a machine's persisted virtual thermal sensor configuration (`None` clears it).
+pub async fn set_thermal_config(
+    db: &Db,
+    id: Uuid,
+    cfg: Option<&lab_core::ThermalConfig>,
+) -> LabResult<()> {
+    sqlx::query("UPDATE machines SET thermal_config = $2 WHERE id = $1")
+        .bind(id)
+        .bind(thermal_json(cfg))
+        .execute(db)
+        .await
+        .db()?;
+    Ok(())
+}
+
+/// Update a machine's persisted KVM hardware overrides (`None` clears overrides).
+pub async fn set_machine_hardware(
+    db: &Db,
+    id: Uuid,
+    hw: Option<&MachineHardwareConfig>,
+) -> LabResult<()> {
+    sqlx::query("UPDATE machines SET hardware_json = $2 WHERE id = $1")
+        .bind(id)
+        .bind(hardware_json(hw))
         .execute(db)
         .await
         .db()?;

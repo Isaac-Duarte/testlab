@@ -37,6 +37,7 @@ export const keys = {
 			? (['machine-metrics', id, limit] as const)
 			: (['machine-metrics', id] as const),
 	machineMedia: (id: string) => ['machine-media', id] as const,
+	machineThermal: (id: string) => ['machine-thermal', id] as const,
 	machinePacks: (id: string) => ['machine-packs', id] as const,
 	snapshots: (id: string) => ['snapshots', id] as const,
 	recordings: (id: string) => ['recordings', id] as const,
@@ -56,6 +57,8 @@ export const keys = {
 	images: ['images'] as const,
 	/** `GET /api/network-conditions`: presets and what this host can apply. */
 	networkOptions: ['network-options'] as const,
+	/** `GET /api/thermal-presets`: built-in virtual thermal presets and cluster availability. */
+	thermalPresets: ['thermal-presets'] as const,
 	packs: ['packs'] as const,
 	pack: (id: string) => ['pack', id] as const,
 	packProfiles: (packId?: string) =>

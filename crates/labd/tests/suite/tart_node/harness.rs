@@ -61,6 +61,7 @@ pub(super) fn default_tart_capabilities() -> NodeCapabilities {
         domain_stats: false,
         cdrom_media: false,
         remote_update: false,
+        thermal_sensors: false,
     }
 }
 

@@ -195,6 +195,10 @@ export const teamSettingsQuery = (enabled: Enabled = ALWAYS) =>
 	simpleQuery(keys.teamSettings, api.teamSettings, { staleTime: 5 * 60_000, enabled });
 export const networkOptionsQuery = () =>
 	simpleQuery(keys.networkOptions, api.networkOptions, { staleTime: 5 * 60_000 });
+export const thermalPresetsQuery = () =>
+	simpleQuery(keys.thermalPresets, api.thermalPresets, { staleTime: 5 * 60_000 });
+export const machineThermalQuery = (id: () => string, enabled: Enabled = ALWAYS) =>
+	idQuery(id, keys.machineThermal, api.getThermal, { staleTime: 10_000, enabled });
 export const catalogQuery = (enabled: Enabled = ALWAYS) =>
 	simpleQuery(keys.catalog, api.catalog, { staleTime: 60_000, enabled });
 

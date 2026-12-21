@@ -39,6 +39,7 @@ pub mod settings;
 pub mod snapshots;
 pub mod team;
 pub mod telemetry;
+pub mod thermal;
 pub mod tokens;
 pub mod tour;
 pub mod trajectory;
@@ -197,6 +198,12 @@ fn protected_openapi_router() -> OpenApiRouter<AppState> {
         .routes(routes!(machines::create_machines))
         .routes(routes!(network::options))
         .routes(routes!(network::set_network))
+        .routes(routes!(thermal::presets))
+        .routes(routes!(
+            thermal::get_thermal,
+            thermal::set_thermal,
+            thermal::patch_thermal
+        ))
         .routes(routes!(machines::start_machine))
         .routes(routes!(machines::stop_machine))
         .routes(routes!(machines::hibernate_machine))

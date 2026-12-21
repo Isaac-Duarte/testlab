@@ -50,6 +50,8 @@ pub struct DomainPlan {
     pub tpm: bool,
     pub hyperv: bool,
     pub console_password: String,
+    /// Optional loopback port for Testlab's virtual IPMI 2.0 thermal BMC (`ipmi-bmc-extern`).
+    pub thermal_bmc_port: Option<u16>,
     pub meta: TestlabMeta,
 }
 
@@ -107,7 +109,15 @@ pub fn render_domain(d: &DomainPlan) -> String {
     let mut x = String::with_capacity(8 * 1024);
     let w = &mut x;
 
-    let _ = writeln!(w, "<domain type='kvm'>");
+    if d.thermal_bmc_port.is_some() {
+        let _ = writeln!(
+            w,
+            "<domain type='kvm' xmlns:qemu='{}'>",
+            crate::thermal::QEMU_NS
+        );
+    } else {
+        let _ = writeln!(w, "<domain type='kvm'>");
+    }
     let _ = writeln!(w, "  <name>{}</name>", esc(&d.name));
     let _ = writeln!(w, "  <uuid>{}</uuid>", d.uuid);
     let _ = writeln!(w, "  <title>{}</title>", esc(&d.title));
@@ -336,6 +346,9 @@ pub fn render_domain(d: &DomainPlan) -> String {
         "    <rng model='virtio'>\n      <backend model='random'>/dev/urandom</backend>\n    </rng>"
     );
     let _ = writeln!(w, "  </devices>");
+    if let Some(port) = d.thermal_bmc_port {
+        let _ = write!(w, "{}", crate::thermal::render_qemu_commandline(port));
+    }
     let _ = writeln!(w, "</domain>");
     x
 }

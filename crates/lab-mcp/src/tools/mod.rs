@@ -11,6 +11,7 @@ mod network;
 mod packs;
 mod polling;
 mod snapshots;
+mod thermal;
 
 use std::time::Duration;
 
@@ -135,6 +136,11 @@ pub(crate) async fn dispatch<T: ApiTransport + ?Sized>(
         // Network Conditions
         "get_network_options" => empty_tool(args, client.network_options()).await,
         "set_network_condition" => network::set_network_condition(client, config, args).await,
+        // Virtual Thermal Sensors
+        "get_thermal_presets" => empty_tool(args, client.thermal_presets()).await,
+        "get_thermal_sensors" => thermal::get_thermal_sensors(client, config, args).await,
+        "set_thermal_sensors" => thermal::set_thermal_sensors(client, config, args).await,
+        "update_thermal_sensor" => thermal::update_thermal_sensor(client, config, args).await,
         // Software Packs & Standalone Runbooks
         "install_pack" => packs::install_pack(client, config, args, progress).await,
         "uninstall_pack" => packs::uninstall_pack(client, config, args, progress).await,

@@ -12,6 +12,7 @@ import type { NetworkCondition } from "./NetworkCondition.js";
 import type { OsFamily } from "./OsFamily.js";
 import type { ProviderKind } from "./ProviderKind.js";
 import type { Resources } from "./Resources.js";
+import type { ThermalConfig } from "./ThermalConfig.js";
 
 export type Machine = { id: string, name: string, owner_id: string, 
 /**
@@ -137,6 +138,10 @@ attached_media?: Array<AttachedMedia>,
  * Effective KVM hardware configuration (disk bus, Secure Boot, TPM overrides).
  */
 hardware?: MachineHardwareConfig, 
+/**
+ * Virtual thermal sensor configuration and current readings (omitted when disabled).
+ */
+thermal?: ThermalConfig, 
 /**
  * Visibility scope (`private`, `group`, or `everyone`).
  */

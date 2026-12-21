@@ -362,6 +362,10 @@ pub fn rewrite_for_clone(
         out = rewrite_resources(&out, r.vcpus, r.memory_mib)?;
     }
 
+    // Never inherit the source VM's thermal BMC loopback port; the controller re-attaches
+    // thermal hardware on a fresh port if the child keeps thermal sensors enabled.
+    out = crate::thermal::detach_bmc_xml(&out)?;
+
     // Sanity check: rewritten document must still be well-formed XML.
     roxmltree::Document::parse(&out).map_err(|e| {
         LabError::backend(format!("cloned domain XML failed validation: {e}"), None)

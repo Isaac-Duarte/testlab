@@ -51,4 +51,8 @@ cdrom_media: boolean,
 /**
  * Node supports controller-orchestrated remote binary updates (`StageUpdate`/`ApplyUpdate`).
  */
-remote_update: boolean, };
+remote_update: boolean, 
+/**
+ * Node supports virtual IPMI thermal sensors (`ThermalProvider`).
+ */
+thermal_sensors: boolean, };

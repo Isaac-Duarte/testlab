@@ -58,9 +58,9 @@ const CLAUDE_HEADERS_SCRIPT = [
 
 const SCOPE_TOOLS: Record<TokenScope, string> = {
 	'lab:read':
-		'`list_machines`, `get_machine`, `list_nodes`, `host_capacity`, `list_catalog`, `list_images`, `list_snapshots`, `list_packs`, `list_runbooks`',
+		'`list_machines`, `get_machine`, `list_nodes`, `host_capacity`, `list_catalog`, `list_images`, `list_snapshots`, `get_thermal_sensors`, `list_packs`, `list_runbooks`',
 	'lab:vm':
-		'`create_machine`, `start_machine`, `stop_machine`, `hibernate_machine`, `restart_machine`, `resize_machine`, `clone_machine`, `create_snapshot`, `revert_snapshot`, `set_network_condition`, `delete_machine`',
+		'`create_machine`, `start_machine`, `stop_machine`, `hibernate_machine`, `restart_machine`, `resize_machine`, `clone_machine`, `create_snapshot`, `revert_snapshot`, `set_network_condition`, `set_thermal_sensors`, `update_thermal_sensor`, `delete_machine`',
 	'lab:packs':
 		'`install_pack`, `uninstall_pack`, `check_pack_health`, `collect_pack_logs`, `run_pack_action`, `run_runbook`',
 	'lab:guest':

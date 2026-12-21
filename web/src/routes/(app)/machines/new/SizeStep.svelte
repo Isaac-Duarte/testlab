@@ -29,6 +29,9 @@
 		netChoice = $bindable(),
 		netGroup = $bindable(),
 		netShaping = $bindable(),
+		thermalPreset = $bindable<'off' | 'normal' | 'warm' | 'throttling' | 'overheat' | 'cold'>(
+			'off'
+		),
 		expiry = $bindable(),
 		expiryCustom = $bindable(),
 		nodeId = $bindable(''),
@@ -59,6 +62,7 @@
 		netChoice: NetChoice;
 		netGroup: string;
 		netShaping: NetShaping;
+		thermalPreset?: 'off' | 'normal' | 'warm' | 'throttling' | 'overheat' | 'cold';
 		expiry: ExpiryOption;
 		expiryCustom: number;
 		nodeId?: string;
@@ -329,6 +333,34 @@
 						bind:shaping={netShaping}
 						label="Network"
 					/>
+				{/if}
+			</div>
+			<div class="field">
+				<label class="label" for="thermal-preset">Thermal sensors</label>
+				{#if isMac}
+					<select id="thermal-preset" class="input" disabled aria-describedby="thermal-help">
+						<option value="off" selected>Unavailable on macOS</option>
+					</select>
+					<span id="thermal-help" class="help">
+						Virtual thermal sensors are supported on Linux and Windows machines.
+					</span>
+				{:else}
+					<select
+						id="thermal-preset"
+						class="input"
+						bind:value={thermalPreset}
+						aria-describedby="thermal-help"
+					>
+						<option value="off">Off</option>
+						<option value="normal">Normal (CPU 42°C, Ambient 28°C)</option>
+						<option value="warm">Warm load (CPU 72°C, Ambient 38°C)</option>
+						<option value="throttling">Throttling (CPU 92°C, Ambient 44°C)</option>
+						<option value="overheat">Overheat (CPU 105°C, Ambient 55°C)</option>
+						<option value="cold">Cold room (CPU 5°C, Ambient -10°C)</option>
+					</select>
+					<span id="thermal-help" class="help">
+						Attaches virtual thermal sensors that can be adjusted live while the machine runs.
+					</span>
 				{/if}
 			</div>
 			<div class="field">

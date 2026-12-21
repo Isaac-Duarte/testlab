@@ -88,6 +88,7 @@ impl NodeMetricsProbe for MacNodeMetricsProbe {
             domain_stats: true,
             cdrom_media: false,
             remote_update: false,
+            thermal_sensors: false,
         }
     }
 }

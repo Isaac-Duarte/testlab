@@ -426,6 +426,7 @@ pub struct CheckedCreate {
     pub virtio_win: Option<crate::images::store::ImageRecord>,
     pub packs: Vec<crate::services::packs::ValidatedCreatePack>,
     pub network_condition: lab_core::NetworkCondition,
+    pub thermal: Option<lab_core::ThermalConfig>,
     pub visibility: MachineVisibility,
     pub group_id: Option<Uuid>,
     pub group_name: Option<String>,
@@ -629,6 +630,21 @@ pub async fn check_create(
         None => lab_core::NetworkCondition::normal(),
         Some(c) => lab_core::network::normalize(c).map_err(|e| e.on_field("network_condition"))?,
     };
+    let thermal = match &req.thermal {
+        None => None,
+        Some(t) => {
+            let resolved =
+                lab_core::thermal::resolve_set_request(&lab_core::ThermalConfig::disabled(), t)
+                    .map_err(|e| e.on_field("thermal"))?;
+            if resolved.enabled && req.os == OsFamily::MacOs {
+                return Err(LabError::unsupported(
+                    "Virtual thermal sensors are only supported on Linux KVM machines",
+                ));
+            }
+            resolved.enabled.then_some(resolved)
+        }
+    };
+    let want_thermal = thermal.as_ref().is_some_and(|t| t.enabled).then_some(true);
 
     let mut iso: Option<crate::images::store::ImageRecord> = None;
     let mut virtio_win: Option<crate::images::store::ImageRecord> = None;
@@ -695,6 +711,7 @@ pub async fn check_create(
             disk_bus: req.disk_bus.unwrap_or(default_bus),
             secure_boot: Some(req.secure_boot.unwrap_or(default_win)),
             tpm: Some(req.tpm.unwrap_or(default_win)),
+            thermal_sensors: want_thermal,
         }
     } else if let Some(base_hw) = custom
         .as_ref()
@@ -705,12 +722,14 @@ pub async fn check_create(
             disk_bus: req.disk_bus.unwrap_or(base_hw.disk_bus),
             secure_boot: req.secure_boot.or(base_hw.secure_boot),
             tpm: req.tpm.or(base_hw.tpm),
+            thermal_sensors: want_thermal.or(base_hw.thermal_sensors),
         }
     } else {
         MachineHardwareConfig {
             disk_bus: req.disk_bus.unwrap_or(DiskBus::Virtio),
             secure_boot: req.secure_boot,
             tpm: req.tpm,
+            thermal_sensors: want_thermal,
         }
     };
 
@@ -828,6 +847,7 @@ pub async fn check_create(
         virtio_win,
         packs,
         network_condition,
+        thermal,
         visibility,
         group_id,
         group_name,

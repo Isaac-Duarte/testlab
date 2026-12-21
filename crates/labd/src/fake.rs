@@ -12,6 +12,7 @@ use lab_core::{
     CreateSpec, CuaProvider, DiscoveredMachine, DiskBus, DomainSample, ExecOutput, GuestProvider,
     LabError, LabResult, MachineOpsProvider, MachineState, MediaProvider, NetworkProvider,
     OsFamily, Ownership, Provider, ProviderKind, Resources, Snapshot, SnapshotProvider,
+    ThermalConfig, ThermalProvider,
 };
 
 use crate::lock_unpoison;
@@ -37,6 +38,10 @@ pub struct FakeVm {
     pub boots: u32,
     /// Virtual optical drive (CD-ROM) slots attached to this VM.
     pub cdroms: Vec<CdromSlot>,
+    /// Whether virtual IPMI thermal BMC hardware is attached to this VM.
+    pub thermal_attached: bool,
+    /// Last applied virtual thermal configuration served by this VM's BMC.
+    pub thermal: Option<ThermalConfig>,
 }
 
 /// Deterministic synchronization barrier for pausing [`FakeProvider`] calls in tests
@@ -308,6 +313,8 @@ impl FakeProvider {
                     source_path: None,
                     boot_order: None,
                 }],
+                thermal_attached: false,
+                thermal: None,
             },
         );
     }
@@ -535,6 +542,9 @@ impl Provider for FakeProvider {
                 net: lab_core::NetworkPlan::normal(),
                 boots: 0,
                 cdroms,
+                thermal_attached: spec.hardware.thermal_sensors == Some(true),
+                thermal: (spec.hardware.thermal_sensors == Some(true))
+                    .then(ThermalConfig::default_enabled),
             },
         );
         Ok(spec.backend_name.clone())
@@ -676,6 +686,10 @@ impl Provider for FakeProvider {
     }
 
     fn as_media(&self) -> Option<&dyn MediaProvider> {
+        (self.kind == ProviderKind::Libvirt).then_some(self)
+    }
+
+    fn as_thermal(&self) -> Option<&dyn ThermalProvider> {
         (self.kind == ProviderKind::Libvirt).then_some(self)
     }
 }
@@ -873,6 +887,8 @@ impl MachineOpsProvider for FakeProvider {
                     source_path: None,
                     boot_order: None,
                 }],
+                thermal_attached: false,
+                thermal: None,
             },
         );
         progress(1.0);
@@ -1147,6 +1163,63 @@ impl NetworkProvider for FakeProvider {
 }
 
 #[async_trait]
+impl ThermalProvider for FakeProvider {
+    async fn thermal_state(&self, backend_ref: &str) -> LabResult<(bool, Option<ThermalConfig>)> {
+        self.record("thermal_state", backend_ref);
+        self.with_vm(backend_ref, |vm| {
+            Ok((vm.thermal_attached, vm.thermal.clone()))
+        })
+    }
+
+    async fn apply_thermal(&self, backend_ref: &str, config: &ThermalConfig) -> LabResult<bool> {
+        self.mutate("apply_thermal", backend_ref)?;
+        let (ours, running, attached) = self.with_vm(backend_ref, |vm| {
+            Ok((
+                vm.ownership == Ownership::Ours,
+                vm.state == MachineState::Running,
+                vm.thermal_attached,
+            ))
+        })?;
+        if !ours {
+            return Err(LabError::forbidden(
+                "virtual thermal sensors can only be changed on machines created by Testlab",
+                None,
+            ));
+        }
+        if !config.enabled {
+            if running && attached {
+                return Err(LabError::conflict(
+                    format!(
+                        "stop '{backend_ref}' before disabling virtual thermal sensor hardware"
+                    ),
+                    Some("Virtual IPMI hardware cannot be hot-unplugged from a running VM."),
+                ));
+            }
+            self.with_vm(backend_ref, |vm| {
+                vm.thermal_attached = false;
+                vm.thermal = None;
+                Ok(())
+            })?;
+            return Ok(false);
+        }
+        if !attached && running {
+            return Err(LabError::conflict(
+                format!("stop '{backend_ref}' once to attach virtual thermal sensor hardware"),
+                Some(
+                    "Once attached, sensor temperatures and thresholds can be changed live while the VM runs.",
+                ),
+            ));
+        }
+        self.with_vm(backend_ref, |vm| {
+            vm.thermal_attached = true;
+            vm.thermal = Some(config.clone());
+            Ok(())
+        })?;
+        Ok(true)
+    }
+}
+
+#[async_trait]
 impl ArchiveProvider for FakeProvider {
     async fn export_size(&self, backend_ref: &str) -> LabResult<u64> {
         self.record("export_size", backend_ref);
@@ -1287,6 +1360,8 @@ impl ArchiveProvider for FakeProvider {
                     source_path: None,
                     boot_order: None,
                 }],
+                thermal_attached: false,
+                thermal: None,
             },
         );
         progress(1.0);

@@ -154,6 +154,7 @@ export class MachineWizard {
 		loss_pct: 0,
 		rate_kbit: undefined
 	});
+	thermalPreset = $state<'off' | 'normal' | 'warm' | 'throttling' | 'overheat' | 'cold'>('off');
 	submitting = $state(false);
 	submitError = $state<unknown>(null);
 	created = $state<{ machine: Machine; jobId: string } | null>(null);
@@ -264,10 +265,13 @@ export class MachineWizard {
 			}
 		});
 
-		// Remote macOS (Tart) machines only support normal networking.
+		// Remote macOS (Tart) machines only support normal networking and do not support thermal BMC.
 		$effect(() => {
 			if (this.isMac && this.netChoice !== 'normal') {
 				this.netChoice = 'normal';
+			}
+			if (this.isMac && this.thermalPreset !== 'off') {
+				this.thermalPreset = 'off';
 			}
 		});
 
@@ -856,6 +860,9 @@ export class MachineWizard {
 				...(this.netCondition.mode !== 'normal'
 					? { network_condition: $state.snapshot(this.netCondition) }
 					: {}),
+				...(!this.isMac && this.thermalPreset !== 'off'
+					? { thermal: { enabled: true, preset: this.thermalPreset } }
+					: {}),
 				...sharedMeta
 			};
 		} else {
@@ -882,6 +889,9 @@ export class MachineWizard {
 				...(this.expiryDays !== null ? { expires_in_days: this.expiryDays } : {}),
 				...(!this.isMac && this.netCondition.mode !== 'normal'
 					? { network_condition: $state.snapshot(this.netCondition) }
+					: {}),
+				...(!this.isMac && this.thermalPreset !== 'off'
+					? { thermal: { enabled: true, preset: this.thermalPreset } }
 					: {}),
 				...sharedMeta
 			};

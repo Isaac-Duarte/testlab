@@ -191,7 +191,7 @@ export function buildMachineAgentMarkdown({
 		'',
 		'## MCP tools',
 		'',
-		'- **Lifecycle & snapshots (`lab:read`, `lab:vm`):** `get_machine`, `start_machine`, `create_snapshot`, `revert_snapshot`, `set_network_condition`',
+		'- **Lifecycle & snapshots (`lab:read`, `lab:vm`):** `get_machine`, `start_machine`, `create_snapshot`, `revert_snapshot`, `set_network_condition`, `get_thermal_sensors`, `set_thermal_sensors`, `update_thermal_sensor`',
 		'- **Guest automation (`lab:guest`):** `guest_wait`, `guest_exec`, `guest_screenshot`, `guest_ui_tree`, `guest_act`, `guest_push_file`, `guest_pull_file`, `guest_unlock`',
 		'- **Software packs & runbooks (`lab:packs`):** `check_pack_health`, `collect_pack_logs`, `run_pack_action`, `run_runbook`',
 		'',

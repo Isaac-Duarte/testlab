@@ -41,6 +41,7 @@
 	import MachineSharingPanel from './MachineSharingPanel.svelte';
 	import MediaControl from './MediaControl.svelte';
 	import NetworkControl from './NetworkControl.svelte';
+	import ThermalControl from './ThermalControl.svelte';
 	import { createLiveScreenshot } from './screenshot.svelte.js';
 
 	let {
@@ -287,6 +288,7 @@
 
 		{#if !m.imported && m.state !== 'archived' && m.provider !== 'tart'}
 			<MediaControl {m} {canUse} revealIndex={4} />
+			<ThermalControl {m} {canUse} revealIndex={5} />
 		{/if}
 
 		<section class="card pad stack reveal-rise" style="--i:4;gap:10px" aria-labelledby="notes-t">

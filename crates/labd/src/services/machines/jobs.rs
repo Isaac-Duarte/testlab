@@ -164,6 +164,7 @@ pub(crate) async fn submit_create(
         iso_boot,
         attached_media: Vec::new(),
         hardware: hardware_opt,
+        thermal: checked.thermal.clone(),
         visibility: checked.visibility,
         group_id: checked.group_id,
         group_name: checked.group_name.clone(),
@@ -404,6 +405,8 @@ async fn run_create(
             let target_dev = sata_cdrom_dev(idx, spec.hardware.disk_bus);
             db::upsert_machine_media(&st.db, id, &target_dev, *img_id, *boot_order).await?;
         }
+        // Push initial thermal sensor readings to the node's virtual BMC before first boot.
+        crate::thermal::sync_machine(&st, id, Some(&ctx)).await;
 
         // ISO-boot path: start immediately and hand off to interactive console installation.
         if is_iso_boot {

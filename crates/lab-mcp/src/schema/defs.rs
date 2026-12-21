@@ -1,4 +1,4 @@
-//! Compact declarative definitions for all 65 MCP tools.
+//! Compact declarative definitions for all 69 MCP tools.
 
 use serde_json::{Map, Value, json};
 
@@ -36,6 +36,76 @@ fn network_condition_prop(desc: &str) -> Value {
                     ("loss_pct", json!({ "type": "number", "minimum": 0 })),
                     ("rate_kbit", json!({ "type": "integer", "minimum": 1 })),
                 ])),
+            ])
+        ]
+    })
+}
+
+fn thermal_sensor_schema() -> Value {
+    obj(
+        &["id", "name", "temperature_c"],
+        &[
+            (
+                "id",
+                str_len(
+                    Some(1),
+                    Some(32),
+                    "Unique lowercase slug id (e.g. 'cpu', 'ambient', 'exhaust').",
+                ),
+            ),
+            (
+                "name",
+                str_len(
+                    Some(1),
+                    Some(16),
+                    "ASCII display name exported in the IPMI SDR (1-16 chars, e.g. 'CPU Temp').",
+                ),
+            ),
+            (
+                "temperature_c",
+                num_p(
+                    Some(-128.0),
+                    Some(127.0),
+                    "Reading in degrees Celsius (-128 to 127).",
+                ),
+            ),
+            (
+                "warning_c",
+                num_p(
+                    Some(-128.0),
+                    Some(127.0),
+                    "Optional Upper Non-Critical warning threshold (°C).",
+                ),
+            ),
+            (
+                "critical_c",
+                num_p(
+                    Some(-128.0),
+                    Some(127.0),
+                    "Optional Upper Critical threshold (°C; must exceed warning_c).",
+                ),
+            ),
+            (
+                "fault",
+                bool_def(
+                    false,
+                    "When true, report the sensor as unavailable/faulted to the guest OS.",
+                ),
+            ),
+        ],
+    )
+}
+
+fn thermal_create_prop() -> Value {
+    json!({
+        "description": "Optional initial virtual IPMI thermal sensors (KVM Linux/Windows): pass true for defaults, a preset string ('normal', 'warm', 'throttling', 'overheat', 'cold'), or a { enabled, preset, sensors } object.",
+        "oneOf": [
+            { "type": "boolean" },
+            { "type": "string" },
+            obj(&[], &[
+                ("enabled", bool_p("Enable virtual IPMI thermal hardware.")),
+                ("preset", str_p("Built-in thermal preset id ('normal', 'warm', 'throttling', 'overheat', 'cold').")),
+                ("sensors", json!({ "type": "array", "items": thermal_sensor_schema() })),
             ])
         ]
     })
@@ -87,6 +157,7 @@ fn create_machine_schema(batch: bool) -> Value {
         ("group_id", str_p("Optional project/team group UUID to associate the machine(s) with.")),
         ("visibility", enum_p(&["private", "group", "everyone"], "Machine visibility ('private' by default, 'group' to share with group_id members, or 'everyone').")),
         ("network_condition", network_condition_prop("Optional initial network condition applied after setup: either a mode/preset string ('normal', 'offline', 'isolated', 'slow_wan', etc.) or a NetworkCondition object.")),
+        ("thermal", thermal_create_prop()),
         ("wait", wait_prop()),
         ("timeout_secs", timeout_prop(600)),
     ]);
@@ -302,6 +373,26 @@ pub(super) fn all() -> Vec<ToolDefinition> {
             ("jitter_ms", int_p(Some(0), None, "Latency jitter in ms (only valid with mode='slow' without preset).")),
             ("loss_pct", num_p(Some(0.0), None, "Packet loss percentage (only valid with mode='slow' without preset).")),
             ("rate_kbit", int_p(Some(1), None, "Bandwidth cap each way in kbit/s (only valid with mode='slow' without preset).")),
+        ])),
+        tool("get_thermal_presets", "List built-in virtual thermal sensor presets ('normal', 'warm', 'throttling', 'overheat', 'cold'), validation bounds, and cluster availability.", ro("Get Thermal Presets"), empty_object()),
+        tool("get_thermal_sensors", "Inspect a machine's virtual IPMI thermal sensors, current temperatures (°C), warning/critical thresholds, fault flags, and hardware attachment state.", ro("Get Thermal Sensors"), machine_only()),
+        tool("set_thermal_sensors", "Enable or disable virtual IPMI thermal sensors on a machine, apply a preset, or replace the sensor list. Attaching/detaching hardware requires the machine to be stopped; once attached, updates apply live.", id("Set Thermal Sensors"), obj(&["machine"], &[
+            ("machine", machine_prop()),
+            ("enabled", bool_p("Enable or disable virtual IPMI thermal hardware.")),
+            ("preset", enum_p(&["normal", "warm", "throttling", "overheat", "cold"], "Built-in thermal preset id (mutually exclusive with sensors).")),
+            ("sensors", json!({ "type": "array", "description": "Custom list of 1-16 virtual thermal sensors (mutually exclusive with preset).", "items": thermal_sensor_schema() })),
+        ])),
+        tool("update_thermal_sensor", "Live-update a single virtual thermal sensor's temperature, warning/critical thresholds, name, or fault state (or switch preset) while the VM runs—visible immediately to Linux hwmon/lm-sensors/ipmitool and Windows IPMI/WMI.", id("Update Thermal Sensor"), obj(&["machine"], &[
+            ("machine", machine_prop()),
+            ("sensor", str_p("Target sensor id or name (e.g. 'cpu', 'ambient', 'exhaust', or 'CPU Temp').")),
+            ("preset", enum_p(&["normal", "warm", "throttling", "overheat", "cold"], "Optional preset applied before any per-sensor override.")),
+            ("name", str_len(Some(1), Some(16), "Optional replacement ASCII sensor name (1-16 chars).")),
+            ("temperature_c", num_p(Some(-128.0), Some(127.0), "New temperature in degrees Celsius (-128 to 127).")),
+            ("warning_c", num_p(Some(-128.0), Some(127.0), "New warning (Upper Non-Critical) threshold (°C).")),
+            ("clear_warning", bool_p("Set true to clear the warning threshold.")),
+            ("critical_c", num_p(Some(-128.0), Some(127.0), "New critical (Upper Critical) threshold (°C).")),
+            ("clear_critical", bool_p("Set true to clear the critical threshold.")),
+            ("fault", bool_p("Set true to simulate a faulted/unavailable sensor, false to restore normal readings.")),
         ])),
     ]);
 

@@ -95,20 +95,21 @@ pub(crate) fn create_blocking(
 
     let mdir = inner.machine_dir(name);
     let uuid = uuid::Uuid::new_v4();
+    let default_thermal = lab_core::ThermalConfig::default_enabled();
     let thermal_bmc = if spec.hardware.thermal_sensors == Some(true) {
-        let port = inner.thermal.ensure_running(
-            name,
-            0,
-            lab_core::ThermalConfig::default_enabled(),
-            uuid,
-        )?;
+        let ports = inner
+            .thermal
+            .ensure_running(name, 0, 0, default_thermal.clone(), uuid)?;
         Some(crate::thermal::ThermalBmcAttachment {
-            port,
+            bmc_port: ports.bmc_port,
+            acpi_port: ports.acpi_port,
+            ssdt_path: crate::thermal::acpi::ssdt_path(&mdir),
             reconnect_ms: crate::thermal::qemu_uses_reconnect_ms(conn),
         })
     } else {
         None
     };
+    let has_thermal = thermal_bmc.is_some();
     let p = match plan::plan(plan::PlanInputs {
         spec,
         network,
@@ -124,7 +125,7 @@ pub(crate) fn create_blocking(
     }) {
         Ok(p) => p,
         Err(e) => {
-            if thermal_bmc.is_some() {
+            if has_thermal {
                 inner.thermal.stop(name);
             }
             return Err(e);
@@ -186,6 +187,9 @@ pub(crate) fn create_blocking(
             &p.firmware.vars_format,
             &p.nvram_path,
         )?;
+        if has_thermal {
+            crate::thermal::acpi::write_ssdt_file(&mdir, &default_thermal)?;
+        }
         let xml = xml::render_domain(&p);
         if tracing::enabled!(tracing::Level::DEBUG) {
             let redacted = xml::redact_graphics_passwords(&xml);
@@ -196,7 +200,7 @@ pub(crate) fn create_blocking(
         Ok(())
     };
     if let Err(e) = build() {
-        if thermal_bmc.is_some() {
+        if has_thermal {
             inner.thermal.stop(name);
         }
         // Roll back only what we just created inside the fresh machine directory.

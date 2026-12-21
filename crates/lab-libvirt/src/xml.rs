@@ -346,7 +346,7 @@ pub fn render_domain(d: &DomainPlan) -> String {
         "    <rng model='virtio'>\n      <backend model='random'>/dev/urandom</backend>\n    </rng>"
     );
     let _ = writeln!(w, "  </devices>");
-    if let Some(bmc) = d.thermal_bmc {
+    if let Some(bmc) = &d.thermal_bmc {
         let _ = write!(w, "{}", crate::thermal::render_qemu_commandline(bmc));
     }
     let _ = writeln!(w, "</domain>");

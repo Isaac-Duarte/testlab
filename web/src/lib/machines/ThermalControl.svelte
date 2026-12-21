@@ -200,8 +200,9 @@
 		}
 	}
 
-	const linuxCmd = 'sudo modprobe ipmi_si ipmi_hwmon && sensors';
-	const winCmd = 'Get-CimInstance -Namespace root/wmi -ClassName Microsoft_IPMI';
+	const linuxCmd = 'grep . /sys/class/thermal/thermal_zone*/temp';
+	const winCmd =
+		"(Get-Counter '\\Thermal Zone Information(*)\\Temperature').CounterSamples | Select-Object Path,CookedValue";
 </script>
 
 <section
@@ -467,14 +468,14 @@
 			{#if guestHelpOpen}
 				<div id="th-help-{m.id}" class="stack tray-in" style="gap:8px;margin-top:8px">
 					<div class="stack" style="gap:4px">
-						<span class="xs muted">Linux (hwmon, lm-sensors, ipmitool)</span>
+						<span class="xs muted">Linux (ACPI thermal zones, hwmon, ipmitool)</span>
 						<div class="between" style="gap:8px;align-items:center">
 							<code class="xs mono wrap-any min-0">{linuxCmd}</code>
 							<CopyButton text={linuxCmd} label="Copy Linux command" toastLabel="Linux command" />
 						</div>
 					</div>
 					<div class="stack" style="gap:4px">
-						<span class="xs muted">Windows (inbox IPMI driver, WMI, ipmitool)</span>
+						<span class="xs muted">Windows (Performance Counters, ACPI WMI, IPMI)</span>
 						<div class="between" style="gap:8px;align-items:center">
 							<code class="xs mono wrap-any min-0">{winCmd}</code>
 							<CopyButton text={winCmd} label="Copy Windows command" toastLabel="Windows command" />

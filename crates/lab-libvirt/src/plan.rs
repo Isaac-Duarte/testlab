@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use lab_core::{CreateSpec, LabError, LabResult, OsFamily};
 
 use crate::firmware::{Firmware, FirmwareSet};
+use crate::thermal::ThermalBmcAttachment;
 use crate::xml::{DomainPlan, TestlabMeta};
 
 pub const DISK_FILE: &str = "disk0.qcow2";
@@ -23,8 +24,8 @@ pub struct PlanInputs<'a> {
     pub install_media: Vec<PathBuf>,
     /// The labd instance id stamped into the domain's Testlab metadata.
     pub instance: String,
-    /// Optional loopback TCP port for Testlab's virtual thermal IPMI BMC.
-    pub thermal_bmc_port: Option<u16>,
+    /// Optional loopback TCP BMC attachment for Testlab's virtual thermal IPMI sensors.
+    pub thermal_bmc: Option<ThermalBmcAttachment>,
 }
 
 const FIRMWARE_HINT: &str = "Install the UEFI firmware package (Arch: `pacman -S edk2-ovmf`, \
@@ -90,7 +91,7 @@ pub fn plan(i: PlanInputs<'_>) -> LabResult<DomainPlan> {
         tpm,
         hyperv,
         console_password: i.console_password,
-        thermal_bmc_port: i.thermal_bmc_port,
+        thermal_bmc: i.thermal_bmc,
         meta: TestlabMeta {
             os: spec.os,
             variant: spec.os_variant.clone(),
@@ -161,7 +162,7 @@ mod tests {
             base_image: s.base_image.as_ref().map(PathBuf::from),
             install_media: s.install_media.iter().map(PathBuf::from).collect(),
             instance: "0f0e0d0c-test-inst".into(),
-            thermal_bmc_port: None,
+            thermal_bmc: None,
         })
         .unwrap();
         render_domain(&p)
@@ -198,7 +199,7 @@ mod tests {
             base_image: None,
             install_media: vec![],
             instance: "0f0e0d0c-test-inst".into(),
-            thermal_bmc_port: None,
+            thermal_bmc: None,
         })
         .unwrap();
         let xml = render_domain(&p);
@@ -398,7 +399,7 @@ mod tests {
             base_image: None,
             install_media: vec![],
             instance: String::new(),
-            thermal_bmc_port: None,
+            thermal_bmc: None,
         })
         .unwrap_err();
         assert_eq!(e.code(), "unsupported");
@@ -418,7 +419,7 @@ mod tests {
             base_image: None,
             install_media: vec![],
             instance: String::new(),
-            thermal_bmc_port: None,
+            thermal_bmc: None,
         })
         .unwrap_err();
         assert!(e.hint().unwrap().contains("edk2-ovmf"));

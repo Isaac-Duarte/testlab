@@ -366,7 +366,7 @@ impl Provider for LibvirtProvider {
             if is_active(&dom, &name)? {
                 return Ok(());
             }
-            thermal::ensure_bmc_for_start(inner, &dom, &name)?;
+            let dom = thermal::ensure_bmc_for_start(inner, conn, dom, &name)?;
             dom.create().map_err(|e| {
                 let m = e.message().to_owned();
                 if m.contains("Cannot allocate memory") || m.contains("cannot set up guest memory")

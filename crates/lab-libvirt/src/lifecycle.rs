@@ -95,13 +95,17 @@ pub(crate) fn create_blocking(
 
     let mdir = inner.machine_dir(name);
     let uuid = uuid::Uuid::new_v4();
-    let thermal_bmc_port = if spec.hardware.thermal_sensors == Some(true) {
-        Some(inner.thermal.ensure_running(
+    let thermal_bmc = if spec.hardware.thermal_sensors == Some(true) {
+        let port = inner.thermal.ensure_running(
             name,
             0,
             lab_core::ThermalConfig::default_enabled(),
             uuid,
-        )?)
+        )?;
+        Some(crate::thermal::ThermalBmcAttachment {
+            port,
+            reconnect_ms: crate::thermal::qemu_uses_reconnect_ms(conn),
+        })
     } else {
         None
     };
@@ -116,11 +120,11 @@ pub(crate) fn create_blocking(
         base_image: base.clone(),
         install_media: media,
         instance: cfg.instance_id.clone(),
-        thermal_bmc_port,
+        thermal_bmc,
     }) {
         Ok(p) => p,
         Err(e) => {
-            if thermal_bmc_port.is_some() {
+            if thermal_bmc.is_some() {
                 inner.thermal.stop(name);
             }
             return Err(e);
@@ -192,7 +196,7 @@ pub(crate) fn create_blocking(
         Ok(())
     };
     if let Err(e) = build() {
-        if thermal_bmc_port.is_some() {
+        if thermal_bmc.is_some() {
             inner.thermal.stop(name);
         }
         // Roll back only what we just created inside the fresh machine directory.

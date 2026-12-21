@@ -27,17 +27,48 @@ pub const QEMU_NS: &str = "http://libvirt.org/schemas/domain/qemu/1.0";
 pub const THERMAL_CHARDEV_ID: &str = "tlbmc0";
 /// QEMU device ID of Testlab's external IPMI BMC backend.
 pub const THERMAL_BMC_ID: &str = "tlbmc";
+/// QEMU 9.2.0 (`major * 1_000_000 + minor * 1_000 + release`) introduced `-chardev socket,reconnect-ms=`
+/// and deprecated `reconnect=` (which QEMU 10.x/11.x removed).
+pub const QEMU_RECONNECT_MS_MIN_VERSION: u32 = 9_002_000;
 
-/// Render the `<qemu:commandline>` block attaching `ipmi-bmc-extern` + `isa-ipmi-kcs` to `port`.
+/// Loopback BMC attachment parameters rendered into `<qemu:commandline>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThermalBmcAttachment {
+    /// Host loopback TCP port bound by [`server::ThermalBmcManager`].
+    pub port: u16,
+    /// Use `reconnect-ms=1000` (QEMU ≥ 9.2) instead of legacy `reconnect=1` (QEMU < 9.2).
+    pub reconnect_ms: bool,
+}
+
+/// Detect whether the connected QEMU hypervisor supports `-chardev socket,reconnect-ms=`
+/// (QEMU ≥ 9.2.0; required on QEMU 10.x/11.x where `reconnect=` was removed).
 #[must_use]
-pub fn render_qemu_commandline(port: u16) -> String {
+pub fn qemu_uses_reconnect_ms(conn: &Connect) -> bool {
+    conn.hyp_version()
+        .is_ok_and(|ver| ver >= QEMU_RECONNECT_MS_MIN_VERSION)
+}
+
+/// Format the `-chardev` socket argument value for `bmc`.
+#[must_use]
+pub fn chardev_arg(bmc: ThermalBmcAttachment) -> String {
+    let reconnect = if bmc.reconnect_ms {
+        "reconnect-ms=1000"
+    } else {
+        "reconnect=1"
+    };
+    format!(
+        "socket,id={THERMAL_CHARDEV_ID},host=127.0.0.1,port={},{reconnect}",
+        bmc.port
+    )
+}
+
+/// Render the `<qemu:commandline>` block attaching `ipmi-bmc-extern` + `isa-ipmi-kcs`.
+#[must_use]
+pub fn render_qemu_commandline(bmc: ThermalBmcAttachment) -> String {
     let mut out = String::with_capacity(320);
     let _ = writeln!(out, "  <qemu:commandline>");
     let _ = writeln!(out, "    <qemu:arg value='-chardev'/>");
-    let _ = writeln!(
-        out,
-        "    <qemu:arg value='socket,id={THERMAL_CHARDEV_ID},host=127.0.0.1,port={port},reconnect=1'/>"
-    );
+    let _ = writeln!(out, "    <qemu:arg value='{}'/>", chardev_arg(bmc));
     let _ = writeln!(out, "    <qemu:arg value='-device'/>");
     let _ = writeln!(
         out,
@@ -52,10 +83,7 @@ pub fn render_qemu_commandline(port: u16) -> String {
     out
 }
 
-/// Extract Testlab's virtual thermal BMC loopback port from a libvirt domain XML document, if
-/// attached.
-#[must_use]
-pub fn extract_bmc_port(domain_xml: &str) -> Option<u16> {
+fn extract_bmc_chardev_arg(domain_xml: &str) -> Option<String> {
     let doc = Document::parse(domain_xml).ok()?;
     for node in doc.descendants() {
         if node.is_element()
@@ -64,11 +92,20 @@ pub fn extract_bmc_port(domain_xml: &str) -> Option<u16> {
             && let Some(val) = node.attribute("value")
             && val.contains(&format!("id={THERMAL_CHARDEV_ID}"))
         {
-            for part in val.split(',') {
-                if let Some(p) = part.strip_prefix("port=") {
-                    return p.parse::<u16>().ok();
-                }
-            }
+            return Some(val.to_owned());
+        }
+    }
+    None
+}
+
+/// Extract Testlab's virtual thermal BMC loopback port from a libvirt domain XML document, if
+/// attached.
+#[must_use]
+pub fn extract_bmc_port(domain_xml: &str) -> Option<u16> {
+    let val = extract_bmc_chardev_arg(domain_xml)?;
+    for part in val.split(',') {
+        if let Some(p) = part.strip_prefix("port=") {
+            return p.parse::<u16>().ok();
         }
     }
     None
@@ -142,9 +179,9 @@ pub fn detach_bmc_xml(domain_xml: &str) -> LabResult<String> {
     Ok(out)
 }
 
-/// Attach (or replace the port of) Testlab's thermal BMC `<qemu:commandline>` in `domain_xml`,
-/// ensuring `xmlns:qemu` is declared on `<domain ...>`.
-pub fn attach_bmc_xml(domain_xml: &str, port: u16) -> LabResult<String> {
+/// Attach (or replace the port/options of) Testlab's thermal BMC `<qemu:commandline>` in
+/// `domain_xml`, ensuring `xmlns:qemu` is declared on `<domain ...>`.
+pub fn attach_bmc_xml(domain_xml: &str, bmc: ThermalBmcAttachment) -> LabResult<String> {
     let cleaned = detach_bmc_xml(domain_xml)?;
     let with_ns = ensure_qemu_ns(&cleaned)?;
 
@@ -166,10 +203,7 @@ pub fn attach_bmc_xml(domain_xml: &str, port: u16) -> LabResult<String> {
         let mut out = String::with_capacity(with_ns.len() + 256);
         out.push_str(&with_ns[..close_pos]);
         let _ = writeln!(out, "    <qemu:arg value='-chardev'/>");
-        let _ = writeln!(
-            out,
-            "    <qemu:arg value='socket,id={THERMAL_CHARDEV_ID},host=127.0.0.1,port={port},reconnect=1'/>"
-        );
+        let _ = writeln!(out, "    <qemu:arg value='{}'/>", chardev_arg(bmc));
         let _ = writeln!(out, "    <qemu:arg value='-device'/>");
         let _ = writeln!(
             out,
@@ -189,7 +223,7 @@ pub fn attach_bmc_xml(domain_xml: &str, port: u16) -> LabResult<String> {
         .ok_or_else(|| LabError::backend("malformed libvirt XML: missing </domain>", None))?;
     let mut out = String::with_capacity(with_ns.len() + 320);
     out.push_str(&with_ns[..close_domain]);
-    out.push_str(&render_qemu_commandline(port));
+    out.push_str(&render_qemu_commandline(bmc));
     out.push_str(&with_ns[close_domain..]);
     Ok(out)
 }
@@ -232,17 +266,19 @@ pub(crate) fn thermal_state_blocking(
 }
 
 /// Ensure a domain's virtual BMC listener is running before `virDomainCreate` if its XML defines
-/// a thermal BMC port.
+/// a thermal BMC port, and migrate stale `-chardev socket` reconnect flags (`reconnect=1` ↔
+/// `reconnect-ms=1000`) to match the host QEMU version before boot.
 pub(crate) fn ensure_bmc_for_start(
     inner: &Inner,
-    dom: &virt::domain::Domain,
+    conn: &Connect,
+    dom: virt::domain::Domain,
     name: &str,
-) -> LabResult<()> {
-    let Ok(xml) = dom.xml_desc(sys::VIR_DOMAIN_XML_INACTIVE) else {
-        return Ok(());
+) -> LabResult<virt::domain::Domain> {
+    let Ok(xml) = dom.xml_desc(sys::VIR_DOMAIN_XML_INACTIVE | sys::VIR_DOMAIN_XML_SECURE) else {
+        return Ok(dom);
     };
     let Some(port) = extract_bmc_port(&xml) else {
-        return Ok(());
+        return Ok(dom);
     };
     let uuid = dom
         .uuid_string()
@@ -254,7 +290,22 @@ pub(crate) fn ensure_bmc_for_start(
         .current_config(name)
         .unwrap_or_else(ThermalConfig::default_enabled);
     inner.thermal.ensure_running(name, port, cfg, uuid)?;
-    Ok(())
+
+    let bmc = ThermalBmcAttachment {
+        port,
+        reconnect_ms: qemu_uses_reconnect_ms(conn),
+    };
+    if extract_bmc_chardev_arg(&xml).as_deref() != Some(chardev_arg(bmc).as_str()) {
+        let next_xml = attach_bmc_xml(&xml, bmc)?;
+        let updated = conn.define_domain_xml(&next_xml).map_err(|e| {
+            from_virt(
+                &e,
+                &format!("update virtual thermal hardware arguments on '{name}'"),
+            )
+        })?;
+        return Ok(updated);
+    }
+    Ok(dom)
 }
 
 /// Apply `config` to domain `name` (`DomainClass::Ours` only).
@@ -309,10 +360,20 @@ pub(crate) fn apply_thermal_blocking(
     }
 
     // Enabling or updating sensors.
+    let reconnect_ms = qemu_uses_reconnect_ms(conn);
     if let Some(port) = existing_port {
         inner
             .thermal
             .ensure_running(name, port, config.clone(), uuid)?;
+        let bmc = ThermalBmcAttachment { port, reconnect_ms };
+        if !running
+            && extract_bmc_chardev_arg(&inactive_xml).as_deref() != Some(chardev_arg(bmc).as_str())
+        {
+            let next_xml = attach_bmc_xml(&inactive_xml, bmc)?;
+            conn.define_domain_xml(&next_xml).map_err(|e| {
+                from_virt(&e, &format!("update virtual thermal hardware on '{name}'"))
+            })?;
+        }
         return Ok(true);
     }
 
@@ -328,7 +389,7 @@ pub(crate) fn apply_thermal_blocking(
     let port = inner
         .thermal
         .ensure_running(name, 0, config.clone(), uuid)?;
-    let next_xml = attach_bmc_xml(&inactive_xml, port)?;
+    let next_xml = attach_bmc_xml(&inactive_xml, ThermalBmcAttachment { port, reconnect_ms })?;
     if let Err(e) = conn.define_domain_xml(&next_xml) {
         inner.thermal.stop(name);
         return Err(from_virt(
@@ -356,14 +417,25 @@ mod tests {
     fn attach_extract_and_detach_round_trip() {
         assert_eq!(extract_bmc_port(SAMPLE_XML), None);
 
-        let attached = attach_bmc_xml(SAMPLE_XML, 43123).unwrap();
+        let legacy = ThermalBmcAttachment {
+            port: 43123,
+            reconnect_ms: false,
+        };
+        let attached = attach_bmc_xml(SAMPLE_XML, legacy).unwrap();
         assert!(attached.contains(QEMU_NS));
         assert_eq!(extract_bmc_port(&attached), Some(43123));
+        assert!(attached.contains("port=43123,reconnect=1"));
         assert!(attached.contains("isa-ipmi-kcs,bmc=tlbmc,irq=5"));
 
-        // Re-attaching with a different port replaces cleanly without duplicating args.
-        let replaced = attach_bmc_xml(&attached, 44999).unwrap();
+        // Re-attaching with QEMU 9.2+ reconnect-ms replaces legacy reconnect=1 cleanly.
+        let modern = ThermalBmcAttachment {
+            port: 44999,
+            reconnect_ms: true,
+        };
+        let replaced = attach_bmc_xml(&attached, modern).unwrap();
         assert_eq!(extract_bmc_port(&replaced), Some(44999));
+        assert!(replaced.contains("port=44999,reconnect-ms=1000"));
+        assert!(!replaced.contains("reconnect=1"));
         assert_eq!(replaced.matches("isa-ipmi-kcs").count(), 1);
 
         let detached = detach_bmc_xml(&replaced).unwrap();
@@ -377,8 +449,16 @@ mod tests {
         let xml = format!(
             "<domain type='kvm' xmlns:qemu='{QEMU_NS}'>\n  <name>tl-x</name>\n  <qemu:commandline>\n    <qemu:arg value='-cpu'/>\n    <qemu:arg value='host'/>\n  </qemu:commandline>\n</domain>\n"
         );
-        let attached = attach_bmc_xml(&xml, 41234).unwrap();
+        let attached = attach_bmc_xml(
+            &xml,
+            ThermalBmcAttachment {
+                port: 41234,
+                reconnect_ms: true,
+            },
+        )
+        .unwrap();
         assert_eq!(extract_bmc_port(&attached), Some(41234));
+        assert!(attached.contains("port=41234,reconnect-ms=1000"));
         assert!(attached.contains("value='-cpu'"));
 
         let detached = detach_bmc_xml(&attached).unwrap();

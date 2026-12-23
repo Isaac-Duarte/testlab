@@ -279,8 +279,8 @@ Options:
       --thermal <PRESET>
           Enable virtual IPMI thermal sensors at creation (`on`, `normal`, `warm`, `throttling`, `overheat`, or `cold`; KVM Linux and Windows only)
 
-      --battery [<PRESET>]
-          Enable virtual ACPI battery and AC adapter emulation at creation (`on`, `healthy_ac`, `discharging`, `charging`, `low`, `critical`, `degraded`, `worn_out`, or `missing`; KVM Linux and Windows only)
+      --battery[=<PRESET>]
+          Enable virtual ACPI battery and AC adapter emulation at creation. Pass `--battery` for defaults or `--battery=<PRESET>` (`on`, `healthy_ac`, `discharging`, `charging`, `low`, `critical`, `degraded`, `worn_out`, or `missing`; KVM Linux and Windows only)
 
       --battery-preset <PRESET>
           Enable virtual ACPI battery emulation at creation with a specific preset (`healthy_ac`, `discharging`, `charging`, `low`, `critical`, `degraded`, `worn_out`, or `missing`)

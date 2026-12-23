@@ -14,7 +14,7 @@
 
 use lab_core::{
     BatteryConfig, BatteryOptions, BatteryStateResponse, LabError, LabResult, Machine,
-    MachineHardwareConfig, MachineState, OsFamily, PatchBatteryRequest, SetBatteryRequest,
+    MachineState, OsFamily, PatchBatteryRequest, SetBatteryRequest,
 };
 use uuid::Uuid;
 
@@ -125,12 +125,7 @@ pub async fn set_battery(
     let attached = battery.apply_battery(&m.backend_ref, &normalized).await?;
 
     let persisted = normalized.enabled.then_some(&normalized);
-    db::set_machine_battery(&st.db, m.id, persisted).await?;
-
-    let mut next_hw = m.hardware.clone().unwrap_or_default();
-    next_hw.battery = attached.then_some(true);
-    let hw_opt = (next_hw != MachineHardwareConfig::default()).then_some(next_hw);
-    db::set_machine_hardware(&st.db, m.id, hw_opt.as_ref()).await?;
+    db::set_machine_battery_state(&st.db, m.id, persisted, attached).await?;
 
     let updated = emit_machine(st, m.id).await?;
 
@@ -190,8 +185,9 @@ pub async fn sync_machine(st: &AppState, machine_id: Uuid, job: Option<&JobCtx>)
     }
 }
 
-/// Best-effort sync of persisted battery configs for all eligible machines on `node_id` after
-/// a compute node connects or reconnects.
+/// Best-effort sync of persisted battery configs for all running machines on `node_id` after
+/// a compute node connects or reconnects. Stopped and hibernated machines are skipped here because
+/// they sync before/on boot in `start_machine`.
 pub async fn sync_node_machines(st: &AppState, node_id: &str) {
     let Some(handle) = st.nodes.get(node_id) else {
         return;
@@ -211,7 +207,7 @@ pub async fn sync_node_machines(st: &AppState, node_id: &str) {
         };
         if !cfg.enabled
             || m.imported
-            || matches!(m.state, MachineState::Archived | MachineState::Deleting)
+            || m.state != MachineState::Running
             || st.jobs.machine_busy(m.id)
         {
             continue;

@@ -223,11 +223,20 @@ pub fn attach_battery_xml(domain_xml: &str, bat: &BatteryAttachment) -> LabResul
             .ok_or_else(|| {
                 LabError::backend("malformed <qemu:commandline> element in domain XML", None)
             })?;
+        let mut line_start = close_pos;
+        while line_start > 0 && matches!(with_ns.as_bytes()[line_start - 1], b' ' | b'\t') {
+            line_start -= 1;
+        }
+        let close_indent = &with_ns[line_start..close_pos];
         let mut out = String::with_capacity(with_ns.len() + 256);
-        out.push_str(&with_ns[..close_pos]);
+        out.push_str(&with_ns[..line_start]);
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
         for arg in qemu_args(bat) {
             let _ = writeln!(out, "    <qemu:arg value='{}'/>", crate::xml::esc(&arg));
         }
+        out.push_str(close_indent);
         out.push_str(&with_ns[close_pos..]);
         return Ok(out);
     }
@@ -374,24 +383,28 @@ pub(crate) fn apply_battery_blocking(
 
     let reconnect_ms = qemu_uses_reconnect_ms(conn);
     if already_attached {
-        let acpi_port =
-            inner
+        let existing_port = existing_port.unwrap_or(0);
+        if running {
+            let _ = inner
                 .battery
-                .ensure_running(name, existing_port.unwrap_or(0), config.clone())?;
-        if !running {
-            let ssdt_path = acpi::write_ssdt_file(&mdir, config)?;
-            let attachment = BatteryAttachment {
-                acpi_port,
-                ssdt_path,
-                reconnect_ms,
-            };
-            let expected = qemu_args(&attachment);
-            if !domain_has_exact_battery_args(&inactive_xml, &expected) {
-                let next_xml = attach_battery_xml(&inactive_xml, &attachment)?;
-                conn.define_domain_xml(&next_xml).map_err(|e| {
-                    from_virt(&e, &format!("update virtual battery hardware on '{name}'"))
-                })?;
-            }
+                .ensure_running_exact(name, existing_port, config.clone())?;
+            return Ok(true);
+        }
+        // Stopped VM with battery hardware already attached: store config and refresh SSDT
+        // without keeping a loopback TCP listener open while powered off.
+        inner.battery.set_stopped_config(name, config.clone());
+        let ssdt_path = acpi::write_ssdt_file(&mdir, config)?;
+        let attachment = BatteryAttachment {
+            acpi_port: existing_port,
+            ssdt_path,
+            reconnect_ms,
+        };
+        let expected = qemu_args(&attachment);
+        if !domain_has_exact_battery_args(&inactive_xml, &expected) {
+            let next_xml = attach_battery_xml(&inactive_xml, &attachment)?;
+            conn.define_domain_xml(&next_xml).map_err(|e| {
+                from_virt(&e, &format!("update virtual battery hardware on '{name}'"))
+            })?;
         }
         return Ok(true);
     }
@@ -405,14 +418,8 @@ pub(crate) fn apply_battery_blocking(
         ));
     }
 
-    let acpi_port = inner.battery.ensure_running(name, 0, config.clone())?;
-    let ssdt_path = match acpi::write_ssdt_file(&mdir, config) {
-        Ok(p) => p,
-        Err(e) => {
-            inner.battery.stop(name);
-            return Err(e);
-        }
-    };
+    let acpi_port = server::BatteryAcpiManager::allocate_ephemeral_port()?;
+    let ssdt_path = acpi::write_ssdt_file(&mdir, config)?;
     let attachment = BatteryAttachment {
         acpi_port,
         ssdt_path,
@@ -427,6 +434,7 @@ pub(crate) fn apply_battery_blocking(
             &format!("attach virtual battery hardware to '{name}'"),
         ));
     }
+    inner.battery.set_stopped_config(name, config.clone());
     Ok(true)
 }
 
@@ -550,6 +558,14 @@ mod tests {
         assert_eq!(attached.matches("<qemu:commandline>").count(), 1);
         assert_eq!(extract_battery_port(&attached), Some(41236));
         assert!(attached.contains("value='-cpu'"));
+        assert!(
+            attached.contains("\n    <qemu:arg value='-chardev'/>\n"),
+            "appended args must keep 4-space indentation:\n{attached}"
+        );
+        assert!(
+            attached.contains("\n  </qemu:commandline>\n"),
+            "closing tag must keep 2-space indentation:\n{attached}"
+        );
 
         let detached = detach_battery_xml(&attached).unwrap();
         assert_eq!(extract_battery_port(&detached), None);

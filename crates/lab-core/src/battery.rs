@@ -958,9 +958,23 @@ fn apply_overrides(cfg: &mut BatteryConfig, ov: &FieldOverrides<'_>) -> LabResul
         cfg.full_charge_capacity_mwh = full_cap;
     } else if let Some(health) = ov.health_percent {
         let valid_health = validate_health_percent(health)?;
-        let computed =
-            ((f64::from(cfg.design_capacity_mwh) * f64::from(valid_health)) / 100.0).round() as u32;
-        cfg.full_charge_capacity_mwh = computed.max(MIN_CAPACITY_MWH);
+        let max_full = ((u64::from(cfg.design_capacity_mwh) * 150) / 100) as u32;
+        let computed = (((f64::from(cfg.design_capacity_mwh) * f64::from(valid_health)) / 100.0)
+            .round() as u32)
+            .min(max_full);
+        if cfg.design_capacity_mwh >= MIN_CAPACITY_MWH && computed < MIN_CAPACITY_MWH {
+            return Err(LabError::invalid(
+                format!(
+                    "health_percent ({valid_health}%) of design_capacity_mwh ({} mWh) produces {computed} mWh, below the {MIN_CAPACITY_MWH} mWh minimum",
+                    cfg.design_capacity_mwh
+                ),
+                Some(
+                    "Increase design_capacity_mwh or health_percent so full_charge_capacity_mwh is at least 100 mWh.",
+                ),
+            )
+            .on_field("health_percent"));
+        }
+        cfg.full_charge_capacity_mwh = computed;
     }
     if let Some(cycles) = ov.cycle_count {
         cfg.cycle_count = cycles;
@@ -1346,5 +1360,60 @@ mod tests {
         assert!(reinserted.present);
         assert_eq!(reinserted.charge_percent, 80.0);
         assert_eq!(reinserted.voltage_mv, reinserted.design_voltage_mv);
+    }
+
+    #[test]
+    fn health_percent_handles_odd_design_capacity_and_low_bounds() {
+        // Odd design_capacity_mwh at 150.0% health must not fail validate() due to .5 rounding.
+        let odd_max = resolve_set_request(
+            &BatteryConfig::disabled(),
+            &SetBatteryRequest {
+                design_capacity_mwh: Some(60_001),
+                health_percent: Some(150.0),
+                ..SetBatteryRequest::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(odd_max.design_capacity_mwh, 60_001);
+        assert_eq!(odd_max.full_charge_capacity_mwh, 90_001);
+        assert_eq!(odd_max.health_percent(), 150.0);
+
+        // Same odd-capacity case through live PATCH.
+        let patched = apply_patch(
+            &BatteryConfig::default_enabled(),
+            &PatchBatteryRequest {
+                design_capacity_mwh: Some(101),
+                health_percent: Some(150.0),
+                ..PatchBatteryRequest::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(patched.full_charge_capacity_mwh, 151);
+
+        // Tiny design_capacity_mwh * health_percent < MIN_CAPACITY_MWH must error instead of
+        // silently snapping 1% of 100 mWh up to 100 mWh (100% health).
+        let err = resolve_set_request(
+            &BatteryConfig::disabled(),
+            &SetBatteryRequest {
+                design_capacity_mwh: Some(MIN_CAPACITY_MWH),
+                health_percent: Some(1.0),
+                ..SetBatteryRequest::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "invalid");
+
+        // Exact MIN_CAPACITY_MWH boundary succeeds cleanly.
+        let min_ok = resolve_set_request(
+            &BatteryConfig::disabled(),
+            &SetBatteryRequest {
+                design_capacity_mwh: Some(10_000),
+                health_percent: Some(1.0),
+                ..SetBatteryRequest::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(min_ok.full_charge_capacity_mwh, MIN_CAPACITY_MWH);
+        assert_eq!(min_ok.health_percent(), 1.0);
     }
 }

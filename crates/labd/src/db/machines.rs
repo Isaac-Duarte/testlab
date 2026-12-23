@@ -665,6 +665,37 @@ pub async fn set_machine_battery(
     Ok(())
 }
 
+/// Atomically persist `battery_json` and the `hardware_json.battery` attachment flag in a single
+/// row-locked transaction so concurrent thermal/hardware updates cannot be clobbered.
+pub async fn set_machine_battery_state(
+    db: &Db,
+    id: Uuid,
+    cfg: Option<&lab_core::BatteryConfig>,
+    attached: bool,
+) -> LabResult<()> {
+    let mut tx = db.begin().await.db()?;
+    let existing_hw: Option<Option<serde_json::Value>> =
+        sqlx::query_scalar("SELECT hardware_json FROM machines WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .db()?;
+    let mut next_hw: MachineHardwareConfig = existing_hw
+        .flatten()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    next_hw.battery = attached.then_some(true);
+    let hw_opt = (next_hw != MachineHardwareConfig::default()).then_some(next_hw);
+    sqlx::query("UPDATE machines SET battery_json = $2, hardware_json = $3 WHERE id = $1")
+        .bind(id)
+        .bind(battery_json(cfg))
+        .bind(hardware_json(hw_opt.as_ref()))
+        .execute(&mut *tx)
+        .await
+        .db()?;
+    tx.commit().await.db()
+}
+
 /// Update a machine's persisted KVM hardware overrides (`None` clears overrides).
 pub async fn set_machine_hardware(
     db: &Db,

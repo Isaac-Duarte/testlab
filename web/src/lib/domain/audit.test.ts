@@ -37,14 +37,57 @@ describe('describeAudit', () => {
 			group: 'machines'
 		});
 		expect(
-			describeAudit(entry('machine.battery_set', { name: 'vm-1', enabled: true }))
+			describeAudit(
+				entry('machine.network', {
+					name: 'max-normal',
+					before: 'Custom (250 ms, 512 kbit/s)',
+					after: 'Normal',
+					condition: { mode: 'normal' }
+				})
+			)
+		).toMatchObject({
+			what: 'Changed the network',
+			on: 'max-normal',
+			details: 'Custom (250 ms, 512 kbit/s) to Normal',
+			group: 'machines'
+		});
+		expect(
+			describeAudit(
+				entry('machine.battery_set', {
+					name: 'vm-1',
+					before: 'Disabled',
+					after: '100% full, AC, 100% health',
+					battery: { enabled: true },
+					enabled: true
+				})
+			)
 		).toMatchObject({
 			what: 'Changed virtual battery',
 			on: 'vm-1',
 			group: 'machines'
 		});
 		expect(
-			describeAudit(entry('machine.battery_set', { name: 'vm-1', enabled: false }))
+			describeAudit(
+				entry('machine.battery_set', {
+					name: 'vm-1',
+					before: '65% discharging, 58% health',
+					after: 'Disabled',
+					battery: { enabled: false },
+					enabled: false
+				})
+			)
+		).toMatchObject({
+			what: 'Removed virtual battery',
+			on: 'vm-1',
+			group: 'machines'
+		});
+		expect(
+			describeAudit(
+				entry('machine.battery_set', {
+					name: 'vm-1',
+					battery: { enabled: false }
+				})
+			)
 		).toMatchObject({
 			what: 'Removed virtual battery',
 			on: 'vm-1',

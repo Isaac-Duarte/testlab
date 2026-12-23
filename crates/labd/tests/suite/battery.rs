@@ -203,19 +203,19 @@ async fn battery_presets_create_live_patch_audit_and_detach() {
         "{machine_after}"
     );
 
-    // Audit log recorded both `machine.battery_patch` and `machine.battery_set`.
+    // Audit log recorded both `machine.battery_patch` and `machine.battery_set` with `enabled`.
     let audit = get_ok(&app, &format!("/api/machines/{id}/audit"), ALICE).await;
     let entries = audit["items"].as_array().unwrap();
-    assert!(
-        entries
-            .iter()
-            .any(|e| e["action"] == "machine.battery_patch"),
-        "expected machine.battery_patch in audit log: {entries:?}"
-    );
-    assert!(
-        entries.iter().any(|e| e["action"] == "machine.battery_set"),
-        "expected machine.battery_set in audit log: {entries:?}"
-    );
+    let patch_entry = entries
+        .iter()
+        .find(|e| e["action"] == "machine.battery_patch")
+        .unwrap_or_else(|| panic!("expected machine.battery_patch in audit log: {entries:?}"));
+    assert_eq!(patch_entry["detail"]["enabled"], true);
+    let set_entry = entries
+        .iter()
+        .find(|e| e["action"] == "machine.battery_set")
+        .unwrap_or_else(|| panic!("expected machine.battery_set in audit log: {entries:?}"));
+    assert_eq!(set_entry["detail"]["enabled"], false);
 }
 
 #[tokio::test]
@@ -394,7 +394,7 @@ async fn battery_cold_attach_conflict_validation_and_bearer_auth_parity() {
     assert_eq!(enabled["hardware_attached"], true);
     assert_eq!(enabled["health_percent"], 58.0);
 
-    // Start VM: `start_machine` re-syncs persisted battery config cleanly.
+    // Start VM: `start_machine` syncs persisted battery state BEFORE `provider.start`.
     comp.app.provider.clear_calls();
     let (s, start_job) = api_call(
         &vm_bearer,
@@ -405,14 +405,18 @@ async fn battery_cold_attach_conflict_validation_and_bearer_auth_parity() {
     .await;
     assert_eq!(s, StatusCode::ACCEPTED);
     wait_job(&comp.app, start_job["id"].as_str().unwrap()).await;
+    let start_calls = comp.app.provider.calls();
+    let apply_idx = start_calls
+        .iter()
+        .position(|c| c.starts_with("apply_battery:"))
+        .unwrap_or_else(|| panic!("expected apply_battery during start, calls={start_calls:?}"));
+    let start_idx = start_calls
+        .iter()
+        .position(|c| c.starts_with("start:"))
+        .unwrap_or_else(|| panic!("expected start call, calls={start_calls:?}"));
     assert!(
-        comp.app
-            .provider
-            .calls()
-            .iter()
-            .any(|c| c.starts_with("apply_battery:")),
-        "expected start_machine to sync battery state, calls={:?}",
-        comp.app.provider.calls()
+        apply_idx < start_idx,
+        "expected apply_battery before start on cold boot, calls={start_calls:?}"
     );
 
     // Validation errors on PUT and PATCH:
@@ -460,4 +464,140 @@ async fn battery_cold_attach_conflict_validation_and_bearer_auth_parity() {
     )
     .await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{mac_err}");
+}
+
+#[tokio::test]
+async fn battery_clone_reattaches_before_boot_and_reconnect_skips_stopped() {
+    let app = test_app().await;
+    seed_users(&app).await;
+
+    // 1. Create a source VM with degraded battery profile and stop it so we can clone cleanly.
+    let (s, created) = post(
+        &app,
+        "/api/machines",
+        ALICE,
+        json!({
+            "name": "bat-source",
+            "os": "linux",
+            "os_variant": "ubuntu-24.04-server",
+            "size": "small",
+            "take_clean_snapshot": false,
+            "battery": { "enabled": true, "preset": "degraded" }
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{created}");
+    let src_id = created["machine"]["id"].as_str().unwrap().to_owned();
+    wait_job(&app, created["job"]["id"].as_str().unwrap()).await;
+
+    let (s, stop_job) = post(
+        &app,
+        &format!("/api/machines/{src_id}/stop"),
+        ALICE,
+        json!({ "force": true }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{stop_job}");
+    wait_job(&app, stop_job["id"].as_str().unwrap()).await;
+
+    // 2. Clone with `start: false`: battery must be re-attached while stopped even without booting.
+    let (s, cloned_stopped) = post(
+        &app,
+        &format!("/api/machines/{src_id}/clone"),
+        ALICE,
+        json!({ "name": "bat-clone-stopped", "start": false }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{cloned_stopped}");
+    let stopped_id = cloned_stopped["machine"]["id"].as_str().unwrap().to_owned();
+    wait_job(&app, cloned_stopped["job"]["id"].as_str().unwrap()).await;
+
+    let stopped_bat = get_ok(&app, &format!("/api/machines/{stopped_id}/battery"), ALICE).await;
+    assert_eq!(stopped_bat["hardware_attached"], true);
+    assert_eq!(stopped_bat["config"]["enabled"], true);
+    assert_eq!(stopped_bat["health_percent"], 58.0);
+    assert_eq!(stopped_bat["config"]["cycle_count"], 920);
+
+    // Node reconnect must skip stopped VMs (both source and stopped clone are stopped).
+    app.provider.clear_calls();
+    let local_node = app.state.nodes.get("local").unwrap();
+    labd::api::nodes::on_node_connected(&app.state, &local_node).await;
+    assert!(
+        !app.provider
+            .calls()
+            .iter()
+            .any(|c| c.starts_with("apply_battery:")),
+        "stopped VMs must not sync battery on node reconnect, calls={:?}",
+        app.provider.calls()
+    );
+
+    // Starting the stopped clone succeeds and supports live PATCH updates.
+    let (s, start_job) = post(
+        &app,
+        &format!("/api/machines/{stopped_id}/start"),
+        ALICE,
+        json!({}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{start_job}");
+    wait_job(&app, start_job["id"].as_str().unwrap()).await;
+
+    let (s, patched_stopped) = call(
+        &app,
+        "PATCH",
+        &format!("/api/machines/{stopped_id}/battery"),
+        Some(ALICE),
+        Some(json!({ "charge_percent": 31.0 })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{patched_stopped}");
+    assert_eq!(patched_stopped["config"]["charge_percent"], 31.0);
+
+    // 3. Clone with `start: true`: `apply_battery` must run while stopped BEFORE `provider.start`
+    //    (otherwise `FakeProvider` — mirroring real KVM — rejects with 409 Conflict).
+    app.provider.clear_calls();
+    let (s, cloned_running) = post(
+        &app,
+        &format!("/api/machines/{src_id}/clone"),
+        ALICE,
+        json!({ "name": "bat-clone-running", "start": true }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{cloned_running}");
+    let running_id = cloned_running["machine"]["id"].as_str().unwrap().to_owned();
+    let running_ref = cloned_running["machine"]["backend_ref"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    wait_job(&app, cloned_running["job"]["id"].as_str().unwrap()).await;
+
+    let calls = app.provider.calls();
+    let apply_pos = calls
+        .iter()
+        .position(|c| c == &format!("apply_battery:{running_ref}"))
+        .unwrap_or_else(|| panic!("expected apply_battery:{running_ref} in {calls:?}"));
+    let start_pos = calls
+        .iter()
+        .position(|c| c == &format!("start:{running_ref}"))
+        .unwrap_or_else(|| panic!("expected start:{running_ref} in {calls:?}"));
+    assert!(
+        apply_pos < start_pos,
+        "expected apply_battery before start for started clone, calls={calls:?}"
+    );
+
+    let running_bat = get_ok(&app, &format!("/api/machines/{running_id}/battery"), ALICE).await;
+    assert_eq!(running_bat["hardware_attached"], true);
+    assert_eq!(running_bat["config"]["enabled"], true);
+    assert_eq!(running_bat["health_percent"], 58.0);
+
+    let (s, patched_running) = call(
+        &app,
+        "PATCH",
+        &format!("/api/machines/{running_id}/battery"),
+        Some(ALICE),
+        Some(json!({ "charge_percent": 19.0, "ac_online": false })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{patched_running}");
+    assert_eq!(patched_running["config"]["charge_percent"], 19.0);
 }

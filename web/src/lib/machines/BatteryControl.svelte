@@ -172,11 +172,12 @@
 	function handleHealthInput(nextPct: number) {
 		healthDraft = nextPct;
 		if (!Number.isFinite(nextPct) || !Number.isFinite(draft.design_capacity_mwh)) return;
-		const computed = Math.round((draft.design_capacity_mwh * nextPct) / 100);
-		draft.full_charge_capacity_mwh = Math.max(
-			limits.min_capacity_mwh,
-			Math.min(limits.max_capacity_mwh, computed)
+		const maxFull = Math.min(
+			limits.max_capacity_mwh,
+			Math.floor((draft.design_capacity_mwh * limits.max_health_percent) / 100)
 		);
+		const computed = Math.round((draft.design_capacity_mwh * nextPct) / 100);
+		draft.full_charge_capacity_mwh = Math.max(limits.min_capacity_mwh, Math.min(maxFull, computed));
 	}
 
 	function syncHealthFromCapacities() {
@@ -190,44 +191,50 @@
 		const id = m.id;
 		const machineName = m.name;
 		const payload = $state.snapshot(req);
-		saving = true;
-		const r = await attempt(
-			() => api.setBattery(id, payload),
-			`Couldn’t update virtual battery on ${machineName}`,
-			() => void applySet(payload)
-		);
-		saving = false;
-		if (r) {
-			editing = false;
-			qc.setQueryData(keys.machineBattery(id), r);
-			void qc.invalidateQueries({ queryKey: keys.machine(id) });
-			void qc.invalidateQueries({ queryKey: keys.machines });
-			toasts.success(
-				r.config.enabled
-					? `${machineName}: virtual battery updated`
-					: `${machineName}: virtual battery disabled`
+		const run = async () => {
+			saving = true;
+			const r = await attempt(
+				() => api.setBattery(id, payload),
+				`Couldn’t update virtual battery on ${machineName}`,
+				() => void run()
 			);
-		}
+			saving = false;
+			if (r) {
+				editing = false;
+				qc.setQueryData(keys.machineBattery(id), r);
+				void qc.invalidateQueries({ queryKey: keys.machine(id) });
+				void qc.invalidateQueries({ queryKey: keys.machines });
+				toasts.success(
+					r.config.enabled
+						? `${machineName}: virtual battery updated`
+						: `${machineName}: virtual battery disabled`
+				);
+			}
+		};
+		await run();
 	}
 
 	async function applyPatch(req: PatchBatteryRequest, successMsg: string) {
 		const id = m.id;
 		const machineName = m.name;
 		const payload = $state.snapshot(req);
-		saving = true;
-		const r = await attempt(
-			() => api.patchBattery(id, payload),
-			`Couldn’t update virtual battery on ${machineName}`,
-			() => void applyPatch(payload, successMsg)
-		);
-		saving = false;
-		if (r) {
-			editing = false;
-			qc.setQueryData(keys.machineBattery(id), r);
-			void qc.invalidateQueries({ queryKey: keys.machine(id) });
-			void qc.invalidateQueries({ queryKey: keys.machines });
-			toasts.success(successMsg);
-		}
+		const run = async () => {
+			saving = true;
+			const r = await attempt(
+				() => api.patchBattery(id, payload),
+				`Couldn’t update virtual battery on ${machineName}`,
+				() => void run()
+			);
+			saving = false;
+			if (r) {
+				editing = false;
+				qc.setQueryData(keys.machineBattery(id), r);
+				void qc.invalidateQueries({ queryKey: keys.machine(id) });
+				void qc.invalidateQueries({ queryKey: keys.machines });
+				toasts.success(successMsg);
+			}
+		};
+		await run();
 	}
 
 	async function applyPreset(presetId: string) {
@@ -489,8 +496,10 @@
 							max="100"
 							step="1"
 							class="bat-range"
-							value={Math.min(100, Math.max(10, Math.round(healthDraft)))}
-							oninput={(e) => handleHealthInput(Number(e.currentTarget.value))}
+							value={Number.isFinite(healthDraft)
+								? Math.min(100, Math.max(10, Math.round(healthDraft)))
+								: 100}
+							oninput={(e) => handleHealthInput(e.currentTarget.valueAsNumber)}
 						/>
 						<div class="row g-6 bat-num-unit">
 							<label class="sr-only" for="bat-health-{m.id}">Battery health percentage</label>
@@ -501,8 +510,8 @@
 								min={limits.min_health_percent}
 								max={limits.max_health_percent}
 								step="0.5"
-								value={healthDraft}
-								oninput={(e) => handleHealthInput(Number(e.currentTarget.value))}
+								value={Number.isFinite(healthDraft) ? healthDraft : ''}
+								oninput={(e) => handleHealthInput(e.currentTarget.valueAsNumber)}
 							/>
 							<span class="xs muted">%</span>
 						</div>
@@ -648,7 +657,7 @@
 				aria-controls="bat-help-{m.id}"
 				onclick={() => (guestHelpOpen = !guestHelpOpen)}
 			>
-				<Icon name="chevronDown" size={14} class={guestHelpOpen ? 'rot-180' : ''} />
+				<Icon name="chevronDown" size={14} />
 				<span>How to read battery inside the guest</span>
 			</button>
 			{#if guestHelpOpen}
@@ -748,8 +757,5 @@
 		.bat-slider-row > label {
 			grid-column: 1 / -1;
 		}
-	}
-	:global(.rot-180) {
-		transform: rotate(180deg);
 	}
 </style>

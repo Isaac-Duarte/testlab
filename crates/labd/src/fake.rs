@@ -852,14 +852,7 @@ impl MachineOpsProvider for FakeProvider {
         self.mutate("clone_machine", &spec.target_backend_name)?;
         self.check_access(&spec.source_backend_ref, false)?;
         self.pause().await;
-        let (
-            src_resources,
-            src_os,
-            src_thermal_attached,
-            src_thermal,
-            src_battery_attached,
-            src_battery,
-        ) = {
+        let (src_resources, src_os, src_thermal_attached, src_thermal) = {
             let vms = lock_unpoison(&self.vms);
             if vms.contains_key(&spec.target_backend_name) {
                 return Err(LabError::conflict(
@@ -892,8 +885,6 @@ impl MachineOpsProvider for FakeProvider {
                 src.os,
                 src.thermal_attached,
                 src.thermal.clone(),
-                src.battery_attached,
-                src.battery.clone(),
             )
         };
         progress(0.5);
@@ -917,8 +908,10 @@ impl MachineOpsProvider for FakeProvider {
                 }],
                 thermal_attached: src_thermal_attached,
                 thermal: src_thermal,
-                battery_attached: src_battery_attached,
-                battery: src_battery,
+                // Mirror `clone_xml::rewrite_for_clone`: cloned domains start without battery
+                // `<qemu:commandline>` args so the controller re-attaches while stopped.
+                battery_attached: false,
+                battery: None,
             },
         );
         progress(1.0);

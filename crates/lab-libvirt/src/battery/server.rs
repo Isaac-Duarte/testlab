@@ -160,18 +160,47 @@ impl BatteryAcpiManager {
 
     /// Ensure the virtual battery ACPI UART listener is running for `domain` on `preferred_port`
     /// (`0` = allocate an unused loopback port; falls back to an ephemeral port if `preferred_port`
-    /// is occupied by another process).
+    /// is occupied by another process, suitable before VM start when domain XML can be updated).
     pub(crate) fn ensure_running(
         &self,
         domain: &str,
         preferred_port: u16,
         config: BatteryConfig,
     ) -> LabResult<u16> {
-        self.last_configs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(domain.to_owned(), config.clone());
+        self.ensure_running_inner(domain, preferred_port, config, true)
+    }
 
+    /// Ensure the virtual battery ACPI UART listener is running for a **running** `domain` on the
+    /// exact `required_port` embedded in its active QEMU command line.
+    ///
+    /// Never silently falls back to an unreachable ephemeral port: if `required_port` was taken by
+    /// another process, returns an actionable error asking the user to restart the VM.
+    pub(crate) fn ensure_running_exact(
+        &self,
+        domain: &str,
+        required_port: u16,
+        config: BatteryConfig,
+    ) -> LabResult<u16> {
+        if required_port == 0 {
+            return Err(LabError::conflict(
+                format!(
+                    "virtual battery UART port for running machine '{domain}' is unknown; restart it to re-bind"
+                ),
+                Some(
+                    "Stop and start the machine so Testlab can attach a fresh loopback battery port.",
+                ),
+            ));
+        }
+        self.ensure_running_inner(domain, required_port, config, false)
+    }
+
+    fn ensure_running_inner(
+        &self,
+        domain: &str,
+        preferred_port: u16,
+        config: BatteryConfig,
+        allow_ephemeral_fallback: bool,
+    ) -> LabResult<u16> {
         let mut entries = self
             .entries
             .lock()
@@ -183,7 +212,11 @@ impl BatteryAcpiManager {
                 .state
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .set_config(config);
+                .set_config(config.clone());
+            self.last_configs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(domain.to_owned(), config);
             return Ok(entry.port);
         }
         // Replace any stale listener bound to a different port.
@@ -193,7 +226,17 @@ impl BatteryAcpiManager {
 
         let (std_listener, port) = match bind_loopback(preferred_port) {
             Ok(bound) => bound,
-            Err(_) if preferred_port != 0 => bind_loopback(0)?,
+            Err(_) if preferred_port != 0 && allow_ephemeral_fallback => bind_loopback(0)?,
+            Err(e) if preferred_port != 0 => {
+                return Err(LabError::conflict(
+                    format!(
+                        "virtual battery loopback port 127.0.0.1:{preferred_port} for running machine '{domain}' is already in use ({e})"
+                    ),
+                    Some(
+                        "Restart the machine so Testlab can allocate a fresh loopback battery port.",
+                    ),
+                ));
+            }
             Err(e) => return Err(e),
         };
 
@@ -205,6 +248,11 @@ impl BatteryAcpiManager {
                 None,
             )
         })?;
+
+        self.last_configs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(domain.to_owned(), config.clone());
 
         let state = Arc::new(RwLock::new(VirtualBatteryState::new(config)));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -223,6 +271,23 @@ impl BatteryAcpiManager {
                 shutdown: shutdown_tx,
             },
         );
+        Ok(port)
+    }
+
+    /// Record `config` for a stopped VM without opening (or keeping open) an active loopback TCP
+    /// listener; the next VM start will bind the listener and serve `config`.
+    pub(crate) fn set_stopped_config(&self, domain: &str, config: BatteryConfig) {
+        self.suspend(domain);
+        self.last_configs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(domain.to_owned(), config);
+    }
+
+    /// Probe an unused host loopback TCP port for a stopped domain's XML without keeping a socket
+    /// open while the VM is powered off.
+    pub(crate) fn allocate_ephemeral_port() -> LabResult<u16> {
+        let (_listener, port) = bind_loopback(0)?;
         Ok(port)
     }
 
@@ -316,7 +381,9 @@ async fn write_with_timeout(
 ) -> bool {
     tokio::select! {
         biased;
-        _ = shutdown.changed() => !*shutdown.borrow(),
+        changed = shutdown.changed() => {
+            changed.is_ok() && !*shutdown.borrow()
+        }
         res = tokio::time::timeout(WRITE_TIMEOUT, stream.write_all(bytes)) => {
             matches!(res, Ok(Ok(())))
         }
@@ -333,8 +400,8 @@ async fn run_battery_uart_listener(
     loop {
         let accepted = tokio::select! {
             biased;
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
                     break;
                 }
                 continue;
@@ -353,7 +420,7 @@ async fn run_battery_uart_listener(
                 }
                 let _ = stream.set_nodelay(true);
                 serve_battery_uart_connection(&domain, stream, &state, &mut shutdown).await;
-                if *shutdown.borrow() {
+                if *shutdown.borrow() || shutdown.has_changed().is_err() {
                     break;
                 }
             }
@@ -376,8 +443,8 @@ async fn serve_battery_uart_connection(
     loop {
         let n = tokio::select! {
             biased;
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
                     return;
                 }
                 continue;
@@ -573,5 +640,67 @@ mod tests {
         assert!(mgr.current_config("tl-test-bat").is_some());
         mgr.stop("tl-test-bat");
         assert!(mgr.current_config("tl-test-bat").is_none());
+    }
+
+    #[tokio::test]
+    async fn dropped_shutdown_sender_exits_listener_and_connection_without_busy_loop() {
+        let (std_listener, port) = bind_loopback(0).unwrap();
+        let listener = TcpListener::from_std(std_listener).unwrap();
+        let state = Arc::new(RwLock::new(VirtualBatteryState::new(
+            BatteryConfig::default_enabled(),
+        )));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let task = tokio::spawn(run_battery_uart_listener(
+            "tl-drop-test".into(),
+            listener,
+            state,
+            shutdown_rx,
+        ));
+        let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            .await
+            .unwrap();
+        assert_eq!(read_u8(&mut client, UART_CMD_AC_PSR).await, 1);
+
+        // Dropping sender without sending `true` must cleanly terminate both connection and listener.
+        drop(shutdown_tx);
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("listener task exited promptly on dropped shutdown sender")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn ensure_running_exact_errors_when_port_is_stolen_and_stopped_config_binds_no_socket() {
+        let mgr = BatteryAcpiManager::new(tokio::runtime::Handle::current());
+
+        // Occupying a loopback port must cause ensure_running_exact to return an actionable error
+        // rather than silently binding a different ephemeral port.
+        let (occupier, stolen_port) = bind_loopback(0).unwrap();
+        let err = mgr
+            .ensure_running_exact("tl-running", stolen_port, BatteryConfig::default_enabled())
+            .unwrap_err();
+        assert_eq!(err.code(), "conflict", "{err}");
+        assert!(
+            err.to_string().contains(&stolen_port.to_string()),
+            "error should cite the occupied port: {err}"
+        );
+        drop(occupier);
+
+        // set_stopped_config updates stored config without opening any listener socket.
+        let mut cfg = BatteryConfig::default_enabled();
+        cfg.charge_percent = 42.0;
+        mgr.set_stopped_config("tl-stopped", cfg);
+        assert_eq!(
+            mgr.current_config("tl-stopped").map(|c| c.charge_percent),
+            Some(42.0)
+        );
+        assert!(
+            mgr.entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty(),
+            "stopped config must not bind an active listener"
+        );
     }
 }

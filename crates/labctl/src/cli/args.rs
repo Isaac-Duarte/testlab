@@ -475,14 +475,15 @@ pub struct CreateArgs {
     /// `overheat`, or `cold`; KVM Linux and Windows only).
     #[arg(long, value_name = "PRESET")]
     pub thermal: Option<String>,
-    /// Enable virtual ACPI battery and AC adapter emulation at creation (`on`, `healthy_ac`,
-    /// `discharging`, `charging`, `low`, `critical`, `degraded`, `worn_out`, or `missing`;
-    /// KVM Linux and Windows only).
+    /// Enable virtual ACPI battery and AC adapter emulation at creation. Pass `--battery` for
+    /// defaults or `--battery=<PRESET>` (`on`, `healthy_ac`, `discharging`, `charging`, `low`,
+    /// `critical`, `degraded`, `worn_out`, or `missing`; KVM Linux and Windows only).
     #[arg(
         long,
         value_name = "PRESET",
         num_args = 0..=1,
-        default_missing_value = "on"
+        default_missing_value = "on",
+        require_equals = true
     )]
     pub battery: Option<String>,
     /// Enable virtual ACPI battery emulation at creation with a specific preset (`healthy_ac`,

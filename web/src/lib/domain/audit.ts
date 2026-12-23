@@ -169,12 +169,22 @@ export function describeAudit(a: AuditEntry, names?: ReadonlyMap<string, string>
 		case 'machine.clone':
 			return m(str(d.snapshot) ? 'Forked machine from snapshot' : 'Cloned machine', 'ok');
 		case 'machine.network':
-			return m('Changed the network');
+			return m(
+				'Changed the network',
+				'neutral',
+				name,
+				str(d.before) && str(d.after)
+					? `${str(d.before)} to ${str(d.after)}`
+					: str(d.after) || undefined
+			);
 		case 'machine.thermal':
 			return m(d.enabled === false ? 'Removed thermal sensors' : 'Changed thermal sensors');
 		case 'machine.battery':
-		case 'machine.battery_set':
-			return m(d.enabled === false ? 'Removed virtual battery' : 'Changed virtual battery');
+		case 'machine.battery_set': {
+			const batteryDetail = isRec(d.battery) ? d.battery : null;
+			const disabled = d.enabled === false || batteryDetail?.enabled === false;
+			return m(disabled ? 'Removed virtual battery' : 'Changed virtual battery');
+		}
 		case 'machine.battery_patch':
 			return m('Updated virtual battery');
 		case 'machine.media.attach':

@@ -49,6 +49,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libvirt-dev pkg-config
       - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.100.0"
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@cargo-deny
@@ -154,6 +155,8 @@ jobs:
       - name: Install system dependencies
         run: sudo apt-get update && sudo apt-get install -y libvirt-dev pkg-config
       - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
       - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-node@v4
         with:

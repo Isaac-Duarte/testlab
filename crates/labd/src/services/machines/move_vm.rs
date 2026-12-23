@@ -728,6 +728,10 @@ async fn run_move(st: AppState, ctx: JobCtx, job: MoveJob) -> LabResult<()> {
         target_node.display_name()
     );
 
+    // Sync persisted virtual battery state on the target node while stopped so both stopped and
+    // restarted moves have `battery-ssdt.aml` and hardware attached cleanly.
+    crate::battery::sync_machine(&st, m.id, Some(&ctx)).await;
+
     // Step 4 (optional): Restart VM on target node.
     if restart_after {
         ctx.step(4, None).await?;
@@ -757,7 +761,6 @@ async fn run_move(st: AppState, ctx: JobCtx, job: MoveJob) -> LabResult<()> {
         }
         crate::netcond::after_boot(&st, m.id, Some(&ctx), true).await;
         crate::thermal::sync_machine(&st, m.id, Some(&ctx)).await;
-        crate::battery::sync_machine(&st, m.id, Some(&ctx)).await;
     }
 
     ctx.update(done, Some(1.0)).await

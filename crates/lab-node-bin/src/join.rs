@@ -69,7 +69,7 @@ pub fn local_capabilities() -> NodeCapabilities {
             cdrom_media: true,
             remote_update: false,
             thermal_sensors: true,
-            battery_emulation: false,
+            battery_emulation: true,
         }
     }
     #[cfg(target_os = "macos")]

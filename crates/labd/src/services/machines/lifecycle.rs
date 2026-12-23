@@ -451,6 +451,10 @@ pub async fn start_machine(st: &AppState, user: &CurrentUser, id: Uuid) -> LabRe
                 Some(0.3),
             )
             .await?;
+            if !resuming {
+                // Sync persisted battery state before boot so `battery-ssdt.aml` carries it from byte 0.
+                crate::battery::sync_machine(&st2, m2.id, Some(&ctx)).await;
+            }
             if let Err(e) = provider.start(&m2.backend_ref).await {
                 let _ = refresh_state(&st2, &provider, &m2, previous).await;
                 return Err(e);
@@ -459,7 +463,9 @@ pub async fn start_machine(st: &AppState, user: &CurrentUser, id: Uuid) -> LabRe
             // A fresh boot creates a new host-side TAP device; reapply network conditions.
             crate::netcond::after_boot(&st2, m2.id, Some(&ctx), false).await;
             crate::thermal::sync_machine(&st2, m2.id, Some(&ctx)).await;
-            crate::battery::sync_machine(&st2, m2.id, Some(&ctx)).await;
+            if resuming {
+                crate::battery::sync_machine(&st2, m2.id, Some(&ctx)).await;
+            }
             // Clear deferred_start on boot and run opt-in `on_boot` pack health checks.
             let _ = crate::packs::store::clear_deferred_start_for_machine(&st2.db, m2.id).await;
             // Wait until the guest agent answers so subsequent agent actions work immediately.

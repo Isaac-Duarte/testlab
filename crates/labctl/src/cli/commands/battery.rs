@@ -357,8 +357,46 @@ mod tests {
         .unwrap();
         match created.command {
             Command::Create(args) => {
+                assert_eq!(args.name, "laptop-1");
                 assert_eq!(args.battery.as_deref(), Some("on"));
                 assert_eq!(args.battery_preset.as_deref(), Some("degraded"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // --battery placed before positional <NAME> must not swallow <NAME>
+        let before_name = Cli::try_parse_from([
+            "labctl",
+            "create",
+            "--battery",
+            "my-vm",
+            "--os",
+            "ubuntu-24.04-desktop",
+        ])
+        .unwrap();
+        match before_name.command {
+            Command::Create(args) => {
+                assert_eq!(args.name, "my-vm");
+                assert_eq!(args.battery.as_deref(), Some("on"));
+                assert_eq!(args.battery_preset, None);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // --battery=<PRESET> works both before and after positional <NAME>
+        let with_equals = Cli::try_parse_from([
+            "labctl",
+            "create",
+            "--battery=worn_out",
+            "my-vm",
+            "--os",
+            "ubuntu-24.04-desktop",
+        ])
+        .unwrap();
+        match with_equals.command {
+            Command::Create(args) => {
+                assert_eq!(args.name, "my-vm");
+                assert_eq!(args.battery.as_deref(), Some("worn_out"));
             }
             other => panic!("unexpected command: {other:?}"),
         }

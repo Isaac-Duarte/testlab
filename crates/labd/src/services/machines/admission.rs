@@ -646,7 +646,7 @@ pub async fn check_create(
         }
     };
     let want_thermal = thermal.as_ref().is_some_and(|t| t.enabled).then_some(true);
-    let battery = crate::battery::resolve_initial_battery(req.os, req.battery.as_ref())?;
+    let mut battery = crate::battery::resolve_initial_battery(req.os, req.battery.as_ref())?;
     let want_battery = battery.as_ref().is_some_and(|b| b.enabled).then_some(true);
 
     let mut iso: Option<crate::images::store::ImageRecord> = None;
@@ -738,6 +738,9 @@ pub async fn check_create(
             battery: want_battery,
         }
     };
+    if hardware.battery == Some(true) && battery.is_none() {
+        battery = Some(lab_core::BatteryConfig::default_enabled());
+    }
 
     // 1. Check owner quotas up front (supporting partial batch fit hints).
     let owned = db::list_owned_machines(&st.db, user.0.id).await?;

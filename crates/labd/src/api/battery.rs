@@ -71,6 +71,7 @@ pub async fn set_battery(
             serde_json::json!({
                 "before": current.summary(),
                 "after": resp.config.summary(),
+                "enabled": resp.config.enabled,
                 "battery": resp.config,
             }),
         )
@@ -107,6 +108,7 @@ pub async fn patch_battery(
             serde_json::json!({
                 "before": before.summary(),
                 "after": resp.config.summary(),
+                "enabled": resp.config.enabled,
                 "battery": resp.config,
             }),
         )

@@ -58,6 +58,7 @@
 		onretryCapacity,
 		netOptions,
 		wifiOptions = undefined,
+		wifiProblem = '',
 		netText,
 		customProblem,
 		minimum,
@@ -92,6 +93,7 @@
 		onretryCapacity: () => void;
 		netOptions: NetworkOptions | undefined;
 		wifiOptions?: WifiOptions | undefined;
+		wifiProblem?: string;
 		netText: string;
 		customProblem: string;
 		minimum: string | null;
@@ -417,9 +419,10 @@
 				{:else}
 					<select
 						id="wifi-passthrough"
-						class="input"
+						class="input {wifiProblem ? 'bad' : ''}"
 						value={wifi ? 'on' : 'off'}
 						onchange={(e) => (wifi = e.currentTarget.value === 'on')}
+						aria-invalid={!!wifiProblem || undefined}
 						aria-describedby="wifi-help"
 					>
 						<option value="off">Off</option>
@@ -431,10 +434,11 @@
 								: 'Attach available USB Wi-Fi adapter'}
 						</option>
 					</select>
-					<span id="wifi-help" class="help">
-						{wifiOptions && !wifiOptions.available && wifiOptions.reason
-							? wifiOptions.reason
-							: 'Passes a physical USB Wi-Fi dongle from the compute node straight into the guest with Secure Boot intact.'}
+					<span id="wifi-help" class="help {wifiProblem ? 'err' : ''}">
+						{wifiProblem ||
+							(wifiOptions && !wifiOptions.available && wifiOptions.reason
+								? wifiOptions.reason
+								: 'Passes a physical USB Wi-Fi dongle from the compute node straight into the guest with Secure Boot intact.')}
 					</span>
 				{/if}
 			</div>

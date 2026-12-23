@@ -110,7 +110,8 @@
 								capacityError={w.cap.isError ? w.cap.error : null}
 								onretryCapacity={() => void w.cap.refetch()}
 								netOptions={w.netOpts.data}
-								wifiOptions={w.wifiOpts.data}
+								wifiOptions={w.effectiveWifiOptions}
+								wifiProblem={w.wifiProblem}
 								netText={w.netText}
 								customProblem={w.customProblem}
 								minimum={w.minimum}
@@ -162,6 +163,7 @@
 								thermalPreset={w.thermalPreset}
 								batteryPreset={w.batteryPreset}
 								wifi={w.wifi}
+								wifiProblem={w.wifiProblem}
 								expiryDays={w.expiryDays}
 								keptText={w.keptText}
 								nodeLabel={w.nodeReviewLabel}

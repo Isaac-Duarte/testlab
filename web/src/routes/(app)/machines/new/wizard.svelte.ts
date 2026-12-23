@@ -599,6 +599,47 @@ export class MachineWizard {
 			: (unavailable(this.netChoice, this.netOpts.data) ??
 					(this.netChoice === 'custom' ? shapingProblem(this.netShaping, this.netOpts.data) : ''))
 	);
+	effectiveWifiOptions = $derived.by(() => {
+		const raw = this.wifiOpts.data;
+		if (!raw) return undefined;
+		let scoped = raw.adapters;
+		if (this.nodeId) {
+			scoped = scoped.filter((a) => a.node_id === this.nodeId);
+		} else if (this.nodeOptions.length > 0) {
+			const compatibleIds = this.nodeOptions.filter((o) => o.compatible).map((o) => o.node.id);
+			scoped = scoped.filter((a) => compatibleIds.includes(a.node_id));
+		}
+		const available_count = scoped.filter((a) => a.available).length;
+		const total_count = scoped.length;
+		const available = available_count > 0;
+		const reason = available
+			? undefined
+			: this.selectedNode
+				? total_count === 0
+					? `No physical USB Wi-Fi adapter is detected on ${this.selectedNode.name}.`
+					: `All ${total_count} USB Wi-Fi adapter(s) on ${this.selectedNode.name} are currently attached to other machines.`
+				: raw.reason;
+		return {
+			adapters: scoped,
+			available_count,
+			total_count,
+			available,
+			...(reason !== undefined ? { reason } : {})
+		};
+	});
+	wifiProblem = $derived.by(() => {
+		if (!this.wifi || this.isMac) return '';
+		const opts = this.effectiveWifiOptions;
+		if (!opts) return '';
+		if (!opts.available) {
+			return opts.reason ?? 'No free USB Wi-Fi adapter is available.';
+		}
+		if (this.n > opts.available_count) {
+			const scope = this.selectedNode ? ` on ${this.selectedNode.name}` : '';
+			return `Only ${opts.available_count} USB Wi-Fi ${opts.available_count === 1 ? 'adapter is' : 'adapters are'} free${scope} for ${this.n} machines. Reduce the count or turn off USB Wi-Fi.`;
+		}
+		return '';
+	});
 	expiryDays = $derived(
 		this.expiry === 'never'
 			? null
@@ -717,7 +758,11 @@ export class MachineWizard {
 		this.step === 1
 			? !this.os.unavailable
 			: this.step === 2
-				? this.oneFits && !this.customProblem && !this.expiryProblem && !this.netProblem
+				? this.oneFits &&
+					!this.customProblem &&
+					!this.expiryProblem &&
+					!this.netProblem &&
+					!this.wifiProblem
 				: this.step === 3
 					? this.packsValid
 					: this.step === 4
@@ -726,6 +771,7 @@ export class MachineWizard {
 							this.packsValid &&
 							!this.expiryProblem &&
 							!this.netProblem &&
+							!this.wifiProblem &&
 							!this.countProblem &&
 							!this.tagsProblem &&
 							!this.visibilityProblem &&
@@ -829,7 +875,13 @@ export class MachineWizard {
 	);
 
 	submit = async () => {
-		if (this.os.unavailable || !this.packsValid || this.tagsProblem || this.visibilityProblem) {
+		if (
+			this.os.unavailable ||
+			!this.packsValid ||
+			this.tagsProblem ||
+			this.visibilityProblem ||
+			this.wifiProblem
+		) {
 			return;
 		}
 		if (!this.nameCheck.ok) {

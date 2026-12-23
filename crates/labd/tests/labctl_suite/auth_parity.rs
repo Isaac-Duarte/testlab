@@ -913,17 +913,6 @@ async fn battery_endpoints_enforce_scoped_bearer_token_permissions() {
     .unwrap();
 
     let provider = Arc::new(FakeProvider::new());
-    provider.set_wifi_adapters(vec![lab_core::HostWifiAdapter {
-        id: "1-9".into(),
-        vendor_id: "35bc".into(),
-        product_id: "0108".into(),
-        label: "Realtek 802.11ax WLAN Adapter".into(),
-        interface_name: Some("wlan1".into()),
-        bus: 1,
-        device: 11,
-        speed_mbps: Some(480),
-        attached_domain: None,
-    }]);
     let nodes = Arc::new(NodeRegistry::new());
     nodes.register(Arc::new(NodeHandle::local(
         "local",
@@ -1067,4 +1056,355 @@ async fn battery_endpoints_enforce_scoped_bearer_token_permissions() {
     .await;
     assert_eq!(s, StatusCode::OK, "{updated}");
     assert_eq!(updated["health_percent"], 58.0);
+}
+
+#[tokio::test]
+async fn wifi_endpoints_enforce_scoped_bearer_token_permissions_and_redaction() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let test_db = db::TestDb::create().await.unwrap();
+    let config = Config {
+        data_dir: dir.path().to_owned(),
+        database_url: test_db.url.clone(),
+        ready_timeout_secs: 0,
+        ..Config::default()
+    };
+    let pool = test_db.pool.clone();
+    db::ensure_local_node(&pool, ProviderKind::Libvirt, config.memory_reserve_mib)
+        .await
+        .unwrap();
+
+    let (admin, _) = db::upsert_user(&pool, "admin@example.com", "Admin")
+        .await
+        .unwrap();
+    let (member, _) = db::upsert_user(&pool, "member@example.com", "Member")
+        .await
+        .unwrap();
+    let (viewer, _) = db::upsert_user(&pool, "viewer@example.com", "Viewer")
+        .await
+        .unwrap();
+    db::update_user(&pool, viewer.id, &lab_core::Role::Viewer, &viewer.quota)
+        .await
+        .unwrap();
+
+    let (_, admin_vm_token) = db::create_token(
+        &pool,
+        admin.id,
+        "wifi-admin-vm",
+        &[TokenScope::Read, TokenScope::Vm],
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let (_, member_read_token) = db::create_token(
+        &pool,
+        member.id,
+        "wifi-member-read",
+        &[TokenScope::Read],
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let (_, member_vm_token) = db::create_token(
+        &pool,
+        member.id,
+        "wifi-member-vm",
+        &[TokenScope::Read, TokenScope::Vm],
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let (_, member_guest_token) = db::create_token(
+        &pool,
+        member.id,
+        "wifi-member-guest",
+        &[TokenScope::Guest],
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let (_, prefix_token) = db::create_token(
+        &pool,
+        member.id,
+        "wifi-prefix-vm",
+        &[TokenScope::Read, TokenScope::Vm],
+        Some("ci-"),
+        None,
+    )
+    .await
+    .unwrap();
+    let (_, viewer_vm_token) = db::create_token(
+        &pool,
+        viewer.id,
+        "wifi-viewer-vm",
+        &[TokenScope::Read, TokenScope::Vm],
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let provider = Arc::new(FakeProvider::new());
+    provider.set_wifi_adapters(vec![lab_core::HostWifiAdapter {
+        id: "1-9".into(),
+        vendor_id: "35bc".into(),
+        product_id: "0108".into(),
+        label: "Realtek 802.11ax WLAN Adapter".into(),
+        interface_name: Some("wlan1".into()),
+        bus: 1,
+        device: 11,
+        speed_mbps: Some(480),
+        attached_domain: None,
+    }]);
+    let nodes = Arc::new(NodeRegistry::new());
+    nodes.register(Arc::new(NodeHandle::local(
+        "local",
+        "Local",
+        provider as Arc<dyn lab_core::Provider>,
+        config.memory_reserve_mib,
+    )));
+    let state = AppState::try_new(Deps {
+        config,
+        db: pool.clone(),
+        nodes,
+        auth: Arc::new(CompositeAuth::new(pool.clone())),
+        probe: Arc::new(FixedProbe::new(roomy_host())),
+        images: Arc::new(labd::images::FakeImages),
+        secrets: Arc::new(labd::secrets::SecretBox::ephemeral()),
+    })
+    .unwrap();
+    let router = labd::app(state.clone());
+
+    let call_api =
+        |token: &str, method: &'static str, uri: String, body: Option<serde_json::Value>| {
+            let router = router.clone();
+            let auth = format!("Bearer {token}");
+            async move {
+                let b = Request::builder()
+                    .method(method)
+                    .uri(&uri)
+                    .header("authorization", auth);
+                let req = match body {
+                    Some(v) => b
+                        .header("content-type", "application/json")
+                        .body(Body::from(v.to_string()))
+                        .unwrap(),
+                    None => b.body(Body::empty()).unwrap(),
+                };
+                let resp = router.oneshot(req).await.unwrap();
+                let status = resp.status();
+                let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                let val: serde_json::Value =
+                    serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+                (status, val)
+            }
+        };
+
+    // Admin creates a private VM with Wi-Fi attached.
+    let (s, created_admin) = call_api(
+        &admin_vm_token,
+        "POST",
+        "/api/machines".into(),
+        Some(serde_json::json!({
+            "name": "secret-admin-vm",
+            "os": "linux",
+            "os_variant": "ubuntu-24.04-server",
+            "size": "small",
+            "visibility": "private",
+            "take_clean_snapshot": false,
+            "wifi": true
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{created_admin}");
+    let admin_vm_id = created_admin["machine"]["id"].as_str().unwrap().to_owned();
+    let job_id: uuid::Uuid = created_admin["job"]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    for _ in 0..200 {
+        let j = db::get_job(&pool, job_id).await.unwrap().unwrap();
+        if matches!(
+            j.state,
+            lab_core::JobState::Succeeded
+                | lab_core::JobState::Failed
+                | lab_core::JobState::Cancelled
+        ) {
+            assert_eq!(j.state, lab_core::JobState::Succeeded, "{j:?}");
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    // Member creates a shared VM so we can test member permissions + redaction.
+    let (s, created_member) = call_api(
+        &member_vm_token,
+        "POST",
+        "/api/machines".into(),
+        Some(serde_json::json!({
+            "name": "member-box",
+            "os": "linux",
+            "os_variant": "ubuntu-24.04-server",
+            "size": "small",
+            "visibility": "everyone",
+            "take_clean_snapshot": false
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{created_member}");
+    let member_vm_id = created_member["machine"]["id"].as_str().unwrap().to_owned();
+    let job_id: uuid::Uuid = created_member["job"]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    for _ in 0..200 {
+        let j = db::get_job(&pool, job_id).await.unwrap().unwrap();
+        if matches!(
+            j.state,
+            lab_core::JobState::Succeeded
+                | lab_core::JobState::Failed
+                | lab_core::JobState::Cancelled
+        ) {
+            assert_eq!(j.state, lab_core::JobState::Succeeded, "{j:?}");
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    // Member calling GET /api/wifi-adapters sees the adapter unavailable, but NEVER sees
+    // admin's private machine id/name or attached_domain.
+    let (s, member_opts) =
+        call_api(&member_read_token, "GET", "/api/wifi-adapters".into(), None).await;
+    assert_eq!(s, StatusCode::OK, "{member_opts}");
+    assert_eq!(member_opts["available"], false);
+    assert!(member_opts["adapters"][0]["in_use_by_machine_id"].is_null());
+    assert!(member_opts["adapters"][0]["in_use_by_machine_name"].is_null());
+    assert!(member_opts["adapters"][0]["adapter"]["attached_domain"].is_null());
+
+    // Member attempting to claim admin's leased adapter gets 409 without leaking "secret-admin-vm".
+    let (s, conflict) = call_api(
+        &member_vm_token,
+        "PUT",
+        format!("/api/machines/{member_vm_id}/wifi"),
+        Some(serde_json::json!({ "adapter_id": "1-9" })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{conflict}");
+    assert!(
+        !conflict["message"]
+            .as_str()
+            .unwrap()
+            .contains("secret-admin-vm"),
+        "conflict message must not leak private machine name: {conflict}"
+    );
+
+    // `lab:read` succeeds on GET /machines/{id}/wifi, is scope-blocked (403) on PUT/DELETE.
+    let (s, _) = call_api(
+        &member_read_token,
+        "GET",
+        format!("/api/machines/{member_vm_id}/wifi"),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _) = call_api(
+        &member_read_token,
+        "PUT",
+        format!("/api/machines/{member_vm_id}/wifi"),
+        Some(serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _) = call_api(
+        &member_read_token,
+        "DELETE",
+        format!("/api/machines/{member_vm_id}/wifi"),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    // `lab:guest` is blocked on all Wi-Fi routes.
+    let (s, _) = call_api(
+        &member_guest_token,
+        "GET",
+        "/api/wifi-adapters".into(),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _) = call_api(
+        &member_guest_token,
+        "GET",
+        format!("/api/machines/{member_vm_id}/wifi"),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    // `machine_prefix` token cannot inspect or mutate non-matching `member-box`.
+    let (s, _) = call_api(
+        &prefix_token,
+        "GET",
+        format!("/api/machines/{member_vm_id}/wifi"),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    // Viewer can read shared `member-box` Wi-Fi status, but cannot attach or detach (403).
+    let (s, _) = call_api(
+        &viewer_vm_token,
+        "GET",
+        format!("/api/machines/{member_vm_id}/wifi"),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _) = call_api(
+        &viewer_vm_token,
+        "PUT",
+        format!("/api/machines/{member_vm_id}/wifi"),
+        Some(serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _) = call_api(
+        &viewer_vm_token,
+        "DELETE",
+        format!("/api/machines/{member_vm_id}/wifi"),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    // Admin detaches cleanly so member can attach via `lab:vm`.
+    let (s, _) = call_api(
+        &admin_vm_token,
+        "DELETE",
+        format!("/api/machines/{admin_vm_id}/wifi"),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, attached) = call_api(
+        &member_vm_token,
+        "PUT",
+        format!("/api/machines/{member_vm_id}/wifi"),
+        Some(serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{attached}");
+    assert_eq!(attached["attached"], true);
 }

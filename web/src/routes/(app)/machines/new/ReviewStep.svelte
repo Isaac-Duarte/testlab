@@ -45,6 +45,7 @@
 		thermalPreset = 'off',
 		batteryPreset = 'off',
 		wifi = false,
+		wifiProblem = '',
 		expiryDays,
 		keptText,
 		nodeLabel,
@@ -86,6 +87,7 @@
 		thermalPreset?: 'off' | 'normal' | 'warm' | 'throttling' | 'overheat' | 'cold';
 		batteryPreset?: WizardBatteryPreset;
 		wifi?: boolean;
+		wifiProblem?: string;
 		expiryDays: number | null;
 		keptText: string;
 		nodeLabel: string;
@@ -318,6 +320,13 @@
 					Create {fitCount} instead
 				</button>{/if}
 		</span>
+	</div>
+{/if}
+
+{#if wifiProblem}
+	<div class="note bad" role="alert">
+		<Icon name="warning" />
+		<span>{wifiProblem}</span>
 	</div>
 {/if}
 

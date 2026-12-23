@@ -432,8 +432,21 @@ async fn run_move(st: AppState, ctx: JobCtx, job: MoveJob) -> LabResult<()> {
     let total_steps = if restart_after { 5 } else { 4 };
     let transit_dir = archive_root.join("machines").join(&transit_slug);
 
-    // Step 0: Gracefully stop VM on source node if running.
+    // Step 0: Re-verify Wi-Fi isn't attached (eliminating any TOCTOU window) and stop VM if running.
     ctx.step(0, None).await?;
+    if db::get_machine(&st.db, m.id)
+        .await?
+        .is_some_and(|fresh| fresh.wifi.is_some())
+    {
+        return Err(LabError::conflict(
+            format!(
+                "{} has a physical USB Wi-Fi adapter attached on node '{}'",
+                m.name,
+                source_node.display_name()
+            ),
+            Some("Detach the USB Wi-Fi adapter before moving this machine to another node."),
+        ));
+    }
     let current_state = source_provider.state(&m.backend_ref).await?;
     if current_state == MachineState::Hibernated {
         return Err(LabError::conflict(

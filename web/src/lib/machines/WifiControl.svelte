@@ -39,15 +39,33 @@
 
 	const nodeOffline = $derived(isNodeOffline(cap.data?.nodes, m.node_id));
 	const activeJob = $derived(jobs.activeFor(m.id));
-	const hibernated = $derived(m.state === 'hibernated');
-	const disabledReason = $derived(
+	const transientReason = $derived(
+		m.state === 'creating'
+			? 'Wait for creation to finish.'
+			: m.state === 'starting'
+				? 'Wait for the machine to finish starting.'
+				: m.state === 'stopping'
+					? 'Wait for the machine to finish stopping.'
+					: m.state === 'deleting'
+						? 'Machine is being deleted.'
+						: m.state === 'hibernated'
+							? 'Resume or stop before changing USB Wi-Fi.'
+							: null
+	);
+	const detachDisabledReason = $derived(
 		nodeOffline
 			? `Node ${m.node_name} is offline.`
-			: hibernated
-				? 'Resume or stop before changing USB Wi-Fi.'
+			: transientReason
+				? transientReason
 				: activeJob
 					? 'Wait for the current job to finish.'
 					: null
+	);
+	const attachDisabledReason = $derived(
+		detachDisabledReason ??
+			(m.state === 'error' || m.state === 'unknown' || m.state === 'paused'
+				? 'Start or stop the machine cleanly before attaching USB Wi-Fi.'
+				: null)
 	);
 
 	const wifi = $derived<MachineWifiAttachment | undefined>(wifiQ.data?.wifi ?? m.wifi);
@@ -69,6 +87,28 @@
 	let trayOpen = $state(false);
 	let selectedAdapterId = $state('');
 	let working = $state(false);
+
+	// Reset inline picker state when navigating between machines.
+	let lastMachineId = '';
+	$effect(() => {
+		const id = m.id;
+		if (lastMachineId && lastMachineId !== id) {
+			trayOpen = false;
+			selectedAdapterId = '';
+		}
+		lastMachineId = id;
+	});
+
+	// Keep the selected adapter valid if live inventory updates while the picker is open.
+	$effect(() => {
+		if (!trayOpen) return;
+		if (freeAdapters.length === 0) {
+			selectedAdapterId = '';
+			trayOpen = false;
+		} else if (!freeAdapters.some((a) => a.adapter.id === selectedAdapterId)) {
+			selectedAdapterId = freeAdapters[0]?.adapter.id ?? '';
+		}
+	});
 
 	function openTray() {
 		selectedAdapterId = freeAdapters[0]?.adapter.id ?? '';
@@ -99,7 +139,7 @@
 
 	async function doAttach(e: SubmitEvent) {
 		e.preventDefault();
-		if (working || disabledReason) return;
+		if (working || attachDisabledReason) return;
 		const adapterId = selectedAdapterId.trim() || undefined;
 		await runAttach(m.id, m.name, adapterId ? { adapter_id: adapterId } : {});
 	}
@@ -138,7 +178,7 @@
 
 	{#if wifi}
 		<div class="wifi-row">
-			<Icon name="wifi" size={16} />
+			<span class="wifi-icon" aria-hidden="true"><Icon name="wifi" size={16} /></span>
 			<div class="stack g-2 min-0 grow">
 				<span class="sm semi wrap-any">{wifi.label}</span>
 				<span class="xs muted mono num">
@@ -146,8 +186,8 @@
 				</span>
 			</div>
 			{#if canUse}
-				{#if disabledReason}
-					<Tip text={disabledReason}>
+				{#if detachDisabledReason}
+					<Tip text={detachDisabledReason}>
 						<button type="button" class="btn btn-sec btn-sm" disabled>Detach</button>
 					</Tip>
 				{:else}
@@ -167,6 +207,13 @@
 				? 'Passed through directly to the guest over USB. Detaching releases it immediately.'
 				: 'Attached on next start and refreshed automatically if the USB port re-enumerates.'}
 		</p>
+	{:else if wifiQ.isError && nodeAdapters.length === 0}
+		<div class="between-sm g-8">
+			<p class="sm muted">Couldn’t load USB Wi-Fi adapters on {m.node_name}.</p>
+			<button type="button" class="btn btn-sec btn-sm" onclick={() => void wifiQ.refetch()}>
+				Retry
+			</button>
+		</div>
 	{:else if wifiQ.isPending && nodeAdapters.length === 0}
 		<p class="sm muted">Checking USB Wi-Fi adapters on {m.node_name}…</p>
 	{:else if nodeAdapters.length === 0}
@@ -181,14 +228,19 @@
 		<ul class="plain stack g-8" aria-label="In-use USB Wi-Fi adapters">
 			{#each busyAdapters as item (item.adapter.id)}
 				<li class="wifi-row">
-					<Icon name="wifi" size={15} />
+					<span class="wifi-icon" aria-hidden="true"><Icon name="wifi" size={15} /></span>
 					<div class="stack g-2 min-0 grow">
 						<span class="sm wrap-any">{item.adapter.label}</span>
 						<span class="xs muted mono num">
 							USB {item.adapter.id} · {item.adapter.vendor_id}:{item.adapter.product_id}
 						</span>
 					</div>
-					<span class="chip">
+					<span
+						class="chip wifi-chip"
+						title={item.in_use_by_machine_name
+							? `In use by ${item.in_use_by_machine_name}`
+							: undefined}
+					>
 						{item.in_use_by_machine_name
 							? `In use by ${item.in_use_by_machine_name}`
 							: item.node_online
@@ -227,7 +279,7 @@
 						<button
 							type="submit"
 							class="btn btn-sec btn-sm"
-							disabled={working || !selectedAdapterId || !!disabledReason}
+							disabled={working || !selectedAdapterId || !!attachDisabledReason}
 						>
 							{working ? 'Attaching…' : 'Attach adapter'}
 						</button>
@@ -243,9 +295,11 @@
 				</form>
 			{:else}
 				<div class="row g-8">
-					{#if disabledReason}
-						<Tip text={disabledReason}>
-							<button type="button" class="btn btn-sec btn-sm" disabled> Attach adapter… </button>
+					{#if attachDisabledReason}
+						<Tip text={attachDisabledReason}>
+							<button type="button" class="btn btn-sec btn-sm" disabled>
+								{soleFree ? 'Attach Wi-Fi' : 'Attach adapter…'}
+							</button>
 						</Tip>
 					{:else if soleFree}
 						<button
@@ -270,11 +324,23 @@
 <style>
 	.wifi-row {
 		display: flex;
+		flex-wrap: wrap;
 		align-items: center;
 		gap: 10px;
 		padding: 10px 12px;
 		border: 1px solid var(--border);
-		border-radius: var(--r-sm);
-		background: var(--bg-subtle);
+		border-radius: var(--radius-sm);
+		background: var(--muted);
+	}
+	.wifi-icon {
+		display: inline-flex;
+		flex-shrink: 0;
+	}
+	.wifi-chip {
+		display: block;
+		max-width: 100%;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
 	}
 </style>

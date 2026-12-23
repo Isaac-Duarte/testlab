@@ -18,9 +18,9 @@ use crate::state::AppState;
 )]
 pub async fn adapters(
     State(st): State<AppState>,
-    _user: CurrentUser,
+    user: CurrentUser,
 ) -> AppResult<ApiJson<WifiOptions>> {
-    Ok(ApiJson(crate::wifi::wifi_options(&st).await?))
+    Ok(ApiJson(crate::wifi::wifi_options(&st, &user).await?))
 }
 
 /// Inspect a machine's USB Wi-Fi attachment and the USB Wi-Fi adapter pool on its compute node.
@@ -37,7 +37,7 @@ pub async fn get_wifi(
     ApiPath(id): ApiPath<Uuid>,
 ) -> AppResult<ApiJson<MachineWifiResponse>> {
     let m = load_visible(&st, &user, id).await?;
-    let resp = crate::wifi::get_wifi(&st, &m).await?;
+    let resp = crate::wifi::get_wifi(&st, &user, &m).await?;
     Ok(ApiJson(resp))
 }
 
@@ -59,7 +59,7 @@ pub async fn attach_wifi(
 ) -> AppResult<ApiJson<MachineWifiResponse>> {
     let m = load_usable(&st, &user, id).await?;
     let before = m.wifi.clone();
-    let (_, resp) = crate::wifi::attach_wifi(&st, &m, &req).await?;
+    let (_, resp) = crate::wifi::attach_wifi(&st, &user, &m, &req).await?;
     if before != resp.wifi {
         audit(
             &st,
@@ -93,7 +93,7 @@ pub async fn detach_wifi(
 ) -> AppResult<ApiJson<MachineWifiResponse>> {
     let m = load_usable(&st, &user, id).await?;
     let before = m.wifi.clone();
-    let (_, resp) = crate::wifi::detach_wifi(&st, &m).await?;
+    let (_, resp) = crate::wifi::detach_wifi(&st, &user, &m).await?;
     if before.is_some() {
         audit(
             &st,

@@ -999,10 +999,11 @@ pub(crate) fn export_blocking(
         tracing::info!(%name, files = tpm_files.len(), "staged swtpm state into archive export");
     }
     let map = [(mdir, PathBuf::from(DIR_PLACEHOLDER))];
+    let clean_xml = crate::wifi::detach_usb_hostdevs_xml(&xml)?;
     let size_bytes = written.iter().map(|f| allocated_bytes(&dest.join(f))).sum();
     Ok(MachineExport {
         backend_ref: name.to_owned(),
-        definition: rewrite_paths(&xml, &map),
+        definition: rewrite_paths(&clean_xml, &map),
         files: written,
         size_bytes,
         base_image: base,
@@ -1177,6 +1178,7 @@ pub(crate) fn import_blocking(
         }
         let dir = esc(&mdir.to_string_lossy());
         let xml = export.definition.replace(DIR_PLACEHOLDER, &dir);
+        let xml = crate::wifi::detach_usb_hostdevs_xml(&xml)?;
         let xml = strip_missing_media(&xml, std::path::Path::exists)?;
         let xml = rewrite_firmware_paths(&xml, &inner.firmware)?;
         validate_import_restored_xml(

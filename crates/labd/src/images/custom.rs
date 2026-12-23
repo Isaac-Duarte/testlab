@@ -232,6 +232,12 @@ pub async fn start(
             ));
         }
     };
+    if was_running && m.wifi.is_some() {
+        return Err(LabError::conflict(
+            format!("{} has a physical USB Wi-Fi adapter attached", m.name),
+            Some("Detach the USB Wi-Fi adapter or stop the machine before making a base image."),
+        ));
+    }
     st.jobs.ensure_idle(m.id)?;
     let name = validate_name(&req.name)?;
     let description = validate_description(&req.description)?;
@@ -838,6 +844,7 @@ async fn put_back(
     // The safety snapshot's definition carries the network it was taken with; reapply.
     crate::netcond::after_boot(st, p.m.id, Some(ctx), true).await;
     crate::battery::sync_machine(st, p.m.id, Some(ctx)).await;
+    crate::wifi::reconcile_after_revert(st, p.m.id, Some(ctx)).await;
     let _ = ctx
         .log(format!(
             "{} is back as it was ({})",

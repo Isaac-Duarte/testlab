@@ -107,6 +107,16 @@ pub async fn create_snapshot(
         )
         .into());
     }
+    if m.state == MachineState::Running && m.wifi.is_some() {
+        return Err(LabError::conflict(
+            format!(
+                "Can't take a live snapshot of {} while a physical USB Wi-Fi adapter is attached",
+                m.name
+            ),
+            Some("Detach the USB Wi-Fi adapter or stop the machine first."),
+        )
+        .into());
+    }
     let provider = node_for_machine(&st, &m).await?.provider();
     let (name, desc, backend_ref) = (
         req.name.clone(),
@@ -252,6 +262,7 @@ pub async fn revert_snapshot(
             crate::netcond::after_boot(&st2, id, Some(&ctx), true).await;
             crate::thermal::sync_machine(&st2, id, Some(&ctx)).await;
             crate::battery::sync_machine(&st2, id, Some(&ctx)).await;
+            crate::wifi::reconcile_after_revert(&st2, id, Some(&ctx)).await;
             ctx.update(format!("Reverted to \"{snap}\""), Some(1.0))
                 .await
         },

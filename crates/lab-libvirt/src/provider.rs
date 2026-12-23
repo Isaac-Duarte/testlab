@@ -176,7 +176,7 @@ impl LibvirtProvider {
                     )),
                     thermal: Arc::new(thermal::server::ThermalBmcManager::new(rt_handle.clone())),
                     battery: Arc::new(battery::server::BatteryAcpiManager::new(rt_handle)),
-                    known_wifi_ports: Mutex::new(std::collections::BTreeSet::new()),
+                    known_wifi_ports: Mutex::new(HashMap::new()),
                 }),
             })
         })

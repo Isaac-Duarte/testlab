@@ -251,6 +251,8 @@ pub fn required_scope(tool_name: &str) -> Option<TokenScope> {
         | "get_network_options"
         | "get_thermal_presets"
         | "get_thermal_sensors"
+        | "get_battery_presets"
+        | "get_battery"
         | "guest_wait"
         | "get_trajectory" => Some(TokenScope::Read),
         "create_machine"
@@ -276,7 +278,9 @@ pub fn required_scope(tool_name: &str) -> Option<TokenScope> {
         | "delete_image"
         | "set_network_condition"
         | "set_thermal_sensors"
-        | "update_thermal_sensor" => Some(TokenScope::Vm),
+        | "update_thermal_sensor"
+        | "set_battery"
+        | "update_battery" => Some(TokenScope::Vm),
         "install_pack" | "uninstall_pack" | "check_pack_health" | "collect_pack_logs"
         | "run_pack_action" | "run_runbook" => Some(TokenScope::Packs),
         "guest_exec"
@@ -378,7 +382,7 @@ mod tests {
     #[test]
     fn every_defined_tool_has_scope_unique_name_and_truthful_annotations() {
         let defs = tool_definitions();
-        assert_eq!(defs.len(), 69);
+        assert_eq!(defs.len(), 73);
 
         let mut seen = HashSet::new();
         for d in &defs {
@@ -441,7 +445,7 @@ mod tests {
         }
 
         let read_only = tool_definitions_for(Some(&[TokenScope::Read]));
-        assert_eq!(read_only.len(), 21);
+        assert_eq!(read_only.len(), 23);
         assert!(
             read_only
                 .iter()
@@ -500,7 +504,7 @@ mod tests {
             assert!(full_names.contains(name), "unknown tool '{name}'");
         }
 
-        assert_eq!(full.len(), 69);
+        assert_eq!(full.len(), 73);
         assert_eq!(cua.len(), CUA_PROFILE_TOOLS.len());
         assert!((16..=20).contains(&cua.len()), "cua len = {}", cua.len());
         assert_eq!(infra.len(), INFRA_PROFILE_TOOLS.len());

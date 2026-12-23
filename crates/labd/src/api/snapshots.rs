@@ -251,6 +251,7 @@ pub async fn revert_snapshot(
             // The snapshot's definition carries the network it was taken with; reapply.
             crate::netcond::after_boot(&st2, id, Some(&ctx), true).await;
             crate::thermal::sync_machine(&st2, id, Some(&ctx)).await;
+            crate::battery::sync_machine(&st2, id, Some(&ctx)).await;
             ctx.update(format!("Reverted to \"{snap}\""), Some(1.0))
                 .await
         },

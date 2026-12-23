@@ -95,6 +95,7 @@ pub(crate) fn create_blocking(
 
     let mdir = inner.machine_dir(name);
     let uuid = uuid::Uuid::new_v4();
+    let reconnect_ms = crate::thermal::qemu_uses_reconnect_ms(conn);
     let default_thermal = lab_core::ThermalConfig::default_enabled();
     let thermal_bmc = if spec.hardware.thermal_sensors == Some(true) {
         let ports = inner
@@ -104,12 +105,42 @@ pub(crate) fn create_blocking(
             bmc_port: ports.bmc_port,
             acpi_port: ports.acpi_port,
             ssdt_path: crate::thermal::acpi::ssdt_path(&mdir),
-            reconnect_ms: crate::thermal::qemu_uses_reconnect_ms(conn),
+            reconnect_ms,
         })
     } else {
         None
     };
     let has_thermal = thermal_bmc.is_some();
+    let default_battery = lab_core::BatteryConfig::default_enabled();
+    let battery = if spec.hardware.battery == Some(true) {
+        match inner
+            .battery
+            .ensure_running(name, 0, default_battery.clone())
+        {
+            Ok(acpi_port) => Some(crate::battery::BatteryAttachment {
+                acpi_port,
+                ssdt_path: crate::battery::acpi::ssdt_path(&mdir),
+                reconnect_ms,
+            }),
+            Err(e) => {
+                if has_thermal {
+                    inner.thermal.stop(name);
+                }
+                return Err(e);
+            }
+        }
+    } else {
+        None
+    };
+    let has_battery = battery.is_some();
+    let stop_listeners = || {
+        if has_thermal {
+            inner.thermal.stop(name);
+        }
+        if has_battery {
+            inner.battery.stop(name);
+        }
+    };
     let p = match plan::plan(plan::PlanInputs {
         spec,
         network,
@@ -122,12 +153,11 @@ pub(crate) fn create_blocking(
         install_media: media,
         instance: cfg.instance_id.clone(),
         thermal_bmc,
+        battery,
     }) {
         Ok(p) => p,
         Err(e) => {
-            if has_thermal {
-                inner.thermal.stop(name);
-            }
+            stop_listeners();
             return Err(e);
         }
     };
@@ -140,24 +170,27 @@ pub(crate) fn create_blocking(
     if let Some(b) = &base
         && b.starts_with(&machines_root)
     {
+        stop_listeners();
         return Err(LabError::invalid(
             "the base image can't be inside the machines directory",
             Some("Use a golden image from the images folder, not another machine's disk."),
         ));
     }
 
-    std::fs::create_dir_all(&cfg.machines_dir).map_err(|e| {
-        LabError::backend(
+    if let Err(e) = std::fs::create_dir_all(&cfg.machines_dir) {
+        stop_listeners();
+        return Err(LabError::backend(
             format!("can't create {}: {e}", cfg.machines_dir.display()),
             Some("Make the machines directory writable by labd."),
-        )
-    })?;
+        ));
+    }
     let mut pre_existing_seed_dir = false;
     if let Err(e) = std::fs::create_dir(&mdir) {
         if e.kind() == std::io::ErrorKind::AlreadyExists && dir_contains_only_seed_iso(&mdir) {
             // Node-local SeedSpec ISO may be pre-staged at <mdir>/seed.iso right before create (§6.3).
             pre_existing_seed_dir = true;
         } else {
+            stop_listeners();
             return Err(if e.kind() == std::io::ErrorKind::AlreadyExists {
                 LabError::invalid(
                     format!(
@@ -190,6 +223,9 @@ pub(crate) fn create_blocking(
         if has_thermal {
             crate::thermal::acpi::write_ssdt_file(&mdir, &default_thermal)?;
         }
+        if has_battery {
+            crate::battery::acpi::write_ssdt_file(&mdir, &default_battery)?;
+        }
         let xml = xml::render_domain(&p);
         if tracing::enabled!(tracing::Level::DEBUG) {
             let redacted = xml::redact_graphics_passwords(&xml);
@@ -201,8 +237,12 @@ pub(crate) fn create_blocking(
     };
     if let Err(e) = build() {
         if has_thermal {
-            inner.thermal.stop(name);
+            crate::thermal::acpi::remove_ssdt_file(&mdir);
         }
+        if has_battery {
+            crate::battery::acpi::remove_ssdt_file(&mdir);
+        }
+        stop_listeners();
         // Roll back only what we just created inside the fresh machine directory.
         for f in [&p.disk_path, &p.nvram_path] {
             let _ = std::fs::remove_file(f);
@@ -250,8 +290,10 @@ pub(crate) fn delete_blocking(
             protected.push(PathBuf::from(b));
         }
     }
-    // Always consider node-local seed.iso inside machine_dir even if previously ejected.
+    // Always consider node-local seed.iso and ACPI SSDTs inside machine_dir.
     candidates.push(mdir.join("seed.iso"));
+    candidates.push(crate::thermal::acpi::ssdt_path(&mdir));
+    candidates.push(crate::battery::acpi::ssdt_path(&mdir));
     if let Ok(snaps) = dom.list_all_snapshots(0) {
         for s in snaps {
             if let Ok(x) = s.xml_desc(0)
@@ -267,6 +309,7 @@ pub(crate) fn delete_blocking(
             .map_err(|e| from_virt(&e, &format!("power off '{name}'")))?;
     }
     inner.thermal.stop(name);
+    inner.battery.stop(name);
     let flags = sys::VIR_DOMAIN_UNDEFINE_MANAGED_SAVE
         | sys::VIR_DOMAIN_UNDEFINE_SNAPSHOTS_METADATA
         | sys::VIR_DOMAIN_UNDEFINE_CHECKPOINTS_METADATA

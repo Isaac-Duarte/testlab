@@ -1347,6 +1347,7 @@ pub async fn on_node_connected(st: &AppState, handle: &Arc<NodeHandle>) {
 
     st.reconcile.notify_one();
     let _ = crate::netcond::reapply_drifted(st).await;
+    crate::battery::sync_node_machines(st, &handle.id).await;
 }
 
 /// Reap any stopped or running `tl-golden-*` build VMs on `handle` that do not belong to an

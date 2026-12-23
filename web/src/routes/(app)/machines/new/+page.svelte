@@ -91,6 +91,7 @@
 								bind:netGroup={w.netGroup}
 								bind:netShaping={w.netShaping}
 								bind:thermalPreset={w.thermalPreset}
+								bind:batteryPreset={w.batteryPreset}
 								bind:expiry={w.expiry}
 								bind:expiryCustom={w.expiryCustom}
 								bind:nodeId={w.nodeId}
@@ -157,6 +158,7 @@
 								netChoice={w.netChoice}
 								netText={w.netText}
 								thermalPreset={w.thermalPreset}
+								batteryPreset={w.batteryPreset}
 								expiryDays={w.expiryDays}
 								keptText={w.keptText}
 								nodeLabel={w.nodeReviewLabel}

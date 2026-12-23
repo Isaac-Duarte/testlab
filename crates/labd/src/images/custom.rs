@@ -837,6 +837,7 @@ async fn put_back(
     let m = refresh_state(st, provider, &p.m, MachineState::Unknown).await?;
     // The safety snapshot's definition carries the network it was taken with; reapply.
     crate::netcond::after_boot(st, p.m.id, Some(ctx), true).await;
+    crate::battery::sync_machine(st, p.m.id, Some(ctx)).await;
     let _ = ctx
         .log(format!(
             "{} is back as it was ({})",
@@ -1488,6 +1489,7 @@ mod tests {
             attached_media: Vec::new(),
             hardware: None,
             thermal: None,
+            battery: None,
             visibility: lab_core::MachineVisibility::Private,
             group_id: None,
             group_name: None,
@@ -1593,6 +1595,7 @@ mod tests {
             attached_media: Vec::new(),
             hardware: None,
             thermal: None,
+            battery: None,
             visibility: lab_core::MachineVisibility::Private,
             group_id: None,
             group_name: None,
@@ -1775,6 +1778,7 @@ mod tests {
             attached_media: Vec::new(),
             hardware: None,
             thermal: None,
+            battery: None,
             visibility: lab_core::MachineVisibility::Private,
             group_id: None,
             group_name: None,

@@ -16,6 +16,7 @@ use crate::state::AppState;
 pub mod archive;
 pub mod artifacts;
 pub mod auth;
+pub mod battery;
 pub mod console;
 pub mod events;
 pub mod groups;
@@ -203,6 +204,12 @@ fn protected_openapi_router() -> OpenApiRouter<AppState> {
             thermal::get_thermal,
             thermal::set_thermal,
             thermal::patch_thermal
+        ))
+        .routes(routes!(battery::presets))
+        .routes(routes!(
+            battery::get_battery,
+            battery::set_battery,
+            battery::patch_battery
         ))
         .routes(routes!(machines::start_machine))
         .routes(routes!(machines::stop_machine))

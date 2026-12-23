@@ -271,7 +271,7 @@ async fn initialize_returns_cua_guidance_and_profile_filtering_works() {
         .as_array()
         .unwrap()
         .clone();
-    assert_eq!(full_arr.len(), 69);
+    assert_eq!(full_arr.len(), 73);
 
     let mouse_def = full_arr
         .iter()
@@ -2107,4 +2107,231 @@ async fn create_list_and_move_support_labels_tags_groups_visibility_and_isolated
     assert_eq!(mreq["target_node_id"], "kvm-02");
     assert_eq!(mreq["keep_running"], true);
     assert_eq!(mreq["force_break_isolated"], true);
+}
+
+#[tokio::test]
+async fn battery_tools_and_create_machine_battery_options_work() {
+    let mid = Uuid::new_v4();
+    let jid = Uuid::new_v4();
+    let m1 = sample_machine(mid, "lab-bat-1");
+    let m1_list = m1.clone();
+    let sample_state = lab_core::BatteryStateResponse::from_config(
+        mid,
+        lab_core::find_battery_preset("degraded").unwrap().config,
+        true,
+    );
+    let sample_state_json = serde_json::to_value(&sample_state).unwrap();
+    let sample_opts_json = serde_json::to_value(lab_core::BatteryOptions {
+        presets: lab_core::battery_presets(),
+        limits: lab_core::battery::limits(),
+        available: true,
+        reason: None,
+    })
+    .unwrap();
+
+    let transport = MockTransport::json(move |method, path, _| match (method, path) {
+        (HttpMethod::Get, "/api/battery-presets") => Ok(sample_opts_json.clone()),
+        (HttpMethod::Get, "/api/catalog") => Ok(sample_catalog()),
+        (HttpMethod::Get, p) if p.starts_with("/api/machines") && !p.contains(&mid.to_string()) => {
+            Ok(json!([m1_list]))
+        }
+        (HttpMethod::Get, p) if p == format!("/api/machines/{mid}/battery") => {
+            Ok(sample_state_json.clone())
+        }
+        (HttpMethod::Put, p) if p == format!("/api/machines/{mid}/battery") => {
+            Ok(sample_state_json.clone())
+        }
+        (HttpMethod::Patch, p) if p == format!("/api/machines/{mid}/battery") => {
+            Ok(sample_state_json.clone())
+        }
+        (HttpMethod::Post, "/api/machines") => Ok(json!({
+            "machine": m1,
+            "job": sample_job(jid, "create_machine", "queued", Some(mid)),
+        })),
+        _ => panic!("unexpected request: {method:?} {path}"),
+    });
+    let cfg = McpConfig::default();
+
+    // 1. get_battery_presets
+    let presets_res = call_tool(&transport, &cfg, "get_battery_presets", json!({})).await;
+    assert!(!presets_res.is_error);
+    let presets_json = json_of(&presets_res);
+    assert_eq!(presets_json["presets"].as_array().unwrap().len(), 8);
+    assert_eq!(presets_json["available"], true);
+
+    // 2. get_battery
+    let get_res = call_tool(
+        &transport,
+        &cfg,
+        "get_battery",
+        json!({ "machine": "lab-bat-1" }),
+    )
+    .await;
+    assert!(!get_res.is_error);
+    let get_json = json_of(&get_res);
+    assert_eq!(get_json["health_percent"], 58.0);
+    assert_eq!(get_json["hardware_attached"], true);
+
+    // 3. set_battery with preset + explicit wear/cycle/identity fields
+    let set_res = call_tool(
+        &transport,
+        &cfg,
+        "set_battery",
+        json!({
+            "machine": "lab-bat-1",
+            "enabled": true,
+            "preset": "degraded",
+            "charge_percent": 42.5,
+            "health_percent": 55.0,
+            "cycle_count": 950,
+            "ac_online": false,
+            "present": true,
+            "state": "discharging",
+            "rate_mw": 14000,
+            "design_capacity_mwh": 60000,
+            "voltage_mv": 11100,
+            "design_voltage_mv": 11400,
+            "warning_percent": 15,
+            "low_percent": 5,
+            "model": "BAT-X1",
+            "serial": "SN-42",
+            "chemistry": "LION",
+            "oem": "Testlab"
+        }),
+    )
+    .await;
+    assert!(!set_res.is_error);
+    let put_body = transport.last_body(HttpMethod::Put, "/battery");
+    assert_eq!(put_body["enabled"], true);
+    assert_eq!(put_body["preset"], "degraded");
+    assert_eq!(put_body["charge_percent"], 42.5);
+    assert_eq!(put_body["health_percent"], 55.0);
+    assert_eq!(put_body["cycle_count"], 950);
+    assert_eq!(put_body["state"], "discharging");
+    assert_eq!(put_body["model"], "BAT-X1");
+
+    // 4. update_battery rejects empty patch locally without calling transport
+    let empty_patch = call_tool(
+        &transport,
+        &cfg,
+        "update_battery",
+        json!({ "machine": "lab-bat-1" }),
+    )
+    .await;
+    assert!(empty_patch.is_error);
+    assert!(text_of(&empty_patch).contains("preset"));
+    assert!(transport.take_calls().is_empty());
+
+    // 5. update_battery sends PATCH with live updates
+    let patch_res = call_tool(
+        &transport,
+        &cfg,
+        "update_battery",
+        json!({
+            "machine": "lab-bat-1",
+            "charge_percent": 12.0,
+            "ac_online": false,
+            "health_percent": 40.0,
+            "cycle_count": 1200
+        }),
+    )
+    .await;
+    assert!(!patch_res.is_error);
+    let patch_body = transport.last_body(HttpMethod::Patch, "/battery");
+    assert_eq!(patch_body["charge_percent"], 12.0);
+    assert_eq!(patch_body["ac_online"], false);
+    assert_eq!(patch_body["health_percent"], 40.0);
+    assert_eq!(patch_body["cycle_count"], 1200);
+
+    // 6. create_machine with battery_preset
+    let create_preset = call_tool(
+        &transport,
+        &cfg,
+        "create_machine",
+        json!({
+            "name": "lab-bat-new",
+            "os_variant": "ubuntu-24.04-server",
+            "battery_preset": "worn_out",
+            "wait": false
+        }),
+    )
+    .await;
+    assert!(!create_preset.is_error);
+    let create_body = transport.last_body(HttpMethod::Post, "/api/machines");
+    assert_eq!(create_body["battery"]["enabled"], true);
+    assert_eq!(create_body["battery"]["preset"], "worn_out");
+
+    // 7. create_machine with battery object + explicit fields
+    let create_obj = call_tool(
+        &transport,
+        &cfg,
+        "create_machine",
+        json!({
+            "name": "lab-bat-obj",
+            "os_variant": "ubuntu-24.04-server",
+            "battery": { "enabled": true, "health_percent": 60.0, "cycle_count": 800 },
+            "wait": false
+        }),
+    )
+    .await;
+    assert!(!create_obj.is_error);
+    let create_obj_body = transport.last_body(HttpMethod::Post, "/api/machines");
+    assert_eq!(create_obj_body["battery"]["health_percent"], 60.0);
+    assert_eq!(create_obj_body["battery"]["cycle_count"], 800);
+
+    // 8. create_machine rejects conflicting battery=false + battery_preset
+    let conflict = call_tool(
+        &transport,
+        &cfg,
+        "create_machine",
+        json!({
+            "name": "lab-bat-bad",
+            "os_variant": "ubuntu-24.04-server",
+            "battery": false,
+            "battery_preset": "degraded",
+            "wait": false
+        }),
+    )
+    .await;
+    assert!(conflict.is_error);
+
+    // 9. Scope enforcement: Read-only token can get_battery, refused on set_battery / update_battery
+    let ro_cfg = McpConfig::default().with_allowed_scopes(vec![TokenScope::Read]);
+    assert!(
+        !call_tool(&transport, &ro_cfg, "get_battery_presets", json!({}))
+            .await
+            .is_error
+    );
+    assert!(
+        call_tool(
+            &transport,
+            &ro_cfg,
+            "set_battery",
+            json!({ "machine": "lab-bat-1", "enabled": true })
+        )
+        .await
+        .is_error
+    );
+    assert!(
+        call_tool(
+            &transport,
+            &ro_cfg,
+            "update_battery",
+            json!({ "machine": "lab-bat-1", "charge_percent": 50.0 })
+        )
+        .await
+        .is_error
+    );
+
+    // 10. Prefix guardrail enforcement
+    let prefixed_cfg = McpConfig::new(Some("e2e-".into())).unwrap();
+    let refused = call_tool(
+        &transport,
+        &prefixed_cfg,
+        "get_battery",
+        json!({ "machine": "lab-bat-1" }),
+    )
+    .await;
+    assert!(refused.is_error);
+    assert!(text_of(&refused).contains("--prefix 'e2e-'"));
 }

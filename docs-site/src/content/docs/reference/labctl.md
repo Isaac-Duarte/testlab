@@ -22,6 +22,7 @@ Commands:
   net             Show or change a machine's network condition, live (no restart). Examples: `labctl net web-1 offline`, `labctl net web-1 slow_wan`, `labctl net web-1 slow --delay 200 --loss 2 --rate 1000`, `labctl net web-1 isolated --group lab1`, `labctl net web-1 normal`
   net-conditions  The slow-network presets, the bounds of custom values, and what this host supports
   thermal         Manage virtual IPMI thermal sensors on KVM machines (Linux and Windows)
+  battery         Manage virtual ACPI battery and AC adapter emulation on KVM machines (Linux and Windows)
   start           Start a stopped machine, or resume a hibernated machine
   stop            Shut a machine down (asks the guest OS; --force powers it off or discards saved hibernation state)
   hibernate       Hibernate a running machine: save its memory state to disk and power it off (holds no RAM or vCPUs). Start it again to resume where it left off, or use `labctl stop --force` to discard saved state
@@ -277,6 +278,12 @@ Options:
 
       --thermal <PRESET>
           Enable virtual IPMI thermal sensors at creation (`on`, `normal`, `warm`, `throttling`, `overheat`, or `cold`; KVM Linux and Windows only)
+
+      --battery [<PRESET>]
+          Enable virtual ACPI battery and AC adapter emulation at creation (`on`, `healthy_ac`, `discharging`, `charging`, `low`, `critical`, `degraded`, `worn_out`, or `missing`; KVM Linux and Windows only)
+
+      --battery-preset <PRESET>
+          Enable virtual ACPI battery emulation at creation with a specific preset (`healthy_ac`, `discharging`, `charging`, `low`, `critical`, `degraded`, `worn_out`, or `missing`)
 
       --node <NODE>
           Pin creation to a specific compute node id (default: automatic placement)
@@ -611,6 +618,286 @@ Options:
 
   -h, --help
           Print help
+```
+
+## labctl battery
+
+```text
+Manage virtual ACPI battery and AC adapter emulation on KVM machines (Linux and Windows)
+
+Usage: labctl battery [OPTIONS] <COMMAND>
+
+Commands:
+  presets  List built-in battery presets (`healthy_ac`, `discharging`, `charging`, `low`, `critical`, `degraded`, `worn_out`, `missing`) and bounds
+  get      Inspect virtual ACPI battery and AC adapter state on a machine
+  set      Enable, disable, or configure virtual ACPI battery emulation on a machine (attaching or detaching hardware requires the machine to be stopped; once attached, updates apply live)
+  update   Live-update battery charge, AC state, presence, wear/health, cycles, capacities, voltage, thresholds, identity, or preset on an enabled machine
+  help     Print this message or the help of the given subcommand(s)
+
+Options:
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help
+```
+
+## labctl battery presets
+
+```text
+List built-in battery presets (`healthy_ac`, `discharging`, `charging`, `low`, `critical`, `degraded`, `worn_out`, `missing`) and bounds
+
+Usage: labctl battery presets [OPTIONS]
+
+Options:
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help
+```
+
+## labctl battery get
+
+```text
+Inspect virtual ACPI battery and AC adapter state on a machine
+
+Usage: labctl battery get [OPTIONS] <MACHINE>
+
+Arguments:
+  <MACHINE>
+          Machine name, id, or id prefix
+
+Options:
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help
+```
+
+## labctl battery set
+
+```text
+Enable, disable, or configure virtual ACPI battery emulation on a machine (attaching or detaching hardware requires the machine to be stopped; once attached, updates apply live)
+
+Usage: labctl battery set [OPTIONS] <MACHINE>
+
+Arguments:
+  <MACHINE>
+          Machine name, id, or id prefix
+
+Options:
+      --enable
+          Enable virtual ACPI battery and AC adapter hardware
+
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+
+      --disable
+          Disable and detach virtual ACPI battery and AC adapter hardware
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+      --preset <PRESET>
+          Built-in battery preset id (`healthy_ac`, `discharging`, `charging`, `low`, `critical`, `degraded`, `worn_out`, or `missing`) applied before any explicit field overrides
+
+      --charge <PCT>
+          State-of-charge percentage (`0` to `100`)
+
+      --health <PCT>
+          Battery health percentage (`1` to `150`; computes full-charge capacity from design capacity, mutually exclusive with `--full-mwh`)
+
+      --cycles <N>
+          Cumulative charge/discharge cycle count (`0` to `100000`)
+
+      --ac <BOOL>
+          Virtual AC adapter state (`true` = online, `false` = unplugged)
+          
+          [possible values: true, false]
+
+      --present <BOOL>
+          Battery pack presence (`true` = inserted, `false` = removed)
+          
+          [possible values: true, false]
+
+      --state <STATE>
+          Operational battery state (`full`, `charging`, `discharging`, `not_charging`, `critical`)
+
+          Possible values:
+          - full:         Battery is at full charge on AC power
+          - charging:     Battery is actively charging from AC power
+          - discharging:  Battery is actively discharging under system load
+          - not_charging: Connected to AC power without charging or discharging (or battery removed)
+          - critical:     Battery is critically low
+
+      --rate-mw <MW>
+          Instantaneous charge or discharge power rate in mW (`0` to `500000`)
+
+      --design-mwh <MWH>
+          Factory design capacity in mWh (`100` to `1000000`)
+
+      --full-mwh <MWH>
+          Current full-charge capacity in mWh (`100` to `1000000`; mutually exclusive with `--health`)
+
+      --voltage-mv <MV>
+          Current terminal voltage in mV (`1000` to `60000`, or `0` when absent)
+
+      --design-voltage-mv <MV>
+          Nominal design voltage in mV (`1000` to `60000`)
+
+      --warning <PCT>
+          Low-battery warning threshold percentage (`0` to `100`)
+
+      --low <PCT>
+          Critical low-battery threshold percentage (`0` to `100`)
+
+      --model <MODEL>
+          ACPI `_BIX` model identifier (1-32 printable ASCII chars)
+
+      --serial <SERIAL>
+          ACPI `_BIX` serial number (1-32 printable ASCII chars)
+
+      --chemistry <CHEMISTRY>
+          ACPI `_BIX` chemistry string (e.g. `LION`, 1-32 printable ASCII chars)
+
+      --oem <OEM>
+          ACPI `_BIX` OEM / manufacturer name (1-32 printable ASCII chars)
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## labctl battery update
+
+```text
+Live-update battery charge, AC state, presence, wear/health, cycles, capacities, voltage, thresholds, identity, or preset on an enabled machine
+
+Usage: labctl battery update [OPTIONS] <MACHINE>
+
+Arguments:
+  <MACHINE>
+          Machine name, id, or id prefix
+
+Options:
+      --preset <PRESET>
+          Built-in battery preset id (`healthy_ac`, `discharging`, `charging`, `low`, `critical`, `degraded`, `worn_out`, or `missing`) applied before any explicit field overrides
+
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+
+      --charge <PCT>
+          State-of-charge percentage (`0` to `100`)
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --health <PCT>
+          Battery health percentage (`1` to `150`; computes full-charge capacity from design capacity, mutually exclusive with `--full-mwh`)
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+      --cycles <N>
+          Cumulative charge/discharge cycle count (`0` to `100000`)
+
+      --ac <BOOL>
+          Virtual AC adapter state (`true` = online, `false` = unplugged)
+          
+          [possible values: true, false]
+
+      --present <BOOL>
+          Battery pack presence (`true` = inserted, `false` = removed)
+          
+          [possible values: true, false]
+
+      --state <STATE>
+          Operational battery state (`full`, `charging`, `discharging`, `not_charging`, `critical`)
+
+          Possible values:
+          - full:         Battery is at full charge on AC power
+          - charging:     Battery is actively charging from AC power
+          - discharging:  Battery is actively discharging under system load
+          - not_charging: Connected to AC power without charging or discharging (or battery removed)
+          - critical:     Battery is critically low
+
+      --rate-mw <MW>
+          Instantaneous charge or discharge power rate in mW (`0` to `500000`)
+
+      --design-mwh <MWH>
+          Factory design capacity in mWh (`100` to `1000000`)
+
+      --full-mwh <MWH>
+          Current full-charge capacity in mWh (`100` to `1000000`; mutually exclusive with `--health`)
+
+      --voltage-mv <MV>
+          Current terminal voltage in mV (`1000` to `60000`, or `0` when absent)
+
+      --design-voltage-mv <MV>
+          Nominal design voltage in mV (`1000` to `60000`)
+
+      --warning <PCT>
+          Low-battery warning threshold percentage (`0` to `100`)
+
+      --low <PCT>
+          Critical low-battery threshold percentage (`0` to `100`)
+
+      --model <MODEL>
+          ACPI `_BIX` model identifier (1-32 printable ASCII chars)
+
+      --serial <SERIAL>
+          ACPI `_BIX` serial number (1-32 printable ASCII chars)
+
+      --chemistry <CHEMISTRY>
+          ACPI `_BIX` chemistry string (e.g. `LION`, 1-32 printable ASCII chars)
+
+      --oem <OEM>
+          ACPI `_BIX` OEM / manufacturer name (1-32 printable ASCII chars)
+
+  -h, --help
+          Print help (see a summary with '-h')
 ```
 
 ## labctl start

@@ -20,4 +20,8 @@ tpm?: boolean,
 /**
  * Attach virtual IPMI thermal sensor BMC hardware (`None` = disabled).
  */
-thermal_sensors?: boolean, };
+thermal_sensors?: boolean, 
+/**
+ * Attach virtual ACPI battery and AC adapter hardware (`None` = disabled).
+ */
+battery?: boolean, };

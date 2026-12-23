@@ -778,6 +778,7 @@ async fn run_restore(st: AppState, ctx: JobCtx, job: RestoreJob) -> LabResult<()
     }
     crate::netcond::after_boot(&st, m.id, Some(&ctx), true).await;
     crate::thermal::sync_machine(&st, m.id, Some(&ctx)).await;
+    crate::battery::sync_machine(&st, m.id, Some(&ctx)).await;
     if let Some(ref key) = manifest.archive_object_key
         && let Err(e) = st.artifacts.delete(key).await
     {

@@ -757,6 +757,7 @@ async fn run_move(st: AppState, ctx: JobCtx, job: MoveJob) -> LabResult<()> {
         }
         crate::netcond::after_boot(&st, m.id, Some(&ctx), true).await;
         crate::thermal::sync_machine(&st, m.id, Some(&ctx)).await;
+        crate::battery::sync_machine(&st, m.id, Some(&ctx)).await;
     }
 
     ctx.update(done, Some(1.0)).await
@@ -915,6 +916,7 @@ mod tests {
             attached_media: Vec::new(),
             hardware: None,
             thermal: None,
+            battery: None,
             visibility: lab_core::MachineVisibility::Private,
             group_id: None,
             group_name: None,

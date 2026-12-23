@@ -1484,6 +1484,7 @@ async fn pack_and_runbook_ops_reject_imported_and_hitl_paused_machines() {
             attached_media: Vec::new(),
             hardware: None,
             thermal: None,
+            battery: None,
             visibility: lab_core::MachineVisibility::Everyone,
             group_id: None,
             group_name: None,

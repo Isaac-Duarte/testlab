@@ -245,6 +245,7 @@ pub async fn ensure_local_node(
         cdrom_media: provider == ProviderKind::Libvirt,
         remote_update: false,
         thermal_sensors: provider == ProviderKind::Libvirt,
+        battery_emulation: provider == ProviderKind::Libvirt,
     };
     sqlx::query(
         "INSERT INTO nodes (id, name, provider, arch, token_prefix, token_hash, draining,

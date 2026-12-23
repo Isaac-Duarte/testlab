@@ -427,6 +427,7 @@ pub struct CheckedCreate {
     pub packs: Vec<crate::services::packs::ValidatedCreatePack>,
     pub network_condition: lab_core::NetworkCondition,
     pub thermal: Option<lab_core::ThermalConfig>,
+    pub battery: Option<lab_core::BatteryConfig>,
     pub visibility: MachineVisibility,
     pub group_id: Option<Uuid>,
     pub group_name: Option<String>,
@@ -645,6 +646,8 @@ pub async fn check_create(
         }
     };
     let want_thermal = thermal.as_ref().is_some_and(|t| t.enabled).then_some(true);
+    let battery = crate::battery::resolve_initial_battery(req.os, req.battery.as_ref())?;
+    let want_battery = battery.as_ref().is_some_and(|b| b.enabled).then_some(true);
 
     let mut iso: Option<crate::images::store::ImageRecord> = None;
     let mut virtio_win: Option<crate::images::store::ImageRecord> = None;
@@ -712,6 +715,7 @@ pub async fn check_create(
             secure_boot: Some(req.secure_boot.unwrap_or(default_win)),
             tpm: Some(req.tpm.unwrap_or(default_win)),
             thermal_sensors: want_thermal,
+            battery: want_battery,
         }
     } else if let Some(base_hw) = custom
         .as_ref()
@@ -723,6 +727,7 @@ pub async fn check_create(
             secure_boot: req.secure_boot.or(base_hw.secure_boot),
             tpm: req.tpm.or(base_hw.tpm),
             thermal_sensors: want_thermal.or(base_hw.thermal_sensors),
+            battery: want_battery.or(base_hw.battery),
         }
     } else {
         MachineHardwareConfig {
@@ -730,6 +735,7 @@ pub async fn check_create(
             secure_boot: req.secure_boot,
             tpm: req.tpm,
             thermal_sensors: want_thermal,
+            battery: want_battery,
         }
     };
 
@@ -848,6 +854,7 @@ pub async fn check_create(
         packs,
         network_condition,
         thermal,
+        battery,
         visibility,
         group_id,
         group_name,

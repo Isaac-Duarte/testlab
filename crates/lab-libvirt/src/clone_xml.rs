@@ -362,9 +362,10 @@ pub fn rewrite_for_clone(
         out = rewrite_resources(&out, r.vcpus, r.memory_mib)?;
     }
 
-    // Never inherit the source VM's thermal BMC loopback port; the controller re-attaches
-    // thermal hardware on a fresh port if the child keeps thermal sensors enabled.
+    // Never inherit the source VM's thermal BMC or battery UART loopback ports; the controller
+    // re-attaches hardware on fresh ports if the child keeps thermal sensors or battery enabled.
     out = crate::thermal::detach_bmc_xml(&out)?;
+    out = crate::battery::detach_battery_xml(&out)?;
 
     // Sanity check: rewritten document must still be well-formed XML.
     roxmltree::Document::parse(&out).map_err(|e| {
@@ -706,5 +707,74 @@ mod tests {
         assert_eq!(cdroms[1].source, None);
         assert!(!out.contains("debian-13.iso"), "{out}");
         assert!(!out.contains("virtio-win.iso"), "{out}");
+    }
+
+    #[test]
+    fn clone_strips_thermal_and_battery_qemu_args() {
+        let base = format!(
+            "<domain type='kvm'>
+  <name>tl-hw-parent</name>
+  <uuid>11111111-1111-1111-1111-111111111111</uuid>
+  <metadata>
+    <testlab:machine xmlns:testlab='{TESTLAB_NS}' os='linux' variant='ubuntu-24.04' created='2026-01-01T00:00:00Z' instance='inst-1'/>
+  </metadata>
+  <devices>
+    <disk type='file' device='disk'>
+      <driver name='qemu' type='qcow2'/>
+      <source file='/srv/machines/tl-hw-parent/disk0.qcow2'/>
+      <target dev='vda' bus='virtio'/>
+    </disk>
+  </devices>
+</domain>"
+        );
+        let with_thm = crate::thermal::attach_bmc_xml(
+            &base,
+            &crate::thermal::ThermalBmcAttachment {
+                bmc_port: 42001,
+                acpi_port: 42002,
+                ssdt_path: PathBuf::from("/srv/machines/tl-hw-parent/thermal-ssdt.aml"),
+                reconnect_ms: true,
+            },
+        )
+        .unwrap();
+        let with_both = crate::battery::attach_battery_xml(
+            &with_thm,
+            &crate::battery::BatteryAttachment {
+                acpi_port: 42003,
+                ssdt_path: PathBuf::from("/srv/machines/tl-hw-parent/battery-ssdt.aml"),
+                reconnect_ms: true,
+            },
+        )
+        .unwrap();
+        let renames = vec![(
+            PathBuf::from("/srv/machines/tl-hw-parent/disk0.qcow2"),
+            PathBuf::from("/srv/machines/tl-hw-child/disk0.qcow2"),
+        )];
+        let cloned = rewrite_for_clone(
+            &with_both,
+            &CloneXmlParams {
+                target_name: "tl-hw-child",
+                uuid: uuid::Uuid::new_v4(),
+                created: "2026-06-01T12:00:00Z",
+                instance: "inst-1",
+                console_password: "newpw123",
+                os_hint: OsFamily::Linux,
+                variant_hint: "ubuntu-24.04",
+                base_image: None,
+                src_dir: Path::new("/srv/machines/tl-hw-parent"),
+                disk_renames: &renames,
+                nvram_dest: None,
+                resources: None,
+                network: None,
+            },
+            |_| true,
+        )
+        .unwrap();
+        assert_eq!(crate::thermal::extract_bmc_port(&cloned), None);
+        assert_eq!(crate::thermal::extract_acpi_port(&cloned), None);
+        assert_eq!(crate::battery::extract_battery_port(&cloned), None);
+        assert!(!cloned.contains("tlbat0"), "{cloned}");
+        assert!(!cloned.contains("battery-ssdt.aml"), "{cloned}");
+        assert!(!cloned.contains("<qemu:commandline>"), "{cloned}");
     }
 }

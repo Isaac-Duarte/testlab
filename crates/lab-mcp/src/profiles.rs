@@ -78,6 +78,10 @@ pub const INFRA_PROFILE_TOOLS: &[&str] = &[
     "get_thermal_sensors",
     "set_thermal_sensors",
     "update_thermal_sensor",
+    "get_battery_presets",
+    "get_battery",
+    "set_battery",
+    "update_battery",
     // Software packs & runbooks
     "list_packs",
     "list_pack_profiles",

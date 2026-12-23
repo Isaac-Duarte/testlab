@@ -37,6 +37,25 @@ describe('describeAudit', () => {
 			group: 'machines'
 		});
 		expect(
+			describeAudit(entry('machine.battery_set', { name: 'vm-1', enabled: true }))
+		).toMatchObject({
+			what: 'Changed virtual battery',
+			on: 'vm-1',
+			group: 'machines'
+		});
+		expect(
+			describeAudit(entry('machine.battery_set', { name: 'vm-1', enabled: false }))
+		).toMatchObject({
+			what: 'Removed virtual battery',
+			on: 'vm-1',
+			group: 'machines'
+		});
+		expect(describeAudit(entry('machine.battery_patch', { name: 'vm-1' }))).toMatchObject({
+			what: 'Updated virtual battery',
+			on: 'vm-1',
+			group: 'machines'
+		});
+		expect(
 			describeAudit(entry('snapshot.revert', { name: 'vm-1', snapshot: 'clean' }))
 		).toMatchObject({
 			what: 'Went back to snapshot',

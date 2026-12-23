@@ -1351,6 +1351,7 @@ mod tests {
             secure_boot: Some(false),
             tpm: Some(true),
             thermal_sensors: None,
+            battery: None,
         };
         let r2 = call_rpc(&mut ws, 2, NodeRpcOp::Create { spec: create_spec })
             .await

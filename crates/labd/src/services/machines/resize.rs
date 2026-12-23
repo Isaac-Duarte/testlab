@@ -304,6 +304,7 @@ async fn run_resize(
     }
     refresh_state(&st, &provider, &m, MachineState::Running).await?;
     crate::netcond::after_boot(&st, m.id, Some(&ctx), false).await;
+    crate::battery::sync_machine(&st, m.id, Some(&ctx)).await;
     let _ = crate::packs::store::clear_deferred_start_for_machine(&st.db, m.id).await?;
     let ready_limit = Duration::from_secs(st.config.ready_timeout_secs);
     if !ready_limit.is_zero() && crate::guest::expects_agent(&st, &m).await {

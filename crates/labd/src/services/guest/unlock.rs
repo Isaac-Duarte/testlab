@@ -833,6 +833,7 @@ mod tests {
             attached_media: Vec::new(),
             hardware: None,
             thermal: None,
+            battery: None,
             visibility: lab_core::MachineVisibility::Private,
             group_id: None,
             group_name: None,

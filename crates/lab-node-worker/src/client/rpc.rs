@@ -279,6 +279,28 @@ pub(super) async fn dispatch_rpc(
                 Bool
             )
         }
+        NodeRpcOp::BatteryState { backend_ref } => {
+            let battery = provider.require_battery().map_err(RpcError::from)?;
+            let (hardware_attached, config) = battery
+                .battery_state(&backend_ref)
+                .await
+                .map_err(RpcError::from)?;
+            Ok(NodeRpcResult::BatteryState {
+                hardware_attached,
+                config,
+            })
+        }
+        NodeRpcOp::ApplyBattery {
+            backend_ref,
+            config,
+        } => {
+            sub_rpc!(
+                provider,
+                require_battery,
+                apply_battery(&backend_ref, &config),
+                Bool
+            )
+        }
 
         NodeRpcOp::EnsureImage { image } => {
             hooks.ensure_image(&image, ctx).await?;

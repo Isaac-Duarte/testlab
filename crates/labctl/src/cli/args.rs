@@ -97,6 +97,11 @@ pub enum Command {
         #[command(subcommand)]
         command: ThermalCommand,
     },
+    /// Manage virtual ACPI battery and AC adapter emulation on KVM machines (Linux and Windows).
+    Battery {
+        #[command(subcommand)]
+        command: BatteryCommand,
+    },
     /// Start a stopped machine, or resume a hibernated machine.
     Start {
         /// Machine name, id, or id prefix.
@@ -470,6 +475,20 @@ pub struct CreateArgs {
     /// `overheat`, or `cold`; KVM Linux and Windows only).
     #[arg(long, value_name = "PRESET")]
     pub thermal: Option<String>,
+    /// Enable virtual ACPI battery and AC adapter emulation at creation (`on`, `healthy_ac`,
+    /// `discharging`, `charging`, `low`, `critical`, `degraded`, `worn_out`, or `missing`;
+    /// KVM Linux and Windows only).
+    #[arg(
+        long,
+        value_name = "PRESET",
+        num_args = 0..=1,
+        default_missing_value = "on"
+    )]
+    pub battery: Option<String>,
+    /// Enable virtual ACPI battery emulation at creation with a specific preset (`healthy_ac`,
+    /// `discharging`, `charging`, `low`, `critical`, `degraded`, `worn_out`, or `missing`).
+    #[arg(long, value_name = "PRESET")]
+    pub battery_preset: Option<String>,
     /// Pin creation to a specific compute node id (default: automatic placement).
     #[arg(long)]
     pub node: Option<String>,
@@ -550,6 +569,131 @@ pub enum ThermalCommand {
         /// Simulate a faulted/unavailable sensor (`true`) or restore normal reading (`false`).
         #[arg(long, value_name = "BOOL")]
         fault: Option<bool>,
+    },
+}
+
+/// Operational battery state accepted by `labctl battery set` and `labctl battery update`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+#[value(rename_all = "snake_case")]
+pub enum CliBatteryState {
+    /// Battery is at full charge on AC power.
+    Full,
+    /// Battery is actively charging from AC power.
+    Charging,
+    /// Battery is actively discharging under system load.
+    Discharging,
+    /// Connected to AC power without charging or discharging (or battery removed).
+    #[value(alias = "not-charging")]
+    NotCharging,
+    /// Battery is critically low.
+    Critical,
+}
+
+impl From<CliBatteryState> for lab_core::BatteryState {
+    fn from(value: CliBatteryState) -> Self {
+        match value {
+            CliBatteryState::Full => Self::Full,
+            CliBatteryState::Charging => Self::Charging,
+            CliBatteryState::Discharging => Self::Discharging,
+            CliBatteryState::NotCharging => Self::NotCharging,
+            CliBatteryState::Critical => Self::Critical,
+        }
+    }
+}
+
+/// Shared battery override flags for `labctl battery set` and `labctl battery update`.
+#[derive(Debug, Default, Args)]
+pub struct BatteryFieldArgs {
+    /// Built-in battery preset id (`healthy_ac`, `discharging`, `charging`, `low`, `critical`,
+    /// `degraded`, `worn_out`, or `missing`) applied before any explicit field overrides.
+    #[arg(long, value_name = "PRESET")]
+    pub preset: Option<String>,
+    /// State-of-charge percentage (`0` to `100`).
+    #[arg(long, value_name = "PCT")]
+    pub charge: Option<f32>,
+    /// Battery health percentage (`1` to `150`; computes full-charge capacity from design
+    /// capacity, mutually exclusive with `--full-mwh`).
+    #[arg(long, value_name = "PCT", conflicts_with = "full_mwh")]
+    pub health: Option<f32>,
+    /// Cumulative charge/discharge cycle count (`0` to `100000`).
+    #[arg(long, value_name = "N")]
+    pub cycles: Option<u32>,
+    /// Virtual AC adapter state (`true` = online, `false` = unplugged).
+    #[arg(long, value_name = "BOOL")]
+    pub ac: Option<bool>,
+    /// Battery pack presence (`true` = inserted, `false` = removed).
+    #[arg(long, value_name = "BOOL")]
+    pub present: Option<bool>,
+    /// Operational battery state (`full`, `charging`, `discharging`, `not_charging`, `critical`).
+    #[arg(long, value_name = "STATE")]
+    pub state: Option<CliBatteryState>,
+    /// Instantaneous charge or discharge power rate in mW (`0` to `500000`).
+    #[arg(long, value_name = "MW")]
+    pub rate_mw: Option<u32>,
+    /// Factory design capacity in mWh (`100` to `1000000`).
+    #[arg(long, value_name = "MWH")]
+    pub design_mwh: Option<u32>,
+    /// Current full-charge capacity in mWh (`100` to `1000000`; mutually exclusive with `--health`).
+    #[arg(long, value_name = "MWH", conflicts_with = "health")]
+    pub full_mwh: Option<u32>,
+    /// Current terminal voltage in mV (`1000` to `60000`, or `0` when absent).
+    #[arg(long, value_name = "MV")]
+    pub voltage_mv: Option<u32>,
+    /// Nominal design voltage in mV (`1000` to `60000`).
+    #[arg(long, value_name = "MV")]
+    pub design_voltage_mv: Option<u32>,
+    /// Low-battery warning threshold percentage (`0` to `100`).
+    #[arg(long, value_name = "PCT")]
+    pub warning: Option<u8>,
+    /// Critical low-battery threshold percentage (`0` to `100`).
+    #[arg(long, value_name = "PCT")]
+    pub low: Option<u8>,
+    /// ACPI `_BIX` model identifier (1-32 printable ASCII chars).
+    #[arg(long)]
+    pub model: Option<String>,
+    /// ACPI `_BIX` serial number (1-32 printable ASCII chars).
+    #[arg(long)]
+    pub serial: Option<String>,
+    /// ACPI `_BIX` chemistry string (e.g. `LION`, 1-32 printable ASCII chars).
+    #[arg(long)]
+    pub chemistry: Option<String>,
+    /// ACPI `_BIX` OEM / manufacturer name (1-32 printable ASCII chars).
+    #[arg(long)]
+    pub oem: Option<String>,
+}
+
+/// Subcommands for `labctl battery`.
+#[derive(Debug, Subcommand)]
+pub enum BatteryCommand {
+    /// List built-in battery presets (`healthy_ac`, `discharging`, `charging`, `low`, `critical`,
+    /// `degraded`, `worn_out`, `missing`) and bounds.
+    Presets,
+    /// Inspect virtual ACPI battery and AC adapter state on a machine.
+    Get {
+        /// Machine name, id, or id prefix.
+        machine: String,
+    },
+    /// Enable, disable, or configure virtual ACPI battery emulation on a machine (attaching or
+    /// detaching hardware requires the machine to be stopped; once attached, updates apply live).
+    Set {
+        /// Machine name, id, or id prefix.
+        machine: String,
+        /// Enable virtual ACPI battery and AC adapter hardware.
+        #[arg(long, conflicts_with = "disable")]
+        enable: bool,
+        /// Disable and detach virtual ACPI battery and AC adapter hardware.
+        #[arg(long, conflicts_with = "enable")]
+        disable: bool,
+        #[command(flatten)]
+        fields: BatteryFieldArgs,
+    },
+    /// Live-update battery charge, AC state, presence, wear/health, cycles, capacities, voltage,
+    /// thresholds, identity, or preset on an enabled machine.
+    Update {
+        /// Machine name, id, or id prefix.
+        machine: String,
+        #[command(flatten)]
+        fields: BatteryFieldArgs,
     },
 }
 

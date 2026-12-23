@@ -12,11 +12,12 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use lab_core::{
-    ArchiveProvider, CdromSlot, CloneSpec, ConsoleEndpoint, CreateSpec, CuaProvider,
-    DiscoveredMachine, DisplayGeometry, DomainSample, ExecOutput, GuestActRequest,
-    GuestActResponse, GuestProvider, KeyChordStep, LabError, LabResult, MachineOpsProvider,
-    MachineState, MediaProvider, MouseStep, NetworkProvider, OsFamily, Ownership, Provider,
-    ProviderKind, Resources, Snapshot, SnapshotProvider, ThermalConfig, ThermalProvider,
+    ArchiveProvider, BatteryConfig, BatteryProvider, CdromSlot, CloneSpec, ConsoleEndpoint,
+    CreateSpec, CuaProvider, DiscoveredMachine, DisplayGeometry, DomainSample, ExecOutput,
+    GuestActRequest, GuestActResponse, GuestProvider, KeyChordStep, LabError, LabResult,
+    MachineOpsProvider, MachineState, MediaProvider, MouseStep, NetworkProvider, OsFamily,
+    Ownership, Provider, ProviderKind, Resources, Snapshot, SnapshotProvider, ThermalConfig,
+    ThermalProvider,
 };
 use virt::connect::Connect;
 use virt::domain::Domain;
@@ -24,6 +25,7 @@ use virt::sys;
 
 use crate::LibvirtConfig;
 use crate::agent;
+use crate::battery;
 use crate::clone;
 use crate::connection::{
     Inner, block_info, class_of, facts, guest_ip, has_managed_save, hibernated_conflict, is_active,
@@ -171,7 +173,8 @@ impl LibvirtProvider {
                     rfb_pool: Arc::new(lab_rfb::RfbSessionPool::with_timeout(
                         settle::RFB_CONNECT_TIMEOUT,
                     )),
-                    thermal: Arc::new(thermal::server::ThermalBmcManager::new(rt_handle)),
+                    thermal: Arc::new(thermal::server::ThermalBmcManager::new(rt_handle.clone())),
+                    battery: Arc::new(battery::server::BatteryAcpiManager::new(rt_handle)),
                 }),
             })
         })
@@ -367,6 +370,7 @@ impl Provider for LibvirtProvider {
                 return Ok(());
             }
             let dom = thermal::ensure_bmc_for_start(inner, conn, dom, &name)?;
+            let dom = battery::ensure_battery_for_start(inner, conn, dom, &name)?;
             dom.create().map_err(|e| {
                 let m = e.message().to_owned();
                 if m.contains("Cannot allocate memory") || m.contains("cannot set up guest memory")
@@ -397,6 +401,7 @@ impl Provider for LibvirtProvider {
                                 dom.managed_save_remove(0).map_err(|e| {
                                     from_virt(&e, &format!("discard saved state of '{name}'"))
                                 })?;
+                                inner.battery.suspend(&name);
                                 return Ok(false);
                             }
                             return Err(hibernated_conflict(
@@ -404,11 +409,13 @@ impl Provider for LibvirtProvider {
                                 "Start it to resume, or use Force stop to discard its saved state.",
                             ));
                         }
+                        inner.battery.suspend(&name);
                         return Ok(false);
                     }
                     if force {
                         dom.destroy()
                             .map_err(|e| from_virt(&e, &format!("power off '{name}'")))?;
+                        inner.battery.suspend(&name);
                         return Ok(false);
                     }
                     dom.shutdown()
@@ -428,6 +435,7 @@ impl Provider for LibvirtProvider {
                 .blocking(move |_, conn| is_active(&lookup(conn, &n)?, &n))
                 .await?;
             if !active {
+                self.inner.battery.suspend(&name);
                 return Ok(());
             }
             if tokio::time::Instant::now() >= deadline {
@@ -550,6 +558,10 @@ impl Provider for LibvirtProvider {
     }
 
     fn as_thermal(&self) -> Option<&dyn ThermalProvider> {
+        Some(self)
+    }
+
+    fn as_battery(&self) -> Option<&dyn BatteryProvider> {
         Some(self)
     }
 }
@@ -949,6 +961,23 @@ impl ThermalProvider for LibvirtProvider {
         let (name, config) = (backend_ref.to_owned(), config.clone());
         self.blocking(move |inner, conn| {
             thermal::apply_thermal_blocking(inner, conn, &name, &config)
+        })
+        .await
+    }
+}
+
+#[async_trait]
+impl BatteryProvider for LibvirtProvider {
+    async fn battery_state(&self, backend_ref: &str) -> LabResult<(bool, Option<BatteryConfig>)> {
+        let name = backend_ref.to_owned();
+        self.blocking(move |inner, conn| battery::battery_state_blocking(inner, conn, &name))
+            .await
+    }
+
+    async fn apply_battery(&self, backend_ref: &str, config: &BatteryConfig) -> LabResult<bool> {
+        let (name, config) = (backend_ref.to_owned(), config.clone());
+        self.blocking(move |inner, conn| {
+            battery::apply_battery_blocking(inner, conn, &name, &config)
         })
         .await
     }

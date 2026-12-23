@@ -20,11 +20,11 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::{Sink, SinkExt as _, Stream, StreamExt as _};
 use lab_core::{
-    ArchiveProvider, CloneSpec, ConsoleEndpoint, ConsoleProtocol, ConsoleScope, CreateSpec,
-    CuaProvider, DiscoveredMachine, DomainSample, ExecOutput, GuestProvider, LabError, LabResult,
-    MachineExport, MachineOpsProvider, MachineState, MouseButton, MouseInputEvent, NetworkPlan,
-    NetworkProvider, NicInfo, NodeCapacity, NodeStatus, OsFamily, Ownership, ProgressFn, Provider,
-    ProviderKind, Resources, Snapshot, SnapshotProvider,
+    ArchiveProvider, BatteryConfig, BatteryProvider, CloneSpec, ConsoleEndpoint, ConsoleProtocol,
+    ConsoleScope, CreateSpec, CuaProvider, DiscoveredMachine, DomainSample, ExecOutput,
+    GuestProvider, LabError, LabResult, MachineExport, MachineOpsProvider, MachineState,
+    MouseButton, MouseInputEvent, NetworkPlan, NetworkProvider, NicInfo, NodeCapacity, NodeStatus,
+    OsFamily, Ownership, ProgressFn, Provider, ProviderKind, Resources, Snapshot, SnapshotProvider,
 };
 use lab_node::{
     DEFAULT_ARTIFACT_CHUNK_BYTES, ImageRef, NodeCapabilities, NodeMessage, NodeSession,
@@ -116,6 +116,7 @@ impl MockMetrics {
                 cdrom_media: true,
                 remote_update: true,
                 thermal_sensors: true,
+                battery_emulation: true,
             },
             reserve_mib: 2048,
         }
@@ -157,6 +158,7 @@ struct FakeVm {
     last_mouse: Vec<MouseInputEvent>,
     last_network: NetworkPlan,
     screenshot_bytes: Vec<u8>,
+    battery: Option<BatteryConfig>,
 }
 
 impl FakeVm {
@@ -172,6 +174,7 @@ impl FakeVm {
             last_mouse: Vec::new(),
             last_network: NetworkPlan::normal(),
             screenshot_bytes: vec![0x89, b'P', b'N', b'G'],
+            battery: None,
         }
     }
 }
@@ -373,6 +376,31 @@ impl Provider for FakeProvider {
     }
     fn as_network(&self) -> Option<&dyn NetworkProvider> {
         Some(self)
+    }
+    fn as_battery(&self) -> Option<&dyn BatteryProvider> {
+        Some(self)
+    }
+}
+
+#[async_trait]
+impl BatteryProvider for FakeProvider {
+    async fn battery_state(&self, r: &str) -> LabResult<(bool, Option<BatteryConfig>)> {
+        self.with_vm(r, |vm| {
+            let attached = vm.battery.as_ref().is_some_and(|b| b.enabled);
+            Ok((attached, vm.battery.clone()))
+        })
+    }
+
+    async fn apply_battery(&self, r: &str, config: &BatteryConfig) -> LabResult<bool> {
+        self.with_vm_mut(r, |vm| {
+            if config.enabled {
+                vm.battery = Some(config.clone());
+                Ok(true)
+            } else {
+                vm.battery = None;
+                Ok(false)
+            }
+        })
     }
 }
 
@@ -2134,4 +2162,38 @@ async fn worker_enforces_update_only_gating_and_skips_hypervisor_on_welcome() {
 
     shutdown.cancel();
     let _ = cli_task.await;
+}
+
+#[tokio::test]
+async fn battery_rpc_roundtrip_over_protocol_v2() {
+    let cfg = NodeSessionConfig::new("kvm-1", "KVM Main", "labd-inst-001")
+        .with_expected_provider(ProviderKind::Libvirt);
+    let (_session, remote, _fake, _hooks, shutdown, _tmp) =
+        spawn_loopback_ws_pair(cfg, 64 * 1024).await;
+    let battery = remote
+        .as_battery()
+        .expect("RemoteProvider implements BatteryProvider");
+
+    let (attached, cfg) = battery.battery_state("tl-vm-1").await.unwrap();
+    assert!(!attached);
+    assert!(cfg.is_none());
+
+    let degraded = lab_core::find_battery_preset("degraded").unwrap().config;
+    assert!(battery.apply_battery("tl-vm-1", &degraded).await.unwrap());
+
+    let (attached, cfg) = battery.battery_state("tl-vm-1").await.unwrap();
+    assert!(attached);
+    assert_eq!(cfg, Some(degraded));
+
+    assert!(
+        !battery
+            .apply_battery("tl-vm-1", &BatteryConfig::disabled())
+            .await
+            .unwrap()
+    );
+    let (attached, cfg) = battery.battery_state("tl-vm-1").await.unwrap();
+    assert!(!attached);
+    assert!(cfg.is_none());
+
+    shutdown.cancel();
 }

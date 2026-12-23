@@ -165,6 +165,7 @@ pub(crate) async fn submit_create(
         attached_media: Vec::new(),
         hardware: hardware_opt,
         thermal: checked.thermal.clone(),
+        battery: checked.battery.clone(),
         visibility: checked.visibility,
         group_id: checked.group_id,
         group_name: checked.group_name.clone(),
@@ -407,6 +408,8 @@ async fn run_create(
         }
         // Push initial thermal sensor readings to the node's virtual BMC before first boot.
         crate::thermal::sync_machine(&st, id, Some(&ctx)).await;
+        // Push initial virtual battery state to the node's ACPI device before first boot.
+        crate::battery::sync_machine(&st, id, Some(&ctx)).await;
 
         // ISO-boot path: start immediately and hand off to interactive console installation.
         if is_iso_boot {

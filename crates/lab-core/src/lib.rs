@@ -41,6 +41,7 @@ pub(crate) const fn default_true() -> bool {
 pub mod agent;
 pub mod api;
 pub mod auth;
+pub mod battery;
 pub mod cua;
 pub mod doctor;
 pub mod error;
@@ -63,6 +64,11 @@ pub mod xml;
 pub use agent::*;
 pub use api::*;
 pub use auth::*;
+pub use battery::{
+    BatteryConfig, BatteryLimits, BatteryOptions, BatteryPreset, BatteryState,
+    BatteryStateResponse, PatchBatteryRequest, SetBatteryRequest, battery_presets,
+    find_battery_preset,
+};
 pub use cua::*;
 pub use error::{LabError, LabResult};
 pub use images::*;
@@ -78,10 +84,10 @@ pub use packs::*;
 #[cfg(feature = "png")]
 pub use png::{downscale_rgb8_area, encode_rgb8_png, scaled_dimensions};
 pub use provider::{
-    ArchiveProvider, CdromSlot, CloneSpec, ConsoleEndpoint, ConsoleScope, CreateSpec, CuaProvider,
-    DiscoveredMachine, DomainSample, ExecOutput, GuestProvider, MachineExport, MachineOpsProvider,
-    MediaProvider, NetworkPlan, NetworkProvider, NicInfo, Ownership, ProgressFn, Provider,
-    SnapshotProvider, ThermalProvider,
+    ArchiveProvider, BatteryProvider, CdromSlot, CloneSpec, ConsoleEndpoint, ConsoleScope,
+    CreateSpec, CuaProvider, DiscoveredMachine, DomainSample, ExecOutput, GuestProvider,
+    MachineExport, MachineOpsProvider, MediaProvider, NetworkPlan, NetworkProvider, NicInfo,
+    Ownership, ProgressFn, Provider, SnapshotProvider, ThermalProvider,
 };
 pub use storage::*;
 pub use thermal::{

@@ -20,9 +20,13 @@ import type { CreateMachineRequest } from './types/CreateMachineRequest.js';
 import type { CreateMachineResponse } from './types/CreateMachineResponse.js';
 import type { CreateMachinesRequest } from './types/CreateMachinesRequest.js';
 import type { CreateMachinesResponse } from './types/CreateMachinesResponse.js';
+import type { BatteryOptions } from './types/BatteryOptions.js';
+import type { BatteryStateResponse } from './types/BatteryStateResponse.js';
 import type { NetworkCondition } from './types/NetworkCondition.js';
 import type { NetworkOptions } from './types/NetworkOptions.js';
+import type { PatchBatteryRequest } from './types/PatchBatteryRequest.js';
 import type { PatchThermalRequest } from './types/PatchThermalRequest.js';
+import type { SetBatteryRequest } from './types/SetBatteryRequest.js';
 import type { SetThermalRequest } from './types/SetThermalRequest.js';
 import type { ThermalOptions } from './types/ThermalOptions.js';
 import type { ThermalStateResponse } from './types/ThermalStateResponse.js';
@@ -270,6 +274,21 @@ export const api = {
 		request<ThermalStateResponse, PatchThermalRequest>(
 			'PATCH',
 			`/machines/${enc(id)}/thermal`,
+			req
+		),
+	/** Built-in virtual battery presets, bounds, and cluster availability. */
+	getBatteryPresets: (signal?: AbortSignal) => get<BatteryOptions>('/battery-presets', signal),
+	/** Inspect a machine's virtual battery state and hardware attachment. */
+	getBattery: (id: string, signal?: AbortSignal) =>
+		get<BatteryStateResponse>(`/machines/${enc(id)}/battery`, signal),
+	/** Replace a machine's virtual battery configuration (enable/disable, preset, fields). */
+	setBattery: (id: string, req: SetBatteryRequest) =>
+		request<BatteryStateResponse, SetBatteryRequest>('PUT', `/machines/${enc(id)}/battery`, req),
+	/** Live-update virtual battery state, AC power, health, or switch preset. */
+	patchBattery: (id: string, req: PatchBatteryRequest) =>
+		request<BatteryStateResponse, PatchBatteryRequest>(
+			'PATCH',
+			`/machines/${enc(id)}/battery`,
 			req
 		),
 	updateMachine: (id: string, req: UpdateMachineRequest) =>

@@ -52,6 +52,8 @@ pub struct DomainPlan {
     pub console_password: String,
     /// Optional loopback BMC attachment for Testlab's virtual IPMI 2.0 thermal sensors.
     pub thermal_bmc: Option<crate::thermal::ThermalBmcAttachment>,
+    /// Optional loopback UART attachment for Testlab's virtual ACPI battery & AC adapter.
+    pub battery: Option<crate::battery::BatteryAttachment>,
     pub meta: TestlabMeta,
 }
 
@@ -109,7 +111,7 @@ pub fn render_domain(d: &DomainPlan) -> String {
     let mut x = String::with_capacity(8 * 1024);
     let w = &mut x;
 
-    if d.thermal_bmc.is_some() {
+    if d.thermal_bmc.is_some() || d.battery.is_some() {
         let _ = writeln!(
             w,
             "<domain type='kvm' xmlns:qemu='{}'>",
@@ -346,8 +348,19 @@ pub fn render_domain(d: &DomainPlan) -> String {
         "    <rng model='virtio'>\n      <backend model='random'>/dev/urandom</backend>\n    </rng>"
     );
     let _ = writeln!(w, "  </devices>");
+    let mut qemu_args = Vec::new();
     if let Some(bmc) = &d.thermal_bmc {
-        let _ = write!(w, "{}", crate::thermal::render_qemu_commandline(bmc));
+        qemu_args.extend(crate::thermal::qemu_args(bmc));
+    }
+    if let Some(bat) = &d.battery {
+        qemu_args.extend(crate::battery::qemu_args(bat));
+    }
+    if !qemu_args.is_empty() {
+        let _ = writeln!(w, "  <qemu:commandline>");
+        for arg in &qemu_args {
+            let _ = writeln!(w, "    <qemu:arg value='{}'/>", esc(arg));
+        }
+        let _ = writeln!(w, "  </qemu:commandline>");
     }
     let _ = writeln!(w, "</domain>");
     x

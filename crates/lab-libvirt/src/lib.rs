@@ -75,6 +75,7 @@
 //! the guest agent is absent, errors include [`agent::AGENT_HINT`].
 
 pub mod agent;
+pub mod battery;
 mod clone;
 pub mod clone_xml;
 mod connection;

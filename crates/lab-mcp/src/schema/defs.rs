@@ -1,4 +1,4 @@
-//! Compact declarative definitions for all 69 MCP tools.
+//! Compact declarative definitions for all 73 MCP tools.
 
 use serde_json::{Map, Value, json};
 
@@ -111,6 +111,198 @@ fn thermal_create_prop() -> Value {
     })
 }
 
+const BATTERY_PRESETS: &[&str] = &[
+    "healthy_ac",
+    "discharging",
+    "charging",
+    "low",
+    "critical",
+    "degraded",
+    "worn_out",
+    "missing",
+];
+
+const BATTERY_STATES: &[&str] = &[
+    "full",
+    "charging",
+    "discharging",
+    "not_charging",
+    "critical",
+];
+
+fn battery_override_props(preset_desc: &str) -> Vec<(&'static str, Value)> {
+    vec![
+        ("preset", enum_p(BATTERY_PRESETS, preset_desc)),
+        (
+            "ac_online",
+            bool_p("Whether the virtual AC adapter (ACPI0003) is plugged in."),
+        ),
+        (
+            "present",
+            bool_p("Whether a battery pack is physically inserted (PNP0C0A _STA present bit)."),
+        ),
+        (
+            "charge_percent",
+            num_p(
+                Some(0.0),
+                Some(100.0),
+                "State of charge percentage (0-100).",
+            ),
+        ),
+        (
+            "state",
+            enum_p(
+                BATTERY_STATES,
+                "Operational battery state reported via ACPI _BST.",
+            ),
+        ),
+        (
+            "rate_mw",
+            int_p(
+                Some(0),
+                Some(500_000),
+                "Instantaneous charge or discharge power rate in milliwatts (0-500000).",
+            ),
+        ),
+        (
+            "design_capacity_mwh",
+            int_p(
+                Some(100),
+                Some(1_000_000),
+                "Original factory design capacity in milliwatt-hours (100-1000000).",
+            ),
+        ),
+        (
+            "full_charge_capacity_mwh",
+            int_p(
+                Some(100),
+                Some(1_000_000),
+                "Current full-charge capacity in milliwatt-hours (100-1000000; mutually exclusive with health_percent).",
+            ),
+        ),
+        (
+            "health_percent",
+            num_p(
+                Some(1.0),
+                Some(150.0),
+                "Convenience battery health percentage (1-150) computing full_charge_capacity_mwh from design_capacity_mwh (mutually exclusive with full_charge_capacity_mwh).",
+            ),
+        ),
+        (
+            "cycle_count",
+            int_p(
+                Some(0),
+                Some(100_000),
+                "Cumulative charge/discharge cycle count reported in ACPI _BIX (0-100000).",
+            ),
+        ),
+        (
+            "design_voltage_mv",
+            int_p(
+                Some(1_000),
+                Some(60_000),
+                "Nominal design voltage in millivolts (1000-60000).",
+            ),
+        ),
+        (
+            "voltage_mv",
+            int_p(
+                Some(0),
+                Some(60_000),
+                "Current terminal voltage in millivolts (1000-60000 when present, or 0 when absent).",
+            ),
+        ),
+        (
+            "warning_percent",
+            int_p(
+                Some(0),
+                Some(100),
+                "Low-battery warning threshold percentage (0-100, >= low_percent).",
+            ),
+        ),
+        (
+            "low_percent",
+            int_p(
+                Some(0),
+                Some(100),
+                "Critical low-battery threshold percentage (0-100, <= warning_percent).",
+            ),
+        ),
+        (
+            "model",
+            str_len(
+                Some(1),
+                Some(32),
+                "Battery model identifier exported in ACPI _BIX (1-32 printable ASCII chars).",
+            ),
+        ),
+        (
+            "serial",
+            str_len(
+                Some(1),
+                Some(32),
+                "Battery serial number exported in ACPI _BIX (1-32 printable ASCII chars).",
+            ),
+        ),
+        (
+            "chemistry",
+            str_len(
+                Some(1),
+                Some(32),
+                "Battery chemistry string exported in ACPI _BIX (e.g. 'LION', 1-32 printable ASCII chars).",
+            ),
+        ),
+        (
+            "oem",
+            str_len(
+                Some(1),
+                Some(32),
+                "Battery OEM / manufacturer name exported in ACPI _BIX (1-32 printable ASCII chars).",
+            ),
+        ),
+    ]
+}
+
+fn battery_create_prop() -> Value {
+    let mut obj_props = vec![(
+        "enabled",
+        bool_p("Enable virtual ACPI battery and AC adapter hardware."),
+    )];
+    obj_props.extend(battery_override_props(
+        "Built-in battery preset id applied as the starting state before any explicit field overrides.",
+    ));
+    json!({
+        "description": "Optional initial virtual ACPI battery & AC adapter (KVM Linux/Windows): pass true for defaults, a preset string ('healthy_ac', 'discharging', 'charging', 'low', 'critical', 'degraded', 'worn_out', 'missing'), or a SetBatteryRequest object.",
+        "oneOf": [
+            { "type": "boolean" },
+            { "type": "string" },
+            obj(&[], &obj_props),
+        ]
+    })
+}
+
+fn set_battery_schema() -> Value {
+    let mut props = vec![
+        ("machine", machine_prop()),
+        (
+            "enabled",
+            bool_p("Enable or disable virtual ACPI battery and AC adapter hardware."),
+        ),
+    ];
+    props.extend(battery_override_props(
+        "Built-in battery preset id applied as the starting state before any explicit field overrides.",
+    ));
+    obj(&["machine"], &props)
+}
+
+fn update_battery_schema() -> Value {
+    let mut props = vec![("machine", machine_prop())];
+    props.extend(battery_override_props(
+        "Optional built-in battery preset id applied before any explicit field overrides.",
+    ));
+    obj(&["machine"], &props)
+}
+
 fn create_machine_schema(batch: bool) -> Value {
     let mut props: Vec<(&str, Value)> = Vec::with_capacity(24);
     props.push((
@@ -158,6 +350,8 @@ fn create_machine_schema(batch: bool) -> Value {
         ("visibility", enum_p(&["private", "group", "everyone"], "Machine visibility ('private' by default, 'group' to share with group_id members, or 'everyone').")),
         ("network_condition", network_condition_prop("Optional initial network condition applied after setup: either a mode/preset string ('normal', 'offline', 'isolated', 'slow_wan', etc.) or a NetworkCondition object.")),
         ("thermal", thermal_create_prop()),
+        ("battery", battery_create_prop()),
+        ("battery_preset", enum_p(BATTERY_PRESETS, "Optional built-in virtual battery preset id ('healthy_ac', 'discharging', 'charging', 'low', 'critical', 'degraded', 'worn_out', 'missing') to enable at creation (KVM Linux/Windows).")),
         ("wait", wait_prop()),
         ("timeout_secs", timeout_prop(600)),
     ]);
@@ -208,7 +402,7 @@ fn os_filter_schema() -> Value {
 }
 
 pub(super) fn all() -> Vec<ToolDefinition> {
-    let mut defs = Vec::with_capacity(65);
+    let mut defs = Vec::with_capacity(73);
     let ro = ToolAnnotations::read_only;
     let wr = ToolAnnotations::write;
     let id = ToolAnnotations::idempotent_write;
@@ -394,6 +588,10 @@ pub(super) fn all() -> Vec<ToolDefinition> {
             ("clear_critical", bool_p("Set true to clear the critical threshold.")),
             ("fault", bool_p("Set true to simulate a faulted/unavailable sensor, false to restore normal readings.")),
         ])),
+        tool("get_battery_presets", "List built-in virtual ACPI battery presets ('healthy_ac', 'discharging', 'charging', 'low', 'critical', 'degraded', 'worn_out', 'missing'), validation bounds, and cluster availability.", ro("Get Battery Presets"), empty_object()),
+        tool("get_battery", "Inspect a machine's virtual ACPI battery and AC adapter state, charge percentage, wear/health percentage, capacities (mWh), cycle count, voltage (mV), identity, and hardware attachment state.", ro("Get Battery"), machine_only()),
+        tool("set_battery", "Enable or disable virtual ACPI battery and AC adapter emulation on a machine, apply a preset, or configure explicit charge, AC, presence, health/wear, cycle count, capacity, voltage, threshold, and identity fields. Attaching/detaching hardware requires the machine to be stopped; once attached, updates apply live.", id("Set Battery"), set_battery_schema()),
+        tool("update_battery", "Live-update a running machine's virtual ACPI battery and AC adapter state (charge %, AC online/offline, presence, charging/discharging state, power rate, wear/health %, full/design capacity, cycle count, voltage, thresholds, identity, or preset)—visible immediately to Linux /sys/class/power_supply/UPower and Windows CmBatt/powercfg.", id("Update Battery"), update_battery_schema()),
     ]);
 
     // ---- Software Packs & Runbooks (9) ----

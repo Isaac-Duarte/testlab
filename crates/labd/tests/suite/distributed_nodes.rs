@@ -684,6 +684,7 @@ async fn protocol_v2_node_session_ws_handshake_and_rpc_round_trip() {
             cdrom_media: true,
             remote_update: false,
             thermal_sensors: true,
+            battery_emulation: true,
         },
         capacity: NodeCapacity {
             hostname: "kvm-worker-1.local".into(),

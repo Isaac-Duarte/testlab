@@ -249,6 +249,10 @@ api_type! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         pub thermal_sensors: Option<bool>,
+        /// Attach virtual ACPI battery and AC adapter hardware (`None` = disabled).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub battery: Option<bool>,
     }
 
     /// One virtual optical drive (CD-ROM) slot attached to a machine.
@@ -714,6 +718,10 @@ api_type! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         pub thermal: Option<crate::ThermalConfig>,
+        /// Virtual ACPI battery and AC adapter configuration and current state (omitted when disabled).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub battery: Option<crate::BatteryConfig>,
         /// Visibility scope (`private`, `group`, or `everyone`).
         #[serde(default)]
         pub visibility: MachineVisibility,

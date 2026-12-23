@@ -89,6 +89,7 @@ impl NodeMetricsProbe for MacNodeMetricsProbe {
             cdrom_media: false,
             remote_update: false,
             thermal_sensors: false,
+            battery_emulation: false,
         }
     }
 }

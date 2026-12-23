@@ -6,6 +6,7 @@ pub mod artifacts;
 pub mod auth;
 pub mod auth_local;
 pub mod auth_oidc;
+pub mod battery;
 pub mod capacity;
 pub mod catalog;
 pub mod config;

@@ -11,6 +11,7 @@
 //! - [`NetworkProvider`] (`as_network` — NIC inspection and traffic conditioning)
 //! - [`MediaProvider`] (`as_media` — virtual CD-ROM ISO attach/eject)
 //! - [`ThermalProvider`] (`as_thermal` — virtual IPMI thermal sensors)
+//! - [`BatteryProvider`] (`as_battery` — virtual ACPI battery and AC adapter)
 //!
 //! Implementations must be safe to share behind `Arc<dyn Provider>` and handle concurrent calls.
 
@@ -206,6 +207,11 @@ pub trait Provider: Send + Sync {
 
     /// Virtual thermal sensor emulation capability ([`ThermalProvider`]).
     fn as_thermal(&self) -> Option<&dyn ThermalProvider> {
+        None
+    }
+
+    /// Virtual ACPI battery and AC adapter emulation capability ([`BatteryProvider`]).
+    fn as_battery(&self) -> Option<&dyn BatteryProvider> {
         None
     }
 }
@@ -482,6 +488,35 @@ pub trait ThermalProvider: Send + Sync {
     ) -> LabResult<bool>;
 }
 
+/// Optional virtual ACPI battery and AC adapter management capability for a [`Provider`].
+///
+/// Implementations attach a virtual ACPI Control Method Battery (`PNP0C0A`) and AC Adapter
+/// (`ACPI0003`) to KVM domains and serve live charge, state, health, and adapter updates without
+/// restarting the guest.
+#[async_trait]
+pub trait BatteryProvider: Send + Sync {
+    /// Inspect whether virtual battery hardware is currently attached to `backend_ref` and return
+    /// the active [`crate::BatteryConfig`] served by the node, if any.
+    async fn battery_state(
+        &self,
+        backend_ref: &str,
+    ) -> LabResult<(bool, Option<crate::BatteryConfig>)>;
+
+    /// Apply `config` to `backend_ref`.
+    ///
+    /// * On a stopped machine, attaches or detaches the virtual ACPI battery hardware in the
+    ///   domain definition and stages the desired battery state.
+    /// * On a running machine that already has virtual battery hardware attached, updates live
+    ///   charge, AC adapter status, rate, voltage, capacity/health, and cycle count immediately
+    ///   without restarting the guest.
+    /// * Returns `true` when the virtual battery hardware is attached after applying.
+    async fn apply_battery(
+        &self,
+        backend_ref: &str,
+        config: &crate::BatteryConfig,
+    ) -> LabResult<bool>;
+}
+
 impl dyn Provider + '_ {
     /// Require snapshot support on this provider or return [`crate::LabError::Unsupported`].
     pub fn require_snapshots(&self) -> LabResult<&dyn SnapshotProvider> {
@@ -530,6 +565,12 @@ impl dyn Provider + '_ {
     pub fn require_thermal(&self) -> LabResult<&dyn ThermalProvider> {
         self.as_thermal()
             .ok_or_else(|| crate::LabError::unsupported("Virtual thermal sensors"))
+    }
+
+    /// Require virtual battery emulation support or return [`crate::LabError::Unsupported`].
+    pub fn require_battery(&self) -> LabResult<&dyn BatteryProvider> {
+        self.as_battery()
+            .ok_or_else(|| crate::LabError::unsupported("Virtual battery emulation"))
     }
 
     /// Apply `plan` when the backend implements [`NetworkProvider`], or treat a
@@ -745,6 +786,8 @@ mod default_cua_tests {
         assert!(p.as_archive().is_none());
         assert!(p.as_network().is_none());
         assert!(p.as_media().is_none());
+        assert!(p.as_thermal().is_none());
+        assert!(p.as_battery().is_none());
 
         assert_eq!(p.require_snapshots().err().unwrap().code(), "unsupported");
         assert_eq!(p.require_machine_ops().err().unwrap().code(), "unsupported");
@@ -753,6 +796,8 @@ mod default_cua_tests {
         assert_eq!(p.require_archive().err().unwrap().code(), "unsupported");
         assert_eq!(p.require_network().err().unwrap().code(), "unsupported");
         assert_eq!(p.require_media().err().unwrap().code(), "unsupported");
+        assert_eq!(p.require_thermal().err().unwrap().code(), "unsupported");
+        assert_eq!(p.require_battery().err().unwrap().code(), "unsupported");
 
         assert_eq!(
             block_on_ready(p.apply_network_or_normal("vm1", &NetworkPlan::normal())).unwrap(),

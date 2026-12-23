@@ -23,12 +23,12 @@ use std::time::Duration;
 use async_trait::async_trait;
 use lab_core::procfs::parse_meminfo;
 use lab_core::{
-    ArchiveProvider, CdromSlot, CloneSpec, ConsoleEndpoint, ConsoleProtocol, CreateSpec,
-    CuaProvider, DiscoveredMachine, DisplayGeometry, DomainSample, ExecOutput, GuestActRequest,
-    GuestActResponse, GuestProvider, KeyChordStep, LabError, LabResult, MachineExport,
-    MachineOpsProvider, MachineState, MediaProvider, MouseStep, NetworkPlan, NetworkProvider,
-    NicInfo, NodeCapabilities, NodeCapacity, ProgressFn, Provider, ProviderKind, Resources,
-    Snapshot, SnapshotProvider, ThermalConfig, ThermalProvider,
+    ArchiveProvider, BatteryConfig, BatteryProvider, CdromSlot, CloneSpec, ConsoleEndpoint,
+    ConsoleProtocol, CreateSpec, CuaProvider, DiscoveredMachine, DisplayGeometry, DomainSample,
+    ExecOutput, GuestActRequest, GuestActResponse, GuestProvider, KeyChordStep, LabError,
+    LabResult, MachineExport, MachineOpsProvider, MachineState, MediaProvider, MouseStep,
+    NetworkPlan, NetworkProvider, NicInfo, NodeCapabilities, NodeCapacity, ProgressFn, Provider,
+    ProviderKind, Resources, Snapshot, SnapshotProvider, ThermalConfig, ThermalProvider,
 };
 use lab_node_proto::protocol::RpcError;
 use lab_node_proto::{ConsoleDialer, NodeHooks, NodeMetricsProbe, WelcomeInfo};
@@ -351,6 +351,7 @@ gate_async_impl! {
             fn as_network(&self) -> Option<&dyn NetworkProvider> { Some(self) }
             fn as_media(&self) -> Option<&dyn MediaProvider> { Some(self) }
             fn as_thermal(&self) -> Option<&dyn ThermalProvider> { Some(self) }
+            fn as_battery(&self) -> Option<&dyn BatteryProvider> { Some(self) }
         }
         fn list(&self) -> LabResult<Vec<DiscoveredMachine>>;
         fn state(&self, backend_ref: &str) -> LabResult<MachineState>;
@@ -435,6 +436,13 @@ gate_async_impl! {
     impl ThermalProvider for GatedLibvirtProvider {
         fn thermal_state(&self, backend_ref: &str) -> LabResult<(bool, Option<ThermalConfig>)>;
         fn apply_thermal(&self, backend_ref: &str, config: &ThermalConfig) -> LabResult<bool>;
+    }
+}
+
+gate_async_impl! {
+    impl BatteryProvider for GatedLibvirtProvider {
+        fn battery_state(&self, backend_ref: &str) -> LabResult<(bool, Option<BatteryConfig>)>;
+        fn apply_battery(&self, backend_ref: &str, config: &BatteryConfig) -> LabResult<bool>;
     }
 }
 
@@ -586,6 +594,7 @@ impl NodeMetricsProbe for LinuxNodeMetricsProbe {
             cdrom_media: true,
             remote_update: false,
             thermal_sensors: true,
+            battery_emulation: true,
         }
     }
 }
@@ -835,6 +844,20 @@ mod tests {
             gated.eject_media("tl-vm", None).await.unwrap_err().code(),
             "conflict"
         );
+        // BatteryProvider RPCs are also gated before Welcome.
+        assert!(gated.as_battery().is_some());
+        assert_eq!(
+            gated.battery_state("tl-vm").await.unwrap_err().code(),
+            "conflict"
+        );
+        assert_eq!(
+            gated
+                .apply_battery("tl-vm", &BatteryConfig::default_enabled())
+                .await
+                .unwrap_err()
+                .code(),
+            "conflict"
+        );
         assert!(gated.attached_media_paths().is_empty());
 
         // Dialer also refuses before Welcome.
@@ -917,6 +940,8 @@ mod tests {
         assert!(caps.archive_export);
         assert!(caps.domain_stats);
         assert!(caps.cdrom_media);
+        assert!(caps.thermal_sensors);
+        assert!(caps.battery_emulation);
     }
 
     #[test]

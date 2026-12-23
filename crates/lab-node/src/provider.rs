@@ -11,12 +11,12 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use lab_core::{
-    ArchiveProvider, CdromSlot, CloneSpec, ConsoleEndpoint, ConsoleProtocol, CreateSpec,
-    CuaProvider, DiscoveredMachine, DisplayGeometry, DomainSample, ExecOutput, GuestActRequest,
-    GuestActResponse, GuestProvider, KeyAction, KeyChordStep, LabError, LabResult, MachineExport,
-    MachineOpsProvider, MachineState, MediaProvider, MouseStep, NetworkPlan, NetworkProvider,
-    NicInfo, ProgressFn, Provider, ProviderKind, Resources, Snapshot, SnapshotProvider,
-    ThermalConfig, ThermalProvider,
+    ArchiveProvider, BatteryConfig, BatteryProvider, CdromSlot, CloneSpec, ConsoleEndpoint,
+    ConsoleProtocol, CreateSpec, CuaProvider, DiscoveredMachine, DisplayGeometry, DomainSample,
+    ExecOutput, GuestActRequest, GuestActResponse, GuestProvider, KeyAction, KeyChordStep,
+    LabError, LabResult, MachineExport, MachineOpsProvider, MachineState, MediaProvider, MouseStep,
+    NetworkPlan, NetworkProvider, NicInfo, ProgressFn, Provider, ProviderKind, Resources, Snapshot,
+    SnapshotProvider, ThermalConfig, ThermalProvider,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -470,6 +470,9 @@ impl Provider for RemoteProvider {
         Some(self)
     }
     fn as_thermal(&self) -> Option<&dyn ThermalProvider> {
+        Some(self)
+    }
+    fn as_battery(&self) -> Option<&dyn BatteryProvider> {
         Some(self)
     }
 }
@@ -1010,6 +1013,39 @@ impl ThermalProvider for RemoteProvider {
         call_expect!(
             self,
             NodeRpcOp::ApplyThermal {
+                backend_ref: backend_ref.to_owned(),
+                config: config.clone(),
+            },
+            QUICK_RPC_TIMEOUT,
+            Bool
+        )
+    }
+}
+
+#[async_trait]
+impl BatteryProvider for RemoteProvider {
+    async fn battery_state(&self, backend_ref: &str) -> LabResult<(bool, Option<BatteryConfig>)> {
+        let op = NodeRpcOp::BatteryState {
+            backend_ref: backend_ref.to_owned(),
+        };
+        let name = op.op_name();
+        match self
+            .session
+            .call_with_options(op, QUICK_RPC_TIMEOUT, RpcOptions::default())
+            .await?
+        {
+            NodeRpcResult::BatteryState {
+                hardware_attached,
+                config,
+            } => Ok((hardware_attached, config)),
+            other => Err(self.unexpected_reply(name, &other)),
+        }
+    }
+
+    async fn apply_battery(&self, backend_ref: &str, config: &BatteryConfig) -> LabResult<bool> {
+        call_expect!(
+            self,
+            NodeRpcOp::ApplyBattery {
                 backend_ref: backend_ref.to_owned(),
                 config: config.clone(),
             },

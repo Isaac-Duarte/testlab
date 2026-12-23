@@ -2,6 +2,7 @@
 // on /machines/[id]. Never includes guest passwords or auth tokens.
 import type { Machine } from '#lib/api/types/Machine.js';
 import type { OsFamily } from '#lib/api/types/OsFamily.js';
+import { batterySummaryLine } from './battery.js';
 import { opensTerminal, osLabel } from './catalog.js';
 import { gb } from './format.js';
 import { netLabel } from './network.js';
@@ -160,6 +161,9 @@ export function buildMachineAgentMarkdown({
 		`- **Network:** ${netLabel(machine.network_condition)}`
 	];
 
+	if (machine.battery?.enabled) {
+		lines.push(`- **Battery:** ${batterySummaryLine(machine.battery)}`);
+	}
 	if (machine.ip_address) {
 		lines.push(`- **IP address:** \`${machine.ip_address}\``);
 	}
@@ -191,7 +195,7 @@ export function buildMachineAgentMarkdown({
 		'',
 		'## MCP tools',
 		'',
-		'- **Lifecycle & snapshots (`lab:read`, `lab:vm`):** `get_machine`, `start_machine`, `create_snapshot`, `revert_snapshot`, `set_network_condition`, `get_thermal_sensors`, `set_thermal_sensors`, `update_thermal_sensor`',
+		'- **Lifecycle & snapshots (`lab:read`, `lab:vm`):** `get_machine`, `start_machine`, `create_snapshot`, `revert_snapshot`, `set_network_condition`, `get_thermal_sensors`, `set_thermal_sensors`, `update_thermal_sensor`, `get_battery`, `set_battery`, `update_battery`',
 		'- **Guest automation (`lab:guest`):** `guest_wait`, `guest_exec`, `guest_screenshot`, `guest_ui_tree`, `guest_act`, `guest_push_file`, `guest_pull_file`, `guest_unlock`',
 		'- **Software packs & runbooks (`lab:packs`):** `check_pack_health`, `collect_pack_logs`, `run_pack_action`, `run_runbook`',
 		'',

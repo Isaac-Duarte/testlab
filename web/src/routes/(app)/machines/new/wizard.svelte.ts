@@ -24,6 +24,7 @@ import {
 	imagesQuery,
 	machinesQuery,
 	networkOptionsQuery,
+	wifiAdaptersQuery,
 	packProfilesQuery,
 	packsQuery
 } from '#lib/data/queries.svelte.js';
@@ -118,6 +119,7 @@ export class MachineWizard {
 	readonly cat = catalogQuery();
 	readonly imgs = imagesQuery();
 	readonly netOpts = networkOptionsQuery();
+	readonly wifiOpts = wifiAdaptersQuery();
 	readonly packs = packsQuery();
 	readonly packProfiles = packProfilesQuery();
 	readonly groups = groupsQuery();
@@ -157,6 +159,7 @@ export class MachineWizard {
 	});
 	thermalPreset = $state<'off' | 'normal' | 'warm' | 'throttling' | 'overheat' | 'cold'>('off');
 	batteryPreset = $state<WizardBatteryPreset>('off');
+	wifi = $state(false);
 	submitting = $state(false);
 	submitError = $state<unknown>(null);
 	created = $state<{ machine: Machine; jobId: string } | null>(null);
@@ -277,6 +280,9 @@ export class MachineWizard {
 			}
 			if (this.isMac && this.batteryPreset !== 'off') {
 				this.batteryPreset = 'off';
+			}
+			if (this.isMac && this.wifi) {
+				this.wifi = false;
 			}
 		});
 
@@ -871,6 +877,7 @@ export class MachineWizard {
 				...(!this.isMac && this.batteryPreset !== 'off'
 					? { battery: { enabled: true, preset: this.batteryPreset } }
 					: {}),
+				...(!this.isMac && this.wifi ? { wifi: true } : {}),
 				...sharedMeta
 			};
 		} else {
@@ -904,6 +911,7 @@ export class MachineWizard {
 				...(!this.isMac && this.batteryPreset !== 'off'
 					? { battery: { enabled: true, preset: this.batteryPreset } }
 					: {}),
+				...(!this.isMac && this.wifi ? { wifi: true } : {}),
 				...sharedMeta
 			};
 		}

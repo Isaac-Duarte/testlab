@@ -25,10 +25,11 @@ use lab_core::procfs::parse_meminfo;
 use lab_core::{
     ArchiveProvider, BatteryConfig, BatteryProvider, CdromSlot, CloneSpec, ConsoleEndpoint,
     ConsoleProtocol, CreateSpec, CuaProvider, DiscoveredMachine, DisplayGeometry, DomainSample,
-    ExecOutput, GuestActRequest, GuestActResponse, GuestProvider, KeyChordStep, LabError,
-    LabResult, MachineExport, MachineOpsProvider, MachineState, MediaProvider, MouseStep,
-    NetworkPlan, NetworkProvider, NicInfo, NodeCapabilities, NodeCapacity, ProgressFn, Provider,
-    ProviderKind, Resources, Snapshot, SnapshotProvider, ThermalConfig, ThermalProvider,
+    ExecOutput, GuestActRequest, GuestActResponse, GuestProvider, HostWifiAdapter, KeyChordStep,
+    LabError, LabResult, MachineExport, MachineOpsProvider, MachineState, MachineWifiAttachment,
+    MediaProvider, MouseStep, NetworkPlan, NetworkProvider, NicInfo, NodeCapabilities,
+    NodeCapacity, ProgressFn, Provider, ProviderKind, Resources, Snapshot, SnapshotProvider,
+    ThermalConfig, ThermalProvider, WifiProvider,
 };
 use lab_node_proto::protocol::RpcError;
 use lab_node_proto::{ConsoleDialer, NodeHooks, NodeMetricsProbe, WelcomeInfo};
@@ -352,6 +353,7 @@ gate_async_impl! {
             fn as_media(&self) -> Option<&dyn MediaProvider> { Some(self) }
             fn as_thermal(&self) -> Option<&dyn ThermalProvider> { Some(self) }
             fn as_battery(&self) -> Option<&dyn BatteryProvider> { Some(self) }
+            fn as_wifi(&self) -> Option<&dyn WifiProvider> { Some(self) }
         }
         fn list(&self) -> LabResult<Vec<DiscoveredMachine>>;
         fn state(&self, backend_ref: &str) -> LabResult<MachineState>;
@@ -443,6 +445,21 @@ gate_async_impl! {
     impl BatteryProvider for GatedLibvirtProvider {
         fn battery_state(&self, backend_ref: &str) -> LabResult<(bool, Option<BatteryConfig>)>;
         fn apply_battery(&self, backend_ref: &str, config: &BatteryConfig) -> LabResult<bool>;
+    }
+}
+
+gate_async_impl! {
+    impl WifiProvider for GatedLibvirtProvider {
+        fn list_wifi_adapters(&self) -> LabResult<Vec<HostWifiAdapter>>;
+        fn wifi_state(&self, backend_ref: &str) -> LabResult<Option<MachineWifiAttachment>>;
+        fn attach_wifi(
+            &self,
+            backend_ref: &str,
+            adapter_id: &str,
+            expected_vendor_id: Option<&str>,
+            expected_product_id: Option<&str>,
+        ) -> LabResult<MachineWifiAttachment>;
+        fn detach_wifi(&self, backend_ref: &str) -> LabResult<()>;
     }
 }
 
@@ -541,14 +558,22 @@ impl NodeMetricsProbe for LinuxNodeMetricsProbe {
         });
 
         let cpu_threads = std::thread::available_parallelism().map_or(1, |n| n.get() as u32);
-        let running_vms = match self.provider.as_ref().and_then(|p| p.require_ready().ok()) {
-            Some(p) => p.list().await.map_or(0, |vms| {
-                vms.iter()
-                    .filter(|m| m.state == MachineState::Running)
-                    .count() as u32
-            }),
-            None => 0,
-        };
+        let (running_vms, wifi_adapters) =
+            if let Some(p) = self.provider.as_ref().and_then(|p| p.require_ready().ok()) {
+                let running = p.list().await.map_or(0, |vms| {
+                    vms.iter()
+                        .filter(|m| m.state == MachineState::Running)
+                        .count() as u32
+                });
+                let adapters = p.list_wifi_adapters().await.unwrap_or_default();
+                (running, adapters)
+            } else {
+                let adapters =
+                    tokio::task::spawn_blocking(crate::wifi::discover_host_usb_wifi_adapters_sysfs)
+                        .await
+                        .unwrap_or_default();
+                (0, adapters)
+            };
 
         NodeCapacity {
             hostname,
@@ -574,6 +599,7 @@ impl NodeMetricsProbe for LinuxNodeMetricsProbe {
             net_rx_bytes_per_sec: perf_sample.net_rx_bytes_per_sec,
             net_tx_bytes_per_sec: perf_sample.net_tx_bytes_per_sec,
             cache_used_bytes: Some(perf_sample.cache_used_bytes),
+            wifi_adapters,
         }
     }
 
@@ -595,6 +621,7 @@ impl NodeMetricsProbe for LinuxNodeMetricsProbe {
             remote_update: false,
             thermal_sensors: true,
             battery_emulation: true,
+            wifi_passthrough: true,
         }
     }
 }

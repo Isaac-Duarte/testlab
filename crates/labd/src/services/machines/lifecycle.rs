@@ -454,6 +454,8 @@ pub async fn start_machine(st: &AppState, user: &CurrentUser, id: Uuid) -> LabRe
             if !resuming {
                 // Sync persisted battery state before boot so `battery-ssdt.aml` carries it from byte 0.
                 crate::battery::sync_machine(&st2, m2.id, Some(&ctx)).await;
+                // Refresh physical USB Wi-Fi `<address bus/device>` before boot in case USB re-enumerated.
+                crate::wifi::sync_machine(&st2, m2.id, Some(&ctx)).await;
             }
             if let Err(e) = provider.start(&m2.backend_ref).await {
                 let _ = refresh_state(&st2, &provider, &m2, previous).await;
@@ -852,6 +854,7 @@ mod tests {
             hardware: None,
             thermal: None,
             battery: None,
+            wifi: None,
             visibility: lab_core::MachineVisibility::Private,
             group_id: None,
             group_name: None,

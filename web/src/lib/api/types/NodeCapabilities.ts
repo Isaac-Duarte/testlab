@@ -59,4 +59,8 @@ thermal_sensors: boolean,
 /**
  * Node supports virtual ACPI battery and AC adapter emulation (`BatteryProvider`).
  */
-battery_emulation: boolean, };
+battery_emulation: boolean, 
+/**
+ * Node supports physical USB Wi-Fi adapter passthrough (`WifiProvider`).
+ */
+wifi_passthrough: boolean, };

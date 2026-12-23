@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use lab_core::{
     ConsoleProtocol, ConsoleScope, CreateSpec, GuestProvider, LabError, MachineState,
-    NetworkProvider, OsFamily, Provider, Resources, SnapshotProvider,
+    NetworkProvider, OsFamily, Provider, Resources, SnapshotProvider, WifiProvider,
 };
 use lab_libvirt::{LibvirtConfig, LibvirtProvider};
 
@@ -865,6 +865,100 @@ async fn network_conditions_on_a_running_domain() {
             );
         }
     }
+    p.stop(name, true).await.unwrap();
+    p.delete(name).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs libvirt and a physical USB Wi-Fi dongle on the host"]
+async fn usb_wifi_passthrough_discovery_attach_hotplug_and_detach() {
+    let p = provider().await;
+    let adapters = p.list_wifi_adapters().await.unwrap();
+    eprintln!("discovered USB Wi-Fi adapters: {adapters:#?}");
+    let adapter = adapters
+        .iter()
+        .find(|a| a.attached_domain.is_none())
+        .expect("at least one free physical USB Wi-Fi adapter must be plugged into the host");
+
+    let t = TestDomain::new("wifi");
+    let name = t.name.as_str();
+    p.create(&spec(name, OsFamily::Windows, None))
+        .await
+        .unwrap();
+
+    // 1. Stopped attach writes <hostdev> to persistent config.
+    let attached = p
+        .attach_wifi(
+            name,
+            &adapter.id,
+            Some(&adapter.vendor_id),
+            Some(&adapter.product_id),
+        )
+        .await
+        .unwrap();
+    assert_eq!(attached.adapter_id, adapter.id);
+    assert_eq!(attached.vendor_id, adapter.vendor_id);
+    assert_eq!(attached.product_id, adapter.product_id);
+    assert!(attached.active);
+    let stopped_state = p
+        .wifi_state(name)
+        .await
+        .unwrap()
+        .expect("wifi attached on stopped domain");
+    assert_eq!(stopped_state.adapter_id, adapter.id);
+
+    // 2. Start Windows Secure Boot + TPM VM with USB Wi-Fi attached.
+    p.start(name).await.unwrap();
+    wait_state(&p, name, MachineState::Running).await;
+    let live_state = p.wifi_state(name).await.unwrap().expect("wifi attached");
+    assert_eq!(live_state.adapter_id, adapter.id);
+
+    // Discovery must keep reporting the dongle even while the host kernel driver is unbound.
+    let while_attached = p.list_wifi_adapters().await.unwrap();
+    let owned = while_attached
+        .iter()
+        .find(|a| a.id == adapter.id)
+        .expect("attached USB Wi-Fi adapter must remain visible in host inventory");
+    assert_eq!(owned.attached_domain.as_deref(), Some(name));
+    eprintln!("while attached to running VM: {owned:#?}");
+
+    // 3. Live hot-unplug while running.
+    p.detach_wifi(name).await.unwrap();
+    assert!(p.wifi_state(name).await.unwrap().is_none());
+
+    // Poll until the USB device re-appears as detached in sysfs before hot-plugging back in.
+    let reenum_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let cur = p.list_wifi_adapters().await.unwrap();
+        if cur
+            .iter()
+            .any(|a| a.id == adapter.id && a.attached_domain.is_none())
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < reenum_deadline,
+            "USB Wi-Fi adapter '{}' did not reappear after live detach",
+            adapter.id
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // 4. Live hot-plug back into the running VM (exercises fresh bus/dev resolution after re-enum).
+    let reattached = p
+        .attach_wifi(
+            name,
+            &adapter.id,
+            Some(&adapter.vendor_id),
+            Some(&adapter.product_id),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reattached.adapter_id, adapter.id);
+    assert!(p.wifi_state(name).await.unwrap().is_some());
+
+    // 5. Detach, stop, and delete cleanly so the dongle returns to the host.
+    p.detach_wifi(name).await.unwrap();
     p.stop(name, true).await.unwrap();
     p.delete(name).await.unwrap();
 }

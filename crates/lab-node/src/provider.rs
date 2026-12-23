@@ -13,10 +13,11 @@ use async_trait::async_trait;
 use lab_core::{
     ArchiveProvider, BatteryConfig, BatteryProvider, CdromSlot, CloneSpec, ConsoleEndpoint,
     ConsoleProtocol, CreateSpec, CuaProvider, DiscoveredMachine, DisplayGeometry, DomainSample,
-    ExecOutput, GuestActRequest, GuestActResponse, GuestProvider, KeyAction, KeyChordStep,
-    LabError, LabResult, MachineExport, MachineOpsProvider, MachineState, MediaProvider, MouseStep,
-    NetworkPlan, NetworkProvider, NicInfo, ProgressFn, Provider, ProviderKind, Resources, Snapshot,
-    SnapshotProvider, ThermalConfig, ThermalProvider,
+    ExecOutput, GuestActRequest, GuestActResponse, GuestProvider, HostWifiAdapter, KeyAction,
+    KeyChordStep, LabError, LabResult, MachineExport, MachineOpsProvider, MachineState,
+    MachineWifiAttachment, MediaProvider, MouseStep, NetworkPlan, NetworkProvider, NicInfo,
+    ProgressFn, Provider, ProviderKind, Resources, Snapshot, SnapshotProvider, ThermalConfig,
+    ThermalProvider, WifiProvider,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -473,6 +474,9 @@ impl Provider for RemoteProvider {
         Some(self)
     }
     fn as_battery(&self) -> Option<&dyn BatteryProvider> {
+        Some(self)
+    }
+    fn as_wifi(&self) -> Option<&dyn WifiProvider> {
         Some(self)
     }
 }
@@ -1051,6 +1055,60 @@ impl BatteryProvider for RemoteProvider {
             },
             QUICK_RPC_TIMEOUT,
             Bool
+        )
+    }
+}
+
+#[async_trait]
+impl WifiProvider for RemoteProvider {
+    async fn list_wifi_adapters(&self) -> LabResult<Vec<HostWifiAdapter>> {
+        call_expect!(
+            self,
+            NodeRpcOp::ListWifiAdapters,
+            QUICK_RPC_TIMEOUT,
+            WifiAdapters
+        )
+    }
+
+    async fn wifi_state(&self, backend_ref: &str) -> LabResult<Option<MachineWifiAttachment>> {
+        call_expect!(
+            self,
+            NodeRpcOp::WifiState {
+                backend_ref: backend_ref.to_owned(),
+            },
+            QUICK_RPC_TIMEOUT,
+            WifiAttachment
+        )
+    }
+
+    async fn attach_wifi(
+        &self,
+        backend_ref: &str,
+        adapter_id: &str,
+        expected_vendor_id: Option<&str>,
+        expected_product_id: Option<&str>,
+    ) -> LabResult<MachineWifiAttachment> {
+        call_expect!(
+            self,
+            NodeRpcOp::AttachWifi {
+                backend_ref: backend_ref.to_owned(),
+                adapter_id: adapter_id.to_owned(),
+                expected_vendor_id: expected_vendor_id.map(str::to_owned),
+                expected_product_id: expected_product_id.map(str::to_owned),
+            },
+            QUICK_RPC_TIMEOUT,
+            WifiAttached
+        )
+    }
+
+    async fn detach_wifi(&self, backend_ref: &str) -> LabResult<()> {
+        call_expect!(
+            self,
+            NodeRpcOp::DetachWifi {
+                backend_ref: backend_ref.to_owned(),
+            },
+            QUICK_RPC_TIMEOUT,
+            Unit
         )
     }
 }

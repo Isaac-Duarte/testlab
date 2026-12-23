@@ -330,6 +330,7 @@ pub(crate) async fn create(ctx: &mut Context<'_>, args: CreateArgs) -> Result<()
         thermal,
         battery,
         battery_preset,
+        wifi,
         node,
         node_labels,
         tags,
@@ -457,6 +458,7 @@ pub(crate) async fn create(ctx: &mut Context<'_>, args: CreateArgs) -> Result<()
         network_condition: (!condition.is_normal()).then_some(condition),
         thermal: thermal_req,
         battery: battery_req,
+        wifi: wifi.then_some(true),
         node_id: node
             .as_deref()
             .map(str::trim)

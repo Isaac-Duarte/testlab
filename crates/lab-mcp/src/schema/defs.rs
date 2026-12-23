@@ -352,6 +352,7 @@ fn create_machine_schema(batch: bool) -> Value {
         ("thermal", thermal_create_prop()),
         ("battery", battery_create_prop()),
         ("battery_preset", enum_p(BATTERY_PRESETS, "Optional built-in virtual battery preset id ('healthy_ac', 'discharging', 'charging', 'low', 'critical', 'degraded', 'worn_out', 'missing') to enable at creation (KVM Linux/Windows).")),
+        ("wifi", bool_p("Attach an available physical USB Wi-Fi passthrough adapter from the KVM compute node on creation (Linux and Windows KVM only; see list_wifi_adapters).")),
         ("wait", wait_prop()),
         ("timeout_secs", timeout_prop(600)),
     ]);
@@ -592,6 +593,13 @@ pub(super) fn all() -> Vec<ToolDefinition> {
         tool("get_battery", "Inspect a machine's virtual ACPI battery and AC adapter state, charge percentage, wear/health percentage, capacities (mWh), cycle count, voltage (mV), identity, and hardware attachment state.", ro("Get Battery"), machine_only()),
         tool("set_battery", "Enable or disable virtual ACPI battery and AC adapter emulation on a machine, apply a preset, or configure explicit charge, AC, presence, health/wear, cycle count, capacity, voltage, threshold, and identity fields. Attaching/detaching hardware requires the machine to be stopped; once attached, updates apply live.", id("Set Battery"), set_battery_schema()),
         tool("update_battery", "Live-update a running machine's virtual ACPI battery and AC adapter state (charge %, AC online/offline, presence, charging/discharging state, power rate, wear/health %, full/design capacity, cycle count, voltage, thresholds, identity, or preset)—visible immediately to Linux /sys/class/power_supply/UPower and Windows CmBatt/powercfg.", id("Update Battery"), update_battery_schema()),
+        tool("list_wifi_adapters", "List physical USB Wi-Fi adapters discovered across compute nodes, including USB port path, vendor/product IDs, current lease holder, and availability for passthrough.", ro("List USB Wi-Fi Adapters"), empty_object()),
+        tool("get_wifi", "Inspect a machine's attached physical USB Wi-Fi passthrough adapter and all USB Wi-Fi adapters on its compute node.", ro("Get Machine Wi-Fi"), machine_only()),
+        tool("attach_wifi", "Attach (or hot-plug) an available physical USB Wi-Fi adapter from the machine's KVM compute node onto a stopped or running machine. Omit adapter_id to claim the first free dongle.", id("Attach USB Wi-Fi"), obj(&["machine"], &[
+            ("machine", machine_prop()),
+            ("adapter_id", str_p("Optional physical USB port path on the machine's node (e.g. '1-9'). Omit to automatically pick the first free USB Wi-Fi adapter.")),
+        ])),
+        tool("detach_wifi", "Detach (or hot-unplug) any physical USB Wi-Fi passthrough adapter from a stopped or running machine and return it to the compute node's free pool.", id("Detach USB Wi-Fi"), machine_only()),
     ]);
 
     // ---- Software Packs & Runbooks (9) ----

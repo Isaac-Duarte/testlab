@@ -90,6 +90,7 @@ impl NodeMetricsProbe for MacNodeMetricsProbe {
             remote_update: false,
             thermal_sensors: false,
             battery_emulation: false,
+            wifi_passthrough: false,
         }
     }
 }

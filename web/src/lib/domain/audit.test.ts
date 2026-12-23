@@ -98,6 +98,16 @@ describe('describeAudit', () => {
 			on: 'vm-1',
 			group: 'machines'
 		});
+		expect(describeAudit(entry('machine.wifi_attach', { name: 'vm-1' }))).toMatchObject({
+			what: 'Attached USB Wi-Fi adapter',
+			on: 'vm-1',
+			group: 'machines'
+		});
+		expect(describeAudit(entry('machine.wifi_detach', { name: 'vm-1' }))).toMatchObject({
+			what: 'Detached USB Wi-Fi adapter',
+			on: 'vm-1',
+			group: 'machines'
+		});
 		expect(
 			describeAudit(entry('snapshot.revert', { name: 'vm-1', snapshot: 'clean' }))
 		).toMatchObject({

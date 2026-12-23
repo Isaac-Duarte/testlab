@@ -301,6 +301,38 @@ pub(super) async fn dispatch_rpc(
                 Bool
             )
         }
+        NodeRpcOp::ListWifiAdapters => {
+            sub_rpc!(provider, require_wifi, list_wifi_adapters(), WifiAdapters)
+        }
+        NodeRpcOp::WifiState { backend_ref } => {
+            sub_rpc!(
+                provider,
+                require_wifi,
+                wifi_state(&backend_ref),
+                WifiAttachment
+            )
+        }
+        NodeRpcOp::AttachWifi {
+            backend_ref,
+            adapter_id,
+            expected_vendor_id,
+            expected_product_id,
+        } => {
+            sub_rpc!(
+                provider,
+                require_wifi,
+                attach_wifi(
+                    &backend_ref,
+                    &adapter_id,
+                    expected_vendor_id.as_deref(),
+                    expected_product_id.as_deref()
+                ),
+                WifiAttached
+            )
+        }
+        NodeRpcOp::DetachWifi { backend_ref } => {
+            sub_rpc!(provider, require_wifi, detach_wifi(&backend_ref), Unit)
+        }
 
         NodeRpcOp::EnsureImage { image } => {
             hooks.ensure_image(&image, ctx).await?;

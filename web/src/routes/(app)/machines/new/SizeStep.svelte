@@ -8,6 +8,7 @@
 	import type { NodeInfo } from '#lib/api/types/NodeInfo.js';
 	import type { ProviderKind } from '#lib/api/types/ProviderKind.js';
 	import type { SizePreset } from '#lib/api/types/SizePreset.js';
+	import type { WifiOptions } from '#lib/api/types/WifiOptions.js';
 	import type { Cost } from '#lib/domain/capacity.js';
 	import {
 		BATTERY_PRESET_SHORT_LABELS,
@@ -38,6 +39,7 @@
 			'off'
 		),
 		batteryPreset = $bindable<WizardBatteryPreset>('off'),
+		wifi = $bindable(false),
 		expiry = $bindable(),
 		expiryCustom = $bindable(),
 		nodeId = $bindable(''),
@@ -55,6 +57,7 @@
 		capacityError,
 		onretryCapacity,
 		netOptions,
+		wifiOptions = undefined,
 		netText,
 		customProblem,
 		minimum,
@@ -70,6 +73,7 @@
 		netShaping: NetShaping;
 		thermalPreset?: 'off' | 'normal' | 'warm' | 'throttling' | 'overheat' | 'cold';
 		batteryPreset?: WizardBatteryPreset;
+		wifi?: boolean;
 		expiry: ExpiryOption;
 		expiryCustom: number;
 		nodeId?: string;
@@ -87,6 +91,7 @@
 		capacityError: unknown;
 		onretryCapacity: () => void;
 		netOptions: NetworkOptions | undefined;
+		wifiOptions?: WifiOptions | undefined;
 		netText: string;
 		customProblem: string;
 		minimum: string | null;
@@ -267,7 +272,7 @@
 				? `, Thermal: ${thermalPreset}`
 				: ''}{batteryPreset !== 'off'
 				? `, Battery: ${BATTERY_PRESET_SHORT_LABELS[batteryPreset]}`
-				: ''}, {keptText}
+				: ''}{wifi ? ', USB Wi-Fi' : ''}, {keptText}
 		</span>
 	</button>
 	{#if advOpen}
@@ -397,6 +402,39 @@
 					<span id="battery-help" class="help">
 						Attaches a virtual battery and AC adapter whose charge, power state, and wear adjust
 						live while the machine runs.
+					</span>
+				{/if}
+			</div>
+			<div class="field">
+				<label class="label" for="wifi-passthrough">USB Wi-Fi</label>
+				{#if isMac}
+					<select id="wifi-passthrough" class="input" disabled aria-describedby="wifi-help">
+						<option value="off" selected>Unavailable on macOS</option>
+					</select>
+					<span id="wifi-help" class="help">
+						Physical USB Wi-Fi passthrough is supported on Linux and Windows machines.
+					</span>
+				{:else}
+					<select
+						id="wifi-passthrough"
+						class="input"
+						value={wifi ? 'on' : 'off'}
+						onchange={(e) => (wifi = e.currentTarget.value === 'on')}
+						aria-describedby="wifi-help"
+					>
+						<option value="off">Off</option>
+						<option value="on" disabled={wifiOptions !== undefined && !wifiOptions.available}>
+							{wifiOptions
+								? wifiOptions.available
+									? `Attach USB Wi-Fi adapter (${wifiOptions.available_count} free)`
+									: 'Attach USB Wi-Fi adapter (none free)'
+								: 'Attach available USB Wi-Fi adapter'}
+						</option>
+					</select>
+					<span id="wifi-help" class="help">
+						{wifiOptions && !wifiOptions.available && wifiOptions.reason
+							? wifiOptions.reason
+							: 'Passes a physical USB Wi-Fi dongle from the compute node straight into the guest with Secure Boot intact.'}
 					</span>
 				{/if}
 			</div>

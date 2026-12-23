@@ -64,6 +64,10 @@ thermal?: SetThermalRequest,
  */
 battery?: SetBatteryRequest, 
 /**
+ * Attach an available physical USB Wi-Fi adapter from the KVM compute node on creation.
+ */
+wifi?: boolean, 
+/**
  * Optional target compute node id to pin placement to (omit for automatic scheduling).
  */
 node_id?: string, 

@@ -10,9 +10,10 @@ use async_trait::async_trait;
 use lab_core::{
     ArchiveProvider, BatteryConfig, BatteryProvider, CdromSlot, CloneSpec, ConsoleEndpoint,
     ConsoleProtocol, ConsoleScope, CreateSpec, CuaProvider, DiscoveredMachine, DiskBus,
-    DomainSample, ExecOutput, GuestProvider, LabError, LabResult, MachineOpsProvider, MachineState,
-    MediaProvider, NetworkProvider, OsFamily, Ownership, Provider, ProviderKind, Resources,
-    Snapshot, SnapshotProvider, ThermalConfig, ThermalProvider,
+    DomainSample, ExecOutput, GuestProvider, HostWifiAdapter, LabError, LabResult,
+    MachineOpsProvider, MachineState, MachineWifiAttachment, MediaProvider, NetworkProvider,
+    OsFamily, Ownership, Provider, ProviderKind, Resources, Snapshot, SnapshotProvider,
+    ThermalConfig, ThermalProvider, WifiProvider,
 };
 
 use crate::lock_unpoison;
@@ -46,6 +47,8 @@ pub struct FakeVm {
     pub battery_attached: bool,
     /// Last applied virtual battery configuration served by this VM's ACPI device.
     pub battery: Option<BatteryConfig>,
+    /// Currently attached physical USB Wi-Fi passthrough adapter, if any.
+    pub wifi: Option<MachineWifiAttachment>,
 }
 
 /// Deterministic synchronization barrier for pausing [`FakeProvider`] calls in tests
@@ -168,6 +171,8 @@ pub struct FakeProvider {
     pub sent_mouse: Mutex<Vec<(String, Vec<lab_core::MouseInputEvent>)>>,
     /// Queued boolean answers returned by `guest_ping` before falling back to VM running state.
     pub ping_responses: Mutex<VecDeque<bool>>,
+    /// Simulated physical USB Wi-Fi adapters present on this fake node.
+    pub wifi_adapters: Mutex<Vec<HostWifiAdapter>>,
 }
 
 /// See [`FakeProvider::guest_handler`]: (`backend_ref`, program, args).
@@ -232,6 +237,8 @@ pub const MUTATING_METHODS: &[&str] = &[
     "eject_media",
     "apply_thermal",
     "apply_battery",
+    "attach_wifi",
+    "detach_wifi",
 ];
 
 /// The error the fake (like the libvirt provider) gives for another instance's VM.
@@ -271,7 +278,13 @@ impl FakeProvider {
             sent_keys: Mutex::default(),
             sent_mouse: Mutex::default(),
             ping_responses: Mutex::default(),
+            wifi_adapters: Mutex::default(),
         }
+    }
+
+    /// Configure the simulated physical USB Wi-Fi adapters available on this fake node.
+    pub fn set_wifi_adapters(&self, adapters: Vec<HostWifiAdapter>) {
+        *lock_unpoison(&self.wifi_adapters) = adapters;
     }
 
     /// Pretend a VM already exists on the backend (e.g. made by hand with virt-manager).
@@ -323,6 +336,7 @@ impl FakeProvider {
                 thermal: None,
                 battery_attached: false,
                 battery: None,
+                wifi: None,
             },
         );
     }
@@ -555,6 +569,7 @@ impl Provider for FakeProvider {
                     .then(ThermalConfig::default_enabled),
                 battery_attached: spec.hardware.battery == Some(true),
                 battery: (spec.hardware.battery == Some(true)).then(BatteryConfig::default_enabled),
+                wifi: None,
             },
         );
         Ok(spec.backend_name.clone())
@@ -704,6 +719,10 @@ impl Provider for FakeProvider {
     }
 
     fn as_battery(&self) -> Option<&dyn BatteryProvider> {
+        (self.kind == ProviderKind::Libvirt).then_some(self)
+    }
+
+    fn as_wifi(&self) -> Option<&dyn WifiProvider> {
         (self.kind == ProviderKind::Libvirt).then_some(self)
     }
 }
@@ -912,6 +931,7 @@ impl MachineOpsProvider for FakeProvider {
                 // `<qemu:commandline>` args so the controller re-attaches while stopped.
                 battery_attached: false,
                 battery: None,
+                wifi: None,
             },
         );
         progress(1.0);
@@ -1300,6 +1320,139 @@ impl BatteryProvider for FakeProvider {
 }
 
 #[async_trait]
+impl WifiProvider for FakeProvider {
+    async fn list_wifi_adapters(&self) -> LabResult<Vec<HostWifiAdapter>> {
+        self.record("list_wifi_adapters", "");
+        let vms = lock_unpoison(&self.vms);
+        let attached_by_id: HashMap<&str, &str> = vms
+            .iter()
+            .filter_map(|(name, vm)| {
+                vm.wifi
+                    .as_ref()
+                    .map(|w| (w.adapter_id.as_str(), name.as_str()))
+            })
+            .collect();
+        let adapters = lock_unpoison(&self.wifi_adapters)
+            .iter()
+            .cloned()
+            .map(|mut a| {
+                if let Some(dom) = attached_by_id.get(a.id.as_str()) {
+                    a.attached_domain = Some((*dom).to_owned());
+                    a.interface_name = None;
+                }
+                a
+            })
+            .collect();
+        Ok(adapters)
+    }
+
+    async fn wifi_state(&self, backend_ref: &str) -> LabResult<Option<MachineWifiAttachment>> {
+        self.record("wifi_state", backend_ref);
+        self.with_vm(backend_ref, |vm| Ok(vm.wifi.clone()))
+    }
+
+    async fn attach_wifi(
+        &self,
+        backend_ref: &str,
+        adapter_id: &str,
+        expected_vendor_id: Option<&str>,
+        expected_product_id: Option<&str>,
+    ) -> LabResult<MachineWifiAttachment> {
+        self.mutate("attach_wifi", backend_ref)?;
+        let port_id = lab_core::wifi::validate_usb_port_id(adapter_id)?;
+        let (ours, hibernated) = self.with_vm(backend_ref, |vm| {
+            Ok((
+                vm.ownership == Ownership::Ours,
+                vm.state == MachineState::Hibernated,
+            ))
+        })?;
+        if !ours {
+            return Err(LabError::forbidden(
+                "USB Wi-Fi passthrough can only be changed on machines created by Testlab",
+                None,
+            ));
+        }
+        if hibernated {
+            return Err(LabError::conflict(
+                format!("'{backend_ref}' is hibernated"),
+                Some("Resume or stop the machine before attaching a USB Wi-Fi adapter."),
+            ));
+        }
+        let adapter = lock_unpoison(&self.wifi_adapters)
+            .iter()
+            .find(|a| a.id == port_id)
+            .cloned()
+            .ok_or_else(|| LabError::not_found(format!("USB Wi-Fi adapter '{port_id}'")))?;
+        if let Some(vid) = expected_vendor_id
+            && adapter.vendor_id != vid
+        {
+            return Err(LabError::conflict(
+                format!("USB port '{port_id}' vendor mismatch"),
+                None,
+            ));
+        }
+        if let Some(pid) = expected_product_id
+            && adapter.product_id != pid
+        {
+            return Err(LabError::conflict(
+                format!("USB port '{port_id}' product mismatch"),
+                None,
+            ));
+        }
+        {
+            let vms = lock_unpoison(&self.vms);
+            if let Some((holder, _)) = vms.iter().find(|(name, vm)| {
+                name.as_str() != backend_ref
+                    && vm.wifi.as_ref().is_some_and(|w| w.adapter_id == port_id)
+            }) {
+                return Err(LabError::conflict(
+                    format!("USB Wi-Fi adapter '{port_id}' is already attached to '{holder}'"),
+                    Some("Detach it from that machine first."),
+                ));
+            }
+        }
+        let att = MachineWifiAttachment {
+            adapter_id: adapter.id,
+            vendor_id: adapter.vendor_id,
+            product_id: adapter.product_id,
+            label: adapter.label,
+            active: true,
+        };
+        self.with_vm(backend_ref, |vm| {
+            vm.wifi = Some(att.clone());
+            Ok(())
+        })?;
+        Ok(att)
+    }
+
+    async fn detach_wifi(&self, backend_ref: &str) -> LabResult<()> {
+        self.mutate("detach_wifi", backend_ref)?;
+        let (ours, hibernated) = self.with_vm(backend_ref, |vm| {
+            Ok((
+                vm.ownership == Ownership::Ours,
+                vm.state == MachineState::Hibernated,
+            ))
+        })?;
+        if !ours {
+            return Err(LabError::forbidden(
+                "USB Wi-Fi passthrough can only be changed on machines created by Testlab",
+                None,
+            ));
+        }
+        if hibernated {
+            return Err(LabError::conflict(
+                format!("'{backend_ref}' is hibernated"),
+                Some("Resume or stop the machine before detaching a USB Wi-Fi adapter."),
+            ));
+        }
+        self.with_vm(backend_ref, |vm| {
+            vm.wifi = None;
+            Ok(())
+        })
+    }
+}
+
+#[async_trait]
 impl ArchiveProvider for FakeProvider {
     async fn export_size(&self, backend_ref: &str) -> LabResult<u64> {
         self.record("export_size", backend_ref);
@@ -1446,6 +1599,7 @@ impl ArchiveProvider for FakeProvider {
                 thermal: None,
                 battery_attached: def["battery_attached"].as_bool().unwrap_or(false),
                 battery: None,
+                wifi: None,
             },
         );
         progress(1.0);

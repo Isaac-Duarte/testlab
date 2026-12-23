@@ -51,6 +51,7 @@ mod security_and_hardening;
 mod sharing_quotas;
 mod tart_node;
 mod thermal;
+mod wifi;
 
 const ALICE: &str = "alice@example.com";
 const BOB: &str = "bob@example.com";

@@ -15,9 +15,9 @@ use bytes::{BufMut as _, Bytes, BytesMut};
 use lab_core::{
     BatteryConfig, CdromSlot, CloneSpec, ConsoleEndpoint, ConsoleProtocol, CreateSpec,
     DiscoveredMachine, DisplayGeometry, DomainSample, EvictCacheResponse, ExecOutput,
-    GuestActRequest, GuestActResponse, KeyChordStep, LabError, MachineExport,
-    MachineHardwareConfig, MachineState, MouseStep, NetworkPlan, NicInfo, NodeCapacity,
-    NodeDoctorResponse, OsFamily, ProviderKind, Resources, Snapshot, ThermalConfig,
+    GuestActRequest, GuestActResponse, HostWifiAdapter, KeyChordStep, LabError, MachineExport,
+    MachineHardwareConfig, MachineState, MachineWifiAttachment, MouseStep, NetworkPlan, NicInfo,
+    NodeCapacity, NodeDoctorResponse, OsFamily, ProviderKind, Resources, Snapshot, ThermalConfig,
 };
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -547,6 +547,19 @@ define_rpc_ops! {
         config: BatteryConfig,
     },
 
+    // Physical USB Wi-Fi adapter passthrough
+    ListWifiAdapters => "list_wifi_adapters", unit,
+    WifiState => "wifi_state", direct { backend_ref: String },
+    AttachWifi => "attach_wifi", direct {
+        backend_ref: String,
+        adapter_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_vendor_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_product_id: Option<String>,
+    },
+    DetachWifi => "detach_wifi", direct { backend_ref: String },
+
     // Artifacts & archives
     EnsureImage => "ensure_image", none { image: ImageRef },
     EvictImage => "evict_image", none { sha256: String },
@@ -674,6 +687,9 @@ pub enum NodeRpcResult {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         config: Option<BatteryConfig>,
     },
+    WifiAdapters(Vec<HostWifiAdapter>),
+    WifiAttachment(Option<MachineWifiAttachment>),
+    WifiAttached(MachineWifiAttachment),
     Doctor(NodeDoctorResponse),
     EvictCache(EvictCacheResponse),
     UpdateStaged(StagedUpdateInfo),
@@ -737,6 +753,12 @@ impl fmt::Debug for NodeRpcResult {
                 .field("enabled", &config.as_ref().map(|c| c.enabled))
                 .field("charge_percent", &config.as_ref().map(|c| c.charge_percent))
                 .finish(),
+            Self::WifiAdapters(adapters) => f
+                .debug_tuple("WifiAdapters")
+                .field(&adapters.len())
+                .finish(),
+            Self::WifiAttachment(att) => f.debug_tuple("WifiAttachment").field(att).finish(),
+            Self::WifiAttached(att) => f.debug_tuple("WifiAttached").field(att).finish(),
             Self::Doctor(report) => f
                 .debug_struct("Doctor")
                 .field("exit_code", &report.exit_code)
@@ -909,6 +931,7 @@ mod tests {
             remote_update: true,
             thermal_sensors: true,
             battery_emulation: true,
+            wifi_passthrough: true,
         };
         let cap = NodeCapacity {
             hostname: "kvm-1.internal".into(),

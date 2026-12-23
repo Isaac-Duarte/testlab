@@ -722,6 +722,10 @@ api_type! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         pub battery: Option<crate::BatteryConfig>,
+        /// Attached physical USB Wi-Fi adapter passthrough lease (omitted when none attached).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub wifi: Option<crate::MachineWifiAttachment>,
         /// Visibility scope (`private`, `group`, or `everyone`).
         #[serde(default)]
         pub visibility: MachineVisibility,

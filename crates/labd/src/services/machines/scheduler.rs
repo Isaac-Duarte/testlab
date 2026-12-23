@@ -6,8 +6,8 @@
 use std::sync::Arc;
 
 use lab_core::{
-    LabError, LabResult, MAX_MACOS_CONCURRENT_VMS, MachineState, NetworkCondition, NetworkMode,
-    NodeVersionStatus, OsFamily, Provider, ProviderKind, Resources,
+    HostWifiAdapter, LabError, LabResult, MAX_MACOS_CONCURRENT_VMS, MachineState, NetworkCondition,
+    NetworkMode, NodeVersionStatus, OsFamily, Provider, ProviderKind, Resources,
 };
 use uuid::Uuid;
 
@@ -89,6 +89,8 @@ pub struct PlacedNode {
     pub node_name: String,
     pub kind: ProviderKind,
     pub provider: Arc<dyn Provider>,
+    /// Reserved physical USB Wi-Fi adapter on `node_id` when `PlacementRequest.require_wifi` is set.
+    pub wifi_adapter: Option<HostWifiAdapter>,
 }
 
 /// Inputs to the multi-node scheduler for placing `count` machines.
@@ -104,6 +106,8 @@ pub struct PlacementRequest<'a> {
     pub uncached_image_gib: u64,
     /// Required node placement labels (from request, image, and packs) that candidate nodes must all carry.
     pub required_node_labels: Vec<String>,
+    /// When `true`, require and reserve a free physical USB Wi-Fi adapter on the target node.
+    pub require_wifi: bool,
     pub count: u32,
 }
 
@@ -138,6 +142,7 @@ struct NodeBudget {
     virtual_pending_slots: u32,
     virtual_pending_disk_gib: u64,
     cache_warmed_in_batch: bool,
+    free_wifi_adapters: Vec<HostWifiAdapter>,
 }
 
 impl NodeBudget {
@@ -149,6 +154,8 @@ impl NodeBudget {
     ) -> LabResult<Self> {
         let mut db_active_on_node: u32 = 0;
         let mut db_pending_mib: u64 = 0;
+        let mut leased_wifi_ids: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
         for mw in all_machines {
             if mw.node_id != handle.id || Some(mw.machine.id) == except {
                 continue;
@@ -162,7 +169,19 @@ impl NodeBudget {
             ) {
                 db_pending_mib = db_pending_mib.saturating_add(mw.machine.resources.memory_mib);
             }
+            if !matches!(
+                mw.machine.state,
+                MachineState::Archived | MachineState::Deleting
+            ) && let Some(att) = mw.machine.wifi.as_ref()
+            {
+                leased_wifi_ids.insert(att.adapter_id.clone());
+            }
         }
+        let discovered_wifi = crate::wifi::discovered_adapters_for_node(&handle).await;
+        let free_wifi_adapters: Vec<HostWifiAdapter> = discovered_wifi
+            .into_iter()
+            .filter(|a| !leased_wifi_ids.contains(&a.id))
+            .collect();
 
         if let Some(cap) = handle.capacity() {
             let reserve_mib = handle.memory_reserve_mib();
@@ -201,6 +220,7 @@ impl NodeBudget {
                 virtual_pending_slots: 0,
                 virtual_pending_disk_gib: 0,
                 cache_warmed_in_batch: false,
+                free_wifi_adapters,
             })
         } else {
             // In-memory local FakeProvider fallback (dev / e2e / unit tests without NodeCapacity).
@@ -235,6 +255,7 @@ impl NodeBudget {
                 virtual_pending_slots: 0,
                 virtual_pending_disk_gib: 0,
                 cache_warmed_in_batch: false,
+                free_wifi_adapters,
             })
         }
     }
@@ -352,12 +373,13 @@ impl NodeBudget {
         self.cache_warmed_in_batch = true;
     }
 
-    fn to_placed(&self) -> PlacedNode {
+    fn to_placed(&self, wifi_adapter: Option<HostWifiAdapter>) -> PlacedNode {
         PlacedNode {
             node_id: self.handle.id.clone(),
             node_name: self.handle.display_name(),
             kind: self.handle.kind,
             provider: self.handle.provider(),
+            wifi_adapter,
         }
     }
 }
@@ -642,6 +664,29 @@ pub async fn select_nodes(st: &AppState, req: &PlacementRequest<'_>) -> LabResul
             {
                 continue;
             }
+            if req.require_wifi && !b.handle.capabilities().wifi_passthrough {
+                last_err = Some(LabError::unsupported_with_hint(
+                    format!(
+                        "USB Wi-Fi passthrough on node '{}'",
+                        b.handle.display_name()
+                    ),
+                    "Pick a Linux KVM compute node with USB Wi-Fi passthrough support.",
+                ));
+                continue;
+            }
+            if req.require_wifi && b.free_wifi_adapters.is_empty() {
+                last_err = Some(LabError::Capacity {
+                    message: format!(
+                        "node '{}' has no free USB Wi-Fi adapter available",
+                        b.handle.display_name()
+                    ),
+                    hint: Some(
+                        "Detach Wi-Fi from another machine or plug in an additional USB Wi-Fi dongle."
+                            .into(),
+                    ),
+                });
+                continue;
+            }
             let min_disk = b.min_disk_free_gib(&req.image_cache_keys, req.uncached_image_gib);
             match b.check_fit(req.resources.memory_mib, 1, min_disk) {
                 Ok(usable) => {
@@ -694,7 +739,12 @@ pub async fn select_nodes(st: &AppState, req: &PlacementRequest<'_>) -> LabResul
             0
         };
         budgets[chosen].commit_virtual(req.resources.memory_mib, 1, commit_disk);
-        placements.push(budgets[chosen].to_placed());
+        let wifi_adapter = if req.require_wifi {
+            Some(budgets[chosen].free_wifi_adapters.remove(0))
+        } else {
+            None
+        };
+        placements.push(budgets[chosen].to_placed(wifi_adapter));
     }
 
     Ok(placements)
@@ -831,6 +881,7 @@ mod tests {
             virtual_pending_slots: 0,
             virtual_pending_disk_gib: 0,
             cache_warmed_in_batch: false,
+            free_wifi_adapters: Vec::new(),
         }
     }
 

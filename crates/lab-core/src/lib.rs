@@ -59,6 +59,7 @@ pub mod provider;
 pub mod stats;
 pub mod storage;
 pub mod thermal;
+pub mod wifi;
 pub mod xml;
 
 pub use agent::*;
@@ -87,10 +88,14 @@ pub use provider::{
     ArchiveProvider, BatteryProvider, CdromSlot, CloneSpec, ConsoleEndpoint, ConsoleScope,
     CreateSpec, CuaProvider, DiscoveredMachine, DomainSample, ExecOutput, GuestProvider,
     MachineExport, MachineOpsProvider, MediaProvider, NetworkPlan, NetworkProvider, NicInfo,
-    Ownership, ProgressFn, Provider, SnapshotProvider, ThermalProvider,
+    Ownership, ProgressFn, Provider, SnapshotProvider, ThermalProvider, WifiProvider,
 };
 pub use storage::*;
 pub use thermal::{
     PatchThermalRequest, SetThermalRequest, ThermalConfig, ThermalLimits, ThermalOptions,
     ThermalPreset, ThermalSensor, ThermalSensorPatch, ThermalStateResponse,
+};
+pub use wifi::{
+    AttachWifiRequest, HostWifiAdapter, MachineWifiAttachment, MachineWifiResponse,
+    WifiAdapterStatus, WifiOptions,
 };

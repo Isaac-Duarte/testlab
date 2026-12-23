@@ -5,6 +5,7 @@
 //! restart underneath a long-running `labd`, [`Inner::conn`] checks `virConnectIsAlive`
 //! before returning the handle and reconnects transparently if the connection dropped.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -31,6 +32,7 @@ pub(crate) struct Inner {
     pub(crate) rfb_pool: Arc<lab_rfb::RfbSessionPool>,
     pub(crate) thermal: Arc<crate::thermal::server::ThermalBmcManager>,
     pub(crate) battery: Arc<crate::battery::server::BatteryAcpiManager>,
+    pub(crate) known_wifi_ports: Mutex<BTreeSet<String>>,
 }
 
 /// Open a new libvirt connection to `uri`.

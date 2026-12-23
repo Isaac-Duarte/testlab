@@ -362,10 +362,11 @@ pub fn rewrite_for_clone(
         out = rewrite_resources(&out, r.vcpus, r.memory_mib)?;
     }
 
-    // Never inherit the source VM's thermal BMC or battery UART loopback ports; the controller
-    // re-attaches hardware on fresh ports if the child keeps thermal sensors or battery enabled.
+    // Never inherit the source VM's thermal BMC, battery UART loopback ports, or physical USB
+    // hostdev passthrough devices; the controller re-attaches virtual hardware if enabled.
     out = crate::thermal::detach_bmc_xml(&out)?;
     out = crate::battery::detach_battery_xml(&out)?;
+    out = crate::wifi::detach_usb_hostdevs_xml(&out)?;
 
     // Sanity check: rewritten document must still be well-formed XML.
     roxmltree::Document::parse(&out).map_err(|e| {

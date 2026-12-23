@@ -216,6 +216,17 @@ async fn every_api_backed_labctl_command_works_with_scoped_bearer_tokens() {
     .unwrap();
 
     let provider = Arc::new(FakeProvider::new());
+    provider.set_wifi_adapters(vec![lab_core::HostWifiAdapter {
+        id: "1-9".into(),
+        vendor_id: "35bc".into(),
+        product_id: "0108".into(),
+        label: "Realtek 802.11ax WLAN Adapter".into(),
+        interface_name: Some("wlan1".into()),
+        bus: 1,
+        device: 11,
+        speed_mbps: Some(480),
+        attached_domain: None,
+    }]);
     // Hook Linux script execution for software pack + runbook + log staging + clipboard/ui-tree.
     {
         let installed = Arc::new(AtomicBool::new(false));
@@ -782,6 +793,23 @@ async fn every_api_backed_labctl_command_works_with_scoped_bearer_tokens() {
         assert_ok(leaf, &o, &mut exercised);
     }
 
+    let o = run_labctl(&url, &read_token, &["wifi", "adapters"]).await;
+    assert_ok("wifi adapters", &o, &mut exercised);
+
+    let o = run_labctl(&url, &read_token, &["wifi", "get", "parity-vm"]).await;
+    assert_ok("wifi get", &o, &mut exercised);
+
+    let o = run_labctl(
+        &url,
+        &vm_token,
+        &["wifi", "attach", "parity-vm", "--adapter", "1-9"],
+    )
+    .await;
+    assert_ok("wifi attach", &o, &mut exercised);
+
+    let o = run_labctl(&url, &vm_token, &["wifi", "detach", "parity-vm"]).await;
+    assert_ok("wifi detach", &o, &mut exercised);
+
     let o = run_labctl(
         &url,
         &vm_token,
@@ -885,6 +913,17 @@ async fn battery_endpoints_enforce_scoped_bearer_token_permissions() {
     .unwrap();
 
     let provider = Arc::new(FakeProvider::new());
+    provider.set_wifi_adapters(vec![lab_core::HostWifiAdapter {
+        id: "1-9".into(),
+        vendor_id: "35bc".into(),
+        product_id: "0108".into(),
+        label: "Realtek 802.11ax WLAN Adapter".into(),
+        interface_name: Some("wlan1".into()),
+        bus: 1,
+        device: 11,
+        speed_mbps: Some(480),
+        attached_domain: None,
+    }]);
     let nodes = Arc::new(NodeRegistry::new());
     nodes.register(Arc::new(NodeHandle::local(
         "local",

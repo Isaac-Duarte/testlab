@@ -85,6 +85,11 @@ vi.mock('#lib/data/queries.svelte.js', () => ({
 			return mockState.netOpts;
 		}
 	}),
+	wifiAdaptersQuery: () => ({
+		get data() {
+			return undefined;
+		}
+	}),
 	packsQuery: () => ({
 		get data() {
 			return mockState.packs;

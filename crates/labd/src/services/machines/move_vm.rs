@@ -150,6 +150,16 @@ pub fn validate_move_nodes(
     source_node: &NodeHandle,
     target_node: &NodeHandle,
 ) -> LabResult<()> {
+    if machine.wifi.is_some() {
+        return Err(LabError::conflict(
+            format!(
+                "{} has a physical USB Wi-Fi adapter attached on node '{}'",
+                machine.name,
+                source_node.display_name()
+            ),
+            Some("Detach the USB Wi-Fi adapter before moving this machine to another node."),
+        ));
+    }
     if target_node.id == source_node.id || target_node.id == machine.node_id {
         return Err(LabError::invalid(
             format!(
@@ -920,6 +930,7 @@ mod tests {
             hardware: None,
             thermal: None,
             battery: None,
+            wifi: None,
             visibility: lab_core::MachineVisibility::Private,
             group_id: None,
             group_name: None,

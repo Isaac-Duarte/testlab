@@ -117,6 +117,7 @@ impl MockMetrics {
                 remote_update: true,
                 thermal_sensors: true,
                 battery_emulation: true,
+                wifi_passthrough: true,
             },
             reserve_mib: 2048,
         }

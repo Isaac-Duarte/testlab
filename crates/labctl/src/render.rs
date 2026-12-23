@@ -466,6 +466,85 @@ pub fn battery_state(machine_name: &str, state: &lab_core::BatteryStateResponse)
     out
 }
 
+/// `labctl wifi adapters`: physical USB Wi-Fi adapters across compute nodes.
+pub fn wifi_options(o: &lab_core::WifiOptions) -> String {
+    let mut out = if o.adapters.is_empty() {
+        "No physical USB Wi-Fi adapters detected.\n".to_owned()
+    } else {
+        table_rows(
+            &o.adapters,
+            &["NODE", "PORT", "VID:PID", "ADAPTER", "STATUS"],
+            |a| {
+                let status = if !a.node_online {
+                    "node offline".to_owned()
+                } else if let Some(ref name) = a.in_use_by_machine_name {
+                    format!("in use by {name}")
+                } else {
+                    "available".to_owned()
+                };
+                vec![
+                    a.node_name.clone(),
+                    a.adapter.id.clone(),
+                    format!("{}:{}", a.adapter.vendor_id, a.adapter.product_id),
+                    a.adapter.label.clone(),
+                    status,
+                ]
+            },
+        )
+    };
+    if let Some(reason) = o.reason.as_deref() {
+        let _ = writeln!(out, "\nUnavailable: {reason}");
+    }
+    out
+}
+
+/// `labctl wifi get|attach|detach`: machine USB Wi-Fi passthrough status.
+pub fn wifi_state(machine_name: &str, state: &lab_core::MachineWifiResponse) -> String {
+    let mut out = String::new();
+    match state.wifi.as_ref() {
+        Some(att) => {
+            let status = if att.active {
+                "attached"
+            } else {
+                "pending boot"
+            };
+            let _ = writeln!(out, "{machine_name}: USB Wi-Fi {status}");
+            let pairs = vec![
+                ("Adapter", att.label.clone()),
+                ("USB port", att.adapter_id.clone()),
+                ("VID:PID", format!("{}:{}", att.vendor_id, att.product_id)),
+            ];
+            out.push_str(&kv(&pairs));
+        }
+        None => {
+            let _ = writeln!(out, "{machine_name}: no USB Wi-Fi adapter attached");
+        }
+    }
+    if !state.node_adapters.is_empty() {
+        out.push_str("\nNode adapters:\n");
+        out.push_str(&table_rows(
+            &state.node_adapters,
+            &["PORT", "VID:PID", "ADAPTER", "STATUS"],
+            |a| {
+                let status = if !a.node_online {
+                    "node offline".to_owned()
+                } else if let Some(ref name) = a.in_use_by_machine_name {
+                    format!("in use by {name}")
+                } else {
+                    "available".to_owned()
+                };
+                vec![
+                    a.adapter.id.clone(),
+                    format!("{}:{}", a.adapter.vendor_id, a.adapter.product_id),
+                    a.adapter.label.clone(),
+                    status,
+                ]
+            },
+        ));
+    }
+    out
+}
+
 /// `labctl net-conditions`: the presets and what this host can do.
 pub fn network_options(o: &lab_core::NetworkOptions) -> String {
     let mut out = table_rows(&o.presets, &["PRESET", "NAME", "VALUES"], |p| {

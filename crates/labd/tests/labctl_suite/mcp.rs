@@ -640,6 +640,7 @@ async fn prefix_isolation_and_imported_machine_refusal() {
             network_condition: None,
             thermal: None,
             battery: None,
+            wifi: None,
             node_id: None,
             node_labels: Vec::new(),
             tags: Vec::new(),

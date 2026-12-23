@@ -46,6 +46,7 @@ pub mod tour;
 pub mod trajectory;
 pub mod users;
 pub mod webhooks;
+pub mod wifi;
 
 /// Default body size cap for `/api/*` requests (1 MiB).
 const DEFAULT_API_BODY_LIMIT_BYTES: usize = 1024 * 1024;
@@ -210,6 +211,12 @@ fn protected_openapi_router() -> OpenApiRouter<AppState> {
             battery::get_battery,
             battery::set_battery,
             battery::patch_battery
+        ))
+        .routes(routes!(wifi::adapters))
+        .routes(routes!(
+            wifi::get_wifi,
+            wifi::attach_wifi,
+            wifi::detach_wifi
         ))
         .routes(routes!(machines::start_machine))
         .routes(routes!(machines::stop_machine))

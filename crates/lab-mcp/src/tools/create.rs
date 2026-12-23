@@ -66,6 +66,7 @@ struct CreateMachineArgs {
     thermal: Option<Value>,
     battery: Option<Value>,
     battery_preset: Option<String>,
+    wifi: Option<bool>,
     #[serde(default = "default_true")]
     wait: bool,
     timeout_secs: Option<u64>,
@@ -302,6 +303,7 @@ async fn build_create_machine_request<T: ApiTransport + ?Sized>(
         network_condition,
         thermal,
         battery,
+        wifi: args.wifi,
         node_id: args.node_id,
         iso_image_id: target.iso_image_id,
         disk_bus: args.disk_bus,

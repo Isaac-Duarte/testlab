@@ -43,6 +43,7 @@
 	import MediaControl from './MediaControl.svelte';
 	import NetworkControl from './NetworkControl.svelte';
 	import ThermalControl from './ThermalControl.svelte';
+	import WifiControl from './WifiControl.svelte';
 	import { createLiveScreenshot } from './screenshot.svelte.js';
 
 	let {
@@ -291,6 +292,7 @@
 			<MediaControl {m} {canUse} revealIndex={4} />
 			<ThermalControl {m} {canUse} revealIndex={5} />
 			<BatteryControl {m} {canUse} revealIndex={6} />
+			<WifiControl {m} {canUse} revealIndex={7} />
 		{/if}
 
 		<section class="card pad stack reveal-rise" style="--i:4;gap:10px" aria-labelledby="notes-t">

@@ -169,6 +169,7 @@ impl NodeHandle {
             remote_update: false,
             thermal_sensors: kind == ProviderKind::Libvirt,
             battery_emulation: kind == ProviderKind::Libvirt,
+            wifi_passthrough: kind == ProviderKind::Libvirt,
         };
         Self {
             id: id.into(),

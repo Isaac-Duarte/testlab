@@ -661,13 +661,13 @@ pub fn check_api_token_route(
             | ["jobs", _, "cancel"],
         )
         | ("PATCH" | "DELETE", ["machines", _])
-        | ("DELETE", ["machines", _, "snapshots", _] | ["images", _])
+        | ("DELETE", ["machines", _, "snapshots", _] | ["machines", _, "wifi"] | ["images", _])
         | (
             "PUT",
             [
                 "machines",
                 _,
-                "expiry" | "keep-running" | "network" | "thermal" | "battery",
+                "expiry" | "keep-running" | "network" | "thermal" | "battery" | "wifi",
             ],
         )
         | ("PATCH", ["machines", _, "thermal" | "battery"]) => Some(&[TokenScope::Vm]),
@@ -678,8 +678,8 @@ pub fn check_api_token_route(
             "GET",
             [
                 "me" | "metrics" | "nodes" | "network-conditions" | "thermal-presets"
-                | "battery-presets" | "machines" | "jobs" | "events" | "catalog" | "images"
-                | "openapi.json",
+                | "battery-presets" | "wifi-adapters" | "machines" | "jobs" | "events" | "catalog"
+                | "images" | "openapi.json",
             ]
             | ["me", "tour"]
             | ["host", "capacity" | "lifecycle"]
@@ -690,7 +690,7 @@ pub fn check_api_token_route(
                 "machines",
                 _,
                 "snapshots" | "recordings" | "jobs" | "hitl" | "trajectory" | "media" | "metrics"
-                | "thermal" | "battery",
+                | "thermal" | "battery" | "wifi",
             ]
             | ["machines", _, "hitl", _]
             | ["recordings", _, "trajectory"]

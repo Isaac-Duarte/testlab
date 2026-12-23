@@ -347,6 +347,12 @@ async fn run_archive(
             ));
         }
     }
+    if m.wifi.is_some() {
+        if let Some(wp) = provider.as_wifi() {
+            let _ = wp.detach_wifi(&m.backend_ref).await;
+        }
+        db::set_machine_wifi(&st.db, m.id, None).await?;
+    }
     let snapshots = match provider.as_snapshots() {
         Some(snaps) => snaps.snapshots(&m.backend_ref).await.unwrap_or_default(),
         None => Vec::new(),

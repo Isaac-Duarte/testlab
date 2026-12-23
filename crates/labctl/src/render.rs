@@ -330,6 +330,142 @@ pub fn thermal_state(machine_name: &str, state: &lab_core::ThermalStateResponse)
     out
 }
 
+/// `labctl battery presets`: built-in virtual battery profiles and cluster availability.
+pub fn battery_options(o: &lab_core::BatteryOptions) -> String {
+    let mut out = table_rows(
+        &o.presets,
+        &[
+            "PRESET", "LABEL", "CHARGE", "AC", "STATE", "HEALTH", "CYCLES", "SUMMARY",
+        ],
+        |p| {
+            let c = &p.config;
+            let charge = if c.present {
+                format!("{:.0}%", c.charge_percent)
+            } else {
+                "-".into()
+            };
+            let health = if c.present {
+                format!("{:.0}%", c.health_percent())
+            } else {
+                "-".into()
+            };
+            let cycles = if c.present {
+                c.cycle_count.to_string()
+            } else {
+                "-".into()
+            };
+            vec![
+                p.id.clone(),
+                p.label.clone(),
+                charge,
+                if c.ac_online { "online" } else { "offline" }.into(),
+                label(&c.state),
+                health,
+                cycles,
+                p.summary.clone(),
+            ]
+        },
+    );
+    let l = &o.limits;
+    let _ = writeln!(
+        out,
+        "\nCharge: {:.0}-{:.0}% · Health: {:.0}-{:.0}% · Capacity: {}-{} mWh · Rate: 0-{} mW · Voltage: {}-{} mV · Cycles: 0-{}",
+        l.min_charge_percent,
+        l.max_charge_percent,
+        l.min_health_percent,
+        l.max_health_percent,
+        l.min_capacity_mwh,
+        l.max_capacity_mwh,
+        l.max_rate_mw,
+        l.min_voltage_mv,
+        l.max_voltage_mv,
+        l.max_cycle_count,
+    );
+    if !o.available
+        && let Some(reason) = &o.reason
+    {
+        let _ = writeln!(out, "Unavailable: {reason}");
+    }
+    out
+}
+
+/// `labctl battery get|set|update`: virtual ACPI battery summary and hardware attachment status.
+pub fn battery_state(machine_name: &str, state: &lab_core::BatteryStateResponse) -> String {
+    let mut out = String::new();
+    let c = &state.config;
+    if !c.enabled {
+        let _ = writeln!(out, "{machine_name}: virtual battery disabled");
+        return out;
+    }
+    let hw = if state.hardware_attached {
+        "ACPI battery attached"
+    } else {
+        "pending start"
+    };
+    let _ = writeln!(out, "{machine_name}: virtual battery enabled ({hw})\n");
+    let charge = if c.present {
+        format!(
+            "{:.1}% ({} / {} mWh)",
+            c.charge_percent, state.remaining_capacity_mwh, c.full_charge_capacity_mwh
+        )
+    } else {
+        "not present".into()
+    };
+    let rate = if c.present && c.rate_mw > 0 {
+        format!("{} mW ({:.1} W)", c.rate_mw, f64::from(c.rate_mw) / 1000.0)
+    } else {
+        format!("{} mW", c.rate_mw)
+    };
+    let health = if c.present {
+        format!(
+            "{:.1}% ({} / {} mWh full/design)",
+            state.health_percent, c.full_charge_capacity_mwh, c.design_capacity_mwh
+        )
+    } else {
+        format!(
+            "- ({} / {} mWh full/design)",
+            c.full_charge_capacity_mwh, c.design_capacity_mwh
+        )
+    };
+    let voltage = if c.present {
+        format!("{} mV (design {} mV)", c.voltage_mv, c.design_voltage_mv)
+    } else {
+        format!(
+            "{} mV (battery absent; design {} mV)",
+            c.voltage_mv, c.design_voltage_mv
+        )
+    };
+    let pairs = [
+        (
+            "AC adapter",
+            if c.ac_online { "online" } else { "offline" }.into(),
+        ),
+        (
+            "Battery",
+            if c.present { "present" } else { "absent" }.into(),
+        ),
+        ("State", label(&c.state)),
+        ("Charge", charge),
+        ("Power rate", rate),
+        ("Health", health),
+        ("Cycles", c.cycle_count.to_string()),
+        ("Voltage", voltage),
+        (
+            "Thresholds",
+            format!("warning {}%, low {}%", c.warning_percent, c.low_percent),
+        ),
+        (
+            "Identity",
+            format!(
+                "{} {} ({}, serial {})",
+                c.oem, c.model, c.chemistry, c.serial
+            ),
+        ),
+    ];
+    out.push_str(&kv(&pairs));
+    out
+}
+
 /// `labctl net-conditions`: the presets and what this host can do.
 pub fn network_options(o: &lab_core::NetworkOptions) -> String {
     let mut out = table_rows(&o.presets, &["PRESET", "NAME", "VALUES"], |p| {
@@ -450,6 +586,11 @@ pub fn machine(m: &Machine, snaps: &[Snapshot]) -> String {
             parts.push(format!("TPM {}", if tpm { "on" } else { "off" }));
         }
         let _ = writeln!(out, "Hardware: {}", parts.join(", "));
+    }
+    if let Some(b) = &m.battery
+        && b.enabled
+    {
+        let _ = writeln!(out, "Battery: {}", b.summary());
     }
     if !m.attached_media.is_empty() {
         let slots: Vec<String> = m
@@ -1744,6 +1885,7 @@ Member since: 1970-01-01 00:00Z
             secure_boot: Some(true),
             tpm: Some(true),
             thermal_sensors: None,
+            battery: None,
         });
         x.attached_media = vec![
             AttachedMedia {
@@ -2136,6 +2278,78 @@ Member since: 1970-01-01 00:00Z
                 updated_at: OffsetDateTime::UNIX_EPOCH,
             }]),
             &["SCOPE", "VISIBILITY", "user (Alice)", "scoped"],
+        );
+    }
+
+    #[test]
+    fn battery_options_and_state_rendering() {
+        let opts = lab_core::BatteryOptions {
+            presets: lab_core::battery_presets(),
+            limits: lab_core::battery::limits(),
+            available: false,
+            reason: Some("No KVM nodes online".into()),
+        };
+        assert_contains_all(
+            &battery_options(&opts),
+            &[
+                "PRESET",
+                "HEALTH",
+                "CYCLES",
+                "healthy_ac",
+                "degraded",
+                "58%",
+                "920",
+                "worn_out",
+                "missing",
+                "Unavailable: No KVM nodes online",
+            ],
+        );
+
+        let mid = Uuid::nil();
+        let degraded = lab_core::BatteryStateResponse::from_config(
+            mid,
+            lab_core::find_battery_preset("degraded").unwrap().config,
+            true,
+        );
+        assert_contains_all(
+            &battery_state("laptop-1", &degraded),
+            &[
+                "laptop-1: virtual battery enabled (ACPI battery attached)",
+                "AC adapter: offline",
+                "Battery:    present",
+                "State:      discharging",
+                "Charge:     65.0% (22620 / 34800 mWh)",
+                "Power rate: 14000 mW (14.0 W)",
+                "Health:     58.0% (34800 / 60000 mWh full/design)",
+                "Cycles:     920",
+                "Voltage:    11050 mV (design 11400 mV)",
+            ],
+        );
+
+        let missing = lab_core::BatteryStateResponse::from_config(
+            mid,
+            lab_core::find_battery_preset("missing").unwrap().config,
+            false,
+        );
+        assert_contains_all(
+            &battery_state("ac-only", &missing),
+            &[
+                "ac-only: virtual battery enabled (pending start)",
+                "AC adapter: online",
+                "Battery:    absent",
+                "Charge:     not present",
+                "0 mV (battery absent; design 11400 mV)",
+            ],
+        );
+
+        let disabled = lab_core::BatteryStateResponse::from_config(
+            mid,
+            lab_core::BatteryConfig::disabled(),
+            false,
+        );
+        assert_eq!(
+            battery_state("plain-vm", &disabled),
+            "plain-vm: virtual battery disabled\n"
         );
     }
 }

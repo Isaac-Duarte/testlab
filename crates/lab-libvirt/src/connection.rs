@@ -30,6 +30,7 @@ pub(crate) struct Inner {
     pub(crate) conn: Mutex<Option<Connect>>,
     pub(crate) rfb_pool: Arc<lab_rfb::RfbSessionPool>,
     pub(crate) thermal: Arc<crate::thermal::server::ThermalBmcManager>,
+    pub(crate) battery: Arc<crate::battery::server::BatteryAcpiManager>,
 }
 
 /// Open a new libvirt connection to `uri`.

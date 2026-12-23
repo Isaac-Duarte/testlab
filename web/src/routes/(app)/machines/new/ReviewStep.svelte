@@ -5,6 +5,7 @@
 	import type { Image } from '#lib/api/types/Image.js';
 	import type { MachineVisibility } from '#lib/api/types/MachineVisibility.js';
 	import type { Resources } from '#lib/api/types/Resources.js';
+	import { BATTERY_PRESET_SHORT_LABELS, type WizardBatteryPreset } from '#lib/domain/battery.js';
 	import type { Cost } from '#lib/domain/capacity.js';
 	import { readyIn, type OsChoice } from '#lib/domain/catalog.js';
 	import { gb } from '#lib/domain/format.js';
@@ -42,6 +43,7 @@
 		netChoice,
 		netText,
 		thermalPreset = 'off',
+		batteryPreset = 'off',
 		expiryDays,
 		keptText,
 		nodeLabel,
@@ -81,6 +83,7 @@
 		netChoice: NetChoice;
 		netText: string;
 		thermalPreset?: 'off' | 'normal' | 'warm' | 'throttling' | 'overheat' | 'cold';
+		batteryPreset?: WizardBatteryPreset;
 		expiryDays: number | null;
 		keptText: string;
 		nodeLabel: string;
@@ -130,7 +133,7 @@
 		},
 		{
 			k: 'Options',
-			v: `${netChoice === 'normal' ? 'Normal network' : `Network: ${netText}`}${thermalPreset !== 'off' ? `, Thermal: ${thermalPreset}` : ''}, ${expiryDays === null ? 'kept until you delete it' : keptText}`,
+			v: `${netChoice === 'normal' ? 'Normal network' : `Network: ${netText}`}${thermalPreset !== 'off' ? `, Thermal: ${thermalPreset}` : ''}${batteryPreset !== 'off' ? `, Battery: ${BATTERY_PRESET_SHORT_LABELS[batteryPreset]}` : ''}, ${expiryDays === null ? 'kept until you delete it' : keptText}`,
 			step: 2
 		},
 		...(isIsoBoot

@@ -301,6 +301,7 @@ async fn submit_clone(
         attached_media: Vec::new(),
         hardware: source.hardware.clone(),
         thermal: source.thermal.clone(),
+        battery: source.battery.clone(),
         visibility: lab_core::MachineVisibility::Private,
         group_id: None,
         group_name: None,
@@ -583,6 +584,7 @@ async fn run_clone(
     refresh_state(&st, &provider, &child, MachineState::Running).await?;
     crate::netcond::after_boot(&st, child.id, Some(&ctx), false).await;
     crate::thermal::sync_machine(&st, child.id, Some(&ctx)).await;
+    crate::battery::sync_machine(&st, child.id, Some(&ctx)).await;
     let wait_cap = if child.os == lab_core::OsFamily::Linux {
         CLONE_WAIT_CAP_LINUX_SECS
     } else {
@@ -902,6 +904,7 @@ mod tests {
             attached_media: Vec::new(),
             hardware: None,
             thermal: None,
+            battery: None,
             visibility: lab_core::MachineVisibility::Private,
             group_id: None,
             group_name: None,

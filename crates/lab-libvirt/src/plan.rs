@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use lab_core::{CreateSpec, LabError, LabResult, OsFamily};
 
+use crate::battery::BatteryAttachment;
 use crate::firmware::{Firmware, FirmwareSet};
 use crate::thermal::ThermalBmcAttachment;
 use crate::xml::{DomainPlan, TestlabMeta};
@@ -26,6 +27,8 @@ pub struct PlanInputs<'a> {
     pub instance: String,
     /// Optional loopback TCP BMC attachment for Testlab's virtual thermal IPMI sensors.
     pub thermal_bmc: Option<ThermalBmcAttachment>,
+    /// Optional loopback TCP UART attachment for Testlab's virtual ACPI battery & AC adapter.
+    pub battery: Option<BatteryAttachment>,
 }
 
 const FIRMWARE_HINT: &str = "Install the UEFI firmware package (Arch: `pacman -S edk2-ovmf`, \
@@ -92,6 +95,7 @@ pub fn plan(i: PlanInputs<'_>) -> LabResult<DomainPlan> {
         hyperv,
         console_password: i.console_password,
         thermal_bmc: i.thermal_bmc,
+        battery: i.battery,
         meta: TestlabMeta {
             os: spec.os,
             variant: spec.os_variant.clone(),
@@ -163,6 +167,7 @@ mod tests {
             install_media: s.install_media.iter().map(PathBuf::from).collect(),
             instance: "0f0e0d0c-test-inst".into(),
             thermal_bmc: None,
+            battery: None,
         })
         .unwrap();
         render_domain(&p)
@@ -200,6 +205,7 @@ mod tests {
             install_media: vec![],
             instance: "0f0e0d0c-test-inst".into(),
             thermal_bmc: None,
+            battery: None,
         })
         .unwrap();
         let xml = render_domain(&p);
@@ -400,6 +406,7 @@ mod tests {
             install_media: vec![],
             instance: String::new(),
             thermal_bmc: None,
+            battery: None,
         })
         .unwrap_err();
         assert_eq!(e.code(), "unsupported");
@@ -420,6 +427,7 @@ mod tests {
             install_media: vec![],
             instance: String::new(),
             thermal_bmc: None,
+            battery: None,
         })
         .unwrap_err();
         assert!(e.hint().unwrap().contains("edk2-ovmf"));
@@ -453,6 +461,7 @@ mod tests {
             secure_boot: Some(true),
             tpm: Some(true),
             thermal_sensors: None,
+            battery: None,
         };
         let xml = render(&win_sata);
         let doc = Document::parse(&xml).unwrap();
@@ -486,6 +495,7 @@ mod tests {
             secure_boot: Some(false),
             tpm: Some(false),
             thermal_sensors: None,
+            battery: None,
         };
         let xml2 = render(&win_no_sb);
         let doc2 = Document::parse(&xml2).unwrap();
@@ -517,6 +527,7 @@ mod tests {
             secure_boot: Some(true),
             tpm: Some(true),
             thermal_sensors: None,
+            battery: None,
         };
         let xml3 = render(&linux_sata);
         let doc3 = Document::parse(&xml3).unwrap();
@@ -533,5 +544,44 @@ mod tests {
         assert_eq!(tgt(&disks3[1]), ("sdb".into(), "sata".into()));
         assert_eq!(disks3[1].attribute("device"), Some("cdrom"));
         assert!(disks3[1].children().all(|c| !c.has_tag_name("source")));
+    }
+
+    #[test]
+    fn render_domain_merges_thermal_and_battery_into_single_qemu_commandline() {
+        let s = spec(OsFamily::Windows, true);
+        let p = plan(PlanInputs {
+            spec: &s,
+            network: "default".into(),
+            firmware: &fwset(),
+            machine_dir: Path::new("/m/tl-both"),
+            created: "2026-12-08T00:00:00Z".into(),
+            uuid: uuid::Uuid::nil(),
+            console_password: "pw".into(),
+            base_image: Some("/golden/base.qcow2".into()),
+            install_media: vec![],
+            instance: "inst-1".into(),
+            thermal_bmc: Some(ThermalBmcAttachment {
+                bmc_port: 43001,
+                acpi_port: 43002,
+                ssdt_path: PathBuf::from("/m/tl-both/thermal-ssdt.aml"),
+                reconnect_ms: true,
+            }),
+            battery: Some(BatteryAttachment {
+                acpi_port: 43003,
+                ssdt_path: PathBuf::from("/m/tl-both/battery-ssdt.aml"),
+                reconnect_ms: true,
+            }),
+        })
+        .unwrap();
+        let xml = render_domain(&p);
+        Document::parse(&xml).expect("valid XML");
+        assert!(xml.contains(crate::thermal::QEMU_NS));
+        assert_eq!(xml.matches("<qemu:commandline>").count(), 1);
+        assert_eq!(xml.matches("</qemu:commandline>").count(), 1);
+        assert_eq!(crate::thermal::extract_bmc_port(&xml), Some(43001));
+        assert_eq!(crate::thermal::extract_acpi_port(&xml), Some(43002));
+        assert_eq!(crate::battery::extract_battery_port(&xml), Some(43003));
+        assert!(xml.contains("thermal-ssdt.aml"));
+        assert!(xml.contains("battery-ssdt.aml"));
     }
 }

@@ -1772,7 +1772,7 @@ dependencies = [
 
 [[package]]
 name = "lab-core"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "async-trait",
  "png",
@@ -1789,7 +1789,7 @@ dependencies = [
 
 [[package]]
 name = "lab-guac"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "futures-channel",
  "futures-util",
@@ -1803,7 +1803,7 @@ dependencies = [
 
 [[package]]
 name = "lab-libvirt"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -1826,7 +1826,7 @@ dependencies = [
 
 [[package]]
 name = "lab-mcp"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -1841,7 +1841,7 @@ dependencies = [
 
 [[package]]
 name = "lab-node"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1858,7 +1858,7 @@ dependencies = [
 
 [[package]]
 name = "lab-node-bin"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1896,7 +1896,7 @@ dependencies = [
 
 [[package]]
 name = "lab-node-proto"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1915,7 +1915,7 @@ dependencies = [
 
 [[package]]
 name = "lab-node-worker"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "async-trait",
  "axum",
@@ -1947,7 +1947,7 @@ dependencies = [
 
 [[package]]
 name = "lab-rfb"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "lab-core",
  "tokio",
@@ -1955,7 +1955,7 @@ dependencies = [
 
 [[package]]
 name = "lab-ssrf"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "lab-core",
  "lab-node-proto",
@@ -1965,7 +1965,7 @@ dependencies = [
 
 [[package]]
 name = "lab-tart"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -1988,7 +1988,7 @@ dependencies = [
 
 [[package]]
 name = "labctl"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "async-trait",
  "axum",
@@ -2009,7 +2009,7 @@ dependencies = [
 
 [[package]]
 name = "labd"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "anyhow",
  "argon2",
@@ -2071,7 +2071,7 @@ dependencies = [
 
 [[package]]
 name = "labd-e2e"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "anyhow",
  "async-trait",

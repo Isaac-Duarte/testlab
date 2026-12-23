@@ -168,6 +168,7 @@ impl NodeHandle {
             cdrom_media: kind == ProviderKind::Libvirt,
             remote_update: false,
             thermal_sensors: kind == ProviderKind::Libvirt,
+            battery_emulation: kind == ProviderKind::Libvirt,
         };
         Self {
             id: id.into(),

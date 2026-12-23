@@ -582,6 +582,8 @@ async fn every_api_backed_labctl_command_works_with_scoped_bearer_tokens() {
         ("software list", &["software", "list", "parity-vm"][..]),
         ("thermal presets", &["thermal", "presets"][..]),
         ("thermal get", &["thermal", "get", "parity-vm"][..]),
+        ("battery presets", &["battery", "presets"][..]),
+        ("battery get", &["battery", "get", "parity-vm"][..]),
     ] {
         let o = run_labctl(&url, &read_token, args).await;
         assert_ok(leaf, &o, &mut exercised);
@@ -746,6 +748,35 @@ async fn every_api_backed_labctl_command_works_with_scoped_bearer_tokens() {
             &["thermal", "set", "parity-vm", "cpu", "--temp", "84"][..],
         ),
         ("thermal disable", &["thermal", "disable", "parity-vm"][..]),
+        (
+            "battery set",
+            &[
+                "battery",
+                "set",
+                "parity-vm",
+                "--enable",
+                "--preset",
+                "healthy_ac",
+            ][..],
+        ),
+        (
+            "battery update",
+            &[
+                "battery",
+                "update",
+                "parity-vm",
+                "--charge",
+                "65",
+                "--health",
+                "58",
+                "--cycles",
+                "920",
+            ][..],
+        ),
+        (
+            "battery set",
+            &["battery", "set", "parity-vm", "--disable"][..],
+        ),
     ] {
         let o = run_labctl(&url, &vm_token, args).await;
         assert_ok(leaf, &o, &mut exercised);
@@ -795,4 +826,206 @@ async fn every_api_backed_labctl_command_works_with_scoped_bearer_tokens() {
         exercised, all_leaves,
         "every API-backed labctl leaf command must be verified against CompositeAuth Bearer tokens"
     );
+}
+
+#[tokio::test]
+async fn battery_endpoints_enforce_scoped_bearer_token_permissions() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let test_db = db::TestDb::create().await.unwrap();
+    let config = Config {
+        data_dir: dir.path().to_owned(),
+        database_url: test_db.url.clone(),
+        ready_timeout_secs: 0,
+        ..Config::default()
+    };
+    let pool = test_db.pool.clone();
+    db::ensure_local_node(&pool, ProviderKind::Libvirt, config.memory_reserve_mib)
+        .await
+        .unwrap();
+
+    let (_admin, _) = db::upsert_user(&pool, "admin@example.com", "Admin")
+        .await
+        .unwrap();
+    let (member, _) = db::upsert_user(&pool, "member@example.com", "Member")
+        .await
+        .unwrap();
+    let (_, read_token) = db::create_token(
+        &pool,
+        member.id,
+        "battery-parity-read",
+        &[TokenScope::Read],
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let (_, vm_token) = db::create_token(
+        &pool,
+        member.id,
+        "battery-parity-vm",
+        &[TokenScope::Read, TokenScope::Vm],
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let (_, guest_token) = db::create_token(
+        &pool,
+        member.id,
+        "battery-parity-guest",
+        &[TokenScope::Guest],
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let provider = Arc::new(FakeProvider::new());
+    let nodes = Arc::new(NodeRegistry::new());
+    nodes.register(Arc::new(NodeHandle::local(
+        "local",
+        "Local",
+        provider as Arc<dyn lab_core::Provider>,
+        config.memory_reserve_mib,
+    )));
+    let state = AppState::try_new(Deps {
+        config,
+        db: pool.clone(),
+        nodes,
+        auth: Arc::new(CompositeAuth::new(pool.clone())),
+        probe: Arc::new(FixedProbe::new(roomy_host())),
+        images: Arc::new(labd::images::FakeImages),
+        secrets: Arc::new(labd::secrets::SecretBox::ephemeral()),
+    })
+    .unwrap();
+    let router = labd::app(state.clone());
+
+    let call_api =
+        |token: &str, method: &'static str, uri: String, body: Option<serde_json::Value>| {
+            let router = router.clone();
+            let auth = format!("Bearer {token}");
+            async move {
+                let b = Request::builder()
+                    .method(method)
+                    .uri(&uri)
+                    .header("authorization", auth);
+                let req = match body {
+                    Some(v) => b
+                        .header("content-type", "application/json")
+                        .body(Body::from(v.to_string()))
+                        .unwrap(),
+                    None => b.body(Body::empty()).unwrap(),
+                };
+                let resp = router.oneshot(req).await.unwrap();
+                let status = resp.status();
+                let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                let val: serde_json::Value =
+                    serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+                (status, val)
+            }
+        };
+
+    // Create a machine with battery enabled via `lab:vm` token.
+    let (s, created) = call_api(
+        &vm_token,
+        "POST",
+        "/api/machines".into(),
+        Some(serde_json::json!({
+            "name": "battery-parity-vm",
+            "os": "linux",
+            "os_variant": "ubuntu-24.04-server",
+            "size": "small",
+            "take_clean_snapshot": false,
+            "battery": { "enabled": true, "preset": "healthy_ac" }
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{created}");
+    let id = created["machine"]["id"].as_str().unwrap().to_owned();
+    let job_id: uuid::Uuid = created["job"]["id"].as_str().unwrap().parse().unwrap();
+    for _ in 0..200 {
+        let j = db::get_job(&pool, job_id).await.unwrap().unwrap();
+        if matches!(
+            j.state,
+            lab_core::JobState::Succeeded
+                | lab_core::JobState::Failed
+                | lab_core::JobState::Cancelled
+        ) {
+            assert_eq!(j.state, lab_core::JobState::Succeeded, "{j:?}");
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    // `lab:read` succeeds on GET endpoints, is scope-blocked (403) on PUT/PATCH.
+    let (s, presets) = call_api(&read_token, "GET", "/api/battery-presets".into(), None).await;
+    assert_eq!(s, StatusCode::OK, "{presets}");
+    assert_eq!(presets["available"], true);
+
+    let (s, current) = call_api(
+        &read_token,
+        "GET",
+        format!("/api/machines/{id}/battery"),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{current}");
+    assert_eq!(current["hardware_attached"], true);
+
+    let (s, _) = call_api(
+        &read_token,
+        "PUT",
+        format!("/api/machines/{id}/battery"),
+        Some(serde_json::json!({ "enabled": true, "preset": "low" })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    let (s, _) = call_api(
+        &read_token,
+        "PATCH",
+        format!("/api/machines/{id}/battery"),
+        Some(serde_json::json!({ "charge_percent": 33.0 })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    // `lab:guest` is blocked on all battery endpoints.
+    let (s, _) = call_api(&guest_token, "GET", "/api/battery-presets".into(), None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _) = call_api(
+        &guest_token,
+        "GET",
+        format!("/api/machines/{id}/battery"),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    // `lab:vm` succeeds on live PATCH and PUT updates.
+    let (s, patched) = call_api(
+        &vm_token,
+        "PATCH",
+        format!("/api/machines/{id}/battery"),
+        Some(serde_json::json!({ "charge_percent": 55.0, "ac_online": false, "state": "discharging" })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{patched}");
+    assert_eq!(patched["config"]["charge_percent"], 55.0);
+
+    let (s, updated) = call_api(
+        &vm_token,
+        "PUT",
+        format!("/api/machines/{id}/battery"),
+        Some(serde_json::json!({ "enabled": true, "preset": "degraded" })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{updated}");
+    assert_eq!(updated["health_percent"], 58.0);
 }

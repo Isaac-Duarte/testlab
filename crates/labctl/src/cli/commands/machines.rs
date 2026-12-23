@@ -328,6 +328,8 @@ pub(crate) async fn create(ctx: &mut Context<'_>, args: CreateArgs) -> Result<()
         expires,
         net,
         thermal,
+        battery,
+        battery_preset,
         node,
         node_labels,
         tags,
@@ -439,6 +441,8 @@ pub(crate) async fn create(ctx: &mut Context<'_>, args: CreateArgs) -> Result<()
             sensors: None,
         }),
     };
+    let battery_req =
+        super::battery::parse_create_battery_flags(battery.as_deref(), battery_preset.as_deref())?;
     let req = lab_core::CreateMachineRequest {
         name,
         os: target.os,
@@ -452,6 +456,7 @@ pub(crate) async fn create(ctx: &mut Context<'_>, args: CreateArgs) -> Result<()
         base_image_id: target.base_image_id,
         network_condition: (!condition.is_normal()).then_some(condition),
         thermal: thermal_req,
+        battery: battery_req,
         node_id: node
             .as_deref()
             .map(str::trim)

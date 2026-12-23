@@ -667,18 +667,19 @@ pub fn check_api_token_route(
             [
                 "machines",
                 _,
-                "expiry" | "keep-running" | "network" | "thermal",
+                "expiry" | "keep-running" | "network" | "thermal" | "battery",
             ],
         )
-        | ("PATCH", ["machines", _, "thermal"]) => Some(&[TokenScope::Vm]),
+        | ("PATCH", ["machines", _, "thermal" | "battery"]) => Some(&[TokenScope::Vm]),
 
         // Read-only discovery & inspection (`lab:read`).
         ("POST", ["machines", _, "wait-guest"])
         | (
             "GET",
             [
-                "me" | "metrics" | "nodes" | "network-conditions" | "thermal-presets" | "machines"
-                | "jobs" | "events" | "catalog" | "images" | "openapi.json",
+                "me" | "metrics" | "nodes" | "network-conditions" | "thermal-presets"
+                | "battery-presets" | "machines" | "jobs" | "events" | "catalog" | "images"
+                | "openapi.json",
             ]
             | ["me", "tour"]
             | ["host", "capacity" | "lifecycle"]
@@ -689,7 +690,7 @@ pub fn check_api_token_route(
                 "machines",
                 _,
                 "snapshots" | "recordings" | "jobs" | "hitl" | "trajectory" | "media" | "metrics"
-                | "thermal",
+                | "thermal" | "battery",
             ]
             | ["machines", _, "hitl", _]
             | ["recordings", _, "trajectory"]

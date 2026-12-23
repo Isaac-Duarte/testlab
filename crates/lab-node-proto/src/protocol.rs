@@ -13,11 +13,11 @@ use std::time::Duration;
 
 use bytes::{BufMut as _, Bytes, BytesMut};
 use lab_core::{
-    CdromSlot, CloneSpec, ConsoleEndpoint, ConsoleProtocol, CreateSpec, DiscoveredMachine,
-    DisplayGeometry, DomainSample, EvictCacheResponse, ExecOutput, GuestActRequest,
-    GuestActResponse, KeyChordStep, LabError, MachineExport, MachineHardwareConfig, MachineState,
-    MouseStep, NetworkPlan, NicInfo, NodeCapacity, NodeDoctorResponse, OsFamily, ProviderKind,
-    Resources, Snapshot, ThermalConfig,
+    BatteryConfig, CdromSlot, CloneSpec, ConsoleEndpoint, ConsoleProtocol, CreateSpec,
+    DiscoveredMachine, DisplayGeometry, DomainSample, EvictCacheResponse, ExecOutput,
+    GuestActRequest, GuestActResponse, KeyChordStep, LabError, MachineExport,
+    MachineHardwareConfig, MachineState, MouseStep, NetworkPlan, NicInfo, NodeCapacity,
+    NodeDoctorResponse, OsFamily, ProviderKind, Resources, Snapshot, ThermalConfig,
 };
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -540,6 +540,13 @@ define_rpc_ops! {
         config: ThermalConfig,
     },
 
+    // Virtual ACPI battery and AC adapter emulation
+    BatteryState => "battery_state", direct { backend_ref: String },
+    ApplyBattery => "apply_battery", direct {
+        backend_ref: String,
+        config: BatteryConfig,
+    },
+
     // Artifacts & archives
     EnsureImage => "ensure_image", none { image: ImageRef },
     EvictImage => "evict_image", none { sha256: String },
@@ -662,6 +669,11 @@ pub enum NodeRpcResult {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         config: Option<ThermalConfig>,
     },
+    BatteryState {
+        hardware_attached: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        config: Option<BatteryConfig>,
+    },
     Doctor(NodeDoctorResponse),
     EvictCache(EvictCacheResponse),
     UpdateStaged(StagedUpdateInfo),
@@ -715,6 +727,15 @@ impl fmt::Debug for NodeRpcResult {
                 .debug_struct("ThermalState")
                 .field("hardware_attached", hardware_attached)
                 .field("sensor_count", &config.as_ref().map(|c| c.sensors.len()))
+                .finish(),
+            Self::BatteryState {
+                hardware_attached,
+                config,
+            } => f
+                .debug_struct("BatteryState")
+                .field("hardware_attached", hardware_attached)
+                .field("enabled", &config.as_ref().map(|c| c.enabled))
+                .field("charge_percent", &config.as_ref().map(|c| c.charge_percent))
                 .finish(),
             Self::Doctor(report) => f
                 .debug_struct("Doctor")
@@ -887,6 +908,7 @@ mod tests {
             cdrom_media: true,
             remote_update: true,
             thermal_sensors: true,
+            battery_emulation: true,
         };
         let cap = NodeCapacity {
             hostname: "kvm-1.internal".into(),

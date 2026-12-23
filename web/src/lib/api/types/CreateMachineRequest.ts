@@ -5,6 +5,7 @@ import type { MachineVisibility } from "./MachineVisibility.js";
 import type { NetworkCondition } from "./NetworkCondition.js";
 import type { OsFamily } from "./OsFamily.js";
 import type { Resources } from "./Resources.js";
+import type { SetBatteryRequest } from "./SetBatteryRequest.js";
 import type { SetThermalRequest } from "./SetThermalRequest.js";
 import type { SizePreset } from "./SizePreset.js";
 
@@ -58,6 +59,10 @@ network_condition?: NetworkCondition,
  * Optional initial virtual thermal sensor configuration (KVM Linux and Windows VMs).
  */
 thermal?: SetThermalRequest, 
+/**
+ * Optional initial virtual ACPI battery configuration (KVM Linux and Windows VMs).
+ */
+battery?: SetBatteryRequest, 
 /**
  * Optional target compute node id to pin placement to (omit for automatic scheduling).
  */

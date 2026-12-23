@@ -61,6 +61,7 @@ Test machines.
 
 | Method | Path | |
 |---|---|---|
+| `GET` | `/api/battery-presets` | Built-in virtual battery presets, bounds, and cluster capability availability. |
 | `GET` | `/api/console/ws` | The console tunnel: a WebSocket (subprotocol `guacamole`) carrying the Guacamole protocol, for guacamole-common-js's `WebSocketTunnel`. Problems after the upgrade (expired token, guacd down) arrive as a Guacamole `error` instruction plus a close frame whose reason is the Guacamole status code. |
 | `GET` | `/api/machines` | List machines visible to the caller, filtered by visibility, token prefix, node, group, and tag. |
 | `POST` | `/api/machines` | Create a machine. Validates, checks quota and RAM, then returns 202 with a job. |
@@ -70,6 +71,9 @@ Test machines.
 | `DELETE` | `/api/machines/{id}` | Delete a machine and its disks. `confirm_name` must equal the machine's name. Imported machines (ones Testlab didn't create) can't be deleted here. |
 | `POST` | `/api/machines/{id}/act` | Execute a sequential batch of guest input steps on the worker node with optional visual-settle gating and a single post-action screenshot. |
 | `POST` | `/api/machines/{id}/archive` | Archive a machine: stop it, copy it into the archive (self-contained, compressed), then remove its VM and disk. It stays listed as archived until restored or deleted. |
+| `GET` | `/api/machines/{id}/battery` | Inspect a machine's virtual battery configuration, derived health/remaining capacity, and live hardware attachment status. |
+| `PUT` | `/api/machines/{id}/battery` | Replace a machine's virtual battery configuration (enable/disable, preset, or explicit fields). Attaching or detaching virtual ACPI battery hardware requires the machine to be stopped; once attached, battery state changes apply live without restarting the guest. |
+| `PATCH` | `/api/machines/{id}/battery` | Live-update virtual battery charge, AC power, presence, wear/health, cycles, voltage, or switch to a built-in preset on a machine with battery emulation enabled. |
 | `POST` | `/api/machines/{id}/clipboard` | Read or write the active guest desktop clipboard (`POST /api/machines/{id}/clipboard`). Clipboard text is never logged to audit records, tracing, or error messages. |
 | `POST` | `/api/machines/{id}/clone` | Fork/clone a machine (or one of its snapshots) into a new independent machine owned by the caller. Returns 202 Accepted with the new machine and clone job. |
 | `POST` | `/api/machines/{id}/console` | Get a single-use token (valid 60 s) to open a machine's console in the browser. |

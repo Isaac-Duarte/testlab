@@ -27,6 +27,7 @@ import {
 	packProfilesQuery,
 	packsQuery
 } from '#lib/data/queries.svelte.js';
+import type { WizardBatteryPreset } from '#lib/domain/battery.js';
 import {
 	activeProviderCount,
 	hostRam,
@@ -155,6 +156,7 @@ export class MachineWizard {
 		rate_kbit: undefined
 	});
 	thermalPreset = $state<'off' | 'normal' | 'warm' | 'throttling' | 'overheat' | 'cold'>('off');
+	batteryPreset = $state<WizardBatteryPreset>('off');
 	submitting = $state(false);
 	submitError = $state<unknown>(null);
 	created = $state<{ machine: Machine; jobId: string } | null>(null);
@@ -265,13 +267,16 @@ export class MachineWizard {
 			}
 		});
 
-		// Remote macOS (Tart) machines only support normal networking and do not support thermal BMC.
+		// Remote macOS (Tart) machines only support normal networking and do not support thermal BMC or virtual battery.
 		$effect(() => {
 			if (this.isMac && this.netChoice !== 'normal') {
 				this.netChoice = 'normal';
 			}
 			if (this.isMac && this.thermalPreset !== 'off') {
 				this.thermalPreset = 'off';
+			}
+			if (this.isMac && this.batteryPreset !== 'off') {
+				this.batteryPreset = 'off';
 			}
 		});
 
@@ -863,6 +868,9 @@ export class MachineWizard {
 				...(!this.isMac && this.thermalPreset !== 'off'
 					? { thermal: { enabled: true, preset: this.thermalPreset } }
 					: {}),
+				...(!this.isMac && this.batteryPreset !== 'off'
+					? { battery: { enabled: true, preset: this.batteryPreset } }
+					: {}),
 				...sharedMeta
 			};
 		} else {
@@ -892,6 +900,9 @@ export class MachineWizard {
 					: {}),
 				...(!this.isMac && this.thermalPreset !== 'off'
 					? { thermal: { enabled: true, preset: this.thermalPreset } }
+					: {}),
+				...(!this.isMac && this.batteryPreset !== 'off'
+					? { battery: { enabled: true, preset: this.batteryPreset } }
 					: {}),
 				...sharedMeta
 			};

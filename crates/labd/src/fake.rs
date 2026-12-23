@@ -8,11 +8,11 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use lab_core::{
-    ArchiveProvider, CdromSlot, CloneSpec, ConsoleEndpoint, ConsoleProtocol, ConsoleScope,
-    CreateSpec, CuaProvider, DiscoveredMachine, DiskBus, DomainSample, ExecOutput, GuestProvider,
-    LabError, LabResult, MachineOpsProvider, MachineState, MediaProvider, NetworkProvider,
-    OsFamily, Ownership, Provider, ProviderKind, Resources, Snapshot, SnapshotProvider,
-    ThermalConfig, ThermalProvider,
+    ArchiveProvider, BatteryConfig, BatteryProvider, CdromSlot, CloneSpec, ConsoleEndpoint,
+    ConsoleProtocol, ConsoleScope, CreateSpec, CuaProvider, DiscoveredMachine, DiskBus,
+    DomainSample, ExecOutput, GuestProvider, LabError, LabResult, MachineOpsProvider, MachineState,
+    MediaProvider, NetworkProvider, OsFamily, Ownership, Provider, ProviderKind, Resources,
+    Snapshot, SnapshotProvider, ThermalConfig, ThermalProvider,
 };
 
 use crate::lock_unpoison;
@@ -42,6 +42,10 @@ pub struct FakeVm {
     pub thermal_attached: bool,
     /// Last applied virtual thermal configuration served by this VM's BMC.
     pub thermal: Option<ThermalConfig>,
+    /// Whether virtual ACPI battery and AC adapter hardware is attached to this VM.
+    pub battery_attached: bool,
+    /// Last applied virtual battery configuration served by this VM's ACPI device.
+    pub battery: Option<BatteryConfig>,
 }
 
 /// Deterministic synchronization barrier for pausing [`FakeProvider`] calls in tests
@@ -226,6 +230,8 @@ pub const MUTATING_METHODS: &[&str] = &[
     "clone_machine",
     "attach_media",
     "eject_media",
+    "apply_thermal",
+    "apply_battery",
 ];
 
 /// The error the fake (like the libvirt provider) gives for another instance's VM.
@@ -315,6 +321,8 @@ impl FakeProvider {
                 }],
                 thermal_attached: false,
                 thermal: None,
+                battery_attached: false,
+                battery: None,
             },
         );
     }
@@ -545,6 +553,8 @@ impl Provider for FakeProvider {
                 thermal_attached: spec.hardware.thermal_sensors == Some(true),
                 thermal: (spec.hardware.thermal_sensors == Some(true))
                     .then(ThermalConfig::default_enabled),
+                battery_attached: spec.hardware.battery == Some(true),
+                battery: (spec.hardware.battery == Some(true)).then(BatteryConfig::default_enabled),
             },
         );
         Ok(spec.backend_name.clone())
@@ -690,6 +700,10 @@ impl Provider for FakeProvider {
     }
 
     fn as_thermal(&self) -> Option<&dyn ThermalProvider> {
+        (self.kind == ProviderKind::Libvirt).then_some(self)
+    }
+
+    fn as_battery(&self) -> Option<&dyn BatteryProvider> {
         (self.kind == ProviderKind::Libvirt).then_some(self)
     }
 }
@@ -838,7 +852,14 @@ impl MachineOpsProvider for FakeProvider {
         self.mutate("clone_machine", &spec.target_backend_name)?;
         self.check_access(&spec.source_backend_ref, false)?;
         self.pause().await;
-        let (src_resources, src_os) = {
+        let (
+            src_resources,
+            src_os,
+            src_thermal_attached,
+            src_thermal,
+            src_battery_attached,
+            src_battery,
+        ) = {
             let vms = lock_unpoison(&self.vms);
             if vms.contains_key(&spec.target_backend_name) {
                 return Err(LabError::conflict(
@@ -866,7 +887,14 @@ impl MachineOpsProvider for FakeProvider {
                     spec.source_backend_ref
                 )));
             }
-            (src.resources.clone(), src.os)
+            (
+                src.resources.clone(),
+                src.os,
+                src.thermal_attached,
+                src.thermal.clone(),
+                src.battery_attached,
+                src.battery.clone(),
+            )
         };
         progress(0.5);
         let resources = spec.resources.clone().unwrap_or(src_resources);
@@ -887,8 +915,10 @@ impl MachineOpsProvider for FakeProvider {
                     source_path: None,
                     boot_order: None,
                 }],
-                thermal_attached: false,
-                thermal: None,
+                thermal_attached: src_thermal_attached,
+                thermal: src_thermal,
+                battery_attached: src_battery_attached,
+                battery: src_battery,
             },
         );
         progress(1.0);
@@ -1220,6 +1250,63 @@ impl ThermalProvider for FakeProvider {
 }
 
 #[async_trait]
+impl BatteryProvider for FakeProvider {
+    async fn battery_state(&self, backend_ref: &str) -> LabResult<(bool, Option<BatteryConfig>)> {
+        self.record("battery_state", backend_ref);
+        self.with_vm(backend_ref, |vm| {
+            Ok((vm.battery_attached, vm.battery.clone()))
+        })
+    }
+
+    async fn apply_battery(&self, backend_ref: &str, config: &BatteryConfig) -> LabResult<bool> {
+        self.mutate("apply_battery", backend_ref)?;
+        let (ours, running, attached) = self.with_vm(backend_ref, |vm| {
+            Ok((
+                vm.ownership == Ownership::Ours,
+                vm.state == MachineState::Running,
+                vm.battery_attached,
+            ))
+        })?;
+        if !ours {
+            return Err(LabError::forbidden(
+                "virtual battery emulation can only be changed on machines created by Testlab",
+                None,
+            ));
+        }
+        if !config.enabled {
+            if running && attached {
+                return Err(LabError::conflict(
+                    format!("stop '{backend_ref}' before disabling virtual battery hardware"),
+                    Some(
+                        "Virtual ACPI battery hardware cannot be hot-unplugged from a running VM.",
+                    ),
+                ));
+            }
+            self.with_vm(backend_ref, |vm| {
+                vm.battery_attached = false;
+                vm.battery = None;
+                Ok(())
+            })?;
+            return Ok(false);
+        }
+        if !attached && running {
+            return Err(LabError::conflict(
+                format!("stop '{backend_ref}' once to attach virtual battery hardware"),
+                Some(
+                    "Once attached, charge level, AC state, health, and wear can be changed live while the VM runs.",
+                ),
+            ));
+        }
+        self.with_vm(backend_ref, |vm| {
+            vm.battery_attached = true;
+            vm.battery = Some(config.clone());
+            Ok(())
+        })?;
+        Ok(true)
+    }
+}
+
+#[async_trait]
 impl ArchiveProvider for FakeProvider {
     async fn export_size(&self, backend_ref: &str) -> LabResult<u64> {
         self.record("export_size", backend_ref);
@@ -1259,6 +1346,8 @@ impl ArchiveProvider for FakeProvider {
             definition: serde_json::json!({
                 "resources": vm.resources,
                 "os": vm.os,
+                "thermal_attached": vm.thermal_attached,
+                "battery_attached": vm.battery_attached,
             })
             .to_string(),
             files: vec!["disk0.qcow2".into()],
@@ -1360,8 +1449,10 @@ impl ArchiveProvider for FakeProvider {
                     source_path: None,
                     boot_order: None,
                 }],
-                thermal_attached: false,
+                thermal_attached: def["thermal_attached"].as_bool().unwrap_or(false),
                 thermal: None,
+                battery_attached: def["battery_attached"].as_bool().unwrap_or(false),
+                battery: None,
             },
         );
         progress(1.0);

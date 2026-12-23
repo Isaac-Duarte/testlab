@@ -7,6 +7,7 @@
 //! - [`packs`]: software packs, pack profiles, machine software lifecycle, and runbooks.
 //! - [`guest`]: direct guest operations (`exec`, `screenshot`, `cp`, desktop input).
 
+pub mod battery;
 pub mod guest;
 pub mod host;
 pub mod login;
@@ -201,6 +202,7 @@ pub(crate) async fn dispatch_api(
         Command::Net(args) => network::net(ctx, args).await?,
         Command::NetConditions => network::net_conditions(ctx).await?,
         Command::Thermal { command } => thermal::run(ctx, command).await?,
+        Command::Battery { command } => battery::run(ctx, command).await?,
         Command::Images => host::images(ctx).await?,
         Command::Pack { command } => packs::run_pack(ctx, command).await?,
         Command::PackProfile { command } => packs::run_pack_profile(ctx, command).await?,

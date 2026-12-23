@@ -130,6 +130,9 @@ export function applyEvent(qc: QueryClient, ev: Event, sinks: EventSinks = {}): 
 				qc.getQueryData<Machine[]>(keys.machines)?.find((x) => x.id === m.id);
 			qc.setQueryData<Machine[]>(keys.machines, (list) => upsertById(list, m));
 			qc.setQueryData<Machine>(keys.machine(m.id), m);
+			if (before && JSON.stringify(before.battery) !== JSON.stringify(m.battery)) {
+				void qc.invalidateQueries({ queryKey: keys.machineBattery(m.id) });
+			}
 			// RAM in use changes with power state or resized resources.
 			if (
 				!before ||
@@ -147,6 +150,8 @@ export function applyEvent(qc: QueryClient, ev: Event, sinks: EventSinks = {}): 
 			qc.removeQueries({ queryKey: keys.snapshots(id) });
 			qc.removeQueries({ queryKey: keys.recordings(id) });
 			qc.removeQueries({ queryKey: keys.machinePacks(id) });
+			qc.removeQueries({ queryKey: keys.machineBattery(id) });
+			qc.removeQueries({ queryKey: keys.machineThermal(id) });
 			qc.removeQueries({ queryKey: keys.machineHitl(id) });
 			qc.removeQueries({ queryKey: ['machine-metrics', id] });
 			qc.removeQueries({ queryKey: keys.machineJobs(id) });

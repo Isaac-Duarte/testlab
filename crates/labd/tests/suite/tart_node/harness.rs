@@ -62,6 +62,7 @@ pub(super) fn default_tart_capabilities() -> NodeCapabilities {
         cdrom_media: false,
         remote_update: false,
         thermal_sensors: false,
+        battery_emulation: false,
     }
 }
 

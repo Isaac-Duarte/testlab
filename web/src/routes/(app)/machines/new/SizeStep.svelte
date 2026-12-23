@@ -9,6 +9,11 @@
 	import type { ProviderKind } from '#lib/api/types/ProviderKind.js';
 	import type { SizePreset } from '#lib/api/types/SizePreset.js';
 	import type { Cost } from '#lib/domain/capacity.js';
+	import {
+		BATTERY_PRESET_SHORT_LABELS,
+		WIZARD_BATTERY_OPTIONS,
+		type WizardBatteryPreset
+	} from '#lib/domain/battery.js';
 	import { CUSTOM_LIMITS, PRESETS, presetBlurb, type OsChoice } from '#lib/domain/catalog.js';
 	import { EXPIRY_LIMITS } from '#lib/domain/lifecycle.js';
 	import type { NetChoice } from '#lib/domain/network.js';
@@ -32,6 +37,7 @@
 		thermalPreset = $bindable<'off' | 'normal' | 'warm' | 'throttling' | 'overheat' | 'cold'>(
 			'off'
 		),
+		batteryPreset = $bindable<WizardBatteryPreset>('off'),
 		expiry = $bindable(),
 		expiryCustom = $bindable(),
 		nodeId = $bindable(''),
@@ -63,6 +69,7 @@
 		netGroup: string;
 		netShaping: NetShaping;
 		thermalPreset?: 'off' | 'normal' | 'warm' | 'throttling' | 'overheat' | 'cold';
+		batteryPreset?: WizardBatteryPreset;
 		expiry: ExpiryOption;
 		expiryCustom: number;
 		nodeId?: string;
@@ -256,7 +263,11 @@
 		<span class="sm muted adv-summary">
 			{preset === 'custom' ? 'Custom size, ' : ''}{netChoice === 'normal'
 				? 'Normal network'
-				: `Network: ${netText}`}, {keptText}
+				: `Network: ${netText}`}{thermalPreset !== 'off'
+				? `, Thermal: ${thermalPreset}`
+				: ''}{batteryPreset !== 'off'
+				? `, Battery: ${BATTERY_PRESET_SHORT_LABELS[batteryPreset]}`
+				: ''}, {keptText}
 		</span>
 	</button>
 	{#if advOpen}
@@ -360,6 +371,32 @@
 					</select>
 					<span id="thermal-help" class="help">
 						Attaches virtual thermal sensors that can be adjusted live while the machine runs.
+					</span>
+				{/if}
+			</div>
+			<div class="field">
+				<label class="label" for="battery-preset">Virtual battery</label>
+				{#if isMac}
+					<select id="battery-preset" class="input" disabled aria-describedby="battery-help">
+						<option value="off" selected>Unavailable on macOS</option>
+					</select>
+					<span id="battery-help" class="help">
+						Virtual battery emulation is supported on Linux and Windows machines.
+					</span>
+				{:else}
+					<select
+						id="battery-preset"
+						class="input"
+						bind:value={batteryPreset}
+						aria-describedby="battery-help"
+					>
+						{#each WIZARD_BATTERY_OPTIONS as opt (opt.value)}
+							<option value={opt.value}>{opt.label}</option>
+						{/each}
+					</select>
+					<span id="battery-help" class="help">
+						Attaches a virtual battery and AC adapter whose charge, power state, and wear adjust
+						live while the machine runs.
 					</span>
 				{/if}
 			</div>

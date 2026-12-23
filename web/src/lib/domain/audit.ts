@@ -172,6 +172,11 @@ export function describeAudit(a: AuditEntry, names?: ReadonlyMap<string, string>
 			return m('Changed the network');
 		case 'machine.thermal':
 			return m(d.enabled === false ? 'Removed thermal sensors' : 'Changed thermal sensors');
+		case 'machine.battery':
+		case 'machine.battery_set':
+			return m(d.enabled === false ? 'Removed virtual battery' : 'Changed virtual battery');
+		case 'machine.battery_patch':
+			return m('Updated virtual battery');
 		case 'machine.media.attach':
 			return m('Attached an ISO');
 		case 'machine.media.eject':

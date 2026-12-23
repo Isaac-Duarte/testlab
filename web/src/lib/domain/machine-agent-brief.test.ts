@@ -153,7 +153,37 @@ describe('machine-agent-brief', () => {
 		expect(md).toContain('**Endpoint Agent** (`endpoint-agent`)');
 		expect(md).toContain('Repro for TLS proxy handshake.');
 		expect(md).toContain('`create_snapshot`');
+		expect(md).toContain('`get_battery`');
+		expect(md).toContain('`set_battery`');
+		expect(md).toContain('`update_battery`');
 		expect(md).toContain('`guest_exec`');
 		expect(md).toContain('Guest credentials are omitted');
+	});
+
+	it('includes virtual battery state in the Markdown brief when enabled', () => {
+		const md = buildMachineAgentMarkdown({
+			machine: makeMachine({
+				battery: {
+					enabled: true,
+					ac_online: false,
+					present: true,
+					charge_percent: 65,
+					state: 'discharging',
+					rate_mw: 14_000,
+					design_capacity_mwh: 60_000,
+					full_charge_capacity_mwh: 34_800,
+					cycle_count: 920,
+					design_voltage_mv: 11_400,
+					voltage_mv: 11_050,
+					warning_percent: 10,
+					low_percent: 5,
+					model: 'TL-BAT01',
+					serial: 'TL000001',
+					chemistry: 'LION',
+					oem: 'Testlab'
+				}
+			})
+		});
+		expect(md).toContain('**Battery:** 65% discharging, on battery, 58% health (920 cycles)');
 	});
 });

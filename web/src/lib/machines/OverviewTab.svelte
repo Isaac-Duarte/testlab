@@ -35,6 +35,7 @@
 	import Sparkline from '#lib/ui/Sparkline.svelte';
 	import StatusBadge from '#lib/ui/StatusBadge.svelte';
 	import Tip from '#lib/ui/Tip.svelte';
+	import BatteryControl from './BatteryControl.svelte';
 	import GuestLogin from './GuestLogin.svelte';
 	import LifecycleControls from './LifecycleControls.svelte';
 	import MachineAgentTray from './MachineAgentTray.svelte';
@@ -289,6 +290,7 @@
 		{#if !m.imported && m.state !== 'archived' && m.provider !== 'tart'}
 			<MediaControl {m} {canUse} revealIndex={4} />
 			<ThermalControl {m} {canUse} revealIndex={5} />
+			<BatteryControl {m} {canUse} revealIndex={6} />
 		{/if}
 
 		<section class="card pad stack reveal-rise" style="--i:4;gap:10px" aria-labelledby="notes-t">

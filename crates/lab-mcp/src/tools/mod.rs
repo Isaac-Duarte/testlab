@@ -1,5 +1,6 @@
 //! MCP tool dispatch, scope/prefix/safety guardrails, job polling, and zip extraction.
 
+mod battery;
 mod create;
 mod discovery;
 mod guest_act;
@@ -141,6 +142,11 @@ pub(crate) async fn dispatch<T: ApiTransport + ?Sized>(
         "get_thermal_sensors" => thermal::get_thermal_sensors(client, config, args).await,
         "set_thermal_sensors" => thermal::set_thermal_sensors(client, config, args).await,
         "update_thermal_sensor" => thermal::update_thermal_sensor(client, config, args).await,
+        // Virtual Battery & AC Adapter
+        "get_battery_presets" => empty_tool(args, client.battery_presets()).await,
+        "get_battery" => battery::get_battery(client, config, args).await,
+        "set_battery" => battery::set_battery(client, config, args).await,
+        "update_battery" => battery::update_battery(client, config, args).await,
         // Software Packs & Standalone Runbooks
         "install_pack" => packs::install_pack(client, config, args, progress).await,
         "uninstall_pack" => packs::uninstall_pack(client, config, args, progress).await,

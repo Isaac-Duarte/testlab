@@ -55,4 +55,8 @@ remote_update: boolean,
 /**
  * Node supports virtual IPMI thermal sensors (`ThermalProvider`).
  */
-thermal_sensors: boolean, };
+thermal_sensors: boolean, 
+/**
+ * Node supports virtual ACPI battery and AC adapter emulation (`BatteryProvider`).
+ */
+battery_emulation: boolean, };

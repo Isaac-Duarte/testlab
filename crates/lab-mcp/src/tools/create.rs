@@ -11,6 +11,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use super::battery::parse_create_battery_args;
 use super::network::parse_network_condition_value;
 use super::packs::resolve_optional_profile;
 use super::polling::{emit_progress, poll_job};
@@ -63,6 +64,8 @@ struct CreateMachineArgs {
     visibility: Option<MachineVisibility>,
     network_condition: Option<Value>,
     thermal: Option<Value>,
+    battery: Option<Value>,
+    battery_preset: Option<String>,
     #[serde(default = "default_true")]
     wait: bool,
     timeout_secs: Option<u64>,
@@ -223,6 +226,7 @@ async fn build_create_machine_request<T: ApiTransport + ?Sized>(
         None => None,
     };
     let thermal = args.thermal.map(parse_create_thermal_value).transpose()?;
+    let battery = parse_create_battery_args(args.battery, args.battery_preset.as_deref())?;
     if args.iso_image_id.is_some() && !args.packs.is_empty() {
         return Err(ToolErr::msg(
             "Software packs cannot be installed automatically when booting from an ISO.",
@@ -297,6 +301,7 @@ async fn build_create_machine_request<T: ApiTransport + ?Sized>(
         base_image_id: target.base_image_id,
         network_condition,
         thermal,
+        battery,
         node_id: args.node_id,
         iso_image_id: target.iso_image_id,
         disk_bus: args.disk_bus,

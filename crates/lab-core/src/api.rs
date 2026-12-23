@@ -72,6 +72,10 @@ api_type! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         pub thermal: Option<crate::SetThermalRequest>,
+        /// Optional initial virtual ACPI battery configuration (KVM Linux and Windows VMs).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub battery: Option<crate::SetBatteryRequest>,
         /// Optional target compute node id to pin placement to (omit for automatic scheduling).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
@@ -635,6 +639,10 @@ api_type! {
     }
 
     /// One Server-Sent Event on `GET /api/events`: `{"type": "job", "data": {...}}`.
+    #[expect(
+        clippy::large_enum_variant,
+        reason = "SSE Event variants carry full domain DTOs serialized directly to JSON; keeping Machine unboxed preserves ergonomic matching across labd and labctl"
+    )]
     #[serde(tag = "type", content = "data", rename_all = "snake_case")]
     pub enum Event {
         /// A job was created or changed (state, message, progress).

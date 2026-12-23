@@ -8,18 +8,19 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use lab_core::{
-    AttachMediaRequest, AttachedMedia, CatalogResponse, ClipboardRequest, ClipboardResponse,
-    CloneMachineRequest, ConsoleRecording, CreateMachineRequest, CreateMachineResponse,
-    CreateMachinesRequest, CreateMachinesResponse, EjectMediaRequest, FocusWindowRequest, Group,
-    GuestActRequest, GuestActResponse, GuestActStep, GuestExecRequest, GuestExecResponse,
-    GuestPullFileRequest, GuestPullFileResponse, GuestPushFileRequest, GuestTypeSecretRequest,
-    GuestWaitForRequest, GuestWaitForResponse, HitlApproval, HitlRequest, HostCapacity, Image,
-    InstallPackRequest, Job, JobLogLine, KeepRunningRequest, Machine, MachineMetricsHistory,
-    MachinePackDetail, MakeImageRequest, MakeImageResponse, MouseRequest, MouseResponse,
-    MoveMachineRequest, NetworkCondition, NetworkOptions, NodeInfo, NodeMetricsHistory,
-    PackProfile, PatchThermalRequest, ResizeMachineRequest, RunPackActionRequest,
-    RunRunbookRequest, RunbookRunResult, RunbookScript, ScreenshotFormat, SendKeysRequest,
-    SendKeysResponse, SetExpiryRequest, SetThermalRequest, Snapshot, SoftwarePack,
+    AttachMediaRequest, AttachedMedia, BatteryOptions, BatteryStateResponse, CatalogResponse,
+    ClipboardRequest, ClipboardResponse, CloneMachineRequest, ConsoleRecording,
+    CreateMachineRequest, CreateMachineResponse, CreateMachinesRequest, CreateMachinesResponse,
+    EjectMediaRequest, FocusWindowRequest, Group, GuestActRequest, GuestActResponse, GuestActStep,
+    GuestExecRequest, GuestExecResponse, GuestPullFileRequest, GuestPullFileResponse,
+    GuestPushFileRequest, GuestTypeSecretRequest, GuestWaitForRequest, GuestWaitForResponse,
+    HitlApproval, HitlRequest, HostCapacity, Image, InstallPackRequest, Job, JobLogLine,
+    KeepRunningRequest, Machine, MachineMetricsHistory, MachinePackDetail, MakeImageRequest,
+    MakeImageResponse, MouseRequest, MouseResponse, MoveMachineRequest, NetworkCondition,
+    NetworkOptions, NodeInfo, NodeMetricsHistory, PackProfile, PatchBatteryRequest,
+    PatchThermalRequest, ResizeMachineRequest, RunPackActionRequest, RunRunbookRequest,
+    RunbookRunResult, RunbookScript, ScreenshotFormat, SendKeysRequest, SendKeysResponse,
+    SetBatteryRequest, SetExpiryRequest, SetThermalRequest, Snapshot, SoftwarePack,
     SoftwarePackSummary, ThermalOptions, ThermalStateResponse, TrajectoryEvent, UiTreeRequest,
     UiTreeResponse, UnlockGuestResponse, UpdateMachineRequest, User, WaitGuestRequest,
     WaitGuestResponse,
@@ -244,6 +245,10 @@ impl<'a, T: ApiTransport + ?Sized> ApiClient<'a, T> {
         get get_thermal(id: Uuid) -> ThermalStateResponse => format!("/api/machines/{id}/thermal");
         put set_thermal(id: Uuid, req: &SetThermalRequest) -> ThermalStateResponse => format!("/api/machines/{id}/thermal"), body req;
         patch patch_thermal(id: Uuid, req: &PatchThermalRequest) -> ThermalStateResponse => format!("/api/machines/{id}/thermal"), body req;
+        get battery_presets() -> BatteryOptions => "/api/battery-presets";
+        get get_battery(id: Uuid) -> BatteryStateResponse => format!("/api/machines/{id}/battery");
+        put set_battery(id: Uuid, req: &SetBatteryRequest) -> BatteryStateResponse => format!("/api/machines/{id}/battery"), body req;
+        patch patch_battery(id: Uuid, req: &PatchBatteryRequest) -> BatteryStateResponse => format!("/api/machines/{id}/battery"), body req;
         get machine_packs(id: Uuid) -> Vec<MachinePackDetail> => format!("/api/machines/{id}/packs");
         post install_pack(machine_id: Uuid, pack_id: Uuid, req: &InstallPackRequest) -> Job => format!("/api/machines/{machine_id}/packs/{pack_id}/install"), body req;
         post_empty uninstall_pack(machine_id: Uuid, pack_id: Uuid) -> Job => format!("/api/machines/{machine_id}/packs/{pack_id}/uninstall");

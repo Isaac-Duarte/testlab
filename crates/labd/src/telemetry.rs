@@ -838,6 +838,7 @@ mod tests {
             hardware: None,
             thermal: None,
             battery: None,
+            wifi: None,
             visibility: lab_core::MachineVisibility::Private,
             group_id: None,
             group_name: None,

@@ -203,6 +203,10 @@ export const batteryPresetsQuery = () =>
 	simpleQuery(keys.batteryPresets, api.getBatteryPresets, { staleTime: 5 * 60_000 });
 export const machineBatteryQuery = (id: () => string, enabled: Enabled = ALWAYS) =>
 	idQuery(id, keys.machineBattery, api.getBattery, { staleTime: 10_000, enabled });
+export const wifiAdaptersQuery = () =>
+	simpleQuery(keys.wifiAdapters, api.getWifiAdapters, { staleTime: 15_000 });
+export const machineWifiQuery = (id: () => string, enabled: Enabled = ALWAYS) =>
+	idQuery(id, keys.machineWifi, api.getWifi, { staleTime: 10_000, enabled });
 export const catalogQuery = (enabled: Enabled = ALWAYS) =>
 	simpleQuery(keys.catalog, api.catalog, { staleTime: 60_000, enabled });
 

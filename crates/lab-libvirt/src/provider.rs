@@ -45,6 +45,7 @@ use crate::state::domain_state;
 use crate::stats;
 use crate::storage;
 use crate::thermal;
+use crate::wifi;
 
 /// Default libvirt QEMU directory for managed-save (hibernation) memory images.
 const LIBVIRT_SAVE_DIR: &str = "/var/lib/libvirt/qemu/save";
@@ -175,6 +176,7 @@ impl LibvirtProvider {
                     )),
                     thermal: Arc::new(thermal::server::ThermalBmcManager::new(rt_handle.clone())),
                     battery: Arc::new(battery::server::BatteryAcpiManager::new(rt_handle)),
+                    known_wifi_ports: Mutex::new(HashMap::new()),
                 }),
             })
         })
@@ -562,6 +564,10 @@ impl Provider for LibvirtProvider {
     }
 
     fn as_battery(&self) -> Option<&dyn BatteryProvider> {
+        Some(self)
+    }
+
+    fn as_wifi(&self) -> Option<&dyn lab_core::WifiProvider> {
         Some(self)
     }
 }
@@ -980,6 +986,53 @@ impl BatteryProvider for LibvirtProvider {
             battery::apply_battery_blocking(inner, conn, &name, &config)
         })
         .await
+    }
+}
+
+#[async_trait]
+impl lab_core::WifiProvider for LibvirtProvider {
+    async fn list_wifi_adapters(&self) -> LabResult<Vec<lab_core::HostWifiAdapter>> {
+        self.blocking(|inner, conn| Ok(wifi::list_wifi_adapters_blocking(inner, conn)))
+            .await
+    }
+
+    async fn wifi_state(
+        &self,
+        backend_ref: &str,
+    ) -> LabResult<Option<lab_core::MachineWifiAttachment>> {
+        let name = backend_ref.to_owned();
+        self.blocking(move |inner, conn| wifi::wifi_state_blocking(inner, conn, &name))
+            .await
+    }
+
+    async fn attach_wifi(
+        &self,
+        backend_ref: &str,
+        adapter_id: &str,
+        expected_vendor_id: Option<&str>,
+        expected_product_id: Option<&str>,
+    ) -> LabResult<lab_core::MachineWifiAttachment> {
+        let name = backend_ref.to_owned();
+        let adapter_id = adapter_id.to_owned();
+        let expected_vendor_id = expected_vendor_id.map(str::to_owned);
+        let expected_product_id = expected_product_id.map(str::to_owned);
+        self.blocking(move |inner, conn| {
+            wifi::attach_wifi_blocking(
+                inner,
+                conn,
+                &name,
+                &adapter_id,
+                expected_vendor_id.as_deref(),
+                expected_product_id.as_deref(),
+            )
+        })
+        .await
+    }
+
+    async fn detach_wifi(&self, backend_ref: &str) -> LabResult<()> {
+        let name = backend_ref.to_owned();
+        self.blocking(move |inner, conn| wifi::detach_wifi_blocking(inner, conn, &name))
+            .await
     }
 }
 

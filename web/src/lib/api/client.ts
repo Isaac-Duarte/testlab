@@ -4,6 +4,7 @@ import type { ApiError } from './types/ApiError.js';
 import type { ApiToken } from './types/ApiToken.js';
 import type { AttachedMedia } from './types/AttachedMedia.js';
 import type { AttachMediaRequest } from './types/AttachMediaRequest.js';
+import type { AttachWifiRequest } from './types/AttachWifiRequest.js';
 import type { CreateTokenRequest } from './types/CreateTokenRequest.js';
 import type { CreateTokenResponse } from './types/CreateTokenResponse.js';
 import type { EjectMediaRequest } from './types/EjectMediaRequest.js';
@@ -30,6 +31,8 @@ import type { SetBatteryRequest } from './types/SetBatteryRequest.js';
 import type { SetThermalRequest } from './types/SetThermalRequest.js';
 import type { ThermalOptions } from './types/ThermalOptions.js';
 import type { ThermalStateResponse } from './types/ThermalStateResponse.js';
+import type { MachineWifiResponse } from './types/MachineWifiResponse.js';
+import type { WifiOptions } from './types/WifiOptions.js';
 import type { PageQuery } from './types/PageQuery.js';
 import type { CreateSnapshotRequest } from './types/CreateSnapshotRequest.js';
 import type { DeleteMachineRequest } from './types/DeleteMachineRequest.js';
@@ -291,6 +294,16 @@ export const api = {
 			`/machines/${enc(id)}/battery`,
 			req
 		),
+	/** Cluster-wide physical USB Wi-Fi adapters and availability. */
+	getWifiAdapters: (signal?: AbortSignal) => get<WifiOptions>('/wifi-adapters', signal),
+	/** Inspect a machine's attached USB Wi-Fi adapter and its node's adapter pool. */
+	getWifi: (id: string, signal?: AbortSignal) =>
+		get<MachineWifiResponse>(`/machines/${enc(id)}/wifi`, signal),
+	/** Attach (or hot-plug) a physical USB Wi-Fi adapter from the machine's node. */
+	attachWifi: (id: string, req: AttachWifiRequest) =>
+		request<MachineWifiResponse, AttachWifiRequest>('PUT', `/machines/${enc(id)}/wifi`, req),
+	/** Detach (or hot-unplug) any physical USB Wi-Fi adapter from the machine. */
+	detachWifi: (id: string) => request<MachineWifiResponse>('DELETE', `/machines/${enc(id)}/wifi`),
 	updateMachine: (id: string, req: UpdateMachineRequest) =>
 		request<Machine, UpdateMachineRequest>('PATCH', `/machines/${enc(id)}`, req),
 	startMachine: (id: string) => request<Job>('POST', `/machines/${enc(id)}/start`),

@@ -347,6 +347,19 @@ async fn run_archive(
             ));
         }
     }
+    let has_wifi = m.wifi.is_some()
+        || db::get_machine(&st.db, m.id)
+            .await?
+            .is_some_and(|cur| cur.wifi.is_some());
+    if has_wifi {
+        if let Some(wp) = provider.as_wifi() {
+            match wp.detach_wifi(&m.backend_ref).await {
+                Ok(()) | Err(LabError::NotFound { .. }) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        db::set_machine_wifi(&st.db, m.id, None).await?;
+    }
     let snapshots = match provider.as_snapshots() {
         Some(snaps) => snaps.snapshots(&m.backend_ref).await.unwrap_or_default(),
         None => Vec::new(),

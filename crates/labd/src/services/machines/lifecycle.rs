@@ -454,6 +454,12 @@ pub async fn start_machine(st: &AppState, user: &CurrentUser, id: Uuid) -> LabRe
             if !resuming {
                 // Sync persisted battery state before boot so `battery-ssdt.aml` carries it from byte 0.
                 crate::battery::sync_machine(&st2, m2.id, Some(&ctx)).await;
+                // Refresh physical USB Wi-Fi `<address bus/device>` before boot in case USB re-enumerated.
+                // Fail fast before `provider.start()` if the leased dongle is missing or replaced.
+                if let Err(e) = crate::wifi::sync_machine_strict(&st2, m2.id, Some(&ctx)).await {
+                    let _ = refresh_state(&st2, &provider, &m2, previous).await;
+                    return Err(e);
+                }
             }
             if let Err(e) = provider.start(&m2.backend_ref).await {
                 let _ = refresh_state(&st2, &provider, &m2, previous).await;
@@ -612,6 +618,12 @@ pub async fn hibernate_machine(st: &AppState, user: &CurrentUser, id: Uuid) -> L
         return Err(LabError::conflict(
             "This machine isn't running",
             Some("Only running machines can be hibernated."),
+        ));
+    }
+    if m.wifi.is_some() {
+        return Err(LabError::conflict(
+            format!("{} has a physical USB Wi-Fi adapter attached", m.name),
+            Some("Detach the USB Wi-Fi adapter before hibernating this machine."),
         ));
     }
     let (st2, m2) = (st.clone(), m.clone());
@@ -852,6 +864,7 @@ mod tests {
             hardware: None,
             thermal: None,
             battery: None,
+            wifi: None,
             visibility: lab_core::MachineVisibility::Private,
             group_id: None,
             group_name: None,

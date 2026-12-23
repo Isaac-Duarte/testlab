@@ -102,6 +102,11 @@ pub enum Command {
         #[command(subcommand)]
         command: BatteryCommand,
     },
+    /// Manage physical USB Wi-Fi adapter passthrough on KVM machines (Linux and Windows).
+    Wifi {
+        #[command(subcommand)]
+        command: WifiCommand,
+    },
     /// Start a stopped machine, or resume a hibernated machine.
     Start {
         /// Machine name, id, or id prefix.
@@ -490,6 +495,10 @@ pub struct CreateArgs {
     /// `discharging`, `charging`, `low`, `critical`, `degraded`, `worn_out`, or `missing`).
     #[arg(long, value_name = "PRESET")]
     pub battery_preset: Option<String>,
+    /// Attach an available physical USB Wi-Fi passthrough adapter from the KVM compute node on
+    /// creation (Linux and Windows KVM only; see `labctl wifi adapters`).
+    #[arg(long)]
+    pub wifi: bool,
     /// Pin creation to a specific compute node id (default: automatic placement).
     #[arg(long)]
     pub node: Option<String>,
@@ -695,6 +704,31 @@ pub enum BatteryCommand {
         machine: String,
         #[command(flatten)]
         fields: BatteryFieldArgs,
+    },
+}
+
+/// Subcommands for `labctl wifi`.
+#[derive(Debug, Subcommand)]
+pub enum WifiCommand {
+    /// List physical USB Wi-Fi adapters detected across compute nodes and their availability.
+    Adapters,
+    /// Inspect a machine's attached USB Wi-Fi adapter and its compute node's adapter pool.
+    Get {
+        /// Machine name, id, or id prefix.
+        machine: String,
+    },
+    /// Attach (or hot-plug) a physical USB Wi-Fi adapter from the machine's compute node.
+    Attach {
+        /// Machine name, id, or id prefix.
+        machine: String,
+        /// Optional physical USB port path (e.g. `1-9`). Omit to claim the first free adapter.
+        #[arg(long, value_name = "PORT_ID")]
+        adapter: Option<String>,
+    },
+    /// Detach (or hot-unplug) any physical USB Wi-Fi adapter from a machine.
+    Detach {
+        /// Machine name, id, or id prefix.
+        machine: String,
     },
 }
 

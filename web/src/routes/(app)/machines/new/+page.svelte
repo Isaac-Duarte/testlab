@@ -92,6 +92,7 @@
 								bind:netShaping={w.netShaping}
 								bind:thermalPreset={w.thermalPreset}
 								bind:batteryPreset={w.batteryPreset}
+								bind:wifi={w.wifi}
 								bind:expiry={w.expiry}
 								bind:expiryCustom={w.expiryCustom}
 								bind:nodeId={w.nodeId}
@@ -109,6 +110,8 @@
 								capacityError={w.cap.isError ? w.cap.error : null}
 								onretryCapacity={() => void w.cap.refetch()}
 								netOptions={w.netOpts.data}
+								wifiOptions={w.effectiveWifiOptions}
+								wifiProblem={w.wifiProblem}
 								netText={w.netText}
 								customProblem={w.customProblem}
 								minimum={w.minimum}
@@ -159,6 +162,8 @@
 								netText={w.netText}
 								thermalPreset={w.thermalPreset}
 								batteryPreset={w.batteryPreset}
+								wifi={w.wifi}
+								wifiProblem={w.wifiProblem}
 								expiryDays={w.expiryDays}
 								keptText={w.keptText}
 								nodeLabel={w.nodeReviewLabel}

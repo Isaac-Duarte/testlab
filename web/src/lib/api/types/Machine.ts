@@ -9,6 +9,7 @@ import type { MachineShare } from "./MachineShare.js";
 import type { MachineState } from "./MachineState.js";
 import type { MachineStats } from "./MachineStats.js";
 import type { MachineVisibility } from "./MachineVisibility.js";
+import type { MachineWifiAttachment } from "./MachineWifiAttachment.js";
 import type { NetworkCondition } from "./NetworkCondition.js";
 import type { OsFamily } from "./OsFamily.js";
 import type { ProviderKind } from "./ProviderKind.js";
@@ -147,6 +148,10 @@ thermal?: ThermalConfig,
  * Virtual ACPI battery and AC adapter configuration and current state (omitted when disabled).
  */
 battery?: BatteryConfig, 
+/**
+ * Attached physical USB Wi-Fi adapter passthrough lease (omitted when none attached).
+ */
+wifi?: MachineWifiAttachment, 
 /**
  * Visibility scope (`private`, `group`, or `everyone`).
  */

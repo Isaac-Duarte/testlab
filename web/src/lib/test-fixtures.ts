@@ -145,6 +145,7 @@ export function nodeCapabilities(p: Partial<NodeCapabilities> = {}): NodeCapabil
 		remote_update: false,
 		thermal_sensors: false,
 		battery_emulation: true,
+		wifi_passthrough: false,
 		...p
 	};
 }

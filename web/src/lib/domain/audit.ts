@@ -187,6 +187,10 @@ export function describeAudit(a: AuditEntry, names?: ReadonlyMap<string, string>
 		}
 		case 'machine.battery_patch':
 			return m('Updated virtual battery');
+		case 'machine.wifi_attach':
+			return m('Attached USB Wi-Fi adapter');
+		case 'machine.wifi_detach':
+			return m('Detached USB Wi-Fi adapter');
 		case 'machine.media.attach':
 			return m('Attached an ISO');
 		case 'machine.media.eject':

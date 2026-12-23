@@ -39,6 +39,7 @@ export const keys = {
 	machineMedia: (id: string) => ['machine-media', id] as const,
 	machineThermal: (id: string) => ['machine-thermal', id] as const,
 	machineBattery: (id: string) => ['machine-battery', id] as const,
+	machineWifi: (id: string) => ['machine-wifi', id] as const,
 	machinePacks: (id: string) => ['machine-packs', id] as const,
 	snapshots: (id: string) => ['snapshots', id] as const,
 	recordings: (id: string) => ['recordings', id] as const,
@@ -62,6 +63,8 @@ export const keys = {
 	thermalPresets: ['thermal-presets'] as const,
 	/** `GET /api/battery-presets`: built-in virtual battery presets and cluster availability. */
 	batteryPresets: ['battery-presets'] as const,
+	/** `GET /api/wifi-adapters`: physical USB Wi-Fi adapters and lease availability. */
+	wifiAdapters: ['wifi-adapters'] as const,
 	packs: ['packs'] as const,
 	pack: (id: string) => ['pack', id] as const,
 	packProfiles: (packId?: string) =>

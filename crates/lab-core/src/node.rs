@@ -86,6 +86,9 @@ api_type! {
         /// Node supports virtual ACPI battery and AC adapter emulation (`BatteryProvider`).
         #[serde(default)]
         pub battery_emulation: bool,
+        /// Node supports physical USB Wi-Fi adapter passthrough (`WifiProvider`).
+        #[serde(default)]
+        pub wifi_passthrough: bool,
     }
 
     /// Live hardware capacity, performance telemetry, and VM slot usage reported by a remote compute node.
@@ -164,6 +167,10 @@ api_type! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         pub cache_used_bytes: Option<u64>,
+        /// Physical USB Wi-Fi adapters currently discovered on this compute node.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(as = "Option<Vec<crate::HostWifiAdapter>>", optional)]
+        pub wifi_adapters: Vec<crate::HostWifiAdapter>,
     }
 
     /// Live WebSocket transport health metrics for a compute node session.
@@ -1563,6 +1570,7 @@ mod tests {
                 net_rx_bytes_per_sec: Some(4096),
                 net_tx_bytes_per_sec: Some(8192),
                 cache_used_bytes: Some(1_073_741_824),
+                wifi_adapters: Vec::new(),
             }),
             transport: Some(NodeTransportStats {
                 ws_rtt_ms: Some(12),
@@ -1700,6 +1708,7 @@ mod tests {
             remote_update: true,
             thermal_sensors: true,
             battery_emulation: true,
+            wifi_passthrough: true,
         };
         let json = serde_json::to_string(&kvm).unwrap();
         let decoded: NodeCapabilities = serde_json::from_str(&json).unwrap();

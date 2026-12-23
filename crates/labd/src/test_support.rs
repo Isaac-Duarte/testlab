@@ -513,6 +513,7 @@ pub fn sample_machine(owner_id: Uuid, owner_login: &str, node_id: &str, name: &s
         hardware: None,
         thermal: None,
         battery: None,
+        wifi: None,
         visibility: lab_core::MachineVisibility::Private,
         group_id: None,
         group_name: None,

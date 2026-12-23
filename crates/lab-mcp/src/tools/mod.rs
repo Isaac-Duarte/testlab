@@ -13,6 +13,7 @@ mod packs;
 mod polling;
 mod snapshots;
 mod thermal;
+mod wifi;
 
 use std::time::Duration;
 
@@ -147,6 +148,11 @@ pub(crate) async fn dispatch<T: ApiTransport + ?Sized>(
         "get_battery" => battery::get_battery(client, config, args).await,
         "set_battery" => battery::set_battery(client, config, args).await,
         "update_battery" => battery::update_battery(client, config, args).await,
+        // Physical USB Wi-Fi Passthrough
+        "list_wifi_adapters" => empty_tool(args, client.wifi_adapters()).await,
+        "get_wifi" => wifi::get_wifi(client, config, args).await,
+        "attach_wifi" => wifi::attach_wifi(client, config, args).await,
+        "detach_wifi" => wifi::detach_wifi(client, config, args).await,
         // Software Packs & Standalone Runbooks
         "install_pack" => packs::install_pack(client, config, args, progress).await,
         "uninstall_pack" => packs::uninstall_pack(client, config, args, progress).await,

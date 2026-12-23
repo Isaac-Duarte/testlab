@@ -38,6 +38,7 @@ pub mod storage;
 pub mod telemetry;
 pub mod thermal;
 pub mod webhooks;
+pub mod wifi;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;

@@ -84,6 +84,8 @@ pub struct Inner {
     pub webhooks: WebhookDispatcher,
     /// Network conditions: what was applied, one apply at a time per machine.
     pub net: crate::netcond::NetState,
+    /// Per-machine USB Wi-Fi passthrough operation serialization.
+    pub wifi: crate::wifi::WifiState,
     /// Per-machine monotonic accessibility-tree epoch store for `target_ref` resolution.
     pub ui_epochs: crate::services::guest::ui_tree::epoch::UiEpochStore,
     /// Bounded per-machine authoritative display geometry cache.
@@ -452,6 +454,7 @@ impl AppState {
             telemetry,
             webhooks: backends.webhooks,
             net: crate::netcond::NetState::default(),
+            wifi: crate::wifi::WifiState::default(),
             ui_epochs: crate::services::guest::ui_tree::epoch::UiEpochStore::default(),
             display_geometry_cache: crate::services::guest::input::DisplayGeometryCache::default(),
             ratelimit: Arc::new(RateLimiters::default()),

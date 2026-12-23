@@ -166,6 +166,16 @@ pub(crate) async fn submit_create(
         hardware: hardware_opt,
         thermal: checked.thermal.clone(),
         battery: checked.battery.clone(),
+        wifi: placed
+            .wifi_adapter
+            .as_ref()
+            .map(|a| lab_core::MachineWifiAttachment {
+                adapter_id: a.id.clone(),
+                vendor_id: a.vendor_id.clone(),
+                product_id: a.product_id.clone(),
+                label: a.label.clone(),
+                active: false,
+            }),
         visibility: checked.visibility,
         group_id: checked.group_id,
         group_name: checked.group_name.clone(),
@@ -413,6 +423,8 @@ async fn run_create(
 
         // ISO-boot path: start immediately and hand off to interactive console installation.
         if is_iso_boot {
+            // Attach leased physical USB Wi-Fi passthrough adapter before first boot (no live snapshot).
+            crate::wifi::sync_machine(&st, id, Some(&ctx)).await;
             ctx.step(1, None).await?;
             provider.start(&backend_ref).await?;
             let state = provider
@@ -476,6 +488,8 @@ async fn run_create(
             } else {
                 ctx.step(1, None).await?;
             }
+            // Attach leased physical USB Wi-Fi after any cold clean snapshot and before first boot.
+            crate::wifi::sync_machine(&st, id, Some(&ctx)).await;
             provider.start(&backend_ref).await?;
             let state = provider
                 .state(&backend_ref)
@@ -487,6 +501,12 @@ async fn run_create(
             return ctx.update(done, Some(1.0)).await;
         }
 
+        // When no live clean snapshot will be taken, attach leased USB Wi-Fi before first boot.
+        // When a live clean snapshot is requested, defer USB Wi-Fi hot-plug until after the
+        // snapshot completes because QEMU marks `usb-host` passthrough devices as unmigratable.
+        if clean.is_none() {
+            crate::wifi::sync_machine(&st, id, Some(&ctx)).await;
+        }
         ctx.step(1, None).await?;
         provider.start(&backend_ref).await?;
         let mut done = "Machine created and started".to_owned();
@@ -594,6 +614,10 @@ async fn run_create(
                 }
             };
         }
+        // Hot-plug leased USB Wi-Fi now that the live clean snapshot has completed.
+        if clean.is_some() {
+            crate::wifi::sync_machine(&st, id, Some(&ctx)).await;
+        }
         let state = provider
             .state(&backend_ref)
             .await
@@ -673,6 +697,7 @@ pub(super) async fn cleanup_machine_records(st: &AppState, m: &Machine) -> LabRe
     st.display_geometry_cache.invalidate(m.id);
     db::delete_machine(&st.db, m.id).await?;
     crate::netcond::forget(st, m).await;
+    st.wifi.forget(m.id);
     st.images.release(guest.as_ref()).await;
     st.events.send_machine_deleted(m);
     Ok(())

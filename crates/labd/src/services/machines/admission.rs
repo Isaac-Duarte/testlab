@@ -648,6 +648,7 @@ pub async fn check_create(
     let want_thermal = thermal.as_ref().is_some_and(|t| t.enabled).then_some(true);
     let mut battery = crate::battery::resolve_initial_battery(req.os, req.battery.as_ref())?;
     let want_battery = battery.as_ref().is_some_and(|b| b.enabled).then_some(true);
+    let require_wifi = crate::wifi::resolve_initial_wifi(req.os, req.wifi)?;
 
     let mut iso: Option<crate::images::store::ImageRecord> = None;
     let mut virtio_win: Option<crate::images::store::ImageRecord> = None;
@@ -814,6 +815,7 @@ pub async fn check_create(
             image_cache_keys,
             uncached_image_gib,
             required_node_labels,
+            require_wifi,
             count,
         },
     )

@@ -133,6 +133,10 @@ export function applyEvent(qc: QueryClient, ev: Event, sinks: EventSinks = {}): 
 			if (before && JSON.stringify(before.battery) !== JSON.stringify(m.battery)) {
 				void qc.invalidateQueries({ queryKey: keys.machineBattery(m.id) });
 			}
+			if (before && JSON.stringify(before.wifi) !== JSON.stringify(m.wifi)) {
+				void qc.invalidateQueries({ queryKey: keys.machineWifi(m.id) });
+				void qc.invalidateQueries({ queryKey: keys.wifiAdapters });
+			}
 			// RAM in use changes with power state or resized resources.
 			if (
 				!before ||
@@ -152,6 +156,8 @@ export function applyEvent(qc: QueryClient, ev: Event, sinks: EventSinks = {}): 
 			qc.removeQueries({ queryKey: keys.machinePacks(id) });
 			qc.removeQueries({ queryKey: keys.machineBattery(id) });
 			qc.removeQueries({ queryKey: keys.machineThermal(id) });
+			qc.removeQueries({ queryKey: keys.machineWifi(id) });
+			void qc.invalidateQueries({ queryKey: keys.wifiAdapters });
 			qc.removeQueries({ queryKey: keys.machineHitl(id) });
 			qc.removeQueries({ queryKey: ['machine-metrics', id] });
 			qc.removeQueries({ queryKey: keys.machineJobs(id) });

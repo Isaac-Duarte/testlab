@@ -76,6 +76,10 @@ api_type! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         pub battery: Option<crate::SetBatteryRequest>,
+        /// Attach an available physical USB Wi-Fi adapter from the KVM compute node on creation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub wifi: Option<bool>,
         /// Optional target compute node id to pin placement to (omit for automatic scheduling).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]

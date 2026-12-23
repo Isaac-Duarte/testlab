@@ -23,6 +23,7 @@ Commands:
   net-conditions  The slow-network presets, the bounds of custom values, and what this host supports
   thermal         Manage virtual IPMI thermal sensors on KVM machines (Linux and Windows)
   battery         Manage virtual ACPI battery and AC adapter emulation on KVM machines (Linux and Windows)
+  wifi            Manage physical USB Wi-Fi adapter passthrough on KVM machines (Linux and Windows)
   start           Start a stopped machine, or resume a hibernated machine
   stop            Shut a machine down (asks the guest OS; --force powers it off or discards saved hibernation state)
   hibernate       Hibernate a running machine: save its memory state to disk and power it off (holds no RAM or vCPUs). Start it again to resume where it left off, or use `labctl stop --force` to discard saved state
@@ -284,6 +285,9 @@ Options:
 
       --battery-preset <PRESET>
           Enable virtual ACPI battery emulation at creation with a specific preset (`healthy_ac`, `discharging`, `charging`, `low`, `critical`, `degraded`, `worn_out`, or `missing`)
+
+      --wifi
+          Attach an available physical USB Wi-Fi passthrough adapter from the KVM compute node on creation (Linux and Windows KVM only; see `labctl wifi adapters`)
 
       --node <NODE>
           Pin creation to a specific compute node id (default: automatic placement)
@@ -898,6 +902,153 @@ Options:
 
   -h, --help
           Print help (see a summary with '-h')
+```
+
+## labctl wifi
+
+```text
+Manage physical USB Wi-Fi adapter passthrough on KVM machines (Linux and Windows)
+
+Usage: labctl wifi [OPTIONS] <COMMAND>
+
+Commands:
+  adapters  List physical USB Wi-Fi adapters detected across compute nodes and their availability
+  get       Inspect a machine's attached USB Wi-Fi adapter and its compute node's adapter pool
+  attach    Attach (or hot-plug) a physical USB Wi-Fi adapter from the machine's compute node
+  detach    Detach (or hot-unplug) any physical USB Wi-Fi adapter from a machine
+  help      Print this message or the help of the given subcommand(s)
+
+Options:
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help
+```
+
+## labctl wifi adapters
+
+```text
+List physical USB Wi-Fi adapters detected across compute nodes and their availability
+
+Usage: labctl wifi adapters [OPTIONS]
+
+Options:
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help
+```
+
+## labctl wifi get
+
+```text
+Inspect a machine's attached USB Wi-Fi adapter and its compute node's adapter pool
+
+Usage: labctl wifi get [OPTIONS] <MACHINE>
+
+Arguments:
+  <MACHINE>
+          Machine name, id, or id prefix
+
+Options:
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help
+```
+
+## labctl wifi attach
+
+```text
+Attach (or hot-plug) a physical USB Wi-Fi adapter from the machine's compute node
+
+Usage: labctl wifi attach [OPTIONS] <MACHINE>
+
+Arguments:
+  <MACHINE>
+          Machine name, id, or id prefix
+
+Options:
+      --adapter <PORT_ID>
+          Optional physical USB port path (e.g. `1-9`). Omit to claim the first free adapter
+
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help
+```
+
+## labctl wifi detach
+
+```text
+Detach (or hot-unplug) any physical USB Wi-Fi adapter from a machine
+
+Usage: labctl wifi detach [OPTIONS] <MACHINE>
+
+Arguments:
+  <MACHINE>
+          Machine name, id, or id prefix
+
+Options:
+      --url <URL>
+          labd's base URL (falls back to `~/.config/labctl/config.toml`, then `http://127.0.0.1:7610`)
+          
+          [env: LABCTL_URL]
+
+      --token <TOKEN>
+          Scoped Bearer API token (`Authorization: Bearer ...`)
+          
+          [env: LABCTL_TOKEN]
+
+      --json
+          Print raw JSON instead of tables (for scripts)
+
+  -h, --help
+          Print help
 ```
 
 ## labctl start

@@ -82,6 +82,10 @@ pub const INFRA_PROFILE_TOOLS: &[&str] = &[
     "get_battery",
     "set_battery",
     "update_battery",
+    "list_wifi_adapters",
+    "get_wifi",
+    "attach_wifi",
+    "detach_wifi",
     // Software packs & runbooks
     "list_packs",
     "list_pack_profiles",

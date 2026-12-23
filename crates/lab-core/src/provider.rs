@@ -12,6 +12,7 @@
 //! - [`MediaProvider`] (`as_media` — virtual CD-ROM ISO attach/eject)
 //! - [`ThermalProvider`] (`as_thermal` — virtual IPMI thermal sensors)
 //! - [`BatteryProvider`] (`as_battery` — virtual ACPI battery and AC adapter)
+//! - [`WifiProvider`] (`as_wifi` — host USB Wi-Fi adapter passthrough)
 //!
 //! Implementations must be safe to share behind `Arc<dyn Provider>` and handle concurrent calls.
 
@@ -212,6 +213,11 @@ pub trait Provider: Send + Sync {
 
     /// Virtual ACPI battery and AC adapter emulation capability ([`BatteryProvider`]).
     fn as_battery(&self) -> Option<&dyn BatteryProvider> {
+        None
+    }
+
+    /// Physical USB Wi-Fi adapter passthrough capability ([`WifiProvider`]).
+    fn as_wifi(&self) -> Option<&dyn WifiProvider> {
         None
     }
 }
@@ -517,6 +523,41 @@ pub trait BatteryProvider: Send + Sync {
     ) -> LabResult<bool>;
 }
 
+/// Optional physical USB Wi-Fi adapter passthrough capability for a [`Provider`].
+///
+/// Implementations discover physical USB Wi-Fi dongles on Linux KVM nodes and attach or detach
+/// them exclusively to domains via libvirt `<hostdev mode='subsystem' type='usb' managed='yes'>`
+/// on the VM's xHCI USB controller (supporting both stopped VMs and live hot-plug).
+#[async_trait]
+pub trait WifiProvider: Send + Sync {
+    /// Discover physical USB Wi-Fi adapters currently present on the compute node.
+    async fn list_wifi_adapters(&self) -> LabResult<Vec<crate::HostWifiAdapter>>;
+
+    /// Inspect whether a USB Wi-Fi adapter is currently attached to `backend_ref`.
+    async fn wifi_state(
+        &self,
+        backend_ref: &str,
+    ) -> LabResult<Option<crate::MachineWifiAttachment>>;
+
+    /// Attach the host USB Wi-Fi adapter at physical USB port path `adapter_id` (e.g. `"1-9"`)
+    /// to `backend_ref` (stopped or running hot-plug).
+    ///
+    /// When `expected_vendor_id` and `expected_product_id` are provided, verifies the USB device
+    /// currently connected at `adapter_id` still matches before passing it through.
+    async fn attach_wifi(
+        &self,
+        backend_ref: &str,
+        adapter_id: &str,
+        expected_vendor_id: Option<&str>,
+        expected_product_id: Option<&str>,
+    ) -> LabResult<crate::MachineWifiAttachment>;
+
+    /// Detach any USB Wi-Fi passthrough device from `backend_ref` (stopped or running).
+    ///
+    /// Idempotent: succeeds if no USB Wi-Fi passthrough device is present.
+    async fn detach_wifi(&self, backend_ref: &str) -> LabResult<()>;
+}
+
 impl dyn Provider + '_ {
     /// Require snapshot support on this provider or return [`crate::LabError::Unsupported`].
     pub fn require_snapshots(&self) -> LabResult<&dyn SnapshotProvider> {
@@ -571,6 +612,12 @@ impl dyn Provider + '_ {
     pub fn require_battery(&self) -> LabResult<&dyn BatteryProvider> {
         self.as_battery()
             .ok_or_else(|| crate::LabError::unsupported("Virtual battery emulation"))
+    }
+
+    /// Require physical USB Wi-Fi passthrough support or return [`crate::LabError::Unsupported`].
+    pub fn require_wifi(&self) -> LabResult<&dyn WifiProvider> {
+        self.as_wifi()
+            .ok_or_else(|| crate::LabError::unsupported("USB Wi-Fi passthrough"))
     }
 
     /// Apply `plan` when the backend implements [`NetworkProvider`], or treat a

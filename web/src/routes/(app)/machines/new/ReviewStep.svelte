@@ -44,6 +44,8 @@
 		netText,
 		thermalPreset = 'off',
 		batteryPreset = 'off',
+		wifi = false,
+		wifiProblem = '',
 		expiryDays,
 		keptText,
 		nodeLabel,
@@ -84,6 +86,8 @@
 		netText: string;
 		thermalPreset?: 'off' | 'normal' | 'warm' | 'throttling' | 'overheat' | 'cold';
 		batteryPreset?: WizardBatteryPreset;
+		wifi?: boolean;
+		wifiProblem?: string;
 		expiryDays: number | null;
 		keptText: string;
 		nodeLabel: string;
@@ -133,7 +137,7 @@
 		},
 		{
 			k: 'Options',
-			v: `${netChoice === 'normal' ? 'Normal network' : `Network: ${netText}`}${thermalPreset !== 'off' ? `, Thermal: ${thermalPreset}` : ''}${batteryPreset !== 'off' ? `, Battery: ${BATTERY_PRESET_SHORT_LABELS[batteryPreset]}` : ''}, ${expiryDays === null ? 'kept until you delete it' : keptText}`,
+			v: `${netChoice === 'normal' ? 'Normal network' : `Network: ${netText}`}${thermalPreset !== 'off' ? `, Thermal: ${thermalPreset}` : ''}${batteryPreset !== 'off' ? `, Battery: ${BATTERY_PRESET_SHORT_LABELS[batteryPreset]}` : ''}${wifi ? ', USB Wi-Fi' : ''}, ${expiryDays === null ? 'kept until you delete it' : keptText}`,
 			step: 2
 		},
 		...(isIsoBoot
@@ -316,6 +320,13 @@
 					Create {fitCount} instead
 				</button>{/if}
 		</span>
+	</div>
+{/if}
+
+{#if wifiProblem}
+	<div class="note bad" role="alert">
+		<Icon name="warning" />
+		<span>{wifiProblem}</span>
 	</div>
 {/if}
 

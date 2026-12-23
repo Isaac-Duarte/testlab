@@ -298,6 +298,10 @@ async fn run_resize(
         }
         set_state(&st, m.id, MachineState::Starting, None).await?;
     }
+    if let Err(e) = crate::wifi::sync_machine_strict(&st, m.id, Some(&ctx)).await {
+        let _ = refresh_state(&st, &provider, &m, MachineState::Stopped).await;
+        return Err(e);
+    }
     if let Err(e) = provider.start(&m.backend_ref).await {
         let _ = refresh_state(&st, &provider, &m, MachineState::Stopped).await;
         return Err(e);

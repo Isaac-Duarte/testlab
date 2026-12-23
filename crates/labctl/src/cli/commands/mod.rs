@@ -16,6 +16,7 @@ pub mod network;
 pub mod nodes;
 pub mod packs;
 pub mod thermal;
+pub mod wifi;
 
 use std::io::Write;
 use std::time::Duration;
@@ -203,6 +204,7 @@ pub(crate) async fn dispatch_api(
         Command::NetConditions => network::net_conditions(ctx).await?,
         Command::Thermal { command } => thermal::run(ctx, command).await?,
         Command::Battery { command } => battery::run(ctx, command).await?,
+        Command::Wifi { command } => wifi::run(ctx, command).await?,
         Command::Images => host::images(ctx).await?,
         Command::Pack { command } => packs::run_pack(ctx, command).await?,
         Command::PackProfile { command } => packs::run_pack_profile(ctx, command).await?,

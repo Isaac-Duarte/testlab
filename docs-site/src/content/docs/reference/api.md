@@ -119,11 +119,15 @@ Test machines.
 | `POST` | `/api/machines/{id}/verify-runbook` | Run an out-of-band verifier Runbook while locking agent input, returning its structured `$LAB_RESULT_FILE` verdict. |
 | `POST` | `/api/machines/{id}/wait-for` | Wait until a visual (`screen_change`, `screen_settle`), UI (`ui_element`, `window`), TCP `port`, or `process` condition holds on a running machine. |
 | `POST` | `/api/machines/{id}/wait-guest` | Wait until a running machine's QEMU guest agent answers `guest-ping`. |
+| `GET` | `/api/machines/{id}/wifi` | Inspect a machine's USB Wi-Fi attachment and the USB Wi-Fi adapter pool on its compute node. |
+| `PUT` | `/api/machines/{id}/wifi` | Attach a physical USB Wi-Fi adapter from the machine's KVM compute node (stopped or running hot-plug). Omit `adapter_id` to claim the first free adapter on that node. |
+| `DELETE` | `/api/machines/{id}/wifi` | Detach any physical USB Wi-Fi adapter from the machine (running hot-unplug or stopped) and return the dongle to the compute node's free pool. |
 | `GET` | `/api/network-conditions` | Presets, bounds of custom values, and which conditions this host can apply. |
 | `DELETE` | `/api/recordings/{id}` | Delete a console recording (owner of the machine or admin; human session only). |
 | `GET` | `/api/recordings/{id}/stream` | Stream a recorded `.guac` session for in-browser playback or download. Restricted to human browser sessions and callers permitted to open the machine's console (owner, admin, or any member when the machine is shared). Supports HTTP `Range` requests. |
 | `GET` | `/api/recordings/{id}/trajectory` | Return the intent-annotated `JSONL` trajectory events paired with a `.guac` recording. |
 | `GET` | `/api/thermal-presets` | Built-in thermal sensor presets, bounds, and cluster capability availability. |
+| `GET` | `/api/wifi-adapters` | Cluster-wide physical USB Wi-Fi adapters and availability (`GET /api/wifi-adapters`). |
 
 ## snapshots
 

@@ -70,6 +70,7 @@ pub fn local_capabilities() -> NodeCapabilities {
             remote_update: false,
             thermal_sensors: true,
             battery_emulation: true,
+            wifi_passthrough: true,
         }
     }
     #[cfg(target_os = "macos")]

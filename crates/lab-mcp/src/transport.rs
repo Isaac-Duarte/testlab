@@ -8,22 +8,22 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use lab_core::{
-    AttachMediaRequest, AttachedMedia, BatteryOptions, BatteryStateResponse, CatalogResponse,
-    ClipboardRequest, ClipboardResponse, CloneMachineRequest, ConsoleRecording,
+    AttachMediaRequest, AttachWifiRequest, AttachedMedia, BatteryOptions, BatteryStateResponse,
+    CatalogResponse, ClipboardRequest, ClipboardResponse, CloneMachineRequest, ConsoleRecording,
     CreateMachineRequest, CreateMachineResponse, CreateMachinesRequest, CreateMachinesResponse,
     EjectMediaRequest, FocusWindowRequest, Group, GuestActRequest, GuestActResponse, GuestActStep,
     GuestExecRequest, GuestExecResponse, GuestPullFileRequest, GuestPullFileResponse,
     GuestPushFileRequest, GuestTypeSecretRequest, GuestWaitForRequest, GuestWaitForResponse,
     HitlApproval, HitlRequest, HostCapacity, Image, InstallPackRequest, Job, JobLogLine,
-    KeepRunningRequest, Machine, MachineMetricsHistory, MachinePackDetail, MakeImageRequest,
-    MakeImageResponse, MouseRequest, MouseResponse, MoveMachineRequest, NetworkCondition,
-    NetworkOptions, NodeInfo, NodeMetricsHistory, PackProfile, PatchBatteryRequest,
-    PatchThermalRequest, ResizeMachineRequest, RunPackActionRequest, RunRunbookRequest,
-    RunbookRunResult, RunbookScript, ScreenshotFormat, SendKeysRequest, SendKeysResponse,
-    SetBatteryRequest, SetExpiryRequest, SetThermalRequest, Snapshot, SoftwarePack,
-    SoftwarePackSummary, ThermalOptions, ThermalStateResponse, TrajectoryEvent, UiTreeRequest,
-    UiTreeResponse, UnlockGuestResponse, UpdateMachineRequest, User, WaitGuestRequest,
-    WaitGuestResponse,
+    KeepRunningRequest, Machine, MachineMetricsHistory, MachinePackDetail, MachineWifiResponse,
+    MakeImageRequest, MakeImageResponse, MouseRequest, MouseResponse, MoveMachineRequest,
+    NetworkCondition, NetworkOptions, NodeInfo, NodeMetricsHistory, PackProfile,
+    PatchBatteryRequest, PatchThermalRequest, ResizeMachineRequest, RunPackActionRequest,
+    RunRunbookRequest, RunbookRunResult, RunbookScript, ScreenshotFormat, SendKeysRequest,
+    SendKeysResponse, SetBatteryRequest, SetExpiryRequest, SetThermalRequest, Snapshot,
+    SoftwarePack, SoftwarePackSummary, ThermalOptions, ThermalStateResponse, TrajectoryEvent,
+    UiTreeRequest, UiTreeResponse, UnlockGuestResponse, UpdateMachineRequest, User,
+    WaitGuestRequest, WaitGuestResponse, WifiOptions,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -249,6 +249,10 @@ impl<'a, T: ApiTransport + ?Sized> ApiClient<'a, T> {
         get get_battery(id: Uuid) -> BatteryStateResponse => format!("/api/machines/{id}/battery");
         put set_battery(id: Uuid, req: &SetBatteryRequest) -> BatteryStateResponse => format!("/api/machines/{id}/battery"), body req;
         patch patch_battery(id: Uuid, req: &PatchBatteryRequest) -> BatteryStateResponse => format!("/api/machines/{id}/battery"), body req;
+        get wifi_adapters() -> WifiOptions => "/api/wifi-adapters";
+        get get_wifi(id: Uuid) -> MachineWifiResponse => format!("/api/machines/{id}/wifi");
+        put attach_wifi(id: Uuid, req: &AttachWifiRequest) -> MachineWifiResponse => format!("/api/machines/{id}/wifi"), body req;
+        delete detach_wifi(id: Uuid) -> MachineWifiResponse => format!("/api/machines/{id}/wifi");
         get machine_packs(id: Uuid) -> Vec<MachinePackDetail> => format!("/api/machines/{id}/packs");
         post install_pack(machine_id: Uuid, pack_id: Uuid, req: &InstallPackRequest) -> Job => format!("/api/machines/{machine_id}/packs/{pack_id}/install"), body req;
         post_empty uninstall_pack(machine_id: Uuid, pack_id: Uuid) -> Job => format!("/api/machines/{machine_id}/packs/{pack_id}/uninstall");

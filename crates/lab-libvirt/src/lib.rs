@@ -101,6 +101,7 @@ pub mod storage;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 pub mod thermal;
+pub mod wifi;
 pub mod xml;
 
 use std::path::PathBuf;

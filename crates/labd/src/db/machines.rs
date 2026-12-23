@@ -87,6 +87,8 @@ struct MachineRow {
     #[sqlx(default)]
     battery_json: Option<serde_json::Value>,
     #[sqlx(default)]
+    wifi_json: Option<serde_json::Value>,
+    #[sqlx(default)]
     visibility: Option<String>,
     #[sqlx(default)]
     group_id: Option<Uuid>,
@@ -176,6 +178,7 @@ impl TryFrom<MachineRow> for MachineWithNode {
                 .thermal_config
                 .and_then(|v| serde_json::from_value(v).ok()),
             battery: r.battery_json.and_then(|v| serde_json::from_value(v).ok()),
+            wifi: r.wifi_json.and_then(|v| serde_json::from_value(v).ok()),
             visibility,
             group_id: r.group_id,
             group_name: r.group_name,
@@ -259,6 +262,13 @@ fn battery_json(b: Option<&lab_core::BatteryConfig>) -> Option<Json<&lab_core::B
     b.filter(|c| c.enabled).map(Json)
 }
 
+/// The stored form of optional physical USB Wi-Fi passthrough attachment.
+fn wifi_json(
+    w: Option<&lab_core::MachineWifiAttachment>,
+) -> Option<Json<&lab_core::MachineWifiAttachment>> {
+    w.map(Json)
+}
+
 /// Insert a machine row assigned to the default local node (`"local"`).
 ///
 /// Use [`insert_machine_on_node`] whenever placing a machine on a specific compute node.
@@ -284,10 +294,11 @@ pub async fn insert_machine_on_node(db: &Db, m: &Machine, node_id: &str) -> LabR
                                state_changed_at, keep_running,
                                last_activity_at, expires_set_at, network_condition,
                                forked_from_machine_id, forked_from_machine_name, forked_from_snapshot,
-                               iso_boot, hardware_json, thermal_config, battery_json, visibility, group_id, tags)
+                               iso_boot, hardware_json, thermal_config, battery_json, wifi_json, wifi_adapter_id,
+                               visibility, group_id, tags)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20,
                  $21, CASE WHEN $18::timestamptz IS NULL THEN NULL ELSE $17 END, $22, $23, $24, $25, $26, $27,
-                 $28, $29, $30, $31, $32)",
+                 $28, $29, $30, $31, $32, $33, $34)",
     )
     .bind(m.id)
     .bind(&m.name)
@@ -318,6 +329,8 @@ pub async fn insert_machine_on_node(db: &Db, m: &Machine, node_id: &str) -> LabR
     .bind(hardware_json(m.hardware.as_ref()))
     .bind(thermal_json(m.thermal.as_ref()))
     .bind(battery_json(m.battery.as_ref()))
+    .bind(wifi_json(m.wifi.as_ref()))
+    .bind(m.wifi.as_ref().map(|w| w.adapter_id.as_str()))
     .bind(enc(&visibility)?)
     .bind(m.group_id)
     .bind(Json(&m.tags))
@@ -325,10 +338,21 @@ pub async fn insert_machine_on_node(db: &Db, m: &Machine, node_id: &str) -> LabR
     .await;
     match res {
         Ok(_) => Ok(()),
-        Err(e) if is_unique_violation(&e) => Err(LabError::invalid(
-            format!("There's already a machine called \"{}\"", m.name),
-            Some("Pick a different name."),
-        )),
+        Err(e) if is_unique_violation(&e) => {
+            if e.as_database_error()
+                .and_then(sqlx::error::DatabaseError::constraint)
+                == Some("idx_machines_node_wifi_adapter")
+            {
+                return Err(LabError::conflict(
+                    "That USB Wi-Fi adapter is already attached to another machine",
+                    Some("Detach it from the other machine or wait and try again."),
+                ));
+            }
+            Err(LabError::invalid(
+                format!("There's already a machine called \"{}\"", m.name),
+                Some("Pick a different name."),
+            ))
+        }
         Err(e) => Err(internal(e)),
     }
 }
@@ -694,6 +718,32 @@ pub async fn set_machine_battery_state(
         .await
         .db()?;
     tx.commit().await.db()
+}
+
+/// Store a machine's persisted physical USB Wi-Fi passthrough lease (`None` clears it).
+///
+/// Guarded by the `idx_machines_node_wifi_adapter` unique index so two non-archived machines on
+/// the same node can never lease the same physical USB port concurrently.
+pub async fn set_machine_wifi(
+    db: &Db,
+    id: Uuid,
+    wifi: Option<&lab_core::MachineWifiAttachment>,
+) -> LabResult<()> {
+    let adapter_id = wifi.map(|w| w.adapter_id.as_str());
+    let res = sqlx::query("UPDATE machines SET wifi_json = $2, wifi_adapter_id = $3 WHERE id = $1")
+        .bind(id)
+        .bind(wifi_json(wifi))
+        .bind(adapter_id)
+        .execute(db)
+        .await;
+    match res {
+        Ok(_) => Ok(()),
+        Err(e) if is_unique_violation(&e) => Err(LabError::conflict(
+            "That USB Wi-Fi adapter is already attached to another machine",
+            Some("Detach it from the other machine or pick a different free adapter."),
+        )),
+        Err(e) => Err(internal(e)),
+    }
 }
 
 /// Update a machine's persisted KVM hardware overrides (`None` clears overrides).

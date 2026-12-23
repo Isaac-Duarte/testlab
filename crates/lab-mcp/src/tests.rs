@@ -271,7 +271,7 @@ async fn initialize_returns_cua_guidance_and_profile_filtering_works() {
         .as_array()
         .unwrap()
         .clone();
-    assert_eq!(full_arr.len(), 73);
+    assert_eq!(full_arr.len(), 77);
 
     let mouse_def = full_arr
         .iter()

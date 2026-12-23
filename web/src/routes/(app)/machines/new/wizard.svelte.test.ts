@@ -7,6 +7,7 @@ import type { Machine } from '#lib/api/types/Machine.js';
 import type { NetworkOptions } from '#lib/api/types/NetworkOptions.js';
 import type { PackProfile } from '#lib/api/types/PackProfile.js';
 import type { SoftwarePackSummary } from '#lib/api/types/SoftwarePackSummary.js';
+import type { WifiOptions } from '#lib/api/types/WifiOptions.js';
 import { jobs } from '#lib/data/jobs.svelte.js';
 import type { Session } from '#lib/data/queries.svelte.js';
 import {
@@ -33,6 +34,7 @@ const mockState = {
 	imgs: [] as Image[],
 	imgsError: false,
 	netOpts: undefined as NetworkOptions | undefined,
+	wifiOpts: undefined as WifiOptions | undefined,
 	packs: [] as SoftwarePackSummary[],
 	packProfiles: [] as PackProfile[],
 	groups: [] as Group[]
@@ -83,6 +85,11 @@ vi.mock('#lib/data/queries.svelte.js', () => ({
 	networkOptionsQuery: () => ({
 		get data() {
 			return mockState.netOpts;
+		}
+	}),
+	wifiAdaptersQuery: () => ({
+		get data() {
+			return mockState.wifiOpts;
 		}
 	}),
 	packsQuery: () => ({
@@ -850,5 +857,85 @@ describe('MachineWizard domain state & validation', () => {
 			}),
 			true
 		);
+	});
+
+	it('scopes USB Wi-Fi availability to the pinned node and guards batch counts', () => {
+		const kvmA = node({
+			id: 'kvm-a',
+			name: 'arch',
+			provider: 'libvirt',
+			arch: 'x86_64',
+			supported_os: ['linux', 'windows'],
+			capacity: nodeCapacity({
+				memory_total_mib: 64 * GIB,
+				memory_available_mib: 48 * GIB,
+				memory_reserved_mib: 8 * GIB
+			})
+		});
+		const kvmB = node({
+			id: 'kvm-b',
+			name: 'lab-b',
+			provider: 'libvirt',
+			arch: 'x86_64',
+			supported_os: ['linux', 'windows'],
+			capacity: nodeCapacity({
+				memory_total_mib: 64 * GIB,
+				memory_available_mib: 48 * GIB,
+				memory_reserved_mib: 8 * GIB
+			})
+		});
+		mockState.cap = capacity({ nodes: [kvmA, kvmB] });
+		mockState.wifiOpts = {
+			adapters: [
+				{
+					node_id: 'kvm-a',
+					node_name: 'arch',
+					node_online: true,
+					adapter: {
+						id: '1-9',
+						vendor_id: '35bc',
+						product_id: '0108',
+						label: 'Realtek 802.11ax WLAN Adapter',
+						interface_name: 'wlan1',
+						bus: 1,
+						device: 11,
+						speed_mbps: 480
+					},
+					available: true
+				}
+			],
+			available_count: 1,
+			total_count: 1,
+			available: true
+		};
+
+		const w = new MachineWizard();
+		w.osId = 'ubuntu-24.04-server';
+		w.preset = 'small';
+		w.wifi = true;
+
+		// Unpinned with 1 machine: 1 adapter free -> valid.
+		expect(w.effectiveWifiOptions?.available_count).toBe(1);
+		expect(w.wifiProblem).toBe('');
+
+		// Batch count exceeding free USB Wi-Fi adapters blocks submission.
+		w.count = 2;
+		expect(w.wifiProblem).toContain('Only 1 USB Wi-Fi adapter is free');
+		w.step = 4;
+		expect(w.canNext).toBe(false);
+
+		// Pinning to a node with 0 dongles reports that node specifically.
+		w.count = 1;
+		w.nodeId = 'kvm-b';
+		expect(w.effectiveWifiOptions?.available).toBe(false);
+		expect(w.wifiProblem).toContain('lab-b');
+		w.step = 2;
+		expect(w.canNext).toBe(false);
+
+		// Pinning back to kvm-a clears the problem.
+		w.nodeId = 'kvm-a';
+		expect(w.effectiveWifiOptions?.available).toBe(true);
+		expect(w.wifiProblem).toBe('');
+		expect(w.canNext).toBe(true);
 	});
 });

@@ -85,9 +85,32 @@ pub fn verify_node_token(raw_bearer: &str, expected_sha256_hex: &str) -> bool {
     bool::from(digest.as_bytes().ct_eq(expected.as_bytes()))
 }
 
+/// Strip host-internal libvirt domain names (`attached_domain`) from `NodeInfo` for callers
+/// without fleet-wide domain visibility.
+pub fn redact_node_info(info: &mut NodeInfo, show_fleet_domains: bool) {
+    if show_fleet_domains {
+        return;
+    }
+    if let Some(cap) = info.capacity.as_mut() {
+        for adapter in &mut cap.wifi_adapters {
+            adapter.attached_domain = None;
+        }
+    }
+}
+
 /// Snapshot of all registered compute nodes for `GET /api/nodes` and [`lab_core::HostCapacity::nodes`].
 pub fn current_nodes(st: &AppState) -> Vec<NodeInfo> {
     st.nodes.all_node_infos()
+}
+
+/// Snapshot of all registered compute nodes with host-internal domain names redacted when
+/// `show_fleet_domains` is `false`.
+pub fn current_nodes_for(st: &AppState, show_fleet_domains: bool) -> Vec<NodeInfo> {
+    let mut list = st.nodes.all_node_infos();
+    for info in &mut list {
+        redact_node_info(info, show_fleet_domains);
+    }
+    list
 }
 
 fn join_token_to_api(
@@ -140,22 +163,27 @@ async fn hydrate_remote_node(
 /// List all enrolled compute nodes with live online/offline status, capabilities, version skew,
 /// draining state, and reported hardware capacity (`lab:read` allowed).
 #[utoipa::path(get, path = "/nodes", tag = "host", responses((status = 200, body = Vec<NodeInfo>)))]
-pub async fn list_nodes(State(st): State<AppState>, _user: CurrentUser) -> ApiJson<Vec<NodeInfo>> {
-    ApiJson(current_nodes(&st))
+pub async fn list_nodes(State(st): State<AppState>, user: CurrentUser) -> ApiJson<Vec<NodeInfo>> {
+    ApiJson(current_nodes_for(
+        &st,
+        crate::wifi::has_fleet_domain_visibility(&user),
+    ))
 }
 
 /// Inspect one compute node by id (`lab:read` allowed).
 #[utoipa::path(get, path = "/nodes/{id}", tag = "host", params(("id" = String, Path, description = "Compute node id")), responses((status = 200, body = NodeInfo)))]
 pub async fn get_node(
     State(st): State<AppState>,
-    _user: CurrentUser,
+    user: CurrentUser,
     ApiPath(id): ApiPath<String>,
 ) -> AppResult<ApiJson<NodeInfo>> {
     let handle = st
         .nodes
         .get(&id)
         .ok_or_else(|| LabError::not_found(format!("Compute node '{id}'")))?;
-    Ok(ApiJson(handle.node_info()))
+    let mut info = handle.node_info();
+    redact_node_info(&mut info, crate::wifi::has_fleet_domain_visibility(&user));
+    Ok(ApiJson(info))
 }
 
 /// Admin human-only: update a compute node's display name, draining/schedulable flags, RAM

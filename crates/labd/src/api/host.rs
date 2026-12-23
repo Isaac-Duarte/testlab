@@ -33,7 +33,7 @@ pub async fn capacity_for(st: &AppState, admin: bool) -> LabResult<HostCapacity>
     cap.storage = tokio::task::spawn_blocking(move || storage.report_for(admin))
         .await
         .map_err(crate::error::internal)?;
-    cap.nodes = crate::api::nodes::current_nodes(st);
+    cap.nodes = crate::api::nodes::current_nodes_for(st, admin);
     cap.storage_backend = match st.artifacts.backend() {
         ArtifactBackend::R2 => StorageBackendKind::ObjectStore,
         ArtifactBackend::LocalFs => StorageBackendKind::LocalFs,
@@ -50,9 +50,12 @@ pub async fn capacity(
     State(st): State<AppState>,
     user: CurrentUser,
 ) -> AppResult<ApiJson<HostCapacity>> {
-    Ok(ApiJson(
-        capacity_for(&st, user.is_operator_or_admin()).await?,
-    ))
+    let mut cap = capacity_for(&st, user.is_operator_or_admin()).await?;
+    let show_domains = crate::wifi::has_fleet_domain_visibility(&user);
+    for info in &mut cap.nodes {
+        crate::api::nodes::redact_node_info(info, show_domains);
+    }
+    Ok(ApiJson(cap))
 }
 
 /// Operators and admins: change how much RAM is always left free for non-lab services. Kept in the

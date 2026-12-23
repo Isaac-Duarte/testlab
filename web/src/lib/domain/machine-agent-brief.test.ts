@@ -186,4 +186,21 @@ describe('machine-agent-brief', () => {
 		});
 		expect(md).toContain('**Battery:** 65% discharging, on battery, 58% health (920 cycles)');
 	});
+
+	it('includes USB Wi-Fi attachment and MCP tools in the Markdown brief when attached', () => {
+		const md = buildMachineAgentMarkdown({
+			machine: makeMachine({
+				wifi: {
+					adapter_id: '1-9',
+					vendor_id: '35bc',
+					product_id: '0108',
+					label: 'Realtek 802.11ax WLAN Adapter',
+					active: true
+				}
+			})
+		});
+		expect(md).toContain('**USB Wi-Fi:** Realtek 802.11ax WLAN Adapter (`35bc:0108`, USB `1-9`)');
+		expect(md).toContain('`attach_wifi`');
+		expect(md).toContain('`detach_wifi`');
+	});
 });
